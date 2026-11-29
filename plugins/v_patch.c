@@ -434,7 +434,7 @@ static uint32_t hook_rec_mode_get_bps(uint32_t rec_mode) {
 }
 
 /* ============================================================================
- * LumixTools UI Callbacks & Formatters (Zero-FPU)
+ * Luminol UI Callbacks & Formatters (Zero-FPU)
  * ============================================================================ */
 
 static void str_copy(char *dst, const char *src, uint32_t cap) {
@@ -546,7 +546,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         return -2;
     }
 
-    /* 2. Register LumixTools UI tab: "视频解锁" -> "规格解锁" / "码率与状态" */
+    /* 2. Register Luminol UI tab: "视频解锁" -> "规格解锁" / "码率与状态" */
     S5UiHandle l1 = s_api->ui_add_l1_tab("视频解锁", FOURCC_VPAT);
     if (l1 < 0) return -10;
 

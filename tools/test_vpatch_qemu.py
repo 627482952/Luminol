@@ -213,7 +213,7 @@ def main() -> None:
             assert led["loaded_count"] == 1 and led["records"][0]["name"] == "v_patch.s5p", f"Load failed: {led}"
             assert led["trace"] == "V", f"Expected trace 'V', got {led['trace']!r}"
 
-            # Open LumixTools UI panel & render L2 tab 0 ("规格解锁")
+            # Open Luminol UI panel & render L2 tab 0 ("规格解锁")
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             vg_pre = canvas.snapshot_vg_state()
             vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)

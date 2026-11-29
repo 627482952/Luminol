@@ -27,14 +27,15 @@
 #define SFX_TAIL_BYTES          2048u       /* Mandatory silent tail for ID 1/2/3 2x ring DMA */
 #define SFX_BLK_SIZE            1024u       /* 1 KiB allocation granularity */
 
-/* Static .bss budgets (32B aligned, zero touches to 0x0F000000 osdover):
+/* Static .bss budgets (32B aligned, zero touches to 0x0F000000 osdover; sized to
+ * coexist cleanly with 33^3 lut17.s5p + v_patch.s5p + neontst.s5p inside 380 KiB arena):
  *   32 KiB DMA-safe silence (> 2 * 0x3880 + 2048 = 30,976 B max focus ring DMA)
- *   96 KiB custom PCM pool (96 x 1 KiB blocks, ~1.1s total 44.1 kHz 16-bit mono)
- *   64 KiB WAV read staging buffer (strictly separate from live PCM pool) */
+ *   80 KiB custom PCM pool (80 x 1 KiB blocks, ~0.93s total 44.1 kHz 16-bit mono)
+ *   32 KiB WAV read staging buffer (strictly separate from live PCM pool) */
 #define SFX_SILENCE_BYTES       (32u * 1024u)
-#define SFX_POOL_BLOCKS         96u
+#define SFX_POOL_BLOCKS         80u
 #define SFX_POOL_BYTES          (SFX_POOL_BLOCKS * SFX_BLK_SIZE)
-#define SFX_WAV_MAX_BYTES       (64u * 1024u)
+#define SFX_WAV_MAX_BYTES       (32u * 1024u)
 
 typedef struct {
     uint32_t id;
@@ -605,7 +606,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         return -2;
     }
 
-    /* 3. Register LumixTools UI tab: "提示音" -> "对焦与全局" / "28槽管理" */
+    /* 3. Register Luminol UI tab: "提示音" -> "对焦与全局" / "28槽管理" */
     S5UiHandle l1 = s_api->ui_add_l1_tab("提示音", FOURCC_SFX);
     if (l1 < 0) return -10;
 

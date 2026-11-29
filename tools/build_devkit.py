@@ -470,7 +470,7 @@ def main() -> None:
             "# ONLY plugins explicitly listed below are loaded (top -> bottom = 1st -> last in hook chain)\n"
             "lut17.s5p\n"
             "v_patch.s5p\n"
-            "# Optional plugins (uncomment to enable in LumixTools):\n"
+            "# Optional plugins (uncomment to enable in Luminol):\n"
             "# sfx.s5p\n"
             "# neontst.s5p\n"
         )

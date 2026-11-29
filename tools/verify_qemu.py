@@ -14,7 +14,7 @@ the 3 production plugins (lut17.s5p, v_patch.s5p, neontst.s5p):
   Test 7 : Reversed Order Proof (LIST.TXT = [v_patch, lut17]) -> exact reversed ledger order
   Test 8 : Fault Isolation inside LIST.TXT (corrupt lut17 skipped with CRC err=3, v_patch loads cleanly)
   Test 9 : LIVE In-Camera Safe-To-Flash Gate v2 (0x068C7274 -> 0x070F8000): Valid PASS / 1-bit Ch4 ABORT
-  Test 10: Default Shipped LIST.TXT (lut17 + v_patch) + 05_postboot1 Dynamic Rename ("LumixTools") + Self-Heal
+  Test 10: Default Shipped LIST.TXT (lut17 + v_patch) + 05_postboot1 Dynamic Rename ("Luminol") + Self-Heal
            + Real 1024x768 EGL Surface / 960x640 LCD Scanout + OpenVG Context Invariance + Modal Dialog + S5_UI.LOG
   Test 11: Unified A/B KV User Data Service (lut17 + v_patch) + Power-Loss Fallback + Strategy A Prune + Corrupt Retention
   Test 12: Sleep/Wake EGL Context Teardown + Same-Addr Ctx Reuse + Wrong-API Skip + Strict Handle Safety
@@ -1284,12 +1284,12 @@ def main() -> None:
             for lang_id in (6, 7, 1):
                 g.wmem(0x0B1C3D68, bytes([lang_id]))
                 _, str_ptr = run_thumb(g, 0x073636F2, 0x0A002FF0, {RET_TRAP}, h, r0=0x084A, lr=RET_TRAP)
-                assert read_utf16(str_ptr) == "LumixTools"
+                assert read_utf16(str_ptr) == "Luminol"
                 chars = []
-                for ci in range(len("LumixTools") + 1):
+                for ci in range(len("Luminol") + 1):
                     _, ch = run_thumb(g, 0x073636AC, 0x0A002FF0, {RET_TRAP}, h, r0=0x084A, r1=ci, lr=RET_TRAP)
                     chars.append(ch & 0xFFFF)
-                assert chars[-1] == 0 and struct.pack(f"<{len(chars)-1}H", *chars[:-1]).decode("utf-16le") == "LumixTools"
+                assert chars[-1] == 0 and struct.pack(f"<{len(chars)-1}H", *chars[:-1]).decode("utf-16le") == "Luminol"
             g.wmem(0x0B1C3D68, bytes([6]))
             _, other_ptr = run_thumb(g, 0x073636F2, 0x0A002FF0, {RET_TRAP}, h, r0=0x0849, lr=RET_TRAP)
             assert other_ptr == 0x0A003400 and read_utf16(other_ptr) == "StockOther"
@@ -1301,9 +1301,9 @@ def main() -> None:
                 run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
             assert g.rmem(0x073636F2, 4) != stock_osdstr_bytes and g.rmem(0x073636AC, 4) != stock_osdchr_bytes
             _, healed_ptr = run_thumb(g, 0x073636F2, 0x0A002FF0, {RET_TRAP}, h, r0=0x084A, lr=RET_TRAP)
-            assert read_utf16(healed_ptr) == "LumixTools"
+            assert read_utf16(healed_ptr) == "Luminol"
 
-            # 10.2: Open LumixTools -> render default L1 "LUT" (L1-only wide layout) inside 960x640!
+            # 10.2: Open Luminol -> render default L1 "LUT" (L1-only wide layout) inside 960x640!
             run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             ust = read_ui_state(g, ui_state_addr)
             assert ust["visible"] == 1 and ust["open_count"] == 1 and c["orig_online_manual"] == 0
@@ -1454,7 +1454,7 @@ def main() -> None:
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
 
-            # 12A: Open LumixTools & render pre-sleep frame cleanly
+            # 12A: Open Luminol & render pre-sleep frame cleanly
             run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg12_pre
@@ -1481,7 +1481,7 @@ def main() -> None:
             u12 = read_ui_state(g, ui_state_addr)
             assert u12["gpu_ready"] == 0 and u12["visible"] == 0 and u12["egl_terminate_cnt"] == 1
 
-            # Re-open LumixTools after wake -> MUST recreate fresh paints+img (0 stale handles!), non-black render!
+            # Re-open Luminol after wake -> MUST recreate fresh paints+img (0 stale handles!), non-black render!
             run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg12_pre
@@ -1638,7 +1638,7 @@ def main() -> None:
         "plugin_loading_policy": "explicit_list_txt_only",
         "kv_storage_policy": "ab_pingpong_sync_strategy_a_prune",
         "partitions_0byte_diff": "47/48 (ONLY [3]program modified; 20_osdover & 05_postboot1 0-byte diff!)",
-        "ui_entry": "Setup -> Others -> Online Manual (0x01CA @ 0x0685942A), dynamically renamed via 0x073636F2/0x073636AC to LumixTools",
+        "ui_entry": "Setup -> Others -> Online Manual (0x01CA @ 0x0685942A), dynamically renamed via 0x073636F2/0x073636AC to Luminol",
         "elapsed_sec": total_dt,
         "firmware": str(args.firmware),
         "mod_bin": str(args.mod_bin),

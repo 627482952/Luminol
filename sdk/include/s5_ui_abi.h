@@ -12,7 +12,7 @@
  *   - Full-Screen Official Replica + Right-Pane Fusion dual modes
  *   - Entry: Setup -> Others -> Online Manual (0x01CA, 0x0685942A), dynamically
  *            renamed via 05_postboot1 string-lookup hooks (0x073636F2 / 0x073636AC)
- *            to "LumixTools" (0 bytes patched in 20_osdover.bin!)
+ *            to "Luminol" (0 bytes patched in 20_osdover.bin!)
  *   - 3-Tier Dynamic Refresh:
  *       L1: Event-driven immediate commit_ui() (0% idle CPU/GPU)
  *       L2: Plugin/Hook Push via api->ui_invalidate() (throttled)

@@ -12,7 +12,7 @@
  *      - L3: Periodic Live Ticker (default cap 10Hz=100ms, per-item min 50ms=20Hz)
  *            with FNV-1a content dirty-diff suppression
  *   4. Pure-C Dynamic Hook Wiring (ZERO NAND patches, ZERO naked assembly):
- *      - 0x0685942A (Setup -> Others -> Online Manual -> "LumixTools")
+ *      - 0x0685942A (Setup -> Others -> Online Manual -> "Luminol")
  *      - 0x06642F5C (Physical key poll ticker)
  *      - 0x0663EB5A / 0x0663E87E / 0x0663FE34 / 0x0663E3A6 (4-way anti-penetration)
  *      - 0x064759C6 (Soft key dispatch for QEMU / serial test injection)
@@ -157,8 +157,8 @@ static S5HookId s_hk_osd_get_str     = S5_HOOK_INVALID_ID;
 static S5HookId s_hk_osd_get_char    = S5_HOOK_INVALID_ID;
 
 /* UTF-16LE dynamic menu label (ZERO 20_osdover.bin NAND modification; reverts to stock if SD removed!) */
-static const uint16_t k_menu_title_lumixtools[11] = {
-    'L','u','m','i','x','T','o','o','l','s', 0
+static const uint16_t k_menu_title_luminol[8] = {
+    'L','u','m','i','n','o','l', 0
 };
 #endif
 
@@ -1507,7 +1507,7 @@ static void ui_hook_online_manual(uint32_t mode, uint32_t flag) {
     (void)mode;
     (void)flag;
     s5_ui_open(S5_UI_PAGE_ROOT);
-    /* Absorb any in-flight/bouncing SET/RIGHT from the native menu press that opened LumixTools! */
+    /* Absorb any in-flight/bouncing SET/RIGHT from the native menu press that opened Luminol! */
     s_last_consumed_seq = s_poll_seq;
     s_open_guard_until_ms = g_ui_state.now_ms + 200u;
 }
@@ -1619,7 +1619,7 @@ static int __attribute__((used, noinline)) ui_hook_phys_gate_with_pkt(const uint
     if ((g_ui_state.visible || g_ui_state.dialog_open) && pkt) {
         g_ui_state.blocked_phys_events++;
         uint32_t key = ui_decode_phys_pkt(pkt);
-        /* Guard against phantom/residual SET/RIGHT press right after opening LumixTools */
+        /* Guard against phantom/residual SET/RIGHT press right after opening Luminol */
         if (s_open_guard_until_ms != 0u) {
             if (g_ui_state.now_ms < s_open_guard_until_ms) {
                 if ((pkt[1] | pkt[2] | pkt[5] | pkt[9]) == 0u) {
@@ -1758,9 +1758,9 @@ static uint32_t ui_hook_egl_swap(uint32_t dpy, uint32_t surf) {
 
 /* Entry #5: Dynamic Menu String Lookup Hooks in 05_postboot1.bin (0x073636F2 & 0x073636AC)
  * Intercepts str_id == 0x084A ("在线使用手册" / "線上手冊" / "Online Manual") at runtime and returns
- * S5_DEVKIT.BIN .rodata UTF-16LE "LumixTools" — ZERO 20_osdover.bin / 05_postboot1.bin NAND patch! */
+ * S5_DK.BIN .rodata UTF-16LE "Luminol" — ZERO 20_osdover.bin / 05_postboot1.bin NAND patch! */
 static const uint16_t *ui_select_menu_title(void) {
-    return k_menu_title_lumixtools;
+    return k_menu_title_luminol;
 }
 
 static const uint16_t *ui_hook_osd_get_str(uint32_t str_id) {

@@ -820,11 +820,11 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     s5_fw_vg_setfv(VG_CLEAR_COLOR, 4, C_BLACK);
     s5_fw_vg_clear(0, 0, surf_w, surf_h);
 
-    /* 2. Top Header Bar (y=0..64) — Fixed "LumixTools" Title and Page Counter */
+    /* 2. Top Header Bar (y=0..64) — Fixed "Luminol" Title and Page Counter */
     int32_t hdr_h = 64;
     ui_fill_solid_rect(surf_h, 0, hdr_h, vp_w, 1, C_DIVIDER_HI);
     ui_fill_solid_rect(surf_h, 20, 17, 5, 30, C_HIGHLIGHT);
-    ui_draw_text_col(surf_h, S5_UI_COL_WHITE, 0u, 36, 15, "LumixTools");
+    ui_draw_text_col(surf_h, S5_UI_COL_WHITE, 0u, 36, 15, "Luminol");
 
     /* Header right: dynamic page counter */
     uint32_t total_pages = (total_items == 0u) ? 1u : ((total_items + S5_UI_ROWS_PER_PAGE - 1u) / S5_UI_ROWS_PER_PAGE);
