@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""Unified Build + Mandatory 5-Gate Verification Pipeline for lumix-s5-devkit (ABI v3 Chained + LIST.TXT).
+
+Built strictly on top of lumix-s5-safe-updater's S5___V29_SAFE_UPDATER.bin:
+  - 47/48 partitions are 0-byte diff from official S5___V29.bin (07_postboot3.bin is UNTOUCHED in NAND!).
+  - ONLY [3]program contains:
+      1. 0x068C7274 -> 0x070F8000 (1,340 B lumix-s5-safe-updater In-Camera Gate — 100% untouched!)
+      2. 0x070FA000 (~1 KB minimal Stage-1 bootstrapper with ZERO hardcoded feature hooks!)
+      3. ONLY 2 transparent bootstrap triggers (0x064759C6 & 0x06642F5C).
+  - SD Card Deployment:
+      A:\\S5_DEVKIT.BIN       (Stage-2 Core Runtime: Chained Hook Engine + Explicit LIST.TXT Loader)
+      A:\\MODS\\LIST.TXT       (Strict explicit startup & chained hook execution order)
+      A:\\MODS\\*.s5p          (Independent relocatable "S5P1" plugins; unlisted files NEVER load!)
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import zlib
+from pathlib import Path
+
+from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
+from elftools.elf.elffile import ELFFile
+from elftools.elf.relocation import RelocationSection
+
+DEVKIT_ROOT = Path(__file__).resolve().parent.parent
+SAFE_UPDATER_DIR = DEVKIT_ROOT / "safe-updater"
+SAFE_UPDATER_BUILD = SAFE_UPDATER_DIR / "tools" / "build_s5_v29_safe_updater.mjs"
+SAFE_UPDATER_VERIFY = SAFE_UPDATER_DIR / "tools" / "verify_s5_v29_flash_safety.mjs"
+DEFAULT_SAFE_UPDATER = DEVKIT_ROOT / "build" / "S5___V29_SAFE_UPDATER_V2.bin"
+
+
+def _exe(name: str) -> str:
+    return f"{name}.exe" if os.name == "nt" else name
+
+
+def find_default_arm_bin() -> Path | None:
+    for env_key in ("S5_ARM_BIN", "ARM_TOOLCHAIN_BIN"):
+        v = os.environ.get(env_key)
+        if v and Path(v).is_dir():
+            return Path(v)
+    found = shutil.which("arm-none-eabi-gcc")
+    if found:
+        return Path(found).resolve().parent
+    candidates = [
+        Path.home() / "Tools" / "arm-gnu-toolchain" / "bin",
+        Path("/opt/arm-gnu-toolchain/bin"),
+    ]
+    if os.name == "nt":
+        for prog_dir in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles")):
+            if prog_dir:
+                base = Path(prog_dir) / "Arm GNU Toolchain arm-none-eabi"
+                if base.is_dir():
+                    candidates.extend(sorted(base.glob("*/bin"), reverse=True))
+    for c in candidates:
+        if (c / _exe("arm-none-eabi-gcc")).is_file():
+            return c
+    return None
+
+
+def resolve_arm_tool(arm_bin: Path | None, tool: str) -> str:
+    if arm_bin is not None:
+        cand = arm_bin / _exe(tool)
+        if cand.is_file():
+            return str(cand)
+        cand_plain = arm_bin / tool
+        if cand_plain.is_file():
+            return str(cand_plain)
+    found = shutil.which(tool)
+    if found:
+        return found
+    raise SystemExit(
+        f"ARM toolchain binary not found: {tool}\n"
+        f"Add arm-none-eabi-gcc to PATH, set S5_ARM_BIN, or pass --arm-bin <dir>."
+    )
+
+
+def find_default_qemu() -> Path | None:
+    for env_key in ("S5_QEMU", "QEMU_ARM"):
+        v = os.environ.get(env_key)
+        if v and Path(v).is_file():
+            return Path(v)
+    found = shutil.which("qemu-system-arm")
+    if found:
+        return Path(found).resolve()
+    candidates = [
+        Path.home() / "Tools" / "qemu" / _exe("qemu-system-arm"),
+    ]
+    if os.name == "nt":
+        for prog_dir in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
+            if prog_dir:
+                candidates.append(Path(prog_dir) / "qemu" / "qemu-system-arm.exe")
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
+DEFAULT_ARM_BIN = find_default_arm_bin()
+DEFAULT_QEMU = find_default_qemu()
+
+PROG_BASE_LOW = 0x06280000
+LOADER_VA = 0x070FA000
+BOOT_ENV_VA = 0x070FC000
+BOOT_ENV_CLEAR_SIZE = 0x4000
+APP_STATE_VA = 0x07200000
+APP_STATE_CLEAR_SIZE = 0x8000  # 16 KB app state + 16 KB Low-VA trampoline pool
+MOD_LOAD_VA = 0x07100000
+S5_DK_HDR_MAGIC = 0x4B443553   # "S5DK"
+S5_DK_ABI_MAJOR = 3
+S5_PLG_HDR_MAGIC = 0x31503553  # "S5P1"
+S5_PLG_ABI_MAJOR = 2
+MAX_FUNC_STACK = 1024
+
+# ARM ELF relocation types safe to ignore (PC-relative / no-op) vs runtime-patchable (ABS32)
+ARM_RELOC_PCREL_SAFE = {
+    0,    # R_ARM_NONE
+    10,   # R_ARM_THM_CALL
+    28,   # R_ARM_CALL
+    29,   # R_ARM_JUMP24
+    30,   # R_ARM_THM_JUMP24
+    40,   # R_ARM_V4BX
+    51,   # R_ARM_THM_JUMP19
+    102,  # R_ARM_THM_JUMP11
+    103,  # R_ARM_THM_JUMP8
+}
+ARM_RELOC_ABS32_PATCH = {
+    2,    # R_ARM_ABS32
+    38,   # R_ARM_TARGET1
+}
+
+
+def make_bl(pc: int, target: int) -> bytes:
+    diff = (target & ~1) - (pc + 4)
+    assert -16777216 <= diff <= 16777214 and (diff & 1) == 0
+    S = (diff >> 24) & 1
+    I1 = (diff >> 23) & 1
+    I2 = (diff >> 22) & 1
+    J1 = ((~I1) ^ S) & 1
+    J2 = ((~I2) ^ S) & 1
+    hw1 = 0xF000 | (S << 10) | ((diff >> 12) & 0x3FF)
+    hw2 = 0xD000 | (J1 << 13) | (J2 << 11) | ((diff >> 1) & 0x7FF)
+    return struct.pack("<HH", hw1, hw2)
+
+
+def audit_binary(elf_path: Path, su_files: list[Path], label: str) -> tuple[int, dict[str, int], int]:
+    syms: dict[str, int] = {}
+    with elf_path.open("rb") as f:
+        elf = ELFFile(f)
+        for s in elf.get_section_by_name(".symtab").iter_symbols():
+            if s.name:
+                syms[s.name] = s["st_value"]
+        text_sec = elf.get_section_by_name(".text")
+        text_bytes, text_addr = text_sec.data(), text_sec["sh_addr"]
+
+    md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
+    for insn in md.disasm(text_bytes, text_addr):
+        m = insn.mnemonic.lower()
+        if m.startswith(("v", "fld", "fst", "fcp", "fcv", "fmu", "fad", "fsu", "fdi")):
+            raise RuntimeError(f"[{label}] Zero-FPU Gate FAILED at 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str}")
+        if m == "blx" and insn.op_str.strip().startswith("#"):
+            raise RuntimeError(f"[{label}] Zero-ARM-BLX Gate FAILED at 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str}")
+
+    max_stk = 0
+    for p in su_files:
+        if not p.is_file():
+            continue
+        for line in p.read_text(encoding="utf-8").splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3:
+                sz = int(parts[1])
+                kind = parts[2].strip()
+                max_stk = max(max_stk, sz)
+                if sz > MAX_FUNC_STACK or "dynamic" in kind:
+                    raise RuntimeError(f"[{label}] Stack Gate FAILED: {parts[0]} uses {sz} B ({kind})")
+
+    bss_size = syms["__s5_bss_end"] - syms["__s5_bss_start"]
+    return bss_size, syms, max_stk
+
+
+def extract_plugin_relocs(elf_path: Path, payload_size: int, label: str) -> list[int]:
+    """Audit all ELF relocations and return sorted 4B-aligned R_ARM_ABS32 byte offsets."""
+    relocs: set[int] = set()
+    with elf_path.open("rb") as f:
+        elf = ELFFile(f)
+        symtab = elf.get_section_by_name(".symtab")
+        for sec in elf.iter_sections():
+            if not isinstance(sec, RelocationSection):
+                continue
+            target_idx = sec["sh_info"]
+            target_sec = elf.get_section(target_idx)
+            # Only care about allocated progbits sections (.text, .rodata, .data)
+            if not (target_sec["sh_flags"] & 0x2) or target_sec["sh_type"] != "SHT_PROGBITS":
+                continue
+            base_off = target_sec["sh_addr"]
+            for rel in sec.iter_relocations():
+                rtype = rel["r_info_type"]
+                sym = symtab.get_symbol(rel["r_info_sym"])
+                if sym["st_shndx"] == "SHN_UNDEF" and rtype != 0:
+                    raise RuntimeError(f"[{label}] Reloc Gate FAILED: undefined external symbol '{sym.name}'")
+                if rtype in ARM_RELOC_PCREL_SAFE:
+                    continue
+                if rtype in ARM_RELOC_ABS32_PATCH:
+                    if sym["st_shndx"] == "SHN_ABS":
+                        continue  # Absolute constant does not shift with load_base
+                    off = rel["r_offset"] if elf["e_type"] == "ET_EXEC" else (base_off + rel["r_offset"])
+                    if (off & 3) != 0 or off + 4 > payload_size:
+                        raise RuntimeError(
+                            f"[{label}] Reloc Gate FAILED: R_ARM_ABS32 offset 0x{off:X} unaligned or out of payload (0x{payload_size:X})"
+                        )
+                    relocs.add(off)
+                else:
+                    raise RuntimeError(
+                        f"[{label}] Reloc Gate FAILED: unsupported ARM reloc type {rtype} at {target_sec.name}+0x{rel['r_offset']:X} (sym={sym.name})"
+                    )
+    return sorted(relocs)
+
+
+def compile_and_link(arm_bin: Path | None, srcs: list[Path], syms_obj: Path | None, ld_script: Path,
+                     out_dir: Path, name: str, extra_cflags: list[str] | None = None,
+                     extra_ld: list[str] | None = None) -> tuple[bytes, int, dict[str, int], int, Path]:
+    gcc = resolve_arm_tool(arm_bin, "arm-none-eabi-gcc")
+    objcopy = resolve_arm_tool(arm_bin, "arm-none-eabi-objcopy")
+    cflags = [
+        "-mcpu=cortex-a7+nofp", "-mthumb", "-mfloat-abi=soft", "-mno-unaligned-access",
+        "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
+        "-ffunction-sections", "-fdata-sections", "-fstack-usage",
+        "-Wall", "-Wextra", "-Werror", "-Os",
+        "-I", str(DEVKIT_ROOT / "loader"),
+        "-I", str(DEVKIT_ROOT / "sdk" / "include"),
+        "-I", str(DEVKIT_ROOT / "sdk" / "include" / "generated"),
+        *(extra_cflags or []),
+    ]
+    objs, sus = [], []
+    for src in srcs:
+        obj = out_dir / f"{name}_{src.stem}.o"
+        subprocess.run([gcc, *cflags, "-c", str(src), "-o", str(obj)], check=True)
+        objs.append(obj)
+        sus.append(out_dir / f"{name}_{src.stem}.su")
+
+    elf_path = out_dir / f"{name}.elf"
+    link_cmd = [
+        gcc, "-mcpu=cortex-a7+nofp", "-mthumb", "-mfloat-abi=soft",
+        "-nostdlib", "-Wl,--gc-sections", "-Wl,--no-warn-rwx-segments",
+        "-Wl,-Map=" + str(out_dir / f"{name}.map"),
+        "-T", str(ld_script),
+        *(extra_ld or []),
+        *([str(syms_obj)] if syms_obj is not None else []),
+        *[str(o) for o in objs],
+        "-o", str(elf_path),
+    ]
+    subprocess.run(link_cmd, check=True)
+    raw_bin = out_dir / f"{name}.bin"
+    subprocess.run([objcopy, "-O", "binary", str(elf_path), str(raw_bin)], check=True)
+    bss_sz, syms, max_stk = audit_binary(elf_path, sus, name)
+    payload = raw_bin.read_bytes()
+    return payload, bss_sz, syms, max_stk, elf_path
+
+
+def build_s5p_plugin(arm_bin: Path | None, src: Path, plugin_ld: Path, build_dir: Path, mods_out_dir: Path) -> dict:
+    name = src.stem
+    if len(name) > 8 or not all(c.isalnum() or c == "_" for c in name):
+        raise RuntimeError(
+            f"[plugin:{src.name}] FAT32 8.3 Gate FAILED: Panasonic FAT32 parser @ 0x06678908 "
+            f"rejects filenames > 8 chars with 0xA402! Keep stem <= 8 ASCII chars."
+        )
+    payload, bss_sz, syms, max_stk, elf_path = compile_and_link(
+        arm_bin, [src], None, plugin_ld, build_dir, f"plg_{name}",
+        extra_cflags=["-mword-relocations"],
+        extra_ld=["-Wl,--emit-relocs"],
+    )
+    bss_off = syms["__s5_bss_start"]
+    assert len(payload) <= bss_off
+    if len(payload) < bss_off:
+        payload = payload + b"\x00" * (bss_off - len(payload))
+    assert len(payload) == bss_off and (len(payload) & 3) == 0
+
+    relocs = extract_plugin_relocs(elf_path, len(payload), f"plg_{name}")
+    reloc_bytes = struct.pack(f"<{len(relocs)}I", *relocs) if relocs else b""
+    entry_off = syms["s5_plugin_init"] | 1
+    crc = zlib.crc32(payload + reloc_bytes) & 0xFFFFFFFF
+    hdr = struct.pack(
+        "<8I",
+        S5_PLG_HDR_MAGIC, S5_PLG_ABI_MAJOR, entry_off,
+        len(payload), bss_sz, len(relocs), crc, 0,
+    )
+    out_s5p = mods_out_dir / f"{name}.s5p"
+    out_s5p.write_bytes(hdr + payload + reloc_bytes)
+    print(
+        f"[PASS] Gate 3 [plugin:{name}.s5p]: payload={len(payload)} B, bss={bss_sz} B, "
+        f"relocs={len(relocs)}, total={len(hdr) + len(payload) + len(reloc_bytes)} B, "
+        f"Zero-FPU=OK, Zero-ARM-BLX=OK, max_stack={max_stk} B"
+    )
+    return {
+        "name": f"{name}.s5p",
+        "path": str(out_s5p),
+        "entry_off": f"0x{entry_off:X}",
+        "payload_bytes": len(payload),
+        "bss_bytes": bss_sz,
+        "reloc_count": len(relocs),
+        "total_bytes": len(hdr) + len(payload) + len(reloc_bytes),
+        "crc32": f"0x{crc:08X}",
+        "max_stack_bytes": max_stk,
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Build & Mandatory 5-Gate Verify lumix-s5-devkit (Chained + LIST.TXT)")
+    ap.add_argument("--official", type=Path, default=None, help="Official S5___V29.bin; auto-builds Safe-Updater v2 baseline via safe-updater/")
+    ap.add_argument("--safe-updater", type=Path, default=DEFAULT_SAFE_UPDATER)
+    ap.add_argument("--arm-bin", type=Path, default=DEFAULT_ARM_BIN, help="Directory containing arm-none-eabi-gcc/objcopy (default: auto-detect PATH/S5_ARM_BIN)")
+    ap.add_argument("--qemu", type=Path, default=DEFAULT_QEMU, help="Path to qemu-system-arm binary (default: auto-detect PATH/S5_QEMU)")
+    ap.add_argument("--font", type=Path, default=None, help="Path to Source Han Sans SC / Noto Sans SC font (default: auto-detect or S5_FONT_PATH)")
+    ap.add_argument("--version-bcd", default="0x0300")
+    ap.add_argument("--mod-only", action="store_true")
+    ap.add_argument("--verify-only", action="store_true")
+    args = ap.parse_args()
+
+    t0 = time.perf_counter()
+    build_dir = DEVKIT_ROOT / "build"
+    out_dir = DEVKIT_ROOT / "out"
+    mods_out_dir = out_dir / "mods"
+    gen_dir = DEVKIT_ROOT / "sdk" / "include" / "generated"
+    base_dec = build_dir / "safe_updater_unpacked"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    mods_out_dir.mkdir(parents=True, exist_ok=True)
+
+    print("========================================================================")
+    print(" lumix-s5-devkit (ABI v3 Chained + LIST.TXT) — 5-Gate Build & Verify")
+    print("========================================================================")
+
+    if args.official is not None:
+        print("\n--- [Gate 0] Build Safe-Updater v2 Baseline from Official S5___V29.bin ---")
+        args.safe_updater.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([
+            "node", str(SAFE_UPDATER_BUILD),
+            "--official", str(args.official),
+            "--out", str(args.safe_updater),
+            "--version-bcd", args.version_bcd,
+        ], check=True)
+    elif not args.safe_updater.exists():
+        raise SystemExit(
+            f"Safe-Updater v2 baseline not found: {args.safe_updater}\n"
+            f"Run either:\n"
+            f"  python tools/build_devkit.py --official <path/to/S5___V29.bin>\n"
+            f"or:\n"
+            f"  node safe-updater/tools/build_s5_v29_safe_updater.mjs --official <path/to/S5___V29.bin> --out {args.safe_updater}"
+        )
+
+    # GATE 1: Unpack Safe-Updater baseline (3=program, 5=postboot1, 7=postboot3) & verify SSOT registry
+    print("\n--- [Gate 1] Unpack S5___V29_SAFE_UPDATER.bin & Verify SSOT Registry ---")
+    subprocess.run([
+        "node", str(DEVKIT_ROOT / "tools" / "pack_from_safe_updater.mjs"),
+        "--unpack", "--in", str(args.safe_updater), "--out-dir", str(base_dec), "--indices", "3,5,7",
+    ], check=True)
+    subprocess.run([
+        sys.executable, str(DEVKIT_ROOT / "tools" / "sdkgen.py"),
+        "--registry", str(DEVKIT_ROOT / "registry" / "s5_v29.json"),
+        "--out-dir", str(gen_dir),
+        "--verify-dec-dir", str(base_dec),
+    ], check=True)
+    font_cmd = [
+        sys.executable, str(DEVKIT_ROOT / "tools" / "gen_font_pack.py"),
+        "--out-header", str(gen_dir / "s5_ui_font_builtin.h"),
+        "--scan-dir", str(DEVKIT_ROOT / "plugins"),
+        "--scan-dir", str(DEVKIT_ROOT / "sdk" / "src"),
+        "--scan-dir", str(DEVKIT_ROOT / "core"),
+        "--debug-png", str(build_dir / "font_atlas_debug.png"),
+    ]
+    if args.font is not None:
+        font_cmd.extend(["--font", str(args.font)])
+    subprocess.run(font_cmd, check=True)
+
+    # GATE 2: Tier 1 Host-Native Unit Tests
+    print("\n--- [Gate 2] Tier 1 Host-Native Unit Tests (Hooks + KV Store + UI Framework + Live Refresh) ---")
+    host_exe = build_dir / _exe("host_mock_test")
+    subprocess.run([
+        "gcc", "-Wall", "-Wextra", "-Werror", "-O2", "-DS5_HOST_TEST",
+        "-I", str(DEVKIT_ROOT / "loader"),
+        "-I", str(DEVKIT_ROOT / "sdk" / "include"),
+        "-I", str(gen_dir),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_sdk_core.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_hook.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_kv.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c"),
+        str(DEVKIT_ROOT / "tests" / "host_mock_test.c"),
+        "-o", str(host_exe),
+    ], check=True)
+    subprocess.run([str(host_exe)], check=True)
+
+    out_fw = out_dir / "S5___V29_DEVKIT_BASE.bin"
+    out_mod = out_dir / "S5_DK.BIN"
+
+    if not args.verify_only:
+        print("\n--- [Gate 3] ARMv7 Core Runtime + Relocatable .S5P Plugins & Safety Audits ---")
+        gcc = resolve_arm_tool(args.arm_bin, "arm-none-eabi-gcc")
+        syms_obj = build_dir / "s5_fw_syms.o"
+        subprocess.run([gcc, "-mcpu=cortex-a7+nofp", "-mthumb", "-c", str(gen_dir / "s5_fw_syms.S"), "-o", str(syms_obj)], check=True)
+
+        # 3A: Build Stage-2 Core Runtime S5_DEVKIT.BIN (pad to exact __s5_bss_start for 0-byte BSS drift!)
+        mod_payload, mod_bss, mod_syms, mod_stk, _ = compile_and_link(
+            args.arm_bin,
+            [
+                DEVKIT_ROOT / "sdk" / "src" / "s5_sdk_core.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_hook.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_kv.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_ui_render.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_plugin_mgr.c",
+                DEVKIT_ROOT / "core" / "core_main.c",
+            ],
+            syms_obj, gen_dir / "s5_mod.ld", build_dir, "s5_devkit_core",
+            extra_ld=["-Wl,-u,core_shutdown", "-Wl,-u,s5_plugin_trace_clear", "-Wl,-u,s5_ui_on_poll_tick"],
+        )
+        print(f"[PASS] Gate 3 [s5_devkit_core]: payload={len(mod_payload)} B, bss={mod_bss} B, Zero-FPU=OK, Zero-ARM-BLX=OK, max_stack={mod_stk} B")
+        bss_off = mod_syms["__s5_bss_start"] - MOD_LOAD_VA
+        assert len(mod_payload) <= bss_off
+        if len(mod_payload) < bss_off:
+            mod_payload = mod_payload + b"\x00" * (bss_off - len(mod_payload))
+        assert len(mod_payload) == bss_off
+
+        mod_entry = mod_syms["s5_devkit_main"] | 1
+        mod_crc = zlib.crc32(mod_payload) & 0xFFFFFFFF
+        mod_hdr = struct.pack("<8I", S5_DK_HDR_MAGIC, S5_DK_ABI_MAJOR, MOD_LOAD_VA, mod_entry, len(mod_payload), mod_bss, mod_crc, 0)
+        out_mod.write_bytes(mod_hdr + mod_payload)
+
+        # 3B: Build Independent Relocatable .S5P Plugins (zero external symbols, R_ARM_ABS32 audited)
+        plugin_srcs = sorted((DEVKIT_ROOT / "plugins").glob("*.c"))
+        assert plugin_srcs, "No plugin sources found in plugins/"
+        plugin_infos = [
+            build_s5p_plugin(args.arm_bin, psrc, gen_dir / "s5_plugin.ld", build_dir, mods_out_dir)
+            for psrc in plugin_srcs
+        ]
+
+        # Write default explicit A:\MODS\LIST.TXT (strict FAT32 8.3; clean pure-UI demo enabled by default!)
+        default_list = (
+            "# Lumix DC-S5 Explicit Mod Startup & Chained Hook Order (FAT32 8.3)\n"
+            "# ONLY plugins explicitly listed below are loaded (top -> bottom = 1st -> last in hook chain)\n"
+            "ui_demo.s5p\n"
+            "# Optional KV persistence test plugin (uncomment to test A/B KV save/load & prune):\n"
+            "# m_kvtest.s5p\n"
+            "# Optional hook-chaining demo plugins (uncomment to test multi-mod chaining):\n"
+            "# m_alpha.s5p\n"
+            "# m_beta.s5p\n"
+        )
+        (mods_out_dir / "LIST.TXT").write_text(default_list, encoding="utf-8")
+
+        mod_manifest = {
+            "mod_file": str(out_mod),
+            "total_bytes": len(mod_hdr) + len(mod_payload),
+            "payload_bytes": len(mod_payload),
+            "bss_bytes": mod_bss,
+            "entry_addr": f"0x{mod_entry:08X}",
+            "crc32": f"0x{mod_crc:08X}",
+            "sha256": hashlib.sha256(mod_hdr + mod_payload).hexdigest(),
+            "max_func_stack_bytes": mod_stk,
+            "exported_symbols": {
+                k: f"0x{mod_syms[k]:08X}"
+                for k in (
+                    "s5_devkit_main", "g_core_state", "g_plugin_ledger", "g_ui_state", "g_kv_state",
+                    "core_shutdown", "s5_plugin_trace_clear", "s5_ui_on_poll_tick",
+                )
+                if k in mod_syms
+            },
+            "plugins": plugin_infos,
+        }
+        (build_dir / "mod_manifest.json").write_text(json.dumps(mod_manifest, indent=2) + "\n", encoding="utf-8")
+
+        if not args.mod_only:
+            # 3C: Build Minimal Stage-1 Bootstrapper @ 0x070FA000 (ZERO naked assembly, ZERO hardcoded app hooks!)
+            ldr_payload, ldr_bss, ldr_syms, ldr_stk, _ = compile_and_link(
+                args.arm_bin, [DEVKIT_ROOT / "loader" / "s5_devkit_loader.c"],
+                syms_obj, gen_dir / "s5_loader.ld", build_dir, "s5_devkit_loader",
+                extra_ld=["-Wl,-u,ldr_phys_key_boot"],
+            )
+            print(f"[PASS] Gate 3 [s5_devkit_loader]: payload={len(ldr_payload)} B, bss={ldr_bss} B, Zero-FPU=OK, Zero-ARM-BLX=OK, max_stack={ldr_stk} B")
+            assert len(ldr_payload) + ldr_bss <= 0x2000
+
+            # Patch ONLY [3]program (47/48 partitions 0-byte diff from official V2.9! 07_postboot3 UNTOUCHED!)
+            prog = bytearray((base_dec / "03_program.bin").read_bytes())
+            for va, exp, repl in [
+                (0x064759C6, make_bl(0x064759C6, 0x06643680), make_bl(0x064759C6, ldr_syms["ldr_soft_key_boot"])),
+                (0x06642F5C, make_bl(0x06642F5C, 0x066BFD22), make_bl(0x06642F5C, ldr_syms["ldr_phys_key_boot"])),
+            ]:
+                off = va - PROG_BASE_LOW
+                assert bytes(prog[off:off + 4]) == exp, f"Unexpected instruction @ 0x{va:08X}"
+                prog[off:off + 4] = repl
+
+            ldr_off = LOADER_VA - PROG_BASE_LOW
+            env_off = BOOT_ENV_VA - PROG_BASE_LOW
+            st_off  = APP_STATE_VA - PROG_BASE_LOW
+            assert prog[ldr_off:ldr_off + len(ldr_payload)] == b"\xff" * len(ldr_payload)
+            assert prog[env_off:env_off + BOOT_ENV_CLEAR_SIZE] == b"\xff" * BOOT_ENV_CLEAR_SIZE
+            assert prog[st_off:st_off + APP_STATE_CLEAR_SIZE] == b"\xff" * APP_STATE_CLEAR_SIZE
+            prog[ldr_off:ldr_off + len(ldr_payload)] = ldr_payload
+            prog[env_off:env_off + BOOT_ENV_CLEAR_SIZE] = b"\x00" * BOOT_ENV_CLEAR_SIZE
+            prog[st_off:st_off + APP_STATE_CLEAR_SIZE] = b"\x00" * APP_STATE_CLEAR_SIZE
+            patched_prog = build_dir / "03_program_devkit.bin"
+            patched_prog.write_bytes(prog)
+
+            # GATE 4: Pack 47/48-stock DevKit Base (ONLY [3]program modified; 20_osdover & 05_postboot1 0-byte diff!)
+            print("\n--- [Gate 4] Pack 47/48-Stock S5___V29_DEVKIT_BASE.bin + Safe-Updater --strict ---")
+            subprocess.run([
+                "node", str(DEVKIT_ROOT / "tools" / "pack_from_safe_updater.mjs"),
+                "--pack",
+                "--base", str(args.safe_updater),
+                "--program", str(patched_prog),
+                "--out", str(out_fw),
+                "--version-bcd", args.version_bcd,
+            ], check=True)
+    else:
+        print("\n--- [Gate 4] Verify existing out/S5___V29_DEVKIT_BASE.bin with Safe-Updater --strict ---")
+        subprocess.run([
+            "node", str(SAFE_UPDATER_VERIFY),
+            str(out_fw), "--strict",
+        ], check=True)
+
+    # GATE 5: Real QEMU 11.1.0 Cortex-A7 11-Scenario Verification (Chained + LIST.TXT + UI 960x640 OpenVG + KV)
+    print("\n--- [Gate 5] Real QEMU 11.1.0 Cortex-A7 11-Scenario Verification (Chained + LIST.TXT + UI OpenVG + KV) ---")
+    if args.qemu is None or not args.qemu.is_file():
+        raise SystemExit(
+            f"qemu-system-arm binary not found: {args.qemu}\n"
+            f"Install QEMU ARM and add it to PATH, set S5_QEMU, or pass --qemu <path>."
+        )
+    subprocess.run([
+        sys.executable, str(DEVKIT_ROOT / "tools" / "verify_qemu.py"),
+        "--firmware", str(out_fw),
+        "--mod-bin", str(out_mod),
+        "--mods-dir", str(mods_out_dir),
+        "--mod-manifest", str(build_dir / "mod_manifest.json"),
+        "--qemu", str(args.qemu),
+    ], check=True)
+
+    dt = round(time.perf_counter() - t0, 2)
+    print("\n========================================================================")
+    print(f" ALL 5/5 DEVKIT GATES PASSED in {dt}s! (47/48 partitions 0-byte diff)")
+    print(f"   DevKit Base Firmware : {out_fw}")
+    print(f"   SD Core Runtime      : {out_mod}")
+    print(f"   SD Explicit Mods Dir : {mods_out_dir}")
+    print("========================================================================")
+
+
+if __name__ == "__main__":
+    main()

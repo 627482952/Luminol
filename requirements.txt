@@ -1,0 +1,5 @@
+# Python dependencies for lumix-s5-devkit build, static audit, font packing, and QEMU verification
+capstone>=5.0.0
+pyelftools>=0.30
+Pillow>=10.0.0
+numpy>=1.26.0

@@ -1,0 +1,29 @@
+# Build & output artifacts
+build/
+out/
+sdk/include/generated/
+__pycache__/
+*.o
+*.su
+*.elf
+*.map
+*.exe
+
+# Never commit proprietary Panasonic firmware binaries or test images
+*.bin
+*.BIN
+*.upd
+*.UPD
+*.tmp
+*.img
+*.rom
+*.s5p
+*.S5P
+
+# OS / Editor / Logs
+.DS_Store
+Thumbs.db
+*.log
+node_modules/
+.vscode/
+.idea/

@@ -1,0 +1,20 @@
+{
+  "name": "lumix-s5-devkit",
+  "version": "1.0.0",
+  "description": "Scientific C/ARMv7 Development Kit and integrated Safe-To-Flash anti-brick updater/verifier for Panasonic Lumix DC-S5 (MC801 V2.9).",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.15.0"
+  },
+  "scripts": {
+    "build": "python tools/build_devkit.py",
+    "build:mod": "python tools/build_devkit.py --mod-only",
+    "verify": "python tools/build_devkit.py --verify-only",
+    "verify:qemu": "python tools/verify_qemu.py",
+    "verify:flash": "node safe-updater/tools/verify_s5_v29_flash_safety.mjs out/S5___V29_DEVKIT_BASE.bin --strict",
+    "safe-updater:build": "node safe-updater/tools/build_s5_v29_safe_updater.mjs",
+    "safe-updater:verify": "node safe-updater/tools/verify_s5_v29_flash_safety.mjs",
+    "safe-updater:make-test": "node safe-updater/tools/make_1bit_reject_test.mjs"
+  }
+}

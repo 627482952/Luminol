@@ -1,0 +1,555 @@
+/* Clean-Slate ARMv7 Thumb-2 Chained Dynamic Hook Engine (Tail-Appended LIST.TXT Order)
+ *
+ * Site + Doubly-Linked Node model:
+ *   Site S (at firmware address T) owns:
+ *     - saved original bytes (4 or 6 bytes)
+ *     - single trampoline slot (32 B, Low-VA 0x07204000 or High-VA 0x879F7900)
+ *     - orig_callable_va (original BL target |1, or trampoline+8 |1 for inline)
+ *     - head_node -> ... -> tail_node
+ *   Appending Mod B after Mod A on site S:
+ *     - Sets *modB.next_slot = S.orig_callable_va
+ *     - Atomically updates *modA.next_slot = modB.replacement
+ *     - Result: T -> Mod A -> Mod B -> Stock T (exact LIST.TXT startup order!)
+ */
+#include "s5_hook.h"
+#include "s5_sdk.h"
+
+#define TRAMP_SLOT_BYTES   32u
+#define POOL_MAX_SLOTS     64u
+
+typedef struct {
+    uint8_t  in_use;
+    uint8_t  kind;            /* s5_hook_kind_t */
+    uint8_t  patch_len;       /* 4 or 6 bytes */
+    uint8_t  pool_domain;     /* 0=none, 1=low, 2=high */
+    uint32_t  target_addr;     /* even VA */
+    uint32_t  tramp_addr;      /* 4B-aligned 32B slot base */
+    uintptr_t orig_callable;   /* Thumb pointer (|1) to original callee or prologue trampoline */
+    int16_t  tramp_idx;       /* -1 if no trampoline */
+    int16_t  head_node;       /* first node in chain (-1 if empty) */
+    int16_t  tail_node;       /* last node in chain (-1 if empty) */
+    uint8_t  orig_bytes[8];
+} S5HookSite;
+
+typedef struct {
+    uint8_t  in_use;
+    uint8_t  reserved;
+    int16_t  site_idx;
+    int16_t  prev_node;
+    int16_t  next_node;
+    void    *replacement;     /* Thumb function pointer (|1) */
+    void   **next_fn_slot;    /* Caller's persistent `static fn_t s_next;` slot */
+} S5HookNode;
+
+static S5HookSite s_sites[S5_HOOK_MAX_SITES];
+static S5HookNode s_nodes[S5_HOOK_MAX_NODES];
+static uint8_t    s_low_pool_used[POOL_MAX_SLOTS];
+static uint8_t    s_high_pool_used[POOL_MAX_SLOTS];
+
+#ifdef S5_HOST_TEST
+static uint8_t s_host_low_pool[POOL_MAX_SLOTS * TRAMP_SLOT_BYTES] __attribute__((aligned(4)));
+static uint8_t s_host_high_pool[POOL_MAX_SLOTS * TRAMP_SLOT_BYTES] __attribute__((aligned(4)));
+#endif
+
+static inline void mem_barrier(void) {
+#ifndef S5_HOST_TEST
+    __asm__ volatile("dmb sy" ::: "memory");
+#endif
+}
+
+static void write_next_slot(void **slot, void *val) {
+    if (!slot) return;
+    *(void *volatile *)slot = val;
+    mem_barrier();
+}
+
+void s5_hook_init(void) {
+    for (uint32_t i = 0u; i < S5_HOOK_MAX_SITES; ++i) {
+        s_sites[i].in_use = 0u;
+        s_sites[i].head_node = -1;
+        s_sites[i].tail_node = -1;
+    }
+    for (uint32_t i = 0u; i < S5_HOOK_MAX_NODES; ++i)
+        s_nodes[i].in_use = 0u;
+    for (uint32_t i = 0u; i < POOL_MAX_SLOTS; ++i) {
+        s_low_pool_used[i]  = 0u;
+        s_high_pool_used[i] = 0u;
+    }
+}
+
+uint32_t s5_hook_active_count(void) {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < S5_HOOK_MAX_NODES; ++i)
+        if (s_nodes[i].in_use) n++;
+    return n;
+}
+
+uint32_t s5_hook_site_count(void) {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < S5_HOOK_MAX_SITES; ++i)
+        if (s_sites[i].in_use) n++;
+    return n;
+}
+
+/* ============================================================================
+ * Thumb-2 Decoding, Encoding & PC-Relative Safety Classifier
+ * ============================================================================ */
+
+static int is_thumb32_first_hw(uint16_t hw1) {
+    uint16_t top = hw1 & 0xF800u;
+    return (top == 0xE800u || top == 0xF000u || top == 0xF800u);
+}
+
+static int is_thumb_bl(uint16_t hw1, uint16_t hw2) {
+    return ((hw1 & 0xF800u) == 0xF000u) && ((hw2 & 0xD000u) == 0xD000u);
+}
+
+static uint32_t decode_thumb_bl(uint32_t pc, uint16_t hw1, uint16_t hw2) {
+    uint32_t S     = (hw1 >> 10) & 1u;
+    uint32_t imm10 = hw1 & 0x3FFu;
+    uint32_t J1    = (hw2 >> 13) & 1u;
+    uint32_t J2    = (hw2 >> 11) & 1u;
+    uint32_t imm11 = hw2 & 0x7FFu;
+    uint32_t I1    = (~(J1 ^ S)) & 1u;
+    uint32_t I2    = (~(J2 ^ S)) & 1u;
+    int32_t  imm25 = (int32_t)((S << 24) | (I1 << 23) | (I2 << 22) | (imm10 << 12) | (imm11 << 1));
+    if (S) imm25 |= (int32_t)0xFE000000u;
+    return ((uint32_t)((int32_t)(pc + 4u) + imm25)) | 1u;
+}
+
+static int encode_thumb_branch24(uint32_t pc, uint32_t target, uint16_t type_bits,
+                                 uint16_t *out_hw1, uint16_t *out_hw2) {
+    int32_t diff = (int32_t)((target & ~1u) - (pc + 4u));
+    if (diff < -16777216 || diff > 16777214 || (diff & 1))
+        return S5_HOOK_ERR_RANGE;
+    uint32_t S     = ((uint32_t)diff >> 24) & 1u;
+    uint32_t I1    = ((uint32_t)diff >> 23) & 1u;
+    uint32_t I2    = ((uint32_t)diff >> 22) & 1u;
+    uint32_t imm10 = ((uint32_t)diff >> 12) & 0x3FFu;
+    uint32_t imm11 = ((uint32_t)diff >> 1)  & 0x7FFu;
+    uint32_t J1    = ((~I1) ^ S) & 1u;
+    uint32_t J2    = ((~I2) ^ S) & 1u;
+    *out_hw1 = (uint16_t)(0xF000u | (S << 10) | imm10);
+    *out_hw2 = (uint16_t)(type_bits | (J1 << 13) | (J2 << 11) | imm11);
+    return S5_HOOK_OK;
+}
+
+static int thumb16_is_reloc_safe(uint16_t hw) {
+    if ((hw & 0xF800u) == 0x4800u) return 0; /* LDR [PC] */
+    if ((hw & 0xF800u) == 0xA000u) return 0; /* ADR */
+    if ((hw & 0xFC00u) == 0x4400u) {
+        if ((hw & 0xFF00u) == 0x4700u) return 0; /* BX/BLX */
+        uint32_t rm = (hw >> 3) & 0xFu;
+        uint32_t rd = ((hw >> 4) & 0x8u) | (hw & 0x7u);
+        if (rm == 15u || rd == 15u) return 0;
+    }
+    if ((hw & 0xF500u) == 0xB100u) return 0; /* CBZ/CBNZ */
+    if ((hw & 0xFF00u) == 0xBD00u) return 0; /* POP {..., PC} */
+    if ((hw & 0xFF00u) == 0xBF00u && (hw & 0x000Fu) != 0u) return 0; /* IT block */
+    if ((hw & 0xF000u) == 0xD000u) return 0; /* B<cond>/SVC */
+    if ((hw & 0xF800u) == 0xE000u) return 0; /* B */
+    return 1;
+}
+
+static int thumb32_is_reloc_safe(uint16_t hw1, uint16_t hw2) {
+    if ((hw1 & 0xF800u) == 0xF000u && (hw2 & 0x8000u) != 0u) return 0; /* B.W/BL/BLX */
+    if ((hw1 & 0xFB5Fu) == 0xF20Fu) return 0; /* ADR.W */
+    if ((hw1 & 0xFFF0u) == 0xE8D0u) return 0; /* TBB/TBH */
+    if ((hw1 & 0xFF1Fu) == 0xF81Fu) return 0; /* LDR.W [PC] */
+    if ((hw1 & 0xFE5Fu) == 0xE85Fu) return 0; /* LDRD [PC] */
+    if ((hw1 & 0xFE50u) == 0xE810u && (hw1 & 0x0010u) && (hw2 & 0x8000u)) return 0; /* POP.W PC */
+    return 1;
+}
+
+/* ============================================================================
+ * Site / Node / Trampoline Pool Management
+ * ============================================================================ */
+
+static int find_site_exact(uint32_t target) {
+    for (uint32_t i = 0u; i < S5_HOOK_MAX_SITES; ++i)
+        if (s_sites[i].in_use && s_sites[i].target_addr == target) return (int)i;
+    return -1;
+}
+
+static int has_partial_overlap(uint32_t target, uint32_t len) {
+    uint32_t end = target + len;
+    for (uint32_t i = 0u; i < S5_HOOK_MAX_SITES; ++i) {
+        if (!s_sites[i].in_use || s_sites[i].target_addr == target) continue;
+        uint32_t lo = s_sites[i].target_addr;
+        uint32_t hi = lo + s_sites[i].patch_len;
+        if (target < hi && end > lo) return 1;
+    }
+    return 0;
+}
+
+static int alloc_site(void) {
+    for (uint32_t i = 0u; i < S5_HOOK_MAX_SITES; ++i)
+        if (!s_sites[i].in_use) return (int)i;
+    return -1;
+}
+
+static int alloc_node(void) {
+    for (uint32_t i = 0u; i < S5_HOOK_MAX_NODES; ++i)
+        if (!s_nodes[i].in_use) return (int)i;
+    return -1;
+}
+
+static int alloc_tramp_slot(uint32_t near_addr, uint8_t *out_dom, int16_t *out_idx, uint32_t *out_va) {
+    uint8_t dom = (near_addr >= 0x80000000u) ? 2u : 1u;
+    uint8_t *used = (dom == 2u) ? s_high_pool_used : s_low_pool_used;
+    uint32_t base = (dom == 2u) ? S5_HIGH_TRAMP_POOL_ADDR : S5_LOW_TRAMP_POOL_ADDR;
+    for (uint32_t i = 0u; i < POOL_MAX_SLOTS; ++i) {
+        if (!used[i]) {
+            used[i] = 1u;
+            *out_dom = dom;
+            *out_idx = (int16_t)i;
+            *out_va  = base + i * TRAMP_SLOT_BYTES;
+            return S5_HOOK_OK;
+        }
+    }
+    return S5_HOOK_ERR_FULL;
+}
+
+static void free_tramp_slot(uint8_t dom, int16_t idx) {
+    if (idx < 0 || idx >= (int16_t)POOL_MAX_SLOTS) return;
+    if (dom == 1u) s_low_pool_used[idx] = 0u;
+    else if (dom == 2u) s_high_pool_used[idx] = 0u;
+}
+
+static volatile uint16_t *tramp_ptr(uint8_t dom, int16_t idx, uint32_t va) {
+#ifdef S5_HOST_TEST
+    (void)va;
+    uint8_t *base = (dom == 2u) ? s_host_high_pool : s_host_low_pool;
+    return (volatile uint16_t *)(void *)(base + (uint32_t)idx * TRAMP_SLOT_BYTES);
+#else
+    (void)dom; (void)idx;
+    return (volatile uint16_t *)(uintptr_t)va;
+#endif
+}
+
+static void emit_abs_thumb_jump(volatile uint16_t *dst, uint32_t target_va) {
+    uint32_t t = target_va | 1u;
+    dst[0] = 0xF8DFu; /* ldr.w pc, [pc, #0] */
+    dst[1] = 0xF000u;
+    dst[2] = (uint16_t)(t & 0xFFFFu);
+    dst[3] = (uint16_t)(t >> 16);
+}
+
+/* Redirect site S's entry patch (or far-jump relay) to `head_fn`.
+ * Always uses the trampoline's Entry A (slot+0) relay for far targets (> +-16 MiB)
+ * or direct 4-byte BL/B.W when within +-16 MiB. */
+static int site_retarget_head(S5HookSite *s, void *head_fn) {
+#ifdef S5_HOST_TEST
+    (void)s; (void)head_fn;
+    return S5_HOOK_OK;
+#else
+    uint32_t target_va = s->target_addr;
+    uint32_t head_va = (uint32_t)(uintptr_t)head_fn;
+    uint16_t type_bits = (s->kind == S5_HOOK_KIND_BL) ? 0xD000u : 0x9000u;
+    uint16_t hw1 = 0u, hw2 = 0u;
+
+    if (encode_thumb_branch24(target_va, head_va, type_bits, &hw1, &hw2) != S5_HOOK_OK) {
+        /* Far jump via trampoline Entry A (slot + 0) */
+        if (s->tramp_addr == 0u) {
+            int arc = alloc_tramp_slot(target_va, &s->pool_domain, &s->tramp_idx, &s->tramp_addr);
+            if (arc != S5_HOOK_OK) return arc;
+        }
+        if (encode_thumb_branch24(target_va, s->tramp_addr, type_bits, &hw1, &hw2) != S5_HOOK_OK)
+            return S5_HOOK_ERR_RANGE;
+        volatile uint16_t *tp = tramp_ptr(s->pool_domain, s->tramp_idx, s->tramp_addr);
+        emit_abs_thumb_jump(&tp[0], head_va);
+        s5_icache_sync_smp(s->tramp_addr, 8u);
+    }
+
+    volatile uint16_t *dst = (volatile uint16_t *)(uintptr_t)target_va;
+    dst[0] = hw1;
+    dst[1] = hw2;
+    if (s->kind == S5_HOOK_KIND_INLINE && s->patch_len == 6u)
+        dst[2] = 0xBF00u;
+    s5_icache_sync_smp(target_va, s->patch_len);
+    return S5_HOOK_OK;
+#endif
+}
+
+/* Append a new node to an existing active site S (TAIL-APPEND -> preserves LIST.TXT order!). */
+static int append_node_to_site(int site_idx, void *replacement, S5HookId *out_id, void **next_fn_slot) {
+    int nidx = alloc_node();
+    if (nidx < 0) return S5_HOOK_ERR_FULL;
+
+    S5HookSite *s = &s_sites[site_idx];
+    S5HookNode *n = &s_nodes[nidx];
+    int16_t old_tail = s->tail_node;
+
+    n->in_use       = 1u;
+    n->site_idx     = (int16_t)site_idx;
+    n->prev_node    = old_tail;
+    n->next_node    = -1;
+    n->replacement  = replacement;
+    n->next_fn_slot = next_fn_slot;
+
+    /* 1. New tail always calls the original stock function / trampoline! */
+    write_next_slot(next_fn_slot, (void *)(uintptr_t)s->orig_callable);
+
+    /* 2. Atomically link previous tail's next_fn_slot -> this new node's replacement! */
+    if (old_tail >= 0) {
+        s_nodes[old_tail].next_node = (int16_t)nidx;
+        write_next_slot(s_nodes[old_tail].next_fn_slot, replacement);
+    } else {
+        s->head_node = (int16_t)nidx;
+    }
+    s->tail_node = (int16_t)nidx;
+
+    *out_id = (S5HookId)nidx;
+    return S5_HOOK_OK;
+}
+
+/* ============================================================================
+ * Public API: s5_hook_bl() & s5_hook_inline() (Chained in LIST.TXT order!)
+ * ============================================================================ */
+
+int s5_hook_bl(uint32_t callsite_addr, void *replacement, S5HookId *out_id, void **next_fn_slot) {
+    if (!replacement || !out_id || !next_fn_slot || (callsite_addr & 1u))
+        return S5_HOOK_ERR_INVAL;
+    if (s5_addr_is_protected(callsite_addr, 4u))
+        return S5_HOOK_ERR_PROTECTED;
+    if (has_partial_overlap(callsite_addr, 4u))
+        return S5_HOOK_ERR_CONFLICT;
+
+    /* If site already exists, verify kind matches BL and tail-append to chain! */
+    int existing = find_site_exact(callsite_addr);
+    if (existing >= 0) {
+        if (s_sites[existing].kind != S5_HOOK_KIND_BL)
+            return S5_HOOK_ERR_CONFLICT;
+        return append_node_to_site(existing, replacement, out_id, next_fn_slot);
+    }
+
+    int sidx = alloc_site();
+    int nidx = alloc_node();
+    if (sidx < 0 || nidx < 0)
+        return S5_HOOK_ERR_FULL;
+
+    S5HookSite *s = &s_sites[sidx];
+#ifdef S5_HOST_TEST
+    uint16_t hw1 = 0u, hw2 = 0u;
+    if (encode_thumb_branch24(callsite_addr, 0x07100101u, 0xD000u, &hw1, &hw2) != S5_HOOK_OK)
+        return S5_HOOK_ERR_RANGE;
+    if (!is_thumb_bl(hw1, hw2) || decode_thumb_bl(callsite_addr, hw1, hw2) != 0x07100101u)
+        return S5_HOOK_ERR_INVAL;
+    s->in_use = 1u; s->kind = S5_HOOK_KIND_BL; s->patch_len = 4u;
+    s->pool_domain = 0u; s->tramp_idx = -1; s->tramp_addr = 0u;
+    s->target_addr = callsite_addr;
+    s->orig_callable = (uintptr_t)(*next_fn_slot); /* Host test can pre-seed mock orig */
+    s->head_node = (int16_t)nidx; s->tail_node = (int16_t)nidx;
+#else
+    volatile uint16_t *p = (volatile uint16_t *)(uintptr_t)callsite_addr;
+    uint16_t orig1 = p[0], orig2 = p[1];
+    if (!is_thumb_bl(orig1, orig2))
+        return S5_HOOK_ERR_NOT_BL;
+
+    s->in_use        = 1u;
+    s->kind          = S5_HOOK_KIND_BL;
+    s->patch_len     = 4u;
+    s->pool_domain   = 0u;
+    s->tramp_idx     = -1;
+    s->tramp_addr    = 0u;
+    s->target_addr   = callsite_addr;
+    s->orig_callable = decode_thumb_bl(callsite_addr, orig1, orig2);
+    s->head_node     = (int16_t)nidx;
+    s->tail_node     = (int16_t)nidx;
+    s->orig_bytes[0] = (uint8_t)(orig1 & 0xFFu);
+    s->orig_bytes[1] = (uint8_t)(orig1 >> 8);
+    s->orig_bytes[2] = (uint8_t)(orig2 & 0xFFu);
+    s->orig_bytes[3] = (uint8_t)(orig2 >> 8);
+#endif
+
+    S5HookNode *n = &s_nodes[nidx];
+    n->in_use       = 1u;
+    n->site_idx     = (int16_t)sidx;
+    n->prev_node    = -1;
+    n->next_node    = -1;
+    n->replacement  = replacement;
+    n->next_fn_slot = next_fn_slot;
+    write_next_slot(next_fn_slot, (void *)(uintptr_t)s->orig_callable);
+
+    int rc = site_retarget_head(s, replacement);
+    if (rc != S5_HOOK_OK) {
+        free_tramp_slot(s->pool_domain, s->tramp_idx);
+        s->in_use = 0u;
+        n->in_use = 0u;
+        return rc;
+    }
+
+    *out_id = (S5HookId)nidx;
+    return S5_HOOK_OK;
+}
+
+int s5_hook_inline(uint32_t func_addr, void *replacement, S5HookId *out_id, void **next_fn_slot) {
+    uint32_t target = func_addr & ~1u;
+    if (!replacement || !out_id || !next_fn_slot || target == 0u)
+        return S5_HOOK_ERR_INVAL;
+    if (s5_addr_is_protected(target, 8u))
+        return S5_HOOK_ERR_PROTECTED;
+    if (has_partial_overlap(target, 6u))
+        return S5_HOOK_ERR_CONFLICT;
+
+    /* If site already hooked inline, tail-append directly (ZERO re-patching of target)! */
+    int existing = find_site_exact(target);
+    if (existing >= 0) {
+        if (s_sites[existing].kind != S5_HOOK_KIND_INLINE)
+            return S5_HOOK_ERR_CONFLICT;
+        return append_node_to_site(existing, replacement, out_id, next_fn_slot);
+    }
+
+    int sidx = alloc_site();
+    int nidx = alloc_node();
+    if (sidx < 0 || nidx < 0)
+        return S5_HOOK_ERR_FULL;
+
+    S5HookSite *s = &s_sites[sidx];
+#ifdef S5_HOST_TEST
+    uint8_t dom = 0u;
+    int16_t tidx = -1;
+    uint32_t tva = 0u;
+    int arc = alloc_tramp_slot(target, &dom, &tidx, &tva);
+    if (arc != S5_HOOK_OK) return arc;
+    if (!is_thumb32_first_hw(0xE92Du)) return S5_HOOK_ERR_INVAL;
+    emit_abs_thumb_jump(tramp_ptr(dom, tidx, tva), target + 4u);
+    s->in_use = 1u; s->kind = S5_HOOK_KIND_INLINE; s->patch_len = 4u;
+    s->pool_domain = dom; s->tramp_idx = tidx; s->tramp_addr = tva;
+    s->target_addr = target;
+    s->orig_callable = (uintptr_t)(*next_fn_slot); /* Host test can pre-seed real C fn */
+    s->head_node = (int16_t)nidx; s->tail_node = (int16_t)nidx;
+#else
+    volatile uint16_t *src = (volatile uint16_t *)(uintptr_t)target;
+    uint16_t copied_hw[4];
+    uint32_t hw_count = 0u;
+    uint32_t copied_bytes = 0u;
+
+    while (copied_bytes < 4u) {
+        uint16_t hw1 = src[hw_count];
+        if (is_thumb32_first_hw(hw1)) {
+            uint16_t hw2 = src[hw_count + 1u];
+            if (!thumb32_is_reloc_safe(hw1, hw2))
+                return S5_HOOK_ERR_UNSAFE_PROLOGUE;
+            copied_hw[hw_count++] = hw1;
+            copied_hw[hw_count++] = hw2;
+            copied_bytes += 4u;
+        } else {
+            if (!thumb16_is_reloc_safe(hw1))
+                return S5_HOOK_ERR_UNSAFE_PROLOGUE;
+            copied_hw[hw_count++] = hw1;
+            copied_bytes += 2u;
+        }
+    }
+    if (copied_bytes > 6u)
+        return S5_HOOK_ERR_UNSAFE_PROLOGUE;
+
+    uint8_t dom = 0u;
+    int16_t tidx = -1;
+    uint32_t tva = 0u;
+    int arc = alloc_tramp_slot(target, &dom, &tidx, &tva);
+    if (arc != S5_HOOK_OK)
+        return arc;
+
+    /* Build callable original-prologue trampoline at Entry B (slot + 8) */
+    volatile uint16_t *tp = tramp_ptr(dom, tidx, tva);
+    tp[0] = 0xBF00u; tp[1] = 0xBF00u; tp[2] = 0xBF00u; tp[3] = 0xBF00u;
+    uint32_t out_hw = 4u;
+    for (uint32_t i = 0u; i < hw_count; ++i)
+        tp[out_hw++] = copied_hw[i];
+    if (out_hw & 1u)
+        tp[out_hw++] = 0xBF00u;
+    emit_abs_thumb_jump(&tp[out_hw], target + copied_bytes);
+    s5_icache_sync_smp(tva, TRAMP_SLOT_BYTES);
+
+    s->in_use        = 1u;
+    s->kind          = S5_HOOK_KIND_INLINE;
+    s->patch_len     = (uint8_t)copied_bytes;
+    s->pool_domain   = dom;
+    s->tramp_idx     = tidx;
+    s->tramp_addr    = tva;
+    s->target_addr   = target;
+    s->orig_callable = (tva + 8u) | 1u;
+    s->head_node     = (int16_t)nidx;
+    s->tail_node     = (int16_t)nidx;
+    for (uint32_t i = 0u; i < hw_count; ++i) {
+        s->orig_bytes[i * 2u]      = (uint8_t)(copied_hw[i] & 0xFFu);
+        s->orig_bytes[i * 2u + 1u] = (uint8_t)(copied_hw[i] >> 8);
+    }
+#endif
+
+    S5HookNode *n = &s_nodes[nidx];
+    n->in_use       = 1u;
+    n->site_idx     = (int16_t)sidx;
+    n->prev_node    = -1;
+    n->next_node    = -1;
+    n->replacement  = replacement;
+    n->next_fn_slot = next_fn_slot;
+    write_next_slot(next_fn_slot, (void *)(uintptr_t)s->orig_callable);
+
+    int rc = site_retarget_head(s, replacement);
+    if (rc != S5_HOOK_OK) {
+        free_tramp_slot(s->pool_domain, s->tramp_idx);
+        s->in_use = 0u;
+        n->in_use = 0u;
+        return rc;
+    }
+
+    *out_id = (S5HookId)nidx;
+    return S5_HOOK_OK;
+}
+
+int s5_hook_remove(S5HookId id) {
+    if (id < 0 || id >= (S5HookId)S5_HOOK_MAX_NODES || !s_nodes[id].in_use)
+        return S5_HOOK_ERR_INVAL;
+
+    S5HookNode *n = &s_nodes[id];
+    S5HookSite *s = &s_sites[n->site_idx];
+    int16_t prev = n->prev_node;
+    int16_t next = n->next_node;
+    void *after_target = (next >= 0) ? s_nodes[next].replacement : (void *)(uintptr_t)s->orig_callable;
+
+    /* Unlink from doubly-linked chain */
+    if (prev >= 0) {
+        s_nodes[prev].next_node = next;
+        write_next_slot(s_nodes[prev].next_fn_slot, after_target);
+    } else {
+        /* Removing HEAD node! */
+        s->head_node = next;
+        if (next >= 0) {
+            (void)site_retarget_head(s, s_nodes[next].replacement);
+        }
+    }
+
+    if (next >= 0) {
+        s_nodes[next].prev_node = prev;
+    } else {
+        s->tail_node = prev;
+    }
+
+    n->in_use = 0u;
+
+    /* If chain is now completely empty, atomically restore original stock bytes & free trampoline! */
+    if (s->head_node < 0) {
+#ifndef S5_HOST_TEST
+        volatile uint16_t *dst = (volatile uint16_t *)(uintptr_t)s->target_addr;
+        uint32_t hw_n = (uint32_t)s->patch_len / 2u;
+        for (uint32_t i = 0u; i < hw_n; ++i)
+            dst[i] = (uint16_t)s->orig_bytes[i * 2u] | ((uint16_t)s->orig_bytes[i * 2u + 1u] << 8);
+        s5_icache_sync_smp(s->target_addr, s->patch_len);
+#endif
+        free_tramp_slot(s->pool_domain, s->tramp_idx);
+        s->in_use = 0u;
+    }
+    return S5_HOOK_OK;
+}
+
+void s5_hook_remove_all(void) {
+    for (uint32_t i = 0u; i < S5_HOOK_MAX_NODES; ++i)
+        if (s_nodes[i].in_use) (void)s5_hook_remove((S5HookId)i);
+}
+
+#ifdef S5_HOST_TEST
+int s5_hook_test_thumb16_safe(uint16_t hw) { return thumb16_is_reloc_safe(hw); }
+int s5_hook_test_thumb32_safe(uint16_t hw1, uint16_t hw2) { return thumb32_is_reloc_safe(hw1, hw2); }
+#endif

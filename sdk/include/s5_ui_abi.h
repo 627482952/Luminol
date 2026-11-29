@@ -1,0 +1,265 @@
+#ifndef S5_UI_ABI_H
+#define S5_UI_ABI_H
+
+#include <stdint.h>
+
+/* ============================================================================
+ * Lumix DC-S5 (V2.9) DevKit Dynamic UI Framework ABI
+ *
+ * Design baseline: LUMIX_UI_DESIGN_SPEC.md
+ *   - Pure Black (#000000) + Solid Panasonic Amber (#F0AD14) highlight
+ *   - Source Han Sans SC / Noto Sans SC 8-bit anti-aliased OpenVG atlas
+ *   - Full-Screen Official Replica + Right-Pane Fusion dual modes
+ *   - Entry: Setup -> Others -> Online Manual (0x01CA, 0x0685942A), dynamically
+ *            renamed via 05_postboot1 string-lookup hooks (0x073636F2 / 0x073636AC)
+ *            to "LumixTools" (0 bytes patched in 20_osdover.bin!)
+ *   - 3-Tier Dynamic Refresh:
+ *       L1: Event-driven immediate commit_ui() (0% idle CPU/GPU)
+ *       L2: Plugin/Hook Push via api->ui_invalidate() (throttled)
+ *       L3: Periodic Live Ticker (default cap 10Hz=100ms, per-item min 50ms=20Hz)
+ *           with FNV-1a dirty-diff suppression (skips GPU redraw when unchanged)
+ * ============================================================================ */
+
+#define S5_UI_STATE_MAGIC         0x49553553u /* "S5UI" */
+#define S5_UI_CFG_MAGIC           0x4B443553u /* "S5DK" */
+#define S5_UI_CFG_VERSION         1u
+
+#define S5_UI_MAX_PAGES           24u
+#define S5_UI_MAX_ITEMS           96u
+#define S5_UI_MAX_HUDS            4u
+#define S5_UI_NAV_DEPTH           3u
+#define S5_UI_ROWS_PER_PAGE       7u         /* No bottom footer bar -> 7 crisp rows fit cleanly */
+#define S5_UI_RAIL_ROWS_MAX       7u         /* Visible slots per vertical L1/L2 rail */
+#define S5_UI_VAL_TEXT_MAX        64u
+#define S5_UI_TOAST_MAX           48u
+#define S5_UI_DIALOG_TITLE_MAX    48u
+#define S5_UI_DIALOG_MSG_MAX      160u
+#define S5_UI_DIALOG_BTN_MAX      24u
+
+/* Focus column inside the left-rail control panel */
+#define S5_UI_FOCUS_L1            0u         /* Left primary vertical rail (一级菜单) */
+#define S5_UI_FOCUS_L2            1u         /* Left secondary vertical rail (二级菜单) */
+#define S5_UI_FOCUS_LIST          2u         /* Right content list (右侧条目列表) */
+
+#define S5_UI_DEFAULT_REFRESH_MS  100u        /* 10 Hz default Live Ticker cap */
+#define S5_UI_MIN_REFRESH_MS      50u         /* 20 Hz hard upper frequency limit */
+#define S5_UI_POLL_TICK_MS        20u         /* Nominal physical key poll tick (~50 Hz) */
+
+typedef int32_t S5UiHandle;
+#define S5_UI_INVALID_HANDLE      ((S5UiHandle)-1)
+#define S5_UI_PAGE_ROOT           ((S5UiHandle)0)
+
+/* 6 standard declarative row widgets (LUMIX_UI_DESIGN_SPEC.md Section 4) */
+typedef enum {
+    S5_UI_TOGGLE  = 0u, /* Boolean switch: 开启 / 关闭 */
+    S5_UI_ENUM    = 1u, /* String enum list < value > */
+    S5_UI_INT     = 2u, /* Integer stepper (min..max, step, fast_step, unit) */
+    S5_UI_ACTION  = 3u, /* One-shot button callback (执行 >) */
+    S5_UI_SUBPAGE = 4u, /* Push child page onto 3-level navigation stack */
+    S5_UI_INFO    = 5u, /* Read-only status / live telemetry row (no > arrow) */
+} S5UiItemKind;
+
+/* Item behavior flags */
+#define S5_UI_FLAG_NONE           0x00u
+#define S5_UI_FLAG_PERSIST        0x01u /* Auto-persist to A:\S5_DEVKIT.CFG TLV */
+#define S5_UI_FLAG_HIGHLIGHT_ON   0x02u /* Render non-zero value in bright white when unselected */
+#define S5_UI_FLAG_LIVE           0x04u /* Enable L3 periodic dynamic refresh with dirty-diff */
+#define S5_UI_FLAG_DISABLED       0x08u /* Greyed-out read-only */
+
+/* Config status badge in header */
+#define S5_UI_CFG_DEFAULT         0u    /* 默认 */
+#define S5_UI_CFG_LOADED          1u    /* SD卡已加载 */
+#define S5_UI_CFG_SAVED           2u    /* SD卡已保存 */
+#define S5_UI_CFG_DIRTY           3u    /* 未保存 */
+#define S5_UI_CFG_NO_SD           4u    /* 无SD卡 */
+
+/* Text color IDs for HUD gfx_draw_text */
+#define S5_UI_COL_WHITE           0u
+#define S5_UI_COL_DARK            1u
+#define S5_UI_COL_MUTED           2u
+
+/* Standard UI key codes (matching Panasonic soft-key & decoded physical keys) */
+#define S5_UI_KEY_UP              3u
+#define S5_UI_KEY_DOWN            4u
+#define S5_UI_KEY_LEFT            5u
+#define S5_UI_KEY_RIGHT           6u
+#define S5_UI_KEY_CENTER          7u
+#define S5_UI_KEY_PLAY            8u
+#define S5_UI_KEY_DISP            12u
+#define S5_UI_KEY_Q_MENU          15u
+#define S5_UI_KEY_DIAL_L          16u        /* Top Front/Rear Dial CCW (step -1 in list / up in rail) */
+#define S5_UI_KEY_DIAL_R          17u        /* Top Front/Rear Dial CW  (step +1 in list / down in rail) */
+#define S5_UI_KEY_SET             58u
+
+/* Declarative UI item descriptor passed to api->ui_register_item() */
+typedef struct S5UiItemSpec {
+    uint32_t           plugin_fourcc; /* Namespace FourCC e.g. 'ALPH', 'BETA' */
+    uint16_t           item_id;       /* Unique ID within plugin_fourcc (persisted key) */
+    uint8_t            kind;          /* S5UiItemKind */
+    uint8_t            flags;         /* S5_UI_FLAG_* */
+    const char        *label;         /* Left-aligned UTF-8 label */
+
+    /* S5_UI_ENUM parameters */
+    const char *const *enum_labels;
+    uint8_t            enum_count;
+    uint8_t            reserved[3];
+
+    /* S5_UI_INT parameters */
+    int16_t            int_min;
+    int16_t            int_max;
+    int16_t            int_step;
+    int16_t            int_fast_step;
+    const char        *int_unit;      /* Optional suffix e.g. "Mbps", "ms", "%" */
+
+    /* S5_UI_SUBPAGE target */
+    S5UiHandle         target_page;
+
+    /* L3 Dynamic Refresh interval (ms); 0 = use S5_UI_DEFAULT_REFRESH_MS (100ms) when FLAG_LIVE set */
+    uint16_t           refresh_ms;
+    uint16_t           reserved2;
+
+    /* Callbacks & private plugin context (all optional -> NULL allowed) */
+    void              *ctx;
+    int32_t          (*get_val)(void *ctx);
+    void             (*set_val)(void *ctx, int32_t new_val);
+    void             (*on_action)(void *ctx);
+    void             (*format_val)(void *ctx, char *buf, uint32_t max_len);
+    int              (*is_visible)(void *ctx);
+} S5UiItemSpec;
+
+/* Independent viewfinder HUD overlay descriptor passed to api->ui_register_hud() */
+typedef struct S5UiHudSpec {
+    uint32_t    plugin_fourcc;
+    const char *name;
+    uint16_t    refresh_ms;           /* 0 = passive camera cadence, >=50 = L3 periodic refresh */
+    uint16_t    reserved;
+    void       *ctx;
+    void      (*on_render)(void *ctx, int32_t surf_w, int32_t surf_h);
+    int       (*on_key)(void *ctx, uint32_t key); /* return 1=consumed, 0=passthrough */
+} S5UiHudSpec;
+
+/* Modal dialog / popup descriptor passed to api->ui_show_dialog() */
+typedef struct S5UiDialogSpec {
+    const char *title;            /* Popup header title (UTF-8) */
+    const char *message;          /* Body text (UTF-8, supports '\n' line breaks up to 3 lines) */
+    const char *btn_left;         /* Button 0 label (default "取消" if 2 buttons, or "确定" if 1 button) */
+    const char *btn_right;        /* Button 1 label (NULL -> single-button alert popup; non-NULL -> 2-button confirm) */
+    uint8_t     default_btn;      /* Initial focused button: 0=left, 1=right */
+    uint8_t     reserved[3];
+    void       *ctx;
+    void      (*on_result)(void *ctx, int32_t btn_idx); /* 0=left, 1=right, -1=cancelled via Q/BACK */
+} S5UiDialogSpec;
+
+/* Read-only snapshot of active modal dialog for renderer */
+typedef struct {
+    uint8_t active;
+    uint8_t btn_count;            /* 1 or 2 */
+    uint8_t focus_btn;            /* 0 or 1 */
+    uint8_t pad;
+    char    title[S5_UI_DIALOG_TITLE_MAX];
+    char    message[S5_UI_DIALOG_MSG_MAX];
+    char    btn_labels[2][S5_UI_DIALOG_BTN_MAX];
+} S5UiDialogView;
+
+/* Read-only snapshot of left vertical L1/L2 rails & focus zone for renderer */
+typedef struct {
+    uint8_t    focus_zone;        /* S5_UI_FOCUS_L1 / L2 / LIST */
+    uint8_t    has_l2;            /* 1 if active L1 tab has >=1 L2 sub-tabs */
+    uint8_t    l1_count;
+    uint8_t    l1_sel;
+    uint8_t    l1_scroll;
+    uint8_t    l2_count;
+    uint8_t    l2_sel;
+    uint8_t    l2_scroll;
+    S5UiHandle l1_ids[S5_UI_MAX_PAGES];
+    S5UiHandle l2_ids[S5_UI_MAX_PAGES];
+    S5UiHandle active_l1;
+    S5UiHandle active_l2;         /* S5_UI_INVALID_HANDLE if !has_l2 */
+} S5UiRailView;
+
+/* Observable UI runtime telemetry (exported for QEMU & host verification) */
+typedef struct {
+    uint32_t magic;                   /* S5_UI_STATE_MAGIC */
+    uint8_t  visible;                 /* 0=closed, 1=control panel open */
+    uint8_t  dialog_open;             /* 0=none, 1=modal dialog popup active */
+    uint8_t  cfg_status;              /* S5_UI_CFG_* */
+    uint8_t  nav_depth;               /* 1..S5_UI_NAV_DEPTH */
+    uint8_t  page_count;
+    uint8_t  item_count;
+    uint8_t  hud_count;
+    uint8_t  dirty;
+    uint32_t now_ms;                  /* Monotonic tick clock (ms) */
+    uint32_t open_count;
+    uint32_t render_count;
+    uint32_t key_events;
+    uint32_t blocked_phys_events;     /* Anti-penetration interceptions */
+    uint32_t total_commits;           /* commit_ui() calls issued */
+    uint32_t live_tick_checks;        /* L3 ticker evaluations */
+    uint32_t live_diff_redraws;       /* L3 redraws triggered because content changed */
+    uint32_t live_skipped_nochange;   /* L3 ticks skipped because content hash unchanged */
+    uint32_t cfg_loaded_records;
+    uint32_t cfg_saved_records;
+    uint32_t gpu_ready;
+    uint32_t paint_fill;
+    uint32_t paint_stroke;
+    uint32_t img_white;
+    uint32_t img_dark;
+    uint32_t img_muted;
+} S5UiRuntimeState;
+
+extern S5UiRuntimeState g_ui_state;
+
+/* Internal Core <-> UI Manager API (linked into S5_DEVKIT.BIN) */
+void       s5_ui_init(void);
+void       s5_ui_install_hooks(void);
+void       s5_ui_set_loading_owner(int32_t owner_slot);
+void       s5_ui_rollback_owner(int32_t owner_slot);
+void       s5_ui_finalize_boot(void);
+void       s5_ui_shutdown(void);
+
+S5UiHandle s5_ui_add_l1_tab(const char *title, uint32_t plugin_fourcc);
+S5UiHandle s5_ui_add_l2_tab(S5UiHandle l1_tab, const char *title);
+S5UiHandle s5_ui_create_page(const char *title, uint32_t plugin_fourcc);
+S5UiHandle s5_ui_register_item(S5UiHandle page, const S5UiItemSpec *spec);
+int        s5_ui_unregister_item(S5UiHandle item);
+S5UiHandle s5_ui_register_hud(const S5UiHudSpec *spec);
+int        s5_ui_set_hud_visible(S5UiHandle hud, int visible);
+
+void       s5_ui_invalidate(void);
+void       s5_ui_mark_cfg_dirty(void);
+void       s5_ui_toast(const char *utf8_msg, uint16_t duration_ms);
+int        s5_ui_show_dialog(const S5UiDialogSpec *spec);
+void       s5_ui_close_dialog(void);
+int        s5_ui_is_dialog_open(void);
+int        s5_ui_is_open(void);
+void       s5_ui_open(S5UiHandle page);
+void       s5_ui_close(int save_cfg);
+
+/* Input & Dynamic Refresh entrypoints (also directly callable by tests) */
+int        s5_ui_handle_key(uint32_t key);
+void       s5_ui_on_poll_tick(uint32_t elapsed_ms);
+int        s5_ui_cfg_load(void);
+int        s5_ui_cfg_save(void);
+void       s5_ui_reset_defaults(void);
+
+/* Renderer entrypoints (implemented in s5_ui_render.c) */
+void       s5_ui_render_overlay(uint32_t dpy, uint32_t surf);
+void       s5_ui_gfx_fill_rrect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t r, uint32_t rgba8);
+void       s5_ui_gfx_draw_text(int32_t x, int32_t y, uint8_t style, uint8_t color_id, const char *utf8);
+int32_t    s5_ui_gfx_measure_text(uint8_t style, const char *utf8);
+
+/* Renderer data accessors exposed by s5_ui_mgr.c */
+const char *s5_ui_get_page_title(S5UiHandle page);
+S5UiHandle  s5_ui_get_current_page(void);
+void        s5_ui_get_nav_view(uint32_t *out_cursor, uint32_t *out_scroll_top,
+                               S5UiHandle *out_stack, uint32_t *out_depth);
+void        s5_ui_get_rail_view(S5UiRailView *out_view);
+uint32_t    s5_ui_collect_visible_items(S5UiHandle page, S5UiHandle *out_ids, uint32_t max_ids);
+const S5UiItemSpec *s5_ui_get_item_spec(S5UiHandle item);
+void        s5_ui_format_item_value(S5UiHandle item, char *buf, uint32_t max_len, int *out_is_active);
+const char           *s5_ui_get_active_toast(void);
+const S5UiDialogView *s5_ui_get_active_dialog(void);
+void                  s5_ui_render_active_huds(int32_t surf_w, int32_t surf_h);
+int         s5_ui_has_active_huds(void);
+
+#endif /* S5_UI_ABI_H */

@@ -1,0 +1,228 @@
+/* Ultra-Minimal Stage-1 Bootstrap Loader @ 0x070FA000 (co-resident with Safe-To-Flash Gate @ 0x070F8000).
+ *
+ * Design philosophy:
+ *   - ZERO hardcoded UI / EGL / LUT / Menu / JPEG hooks in NAND!
+ *   - ONLY wakes up on first physical button (0x06642F5C) or soft key (0x064759C6),
+ *     verifies & loads A:\S5_DEVKIT.BIN (fallback B:\S5_DEVKIT.BIN), syncs 4-core I-Cache,
+ *     and calls s5_devkit_main(env).
+ *   - 100% of ALL feature hooks are installed dynamically at runtime by the SD module's
+ *     clean-slate Dynamic Hook Engine (s5_hook.c), with zero NAND reflashing!
+ *   - Includes warm-reboot boot-loop breaker (0x0F300000) & SD hot-insert retry.
+ */
+#include <stdint.h>
+#include "s5_devkit_abi.h"
+#include "s5_fw_api.h"
+
+/* Strictly FAT32 8.3 filenames (<= 8 chars base, <= 3 chars ext) — required by Panasonic
+ * FAT32 parser @ 0x06678908 which returns 0xA402 for any non-8.3 path on SDHC FAT32 cards! */
+static const char *const DEVKIT_PATHS[2] = { "A:\\S5_DK.BIN", "B:\\S5_DK.BIN" };
+
+static void ldr_dcache_clean(uint32_t addr, uint32_t bytes) {
+    uint32_t p = addr & ~31u;
+    uint32_t end = (addr + bytes + 31u) & ~31u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (; p < end; p += 32u)
+        __asm__ volatile("mcr p15, 0, %0, c7, c10, 1" :: "r"(p) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void ldr_dcache_clean_inv(uint32_t addr, uint32_t bytes) {
+    uint32_t p = addr & ~31u;
+    uint32_t end = (addr + bytes + 31u) & ~31u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (; p < end; p += 32u)
+        __asm__ volatile("mcr p15, 0, %0, c7, c14, 1" :: "r"(p) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void ldr_icache_sync_smp(uint32_t addr, uint32_t bytes) {
+    ldr_dcache_clean(addr, bytes);
+    uint32_t z = 0u;
+    __asm__ volatile(
+        "mcr p15, 0, %0, c7, c1, 0\n\t" /* ICIALLUIS */
+        "mcr p15, 0, %0, c7, c5, 0\n\t" /* ICIALLU   */
+        "mcr p15, 0, %0, c7, c5, 6\n\t" /* BPIALL    */
+        "dsb sy\n\t"
+        "isb"
+        :: "r"(z) : "memory"
+    );
+}
+
+static uint32_t ldr_crc32(const uint8_t *buf, uint32_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint32_t i = 0u; i < len; ++i) {
+        crc ^= buf[i];
+        for (uint32_t b = 0u; b < 8u; ++b)
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+    }
+    return ~crc;
+}
+
+static volatile S5BootstrapEnv *ldr_get_env(void) {
+    volatile S5BootstrapEnv *env = (volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
+    if (env->magic != S5_DK_ENV_MAGIC) {
+        volatile uint8_t *p = (volatile uint8_t *)env;
+        for (uint32_t i = 0u; i < sizeof(S5BootstrapEnv); ++i)
+            p[i] = 0u;
+        env->abi_major        = S5_DK_ABI_MAJOR;
+        env->abi_minor        = S5_DK_ABI_MINOR;
+        env->struct_size      = (uint32_t)sizeof(S5BootstrapEnv);
+        env->dcache_clean     = ldr_dcache_clean;
+        env->dcache_clean_inv = ldr_dcache_clean_inv;
+        env->icache_sync_smp  = ldr_icache_sync_smp;
+        env->crc32            = ldr_crc32;
+        env->dma_bounce_buf   = (void *)(uintptr_t)S5_LOADER_DMA_BUF_ADDR;
+        env->dma_bounce_size  = S5_LOADER_DMA_BUF_SIZE;
+        __asm__ volatile("dmb sy" ::: "memory");
+        env->magic = S5_DK_ENV_MAGIC;
+        ldr_dcache_clean(S5_BOOT_ENV_ADDR, (uint32_t)sizeof(S5BootstrapEnv));
+    }
+    return env;
+}
+
+static uint32_t ldr_fs_read_dma(uint32_t fd, uint8_t *io, uint32_t len) {
+    ldr_dcache_clean_inv((uint32_t)(uintptr_t)io, len);
+    uint32_t stat[2] = { 0u, 0u };
+    if (s5_fw_fs_read(fd, io, 0u, len, 0u, stat) != 0u)
+        return 0u;
+    ldr_dcache_clean_inv((uint32_t)(uintptr_t)io, len);
+    return stat[1];
+}
+
+static void ldr_try_bootstrap(void) {
+    volatile S5BootstrapEnv *env = ldr_get_env();
+    if (env->loaded || env->safe_mode)
+        return;
+
+    volatile uint32_t *lock = (volatile uint32_t *)(uintptr_t)S5_LOADER_LOCK_ADDR;
+    if (__sync_lock_test_and_set(lock, 1u) != 0u)
+        return;
+    if (env->loaded || env->safe_mode) {
+        __sync_lock_release(lock);
+        return;
+    }
+
+    /* Warm-Reboot Boot-Loop Breaker @ 0x0F300000 */
+    volatile S5BootGuard *bg = (volatile S5BootGuard *)(uintptr_t)S5_BOOT_GUARD_ADDR;
+    if (bg->magic == S5_BOOT_GUARD_MAGIC && bg->consecutive_fail >= S5_BOOT_GUARD_MAX_FAILS) {
+        env->safe_mode = 1u;
+        env->load_err  = S5_LOAD_ERR_SAFE_MODE;
+        ldr_dcache_clean(S5_BOOT_ENV_ADDR, (uint32_t)sizeof(S5BootstrapEnv));
+        __sync_lock_release(lock);
+        return;
+    }
+
+    env->probe_attempts++;
+    uint8_t *io = (uint8_t *)(uintptr_t)S5_LOADER_DMA_BUF_ADDR;
+    uint8_t last_err = S5_LOAD_ERR_NOT_FOUND;
+
+    for (uint8_t d = 0u; d < 2u; ++d) {
+        uint32_t drv = 0u, fd = 0u;
+        const char *rel = 0;
+        uint16_t flag = 0u;
+        if (s5_fw_fs_parse_path(DEVKIT_PATHS[d], &drv, &rel, &flag) != 0u)
+            continue;
+        if (s5_fw_fs_open(drv, &fd, rel, S5_FS_MODE_READ) != 0u)
+            continue;
+
+        uint32_t got = ldr_fs_read_dma(fd, io, (uint32_t)sizeof(S5DevKitHeader));
+        if (got != sizeof(S5DevKitHeader)) {
+            s5_fw_fs_close(fd, 0u);
+            last_err = S5_LOAD_ERR_BAD_HDR;
+            continue;
+        }
+
+        S5DevKitHeader hdr;
+        uint8_t *hdst = (uint8_t *)&hdr;
+        for (uint32_t i = 0u; i < sizeof(S5DevKitHeader); ++i)
+            hdst[i] = io[i];
+
+        if (hdr.magic != S5_DK_HDR_MAGIC ||
+            hdr.abi_major != S5_DK_ABI_MAJOR ||
+            hdr.load_addr != S5_MOD_LOAD_ADDR ||
+            hdr.payload_size == 0u ||
+            hdr.payload_size > S5_MOD_MAX_SIZE ||
+            hdr.bss_size > S5_MOD_MAX_SIZE - hdr.payload_size ||
+            hdr.entry_addr < S5_MOD_LOAD_ADDR ||
+            hdr.entry_addr >= S5_MOD_LOAD_ADDR + hdr.payload_size ||
+            !(hdr.entry_addr & 1u)) {
+            s5_fw_fs_close(fd, 0u);
+            last_err = S5_LOAD_ERR_BAD_HDR;
+            continue;
+        }
+
+        uint8_t *dst = (uint8_t *)(uintptr_t)S5_MOD_LOAD_ADDR;
+        uint32_t rem = hdr.payload_size;
+        uint32_t off = 0u;
+        while (rem > 0u) {
+            uint32_t chunk = (rem > S5_LOADER_DMA_BUF_SIZE) ? S5_LOADER_DMA_BUF_SIZE : rem;
+            uint32_t n = ldr_fs_read_dma(fd, io, chunk);
+            if (n == 0u) break;
+            for (uint32_t i = 0u; i < n; ++i) dst[off + i] = io[i];
+            off += n;
+            rem -= n;
+        }
+        s5_fw_fs_close(fd, 0u);
+
+        if (off != hdr.payload_size) {
+            last_err = S5_LOAD_ERR_IO;
+            continue;
+        }
+
+        uint32_t crc = ldr_crc32(dst, hdr.payload_size);
+        if (crc != hdr.crc32) {
+            last_err = S5_LOAD_ERR_BAD_CRC;
+            continue;
+        }
+
+        for (uint32_t i = 0u; i < hdr.bss_size; ++i)
+            dst[hdr.payload_size + i] = 0u;
+
+        ldr_icache_sync_smp(S5_MOD_LOAD_ADDR, hdr.payload_size + hdr.bss_size);
+
+        if (bg->magic != S5_BOOT_GUARD_MAGIC) {
+            bg->magic = S5_BOOT_GUARD_MAGIC;
+            bg->consecutive_fail = 0u;
+            bg->total_boots = 0u;
+        }
+        bg->consecutive_fail++;
+        bg->total_boots++;
+        bg->last_crc32 = crc;
+        ldr_dcache_clean(S5_BOOT_GUARD_ADDR, (uint32_t)sizeof(S5BootGuard));
+
+        env->drive_idx = d;
+        env->mod_size  = hdr.payload_size;
+        env->mod_crc32 = crc;
+        env->load_err  = S5_LOAD_OK;
+
+        s5_devkit_entry_fn entry = (s5_devkit_entry_fn)(uintptr_t)hdr.entry_addr;
+        if (entry(env) == 0) {
+            bg->consecutive_fail = 0u;
+            ldr_dcache_clean(S5_BOOT_GUARD_ADDR, (uint32_t)sizeof(S5BootGuard));
+            __asm__ volatile("dmb sy" ::: "memory");
+            env->loaded = 1u;
+            ldr_dcache_clean(S5_BOOT_ENV_ADDR, (uint32_t)sizeof(S5BootstrapEnv));
+            __sync_lock_release(lock);
+            return;
+        }
+        last_err = S5_LOAD_ERR_BAD_HDR;
+    }
+
+    env->load_err = last_err;
+    ldr_dcache_clean(S5_BOOT_ENV_ADDR, (uint32_t)sizeof(S5BootstrapEnv));
+    __sync_lock_release(lock);
+}
+
+/* Minimal Bootstrap Trigger #1: Soft Key Dispatch @ 0x064759C6 (transparent passthrough to stock) */
+__attribute__((section(".text.ldr_soft_key_boot")))
+void ldr_soft_key_boot(uint32_t *ev) {
+    if (ev && ev[1] == 1u)
+        ldr_try_bootstrap();
+    s5_fw_key_dispatch(ev);
+}
+
+/* Minimal Bootstrap Trigger #2: Physical Button Gate @ 0x06642F5C (transparent passthrough to stock 0x066BFD22) */
+int ldr_phys_key_boot(void) {
+    ldr_try_bootstrap();
+    return s5_fw_phys_key_gate();
+}

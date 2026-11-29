@@ -1,0 +1,38 @@
+#ifndef S5_SDK_H
+#define S5_SDK_H
+
+#include <stdint.h>
+#include "s5_devkit_abi.h"
+#include "s5_fw_api.h"
+#include "s5_redlines.h"
+#include "s5_hook.h"
+
+#define S5_OK        (0)
+#define S5_ERR_INVAL (-1)
+#define S5_ERR_IO    (-5)
+
+typedef enum {
+    S5_KEY_NONE   = 0u,
+    S5_KEY_UP     = 3u,
+    S5_KEY_DOWN   = 4u,
+    S5_KEY_LEFT   = 5u,
+    S5_KEY_RIGHT  = 6u,
+    S5_KEY_CENTER = 7u,
+    S5_KEY_BACK   = 15u,
+} s5_key_t;
+
+void s5_dcache_clean(uint32_t addr, uint32_t bytes);
+void s5_dcache_clean_inv(uint32_t addr, uint32_t bytes);
+void s5_icache_sync_smp(uint32_t addr, uint32_t bytes);
+void s5_yield_ms(uint32_t ms);
+
+int s5_file_write_all(const char *path, const void *data, uint32_t len);
+int s5_file_read_all(const char *path, void *dst, uint32_t max_len, uint32_t *out_read);
+
+void s5_gfx_rect_rgba8(int32_t x, int32_t y, int32_t w, int32_t h,
+                       uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+
+s5_key_t s5_decode_phys_key(const uint32_t *pkt);
+void s5_log_str(const char *msg);
+
+#endif /* S5_SDK_H */
