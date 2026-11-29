@@ -1,0 +1,17 @@
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -679,3 +679,13 @@
+     select UNIMP
+     select SSE_COUNTER
+     select SSE_TIMER
++
++config PVC03V
++    bool
++    default y
++    depends on TCG && ARM
++    select ARM_GIC
++    select ARM_TIMER
++    select PL011
++    select PL022
++    select SERIAL
++    select UNIMP
