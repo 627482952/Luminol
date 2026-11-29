@@ -240,12 +240,12 @@
 ### 5.1 安全刷机与 USB 服务模式（`04DA:2370`）解锁规范
 
 1. **刷前强制校验**：任何固件包写入 SD 卡前必须经 `node safe-updater/tools/verify_s5_v29_flash_safety.mjs <file.bin> --strict` 校验（核验 48 分区元数据、23 硬锁分区、9 头魔数、47 核心保护区 `1,965,682 B`、`hdr[0x20..0x23] == 0x00010004`、`0x0681E9DE ∈ {0xD009, 0xE00A}`）。
-2. **FAT32 刷机文件名**：`<= 32 GB` FAT32 卡菜单刷机务必重命名为 8.3 短名（如 `S5___V30.BIN`），否则菜单不识别（`0xA402`）。
-3. **首次从官方原厂解锁刷机（USB `04DA:2370`）**：
-   - 左肩拨盘 **单拍** + 按住 **`AF-ON` + `PLAY`** 开机进通道 3 服务模式；Windows 用 Zadig 为 `04DA:2370` (Interface 0) 绑定 **WinUSB**。
-   - **先备份 512 KiB 活体 EEPROM**（尤其 `eep_adj @ 0x862E0000`, 128 KiB 每台机身唯一工厂传感器/WB/IBIS 校准！）。
-   - 执行一键解锁（向易失性 RAM 写 `0x8631801A=1`、清零 7 门控灰显标志并按 2B 对齐改 `0x88A749BE=4` / `0x866924F4=0x2104`），**完成后拔掉 USB 线（不断电）再进菜单点「固件更新」**，防止后台轮询重设 USB 灰显门控。
-   - **首次使用 RAM 开关 `0x8631801A=1` 会同时跳过原厂逐组件 SHA-256**，务必在 PC 端核对拷贝到 SD 卡后的文件 SHA-256，使用 **≥ 80% 满电原厂电池**，写盘期间严禁断电或拔卡。
+2. **FAT32 刷机文件名**：`<= 32 GB` FAT32 卡菜单刷机务必使用 8.3 短名（默认底座包 Ver 2.0 对应 `S5___V20.BIN`，由 `tools/deploy_sd.py stage-first-flash` 自动命名并做全量读回 SHA-256），否则菜单不识别（`0xA402`）。
+3. **首次从官方原厂解锁刷机（USB `04DA:2370`，完整步骤见 [NEW_CAMERA_DEPLOY_GUIDE.md](NEW_CAMERA_DEPLOY_GUIDE.md)）**：
+   - 左肩拨盘 **单拍** + 按住 **`AF-ON` + `PLAY`** 开机进通道 3 服务模式；Linux/macOS 用 `pyusb`/`libusb`，Windows 用 Zadig 为 `04DA:2370` (Interface 0) 绑定 **WinUSB**。
+   - **先备份 512 KiB 活体 EEPROM**（`tools/s5_usb_deploy.py backup-eeprom`，尤其 `eep_adj @ 0x862E0000`, 128 KiB 每台机身唯一工厂传感器/WB/IBIS 校准！）。
+   - 执行纯 RAM 门禁解锁（`tools/s5_usb_deploy.py unlock-flash --backup-dir <dir> --confirm UNLOCK_S5_V29`：向易失性 RAM 写 `0x8631801A=1`、`0x8631801C=1`、清零 7 门控灰显标志并按 2B 对齐 RMW 改 `0x88A749BE=4` / `0x866924F4=0x2104`），**完成后拔掉 USB 线（不断电）再进菜单点「固件更新」**，防止后台轮询重设 USB 灰显门控。
+   - **首次使用 RAM 开关 `0x8631801A=1` 会同时跳过原厂逐组件 SHA-256**，务必使用 `tools/deploy_sd.py stage-first-flash` 完成 SD 卡写后 90 MB 读回 SHA-256 核验，使用 **≥ 80% 满电原厂电池**，写盘期间严禁断电或拔卡。
    - 刷入 DevKit 底座后，机身已自带永久去 ECDSA（保留 48/48 SHA-256）+ 自由升降级 + Safe-To-Flash v2 门禁，后续无需再进 USB 服务模式。
 
 ### 5.2 无串口实机排障与 QEMU 反“循环自证”方法论
