@@ -470,7 +470,8 @@ def main() -> None:
             "# ONLY plugins explicitly listed below are loaded (top -> bottom = 1st -> last in hook chain)\n"
             "lut17.s5p\n"
             "v_patch.s5p\n"
-            "# Optional NEON/VFPv4 hardware self-test plugin (uncomment to run in LumixTools):\n"
+            "# Optional plugins (uncomment to enable in LumixTools):\n"
+            "# sfx.s5p\n"
             "# neontst.s5p\n"
         )
         (mods_out_dir / "LIST.TXT").write_text(default_list, encoding="utf-8")
