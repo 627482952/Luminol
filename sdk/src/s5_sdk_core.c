@@ -112,14 +112,20 @@ void s5_gfx_rect_rgba8(int32_t x, int32_t y, int32_t w, int32_t h,
 
 s5_key_t s5_decode_phys_key(const uint32_t *pkt) {
     if (!pkt) return S5_KEY_NONE;
-    /* Hardware-verified bitmasks from DC-S5 V2.9 0x0663EB5A */
+    /* Hardware-verified bitmasks from DC-S5 V2.9 03_program.bin @ 0x06F10054..0x06F10278:
+     *   b0 (pkt[1]/pkt[2]): 0x01=LEFT, 0x02=RIGHT, 0x04=UP, 0x08=DOWN, 0x10=CENTER,
+     *                       0x20=PLAY, 0x40=DISP, 0x80=DELETE, 0x2000=Q.MENU,
+     *                       0x04000000=CTRL_DIAL_L (UP), 0x08000000=CTRL_DIAL_R (DOWN)
+     *   b1 (pkt[5]):        0x55=FRONT/REAR/GRIP DIAL_L, 0xAA=DIAL_R, 0x00200000=SET
+     *   b2 (pkt[9]/pkt[10]): 0x01|0x20=JOY_L, 0x02|0x40=JOY_R, 0x04|0x80=JOY_U,
+     *                        0x08|0x100=JOY_D, 0x10|0x200=JOY_CENTER */
     uint32_t b0_trig = pkt[1], b0_rep = pkt[2], b1_trig = pkt[5], b2_trig = pkt[9], b2_rep = pkt[10];
     uint32_t b0_nav = b0_trig | b0_rep;
     uint32_t b2_nav = b2_trig | b2_rep;
-    if ((b0_nav & 0x01u) || (b2_nav & 0x21u) || (b0_trig & 0x04000000u)) return S5_KEY_UP;
-    if ((b0_nav & 0x02u) || (b2_nav & 0x42u) || (b0_trig & 0x08000000u)) return S5_KEY_DOWN;
-    if ((b0_nav & 0x04u) || (b2_nav & 0x84u) || (b1_trig & 0x05u))       return S5_KEY_LEFT;
-    if ((b0_nav & 0x08u) || (b2_nav & 0x108u) || (b1_trig & 0x0Au))      return S5_KEY_RIGHT;
+    if ((b0_nav & 0x04u) || (b2_nav & 0x84u) || (b0_trig & 0x04000000u)) return S5_KEY_UP;
+    if ((b0_nav & 0x08u) || (b2_nav & 0x108u) || (b0_trig & 0x08000000u)) return S5_KEY_DOWN;
+    if ((b0_nav & 0x01u) || (b2_nav & 0x21u) || (b1_trig & 0x55u))       return S5_KEY_LEFT;
+    if ((b0_nav & 0x02u) || (b2_nav & 0x42u) || (b1_trig & 0xAAu))       return S5_KEY_RIGHT;
     if ((b0_trig & 0x10u) || (b2_trig & 0x210u) || (b1_trig & 0x00200000u)) return S5_KEY_CENTER;
     if ((b0_trig & 0x000020A0u) || (b1_trig & 0x00004000u))              return S5_KEY_BACK;
     return S5_KEY_NONE;

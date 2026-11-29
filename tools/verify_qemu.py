@@ -343,12 +343,14 @@ class OpenVGCanvas:
             0x1110: 3.5,     # VG_STROKE_LINE_WIDTH (non-default sentinel!)
             0x1130: 1,       # VG_MASKING (enabled sentinel!)
             0x1131: 1,       # VG_SCISSORING (enabled sentinel!)
+            0x1170: 1,       # VG_COLOR_TRANSFORM (OpenVG 1.1 enabled sentinel!)
         }
         self.clear_color: list[float] = [0.25, 0.5, 0.75, 1.0]  # non-default sentinel!
         self.matrices: dict[int, list[float]] = {
             0x1400: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 17.0, 23.0, 1.0],
             0x1401: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 31.0, 41.0, 1.0],
             0x1402: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 5.0,  7.0,  1.0],
+            0x1403: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 9.0,  11.0, 1.0],
         }
         self.bound_paints: dict[int, int] = {1: 0x77770001, 2: 0x77770002}
         self.paints: dict[int, dict] = {}
@@ -357,6 +359,25 @@ class OpenVGCanvas:
         self.next_img = 0x200
         self.path_draws = 0
         self.subimg_draws = 0
+        self.egl_api = 0x30A1        # EGL_OPENVG_API
+        self.egl_ctx = 0xCAFE0001    # Active EGLContext handle
+        self.egl_draw_surf = 2       # Active EGL draw surface
+        self.vg_err = 0              # Pending VG_NO_ERROR (0)
+        self.egl_err = 0x3000        # EGL_SUCCESS
+        self.vg_finishes = 0
+        self.vg_flushes = 0
+        self.strict_handles = False  # When True, reject any paint/image handle not in live dicts!
+
+    def simulate_context_wipe(self, new_ctx: int | None = None):
+        """Simulate camera sleep / eglTerminate wiping ALL OpenVG objects and resetting handle tables."""
+        self.paints.clear()
+        self.images.clear()
+        self.bound_paints = {1: 0x77770001, 2: 0x77770002}
+        self.next_paint = 0x100
+        self.next_img = 0x200
+        self.fb[:, :, :] = (0.0, 0.0, 0.0, 1.0)
+        if new_ctx is not None:
+            self.egl_ctx = new_ctx
 
     def reset_bg_fusion_mock(self):
         """Draw a simulated native Lumix left sidebar so Fusion mode renders over authentic backdrop."""
@@ -389,9 +410,19 @@ class OpenVGCanvas:
     def draw_path(self, segs: list[int], coords: list[float], scale: float, bias: float, modes: int):
         assert self.state[0x1130] == 0, "VG_MASKING (0x1130) was NOT disabled before drawing!"
         assert self.state[0x1131] == 0, "VG_SCISSORING (0x1131) was NOT disabled before drawing!"
-        pts, closed = tessellate_path(segs, coords, scale, bias, self.h)
-        if not pts:
+        assert self.state[0x1170] == 0, "VG_COLOR_TRANSFORM (0x1170) was NOT disabled before drawing!"
+        pts_raw, closed = tessellate_path(segs, coords, scale, bias, self.h)
+        if not pts_raw:
             return
+        # Apply real OpenVG VG_MATRIX_PATH_USER_TO_SURFACE (0x1400) affine transform!
+        # Catches missing vgLoadIdentity() when native Panasonic mat_p is non-identity (e.g. 2.67x/-2.67x)!
+        m = self.matrices[0x1400]
+        pts = []
+        for px, py_top in pts_raw:
+            py_vg = self.h - py_top
+            tx = m[0] * px + m[3] * py_vg + m[6]
+            ty_vg = m[1] * px + m[4] * py_vg + m[7]
+            pts.append((tx, self.h - ty_vg))
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
         lw = float(self.state[0x1110])
@@ -424,6 +455,8 @@ class OpenVGCanvas:
         assert self.state[0x1105] == 0x1F00, "Expected VG_DRAW_IMAGE_NORMAL (0x1F00)!"
         assert self.state[0x1130] == 0, "VG_MASKING (0x1130) was NOT disabled before drawing!"
         assert self.state[0x1131] == 0, "VG_SCISSORING (0x1131) was NOT disabled before drawing!"
+        assert self.state[0x1170] == 0, "VG_COLOR_TRANSFORM (0x1170) was NOT disabled before drawing!"
+        assert handle in self.images, f"STALE/DESTROYED VGImage handle 0x{handle:X} passed to vgDrawSubImageDMP!"
         data_ptr, img_w, img_h = self.images[handle]
         assert 0 <= sx and 0 <= sy and sx + sw <= img_w and sy + sh <= img_h
         # Zero-copy live DRAM read matching DMP hardware (bottom-up rows sy..sy+sh-1)
@@ -447,20 +480,49 @@ class OpenVGCanvas:
         dst[..., 3:4] = np.clip(a + dst[..., 3:4] * (1.0 - a), 0.0, 1.0)
         self.subimg_draws += 1
 
-    def save_png(self, path: Path):
-        u8 = np.clip(np.round(self.fb * 255.0), 0, 255).astype(np.uint8)
+    def save_png(self, path: Path, crop: tuple[int, int] | None = None):
+        fb = self.fb[:crop[1], :crop[0], :] if crop is not None else self.fb
+        u8 = np.clip(np.round(fb * 255.0), 0, 255).astype(np.uint8)
         Image.fromarray(u8).convert("RGB").save(path)
 
 
 def enable_normal_mmu(g: GDB, l1_addr: int = 0x0A004000, stub_addr: int = 0x0A003E00, trap: int = 0x0A003F00) -> None:
+    """Configure authentic Panasonic DC-S5 V2.9 Cortex-A7 MMU + VFPv4-D32/NEON boot state:
+    - 0x00000000..0x7FFFFFFF : 1:1 Cached Normal WB-WA (Low-VA runtime domain: 03_program, 05_postboot1, 07_postboot3)
+    - 0x80000000..0x8FFFFFFF : Non-Cacheable High-VA alias -> PA 0x00000000..0x0FFFFFFF (matches real S5 bit-31 mirror!)
+    - 0x90000000..0xFFFFFFFF : 1:1 Cached Normal WB-WA (high DRAM DMA buffers)
+    - CPACR = 0x00F00000 (CP10/11 full access, ASEDIS=0, D32DIS=0) & FPEXC = 0x40000000 (EN=1),
+      matching real DC-S5 V2.9 hardware verified via NEON.LOG!
+    """
     l1 = bytearray(4096 * 4)
     for i in range(4096):
-        struct.pack_into("<I", l1, i * 4, (i << 20) | 0x00011C0E)
+        if 0x800 <= i < 0x900:
+            # High-VA Non-Cacheable alias (TEX=001, C=0, B=0, AP=011, S=1 -> 0x00011C02)
+            pa = (i - 0x800) << 20
+            struct.pack_into("<I", l1, i * 4, pa | 0x00011C02)
+        else:
+            struct.pack_into("<I", l1, i * 4, (i << 20) | 0x00011C0E)
     g.wmem(l1_addr, bytes(l1))
+    # ARM32 init stub: TTBR0=r0, DACR=0xFFFFFFFF, SCTLR M=1/A=0, CPACR=0x00F00000, FPEXC=0x40000000, BX LR
     arm_stub = struct.pack(
-        "<10I",
-        0xEE020F10, 0xE3E01000, 0xEE031F10, 0xEE111F10, 0xE3C11002,
-        0xE3811001, 0xEE011F10, 0xF57FF06F, 0xF57FF04F, 0xE12FFF1E,
+        "<17I",
+        0xEE020F10,  # mcr p15, 0, r0, c2, c0, 0   (TTBR0)
+        0xE3E01000,  # mvn r1, #0
+        0xEE031F10,  # mcr p15, 0, r1, c3, c0, 0   (DACR = 0xFFFFFFFF)
+        0xEE111F10,  # mrc p15, 0, r1, c1, c0, 0   (SCTLR)
+        0xE3C11002,  # bic r1, r1, #2              (A = 0)
+        0xE3811001,  # orr r1, r1, #1              (M = 1)
+        0xEE011F10,  # mcr p15, 0, r1, c1, c0, 0   (SCTLR)
+        0xF57FF06F,  # isb
+        0xF57FF04F,  # dsb sy
+        0xEE111F50,  # mrc p15, 0, r1, c1, c0, 2   (CPACR)
+        0xE381160F,  # orr r1, r1, #0x00F00000     (CP10/CP11 full access)
+        0xE3C11103,  # bic r1, r1, #0xC0000000     (ASEDIS=0, D32DIS=0)
+        0xEE011F50,  # mcr p15, 0, r1, c1, c0, 2   (CPACR)
+        0xF57FF06F,  # isb
+        0xE3A01101,  # mov r1, #0x40000000         (FPEXC.EN = 1)
+        0xEEE81A10,  # vmsr fpexc, r1
+        0xE12FFF1E,  # bx lr
     )
     g.wmem(stub_addr, arm_stub)
     g.wreg(25, (g.rreg(25) & ~0x3F) | 0x13)
@@ -500,7 +562,10 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
     next_fd = [100]
     counts = {
         "orig_key": 0, "orig_phys": 0, "vg_clears": 0, "pb3_get_desc": 0,
+        "pb3_get_desc_low": 0, "pb3_get_desc_high": 0,
         "commit_ui": 0, "orig_online_manual": 0, "orig_phys_disp": 0,
+        "dly_tsk": 0, "dly_ms": 0, "fs_seek": 0, "lv_lut_apply": 0, "audio_play": 0,
+        "power_off_dram_sleep": 0,
     }
     canvas = vg if vg is not None else OpenVGCanvas(960, 640)
 
@@ -534,8 +599,18 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         elif mode == 0x0200:
             virtual_sd[path] = b""
         fd = next_fd[0]; next_fd[0] += 1
-        open_fds[fd] = [path, mode, 0]
+        open_fds[fd] = [path, mode, 0, False]  # [path, mode, cursor, seeked_for_write]
         g.wmem(g.rreg(1), struct.pack("<I", fd))
+        g.wreg(0, 0)
+
+    def fs_seek(g: GDB):
+        fd, off, whence = g.rreg(0), g.rreg(1), g.rreg(2)
+        assert fd in open_fds, f"FS_SEEK on invalid fd {fd}"
+        counts["fs_seek"] += 1
+        if whence == 0:
+            open_fds[fd][2] = off
+        elif whence == 1:
+            open_fds[fd][3] = True
         g.wreg(0, 0)
 
     def fs_read(g: GDB):
@@ -553,6 +628,9 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
     def fs_write(g: GDB):
         fd, buf_p, length = g.rreg(0), g.rreg(1), g.rreg(3)
         assert (buf_p & 31) == 0
+        assert fd in open_fds, f"FS_WRITE on invalid fd {fd}"
+        # Enforce real Panasonic FAT32 iron rule: FS_SEEK(fd, 0, 1) MUST precede FS_WRITE!
+        assert open_fds[fd][3], f"Panasonic FS iron rule violated: FS_WRITE on {open_fds[fd][0]} without FS_SEEK(fd,0,1)!"
         stat_p = struct.unpack("<I", g.rmem(g.rreg(13) + 4, 4))[0]
         blob = g.rmem(buf_p, length)
         virtual_sd[open_fds[fd][0]] = virtual_sd.get(open_fds[fd][0], b"") + blob
@@ -562,9 +640,38 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
     def fs_close(g: GDB):
         open_fds.pop(g.rreg(0), None); g.wreg(0, 0)
 
+    def egl_get_error(g: GDB):
+        g.wreg(0, canvas.egl_err)
+        canvas.egl_err = 0x3000
+
     def egl_q(g: GDB):
         g.wmem(g.rreg(3), struct.pack("<i", canvas.w if g.rreg(2) == 0x3057 else canvas.h))
         g.wreg(0, 1)
+
+    def egl_query_api(g: GDB):
+        g.wreg(0, canvas.egl_api)
+
+    def egl_get_cur_ctx(g: GDB):
+        g.wreg(0, canvas.egl_ctx)
+
+    def egl_get_cur_surf(g: GDB):
+        g.wreg(0, canvas.egl_draw_surf)
+
+    def vg_get_error(g: GDB):
+        g.wreg(0, canvas.vg_err)
+        canvas.vg_err = 0
+
+    def vg_flush(g: GDB):
+        canvas.vg_flushes += 1
+
+    def vg_finish(g: GDB):
+        canvas.vg_finishes += 1
+
+    def vg_destroy_paint(g: GDB):
+        canvas.paints.pop(g.rreg(0), None)
+
+    def vg_destroy_image(g: GDB):
+        canvas.images.pop(g.rreg(0), None)
 
     def vg_load_id(g: GDB):
         canvas.matrices[int(canvas.state[0x1100])] = IDENTITY.copy()
@@ -594,10 +701,15 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         g.wreg(0, v & 0xFFFFFFFF)
 
     def vg_set_param_i(g: GDB):
-        canvas.paints.setdefault(g.rreg(0), {})[g.rreg(1)] = g.rreg(2)
+        obj = g.rreg(0)
+        if canvas.strict_handles:
+            assert obj in canvas.paints, f"STALE/DESTROYED VGPaint handle 0x{obj:X} in vgSetParameteri!"
+        canvas.paints.setdefault(obj, {})[g.rreg(1)] = g.rreg(2)
 
     def vg_set_param_fv(g: GDB):
         obj, param, cnt, ptr = g.rreg(0), g.rreg(1), g.rreg(2), g.rreg(3)
+        if canvas.strict_handles:
+            assert obj in canvas.paints, f"STALE/DESTROYED VGPaint handle 0x{obj:X} in vgSetParameterfv!"
         canvas.paints.setdefault(obj, {})[param] = list(struct.unpack(f"<{cnt}f", g.rmem(ptr, cnt * 4)))
 
     def vg_create_paint(g: GDB):
@@ -607,6 +719,8 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
 
     def vg_set_paint(g: GDB):
         p, modes = g.rreg(0), g.rreg(1)
+        if canvas.strict_handles and p not in (0, 0x77770001, 0x77770002):
+            assert p in canvas.paints, f"STALE/DESTROYED VGPaint handle 0x{p:X} in vgSetPaint!"
         if modes & 1: canvas.bound_paints[1] = p
         if modes & 2: canvas.bound_paints[2] = p
 
@@ -673,13 +787,59 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
             g.wreg(13, sp + n_regs * 4)
         return _f
 
+    def pop_power_off_stub(g: GDB):
+        counts["power_off_dram_sleep"] += 1
+        sp = g.rreg(13)
+        saved = struct.unpack("<8I", g.rmem(sp, 32))
+        for i, reg in enumerate((4, 5, 6, 7, 8, 9, 10)):
+            g.wreg(reg, saved[i])
+        g.wreg(14, saved[7])
+        g.wreg(13, sp + 32)
+
+    def rtos_dly_tsk(g: GDB):
+        counts["dly_tsk"] += 1
+        counts["dly_ms"] += g.rreg(0)
+        g.wreg(0, 0)
+
+    def lv_lut_apply(g: GDB):
+        slot, lcd_en, hdmi_en = g.rreg(0), g.rreg(1), g.rreg(2)
+        counts["lv_lut_apply"] += 1
+        # Enforce real hardware black-screen guard: enabling ISP 3D-LUT requires valid 0xBEEF/1 header!
+        if lcd_en or hdmi_en:
+            assert 1 <= slot <= 4, f"lv_lut_apply invalid slot {slot} with enable={lcd_en}/{hdmi_en}"
+            ptr = struct.unpack("<I", g.rmem(0x08A9D47C + slot * 4, 4))[0]
+            assert 0x06000000 <= ptr < 0xC0000000 and (ptr & 3) == 0, f"lv_lut_apply invalid slot_ptr 0x{ptr:08X}"
+            hdr = struct.unpack("<HH", g.rmem(ptr, 4))
+            assert hdr == (0xBEEF, 1), f"lv_lut_apply black-screen hazard: bad 0xBEEF hdr {hdr} @ 0x{ptr:08X}"
+
+    def pb3_get_desc_low(g: GDB):
+        counts["pb3_get_desc"] += 1
+        counts["pb3_get_desc_low"] += 1
+        g.wreg(0, 0)
+
+    def pb3_get_desc_high(g: GDB):
+        counts["pb3_get_desc"] += 1
+        counts["pb3_get_desc_high"] += 1
+        g.wreg(0, 0)
+
     handlers = {
         0x06426DA6: fs_parse,
         0x067DC0D4: fs_open,
+        0x067ADAC8: fs_seek,
         0x06432F00: fs_read,
         0x067302D4: fs_write,
         0x067DA160: fs_close,
+        0x066C23E8: rtos_dly_tsk,
+        0x066AE6BC: lv_lut_apply,
+        0x06479B38: inc("audio_play", 0),
+        0x064C0D74: egl_get_error,
         0x064C2180: egl_q,
+        0x064C2386: egl_query_api,
+        0x064C38F6: egl_get_cur_ctx,
+        0x064C3952: egl_get_cur_surf,
+        0x065D9280: vg_get_error,
+        0x065D92A2: vg_flush,
+        0x065D92CA: vg_finish,
         0x065D92F2: vg_load_id,
         0x065D9306: vg_load_mat,
         0x065D931E: vg_get_mat,
@@ -694,8 +854,10 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         0x065D961C: vg_set_param_fv,
         0x065D9B0C: vg_clear_fn,
         0x065D9DA4: vg_create_paint,
+        0x065D9DBE: vg_destroy_paint,
         0x065D9DE8: vg_set_paint,
         0x065D9E04: vg_get_paint,
+        0x065D9EA0: vg_destroy_image,
         0x065DA76E: vg_draw_subimg,
         0x065DA884: vg_draw_path_dmp,
         0x065DA992: vg_create_std_img,
@@ -708,7 +870,9 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         0x0663E882: pop_phys_stub(8),   # after push.w {r4-r10, lr}
         0x0663FE38: pop_phys_stub(8),   # after push.w {r4-r10, lr}
         0x0663E3AA: pop_phys_stub(8),   # after push.w {r2-r8, lr}
-        0x87864ACC: inc("pb3_get_desc", 0),
+        0x0644F9C2: pop_power_off_stub, # after push.w {r4-r10, lr} in s5_fw_power_off_dram_sleep (0x0644F9BE)
+        0x07864ACC: pb3_get_desc_low,   # Real DC-S5 Low-VA Cached 07_postboot3 callee!
+        0x87864ACC: pb3_get_desc_high,  # High-VA Uncached alias (legacy)
     }
     return handlers, counts, canvas
 
@@ -729,8 +893,8 @@ def read_ledger(g: GDB, ledger_addr: int) -> dict:
 
 
 def read_ui_state(g: GDB, ui_addr: int) -> dict:
-    raw = g.rmem(ui_addr, 84)
-    vals = struct.unpack_from("<I8B18I", raw, 0)
+    raw = g.rmem(ui_addr, 148)
+    vals = struct.unpack_from("<I8B34I", raw, 0)
     return {
         "magic": vals[0], "visible": vals[1], "dialog_open": vals[2], "cfg_status": vals[3],
         "nav_depth": vals[4], "page_count": vals[5], "item_count": vals[6], "hud_count": vals[7],
@@ -740,6 +904,11 @@ def read_ui_state(g: GDB, ui_addr: int) -> dict:
         "cfg_loaded_records": vals[18], "cfg_saved_records": vals[19], "gpu_ready": vals[20],
         "paint_fill": vals[21], "paint_stroke": vals[22],
         "img_white": vals[23], "img_dark": vals[24], "img_muted": vals[25],
+        "gpu_ctx": vals[26], "gpu_dpy": vals[27], "gpu_epoch": vals[28], "egl_epoch": vals[29],
+        "egl_destroy_ctx_cnt": vals[30], "egl_terminate_cnt": vals[31], "gpu_reinit_cnt": vals[32],
+        "render_skip_cnt": vals[33], "vg_err_cnt": vals[34], "last_vg_err": vals[35],
+        "last_vg_stage": vals[36], "last_egl_err": vals[37], "cache_evict_inter": vals[38],
+        "cache_evict_intra": vals[39], "pb1_heal_cnt": vals[40], "diag_flush_cnt": vals[41],
     }
 
 
@@ -867,21 +1036,31 @@ def main() -> None:
         prog_raw = prog_bin.read_bytes()
         pb1_raw  = pb1_bin.read_bytes()
         pb3_raw  = pb3_bin.read_bytes()
+        stock_egl_term_bytes = prog_raw[0x064C111C - 0x06280000:0x064C111C - 0x06280000 + 4]
+        stock_egl_dctx_bytes = prog_raw[0x064C33EE - 0x06280000:0x064C33EE - 0x06280000 + 4]
         stock_egl_bytes    = prog_raw[0x064C3CDA - 0x06280000:0x064C3CDA - 0x06280000 + 4]
+        stock_power_off_bytes = prog_raw[0x0644F9BE - 0x06280000:0x0644F9BE - 0x06280000 + 4]
+        stock_phys_gate_bl = prog_raw[0x06642F5C - 0x06280000:0x06642F5C - 0x06280000 + 4]
         stock_style_bytes  = prog_raw[0x066A07F4 - 0x06280000:0x066A07F4 - 0x06280000 + 4]
         stock_om_bytes     = prog_raw[0x0685942A - 0x06280000:0x0685942A - 0x06280000 + 4]
         stock_osdstr_bytes = pb1_raw[0x073636F2 - 0x07267000:0x073636F2 - 0x07267000 + 4]
         stock_osdchr_bytes = pb1_raw[0x073636AC - 0x07267000:0x073636AC - 0x07267000 + 4]
         stock_pb3_bytes    = pb3_raw[0x877537A2 - 0x87707000:0x877537A2 - 0x87707000 + 4]
 
-        QEMU_LOADS = [(prog_bin, 0x06280000), (pb1_bin, 0x07267000), (pb3_bin, 0x87707000)]
+        # Authentic DC-S5 V2.9 physical load layout (verified from 03_program.bin @ 0x06F52BB4 / 0x06F52BD4):
+        # 07_postboot3 loads at Low-VA 0x07707000 and is automatically mirrored at High-VA 0x87707000 by MMU!
+        QEMU_LOADS = [(prog_bin, 0x06280000), (pb1_bin, 0x07267000), (pb3_bin, 0x07707000)]
 
         RET_TRAP = 0x0A003F00
 
         def init_box(qb: QemuBox, vsd: dict[str, bytes], vg: OpenVGCanvas | None = None):
             g = qb.gdb
             g.wmem(RET_TRAP, b"\x00\xbf\x00\xbf")
-            # Stub eglSwapBuffers body AFTER the real 4B prologue (0x064C3CDE): movs r0, #1; pop.w {r4-r8, pc}
+            # Stub EGL bodies AFTER their real 4B prologues so inline hooks + trampolines execute natively!
+            # eglTerminate (0x064C111C) & eglDestroyContext (0x064C33EE): push.w {r4-r10, lr} -> movs r0,#1; pop.w {r4-r10, pc}
+            g.wmem(0x064C1120, bytes.fromhex("0120bde8f087"))
+            g.wmem(0x064C33F2, bytes.fromhex("0120bde8f087"))
+            # eglSwapBuffers (0x064C3CDA): push.w {r4-r8, lr} -> movs r0, #1; pop.w {r4-r8, pc}
             g.wmem(0x064C3CDE, bytes.fromhex("0120bde8f081"))
             g.bp(RET_TRAP)
             enable_normal_mmu(g, trap=RET_TRAP)
@@ -998,7 +1177,10 @@ def main() -> None:
 
             _, rem_active = run_thumb(g, core_shutdown_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert rem_active == 0
+            assert g.rmem(0x064C111C, 4) == stock_egl_term_bytes
+            assert g.rmem(0x064C33EE, 4) == stock_egl_dctx_bytes
             assert g.rmem(0x064C3CDA, 4) == stock_egl_bytes
+            assert g.rmem(0x0644F9BE, 4) == stock_power_off_bytes
             assert g.rmem(0x066A07F4, 4) == stock_style_bytes
             assert g.rmem(0x0685942A, 4) == stock_om_bytes
             assert g.rmem(0x073636F2, 4) == stock_osdstr_bytes
@@ -1125,7 +1307,7 @@ def main() -> None:
             assert canvas.path_draws >= 15 and canvas.subimg_draws > 40
             canvas.save_png(out_png_dir / "ui_frame1_full_page1.png")
 
-            # 10C: Real Hardware Physical Key Bitmasks (0x0663EB5A: 0x01=UP, 0x02=DOWN, 0x04=LEFT, 0x08=RIGHT, 0x10=SET, 0x2000=Q)
+            # 10C: Real Hardware Physical Key Bitmasks (verified from 0x06F10054: 0x04=UP, 0x08=DOWN, 0x01=LEFT, 0x02=RIGHT, 0x10=SET, 0x2000=Q)
             #      Tests BOTH direct 0x06642F5C gate capture ([sp+0x48]) AND 4-way backup hooks!
             def send_phys_gate(b0_trig: int):
                 pkt = bytearray(0x58)
@@ -1143,21 +1325,24 @@ def main() -> None:
                 g.wmem(0x0A003200, bytes(pkt))
                 run_thumb(g, target_fn, 0x0A002FF0, {RET_TRAP}, h, r0=0x0A003200, lr=RET_TRAP)
 
-            send_phys_gate(0x10)              # CENTER (bit 4) via direct 0x06642F5C gate -> LUT 槽位 = 机内 1!
-            send_phys_gate(0x02)              # DOWN   (bit 1) via direct 0x06642F5C gate -> row 1 (对焦提示音静音)
+            # Verify phantom SET right after open is absorbed, then idle release clears guard!
+            send_phys_gate(0x10)              # Phantom residual SET within open-guard -> MUST be ignored!
+            send_phys_gate(0x00)              # Idle tick (button released) -> clears open-guard immediately!
+            send_phys_gate(0x10)              # Real CENTER (bit 4) -> LUT 槽位 = 机内 1!
+            send_phys_gate(0x08)              # DOWN   (bit 3) via direct 0x06642F5C gate -> row 1 (对焦提示音静音)
             send_phys_pkt(0x10, 0x0663FE34)   # CENTER (bit 4) -> Mute ON via dispatch_alt!
             assert struct.unpack("<I", g.rmem(0x06E35134, 4))[0] == 0, "Beep register 0x06E35134 was not muted!"
 
-            # Enter row 2 ("Alpha 扩展设置" subpage) via RIGHT (bit 3) through direct gate & render Frame 2!
-            send_phys_pkt(0x02, 0x0663E3A6)   # DOWN  (bit 1) -> row 2 (Alpha 扩展设置)
-            send_phys_gate(0x08)              # RIGHT (bit 3) -> push subpage via direct gate!
+            # Enter row 2 ("Alpha 扩展设置" subpage) via RIGHT (bit 1) through direct gate & render Frame 2!
+            send_phys_pkt(0x08, 0x0663E3A6)   # DOWN  (bit 3) -> row 2 (Alpha 扩展设置)
+            send_phys_gate(0x02)              # RIGHT (bit 1) -> push subpage via direct gate!
             assert c["orig_phys_disp"] == 0, f"Physical keys leaked to stock! leaked={c['orig_phys_disp']}"
             ust = read_ui_state(g, ui_state_addr)
             assert ust["nav_depth"] == 2 and ust["blocked_phys_events"] >= 5
 
             # Mutate INT stepper (+20% -> 70%) & trigger Toast action, render Frame 2!
             send_phys_gate(0x10)              # fast_step +20% (50 -> 70%)
-            send_phys_gate(0x02)              # DOWN (bit 1) -> 弹出测试提示
+            send_phys_gate(0x08)              # DOWN (bit 3) -> 弹出测试提示
             send_phys_gate(0x10)              # SET -> toast!
             paints_f1, imgs_f1 = len(canvas.paints), len(canvas.images)
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
@@ -1168,11 +1353,11 @@ def main() -> None:
             # Pop back to Root (Q.MENU = 0x2000), enable LUT 生效格调 (row 3) & HUD (row 4), move to row 5 (LIVE)!
             send_phys_gate(0x2000)            # Q.MENU -> pop to root
             assert read_ui_state(g, ui_state_addr)["nav_depth"] == 1
-            send_phys_gate(0x02)              # row 3: LUT 生效格调
+            send_phys_gate(0x08)              # row 3: LUT 生效格调
             send_phys_gate(0x10)              # toggle ON (unlocks all Photo Styles!)
-            send_phys_gate(0x02)              # row 4: 实时取景浮层 (Beta HUD)
+            send_phys_gate(0x08)              # row 4: 实时取景浮层 (Beta HUD)
             send_phys_gate(0x10)              # toggle HUD ON
-            send_phys_gate(0x02)              # row 5: 实时帧数监控 (LIVE)
+            send_phys_gate(0x08)              # row 5: 实时帧数监控 (LIVE)
 
             # 10D: Verify L3 Dynamic Refresh (100ms ticker + dirty-diff skip vs mutation redraw)!
             run_thumb(g, ui_tick_addr, 0x0A002FF0, {RET_TRAP}, h, r0=100, lr=RET_TRAP)
@@ -1211,17 +1396,42 @@ def main() -> None:
             _, rv_std_restored = run_thumb(g, 0x066A07F4, 0x0A002FF0, {RET_TRAP}, h, r0=0x01, lr=RET_TRAP)
             assert rv_std_restored == 1, "Beta all_styles=1 failed to restore from KV!"
 
-        # 10G: Verify Default Shipped Pure-UI Plugin (ui_demo.s5p ONLY):
-        #      Full-Width Pure-Black + Registered-Only Root (4 items) + Modal Dialog Popup + 3,755+ Chinese Font!
+        # 10G: Verify Default Shipped Pure-UI Plugin (ui_demo.s5p ONLY) at real DC-S5 hardware
+        #      1024x768 EGL surface with Mode-0 960x640 Rear LCD scanout window (0x0B352DE8)!
         sd_demo = {
             "A:\\S5_DK.BIN": mod_bytes,
             "A:\\MODS\\LIST.TXT": (args.mods_dir / "LIST.TXT").read_bytes(),
             "A:\\MODS\\ui_demo.s5p": demo_bytes,
         }
-        vg_demo = OpenVGCanvas(960, 640)
+        vg_demo = OpenVGCanvas(1024, 768)
         vg_demo_pre = vg_demo.snapshot_vg_state()
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t10demo") as qb:
             g, h, _, canvas = init_box(qb, sd_demo, vg_demo)
+            # Populate exact Panasonic postboot1 Mode-0 Rear LCD display descriptor (0x07287E56 / 0x0728823E):
+            #   EGL surface = 1024x768 (surf=2), physically visible LCD scanout = top-left 960x640!
+            g.wmem(0x0B14BFC0, struct.pack("<III", 0, 0xFFFFFFFF, 0))  # disp_idx=0, mode0=0 (LCD)
+            g.wmem(0x0B3742EC, struct.pack("<HH", 1024, 768))
+            g.wmem(0x0B352D38, struct.pack("<IIHH", 0xCAFE0000, 2, 1024, 768))  # S5EglWin {win, egl_surf=2, w, h}
+            disp0 = bytearray(0x38)
+            struct.pack_into("<ff", disp0, 0x00, 4.0 / 3.0, 4.0 / 3.0)
+            struct.pack_into("<ii", disp0, 0x10, 0, 0)         # off_x=0, off_y=0
+            struct.pack_into("<II", disp0, 0x18, 960, 640)     # vis_w=960, vis_h=640
+            struct.pack_into("<II", disp0, 0x20, 720, 480)     # log_w=720, log_h=480
+            struct.pack_into("<I",  disp0, 0x2C, 0x0B352D38)   # win_ptr -> egl_surf=2
+            struct.pack_into("<II", disp0, 0x30, 1024, 768)    # surf_w=1024, surf_h=768
+            g.wmem(0x0B352DE8, bytes(disp0))
+
+            def assert_inside_lcd_960x640(label: str):
+                # Allow 1px PIL AA fringe at exact x=960 / y=640 boundary of full-span divider lines
+                right_leak = float(np.max(canvas.fb[:, 961:, :3]))
+                bottom_leak = float(np.max(canvas.fb[641:, :, :3]))
+                assert right_leak == 0.0 and bottom_leak == 0.0, (
+                    f"{label}: UI leaked outside 960x640 LCD scanout! right={right_leak} bottom={bottom_leak}"
+                )
+                # Confirm right-side chrome (chevron around x=904 & scrollbar around x=940..946) is visible!
+                chevron_band = float(np.max(canvas.fb[72:610, 895:915, :3]))
+                assert chevron_band > 0.1, f"{label}: expected chevron/row visible near x=904 inside 960px LCD!"
+
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             led_d = read_ledger(g, ledger_addr)
@@ -1230,7 +1440,8 @@ def main() -> None:
             run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg_demo_pre
-            canvas.save_png(out_png_dir / "ui_demo_root.png")
+            assert_inside_lcd_960x640("ui_demo_root")
+            canvas.save_png(out_png_dir / "ui_demo_root.png", crop=(960, 640))
 
             def demo_gate(b0: int):
                 pkt = bytearray(0x58); struct.pack_into("<I", pkt, 4, b0)
@@ -1238,40 +1449,47 @@ def main() -> None:
                 _, rv = run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
                 assert rv == 1
 
-            # Row 2 ("弹出框测试"): Open 2-button Modal Dialog Popup & render ui_demo_dialog.png!
-            demo_gate(0x02); demo_gate(0x02); demo_gate(0x10)
+            # Release tick after open, then Row 2 ("弹出框测试"): Open 2-button Modal Dialog Popup & render ui_demo_dialog.png! (0x08=DOWN, 0x10=SET)
+            demo_gate(0x00)
+            demo_gate(0x08); demo_gate(0x08); demo_gate(0x10)
             assert read_ui_state(g, ui_state_addr)["dialog_open"] == 1
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg_demo_pre
-            canvas.save_png(out_png_dir / "ui_demo_dialog.png")
+            canvas.save_png(out_png_dir / "ui_demo_dialog.png", crop=(960, 640))
             # Confirm dialog with SET -> closes dialog cleanly!
             demo_gate(0x10)
             assert read_ui_state(g, ui_state_addr)["dialog_open"] == 0
 
-            # Left Rail L2 Navigation: LEFT (LIST->L2) -> DOWN ("汉字字库") -> RIGHT (L2->LIST) -> render ui_demo_font_zh.png!
-            demo_gate(0x04); demo_gate(0x02); demo_gate(0x08)
+            # Left Rail L2 Navigation: LEFT(0x01: LIST->L2) -> DOWN(0x08: "汉字字库") -> RIGHT(0x02: L2->LIST) -> render ui_demo_font_zh.png!
+            demo_gate(0x01); demo_gate(0x08); demo_gate(0x02)
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg_demo_pre
-            canvas.save_png(out_png_dir / "ui_demo_font_zh.png")
+            assert_inside_lcd_960x640("ui_demo_font_zh")
+            canvas.save_png(out_png_dir / "ui_demo_font_zh.png", crop=(960, 640))
 
-            # Left Rail L1-Only Showcase: LEFT (LIST->L2) -> LEFT (L2->L1) -> DOWN ("快捷示例", NO L2 rail!) -> RIGHT (L1->LIST)!
-            demo_gate(0x04); demo_gate(0x04); demo_gate(0x02); demo_gate(0x08)
+            # Left Rail L1-Only Showcase: LEFT(0x01: LIST->L2) -> LEFT(0x01: L2->L1) -> DOWN(0x08: "快捷示例") -> RIGHT(0x02: L1->LIST)!
+            demo_gate(0x01); demo_gate(0x01); demo_gate(0x08); demo_gate(0x02)
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg_demo_pre
-            canvas.save_png(out_png_dir / "ui_demo_l1_only.png")
+            assert_inside_lcd_960x640("ui_demo_l1_only")
+            canvas.save_png(out_png_dir / "ui_demo_l1_only.png", crop=(960, 640))
 
-            # Built-in L1 "全局设置" -> L2 "插件列表": LEFT (LIST->L1) -> DOWN ("全局设置") -> RIGHT (L1->L2) -> RIGHT (L2->LIST)!
-            demo_gate(0x04); demo_gate(0x02); demo_gate(0x08); demo_gate(0x08)
+            # Built-in L1 "全局设置" -> L2 "插件列表": LEFT(0x01: LIST->L1) -> DOWN(0x08: "全局设置") -> RIGHT(0x02: L1->L2) -> RIGHT(0x02: L2->LIST)!
+            demo_gate(0x01); demo_gate(0x08); demo_gate(0x02); demo_gate(0x02)
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg_demo_pre
-            canvas.save_png(out_png_dir / "ui_demo_global.png")
+            assert_inside_lcd_960x640("ui_demo_global")
+            canvas.save_png(out_png_dir / "ui_demo_global.png", crop=(960, 640))
 
             # Press SET on row 0 (ui_demo.s5p) -> opens Plugin Detail Modal Dialog!
             demo_gate(0x10)
             assert read_ui_state(g, ui_state_addr)["dialog_open"] == 1
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg_demo_pre
-            canvas.save_png(out_png_dir / "ui_demo_plg_info.png")
+            canvas.save_png(out_png_dir / "ui_demo_plg_info.png", crop=(960, 640))
+            assert "A:\\S5_UI.LOG" in sd_demo and b"=== S5_UI_DIAG ===" in sd_demo["A:\\S5_UI.LOG"]
+            assert b"qw=1024 qh_ok=1 qh=768 used=960x640" in sd_demo["A:\\S5_UI.LOG"], sd_demo["A:\\S5_UI.LOG"].decode("utf-8", "replace")
+            assert b"vp=960x640" in sd_demo["A:\\S5_UI.LOG"], sd_demo["A:\\S5_UI.LOG"].decode("utf-8", "replace")
 
         print(
             "[PASS] QEMU Test 10 (Pure-Black Left L1/L2 Vertical Rails + No Footer + Global Settings Plugin List + Modal Dialog + 3,755+ ZH + ui_demo.s5p): "
@@ -1298,9 +1516,9 @@ def main() -> None:
             assert kv11["magic"] == 0x5453564B and kv11["generation"] == 1 and kv11["active_slot"] == 1
             assert "A:\\S5_UD_A.BIN" in sd_11
 
-            # Open UI, toggle m_alpha beep mute (row 1), close with Q -> sync flush to Slot B (gen=2)!
+            # Open UI, release tick, toggle m_alpha beep mute (row 1: DOWN=0x08, SET=0x10, Q=0x2000) -> sync flush to Slot B (gen=2)!
             run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
-            for b0 in (0x02, 0x10, 0x2000):
+            for b0 in (0x00, 0x08, 0x10, 0x2000):
                 pkt = bytearray(0x58); struct.pack_into("<I", pkt, 4, b0)
                 g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
                 run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
@@ -1377,6 +1595,225 @@ def main() -> None:
             "5-type A/B sync save/restore (KN1->KR2), 1-bit Slot-A fallback, Strategy-A dual-slot prune & clean re-enable, listed-corrupt retention!"
         )
 
+        # Test 12: Sleep/Wake EGL Context Teardown + Non-Sleep Multi-Context / Wrong-API Guard + Stale-Handle Zero-Tolerance + VG Error Capture -> A:\S5_UI.LOG!
+        sd_12 = {
+            "A:\\S5_DK.BIN": mod_bytes,
+            "A:\\MODS\\LIST.TXT": b"ui_demo.s5p\n",
+            "A:\\MODS\\ui_demo.s5p": demo_bytes,
+        }
+        vg12 = OpenVGCanvas(960, 640)
+        vg12.strict_handles = True  # ANY stale handle passed to vgSetPaint / vgSetParameter / vgDrawSubImageDMP -> immediate AssertionError!
+        vg12_pre = vg12.snapshot_vg_state()
+        with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t12_sleep") as qb:
+            g, h, _, canvas = init_box(qb, sd_12, vg12)
+            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
+            run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+
+            # 12A: Open LumixTools & render pre-sleep frame cleanly
+            run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert canvas.snapshot_vg_state() == vg12_pre
+            u12 = read_ui_state(g, ui_state_addr)
+            assert u12["gpu_ready"] == 1 and u12["gpu_reinit_cnt"] == 1 and u12["vg_err_cnt"] == 0
+            assert u12["gpu_ctx"] == 0xCAFE0001 and u12["render_count"] == 1
+
+            # 12B: Non-sleep secondary context destroy (0xCAFE0002 != main 0xCAFE0001) -> MUST NOT wipe main handles!
+            run_thumb(g, 0x064C33EE, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=0xCAFE0002, lr=RET_TRAP)
+            u12 = read_ui_state(g, ui_state_addr)
+            assert u12["egl_destroy_ctx_cnt"] == 1 and u12["gpu_ready"] == 1 and u12["gpu_reinit_cnt"] == 1
+
+            # 12C: Non-sleep wrong-API swap (EGL_OPENGL_ES_API=0x30A0) -> MUST skip cleanly without touching VG!
+            canvas.egl_api = 0x30A0
+            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            canvas.egl_api = 0x30A1
+            u12 = read_ui_state(g, ui_state_addr)
+            assert u12["render_skip_cnt"] == 1 and u12["render_count"] == 1 and u12["vg_err_cnt"] == 0
+
+            # 12D: Camera Sleep -> eglDestroyContext(main) + eglTerminate(dpy) + full DMP handle wipe + wake at SAME ctx addr 0xCAFE0001!
+            run_thumb(g, 0x064C33EE, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=0xCAFE0001, lr=RET_TRAP)
+            run_thumb(g, 0x064C111C, 0x0A002FF0, {RET_TRAP}, h, r0=1, lr=RET_TRAP)
+            canvas.simulate_context_wipe(new_ctx=0xCAFE0001)  # SAME ctx address reused after wake!
+            u12 = read_ui_state(g, ui_state_addr)
+            assert u12["gpu_ready"] == 0 and u12["visible"] == 0 and u12["egl_terminate_cnt"] == 1
+
+            # Re-open LumixTools after wake -> MUST recreate fresh paints+img (0 stale handles!), non-black render!
+            run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert canvas.snapshot_vg_state() == vg12_pre
+            u12 = read_ui_state(g, ui_state_addr)
+            assert u12["gpu_ready"] == 1 and u12["gpu_reinit_cnt"] == 2 and u12["vg_err_cnt"] == 0
+            assert u12["render_count"] == 2
+            # Verify framebuffer is NOT black (Chinese text + Lumix amber highlight rendered after wake!)
+            non_black_px = int(np.sum(np.max(canvas.fb[:, :, :3], axis=2) > 0.1))
+            assert non_black_px > 10000, f"Post-sleep render looks black! non_black_px={non_black_px}"
+
+            # 12E: Inject OpenVG error (0x1002 VG_OUT_OF_MEMORY_ERROR) -> MUST be captured & flushed to A:\S5_UI.LOG!
+            canvas.vg_err = 0x1002
+            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            u12 = read_ui_state(g, ui_state_addr)
+            assert u12["vg_err_cnt"] == 1 and u12["last_vg_err"] == 0x1002 and u12["last_vg_stage"] == 1
+
+            # Close menu -> flushes A:\S5_UI.LOG cleanly with full EGL/VG telemetry & event ring!
+            pkt = bytearray(0x58); struct.pack_into("<I", pkt, 4, 0x2000)
+            g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
+            run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+            ui_log = sd_12.get("A:\\S5_UI.LOG", b"").decode("ascii", errors="replace")
+            assert "=== S5_UI_DIAG ===" in ui_log and "reinit=2" in ui_log and "etrm=1" in ui_log
+            assert "VGER" in ui_log and "ETRM" in ui_log and "GINI" in ui_log and "SKIP" in ui_log
+
+        print(
+            "[PASS] QEMU Test 12 (Sleep/Wake EGL Teardown + Same-Addr Ctx Reuse + Wrong-API Skip + Strict Handle Safety + S5_UI.LOG Error Capture): "
+            f"reinit=2, non_black_px={non_black_px}, VGER/ETRM/GINI/SKIP logged!"
+        )
+
+        # Test 13: Real DC-S5 V2.9 Hardware Fidelity Suite (calibrated directly from real hardware S5_UI.LOG & NEON.LOG!)
+        #   13A: Authentic Low-VA (0x07707000 Cached) <-> High-VA (0x87707000 Uncached) MMU alias & Low-VA 0x077537A2 execution
+        #   13B: Real 1024x768 OSD surface + Panasonic non-identity mat_p (2.67x/-2.67x) + real EGL handles (0x0D77CA40 / 0x0D758200)
+        #   13C: Real Cortex-A7 NEON/VFPv4-D32 (CPACR=0x00F00000, FPEXC=0x40000000) + dly_tsk + FS_SEEK enforcement (neontst.s5p)
+        #   13D: Real ISP lv_lut_apply (0x066AE6BC) 0xBEEF/1 black-screen guard
+        hw_1024_png = DEVKIT_ROOT / "out" / "ui_hw_1024x768.png"
+        neon_s5p_path = args.mods_dir / "neontst.s5p"
+        has_neon_mod = neon_s5p_path.is_file()
+        sd_13_hw: dict[str, bytes] = {
+            "A:\\S5_DK.BIN": mod_bytes,
+            "A:\\MODS\\LIST.TXT": b"ui_demo.s5p\nneontst.s5p\n" if has_neon_mod else b"ui_demo.s5p\n",
+            "A:\\MODS\\ui_demo.s5p": demo_bytes,
+        }
+        if has_neon_mod:
+            sd_13_hw["A:\\MODS\\neontst.s5p"] = neon_s5p_path.read_bytes()
+
+        vg13 = OpenVGCanvas(1024, 768)
+        vg13.strict_handles = True
+        vg13.egl_ctx = 0x0D77CA40
+        vg13.egl_draw_surf = 0x0D758200
+        # Exact Panasonic pre-swap VG_MATRIX_PATH_USER_TO_SURFACE captured from real DC-S5 S5_UI.LOG:
+        # mat_p=0x402AAAAB (+2.6667), 0xC02AAAAB (-2.6667), 0x412AAAAB (+10.6667), 0x4392AAAA (+293.3333)
+        vg13.matrices[0x1400] = [
+            u32_to_f32(0x402AAAAB), 0.0, 0.0,
+            0.0, u32_to_f32(0xC02AAAAB), 0.0,
+            u32_to_f32(0x412AAAAB), u32_to_f32(0x4392AAAA), 1.0,
+        ]
+        vg13_pre = vg13.snapshot_vg_state()
+        neon_hw_tag = "skipped"
+        with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t13_hw") as qb:
+            g, h, c, canvas = init_box(qb, sd_13_hw, vg13)
+
+            # 13A: Verify MMU Low-VA <-> High-VA physical aliasing & 07_postboot3 true Low-VA link domain!
+            assert g.rmem(0x077537A2, 4) == stock_pb3_bytes, "07_postboot3 not mapped at Low-VA 0x077537A2!"
+            assert g.rmem(0x877537A2, 4) == stock_pb3_bytes, "High-VA 0x877537A2 does not mirror Low-VA!"
+            pb3_lit = struct.unpack("<I", g.rmem(0x07753918, 4))[0]
+            assert pb3_lit == 0x079A3D18, f"Unexpected 07_postboot3 literal pool @ 0x07753918: 0x{pb3_lit:08X}"
+            # Confirm writes to Low-VA mirror to High-VA (same physical DRAM!)
+            g.wmem(0x0E000100, b"S5MMUALI")
+            assert g.rmem(0x8E000100, 8) == b"S5MMUALI", "MMU 0x80000000 alias does not mirror 0x00000000 PA!"
+            # Execute Low-VA 0x077537A2 -> calls Low-VA 0x07864ACC cleanly!
+            g.bp(0x077537A6)
+            run_thumb(g, 0x077537A2, 0x0A002FF0, {0x077537A6}, h, r0=1, r1=0x0E000000)
+            g.unbp(0x077537A6)
+            assert c["pb3_get_desc_low"] == 1 and c["pb3_get_desc_high"] == 0
+
+            # Boot DevKit Core + plugins
+            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
+            run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            assert c["fs_seek"] >= 1, "FS_SEEK(fd,0,1) should be invoked on S5_DK.LOG write!"
+
+            # 13B: Render real 1024x768 OSD frame with authentic non-identity Panasonic mat_p & handles!
+            run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=0x0D758200, lr=RET_TRAP)
+            assert canvas.snapshot_vg_state() == vg13_pre, "Real Panasonic mat_p or VG state leaked on 1024x768!"
+            non_black_1024 = int(np.sum(np.max(canvas.fb[:, :, :3], axis=2) > 0.1))
+            assert non_black_1024 > 15000, f"1024x768 render too dark/shifted: non_black={non_black_1024}"
+            canvas.save_png(hw_1024_png)
+
+            # 13C: Run neontst.s5p 15/15 NEON hardware suite using native enable_normal_mmu CPACR/FPEXC + dly_tsk!
+            if has_neon_mod:
+                def hw_key(b0: int):
+                    pkt = bytearray(0x58)
+                    struct.pack_into("<I", pkt, 4, b0)
+                    g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
+                    _, rv = run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+                    assert rv == 1
+
+                # Clear 200ms open_guard, move LEFT(LIST->L2)->LEFT(L2->L1)->DOWN(演示->快捷)->DOWN(快捷->NEON)->RIGHT(L1->LIST)->SET!
+                hw_key(0x00)
+                hw_key(0x01); hw_key(0x01); hw_key(0x08); hw_key(0x08); hw_key(0x02); hw_key(0x10)
+                neon_log = sd_13_hw.get("A:\\NEON.LOG", b"").decode("utf-8", errors="replace")
+                assert "PASS=15/15 FAIL=0" in neon_log, f"13C NEON failed in authentic QEMU:\n{neon_log}"
+                assert c["dly_tsk"] >= 16 and c["dly_ms"] >= 170, f"13C dly_tsk not exercised: {c}"
+                neon_hw_tag = f"15/15 PASS (dly_tsk={c['dly_tsk']}, fs_seek={c['fs_seek']})"
+
+            # 13D: Verify ISP lv_lut_apply (0x066AE6BC) 0xBEEF/1 guard accepts valid buffer!
+            g.wmem(0x0E001000, struct.pack("<HH", 0xBEEF, 1))
+            g.wmem(0x08A9D47C + 4, struct.pack("<I", 0x0E001000))
+            run_thumb(g, 0x066AE6BC, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=1, r2=1, lr=RET_TRAP)
+            assert c["lv_lut_apply"] == 1
+
+        print(
+            "[PASS] QEMU Test 13 (Real DC-S5 Hardware Fidelity: Low-VA<->High-VA MMU Alias + 1024x768 Native Panasonic mat_p "
+            f"+ NEON/VFPv4-D32 + FS_SEEK + lv_lut_apply 0xBEEF): px={non_black_1024}, NEON={neon_hw_tag}!"
+        )
+
+        # Test 14: Warm-Reboot (dram_sleep Self-Refresh, Battery Inserted) Automatic Core & Plugin Reload!
+        # Simulates the real DC-S5 power-switch OFF -> swap/update SD plugins -> power-switch ON cycle
+        # WITHOUT wiping DRAM (since 02_loader3 +0x5EC6 skips NAND load of 03_program when battery stays in!).
+        sd_14: dict[str, bytes] = {
+            "A:\\S5_DK.BIN": mod_bytes,
+            "A:\\MODS\\LIST.TXT": b"m_alpha.s5p\nm_beta.s5p\n",
+            "A:\\MODS\\m_alpha.s5p": alpha_bytes,
+            "A:\\MODS\\m_beta.s5p": beta_bytes,
+        }
+        with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t14_warm") as qb:
+            g, h, c, _ = init_box(qb, sd_14)
+
+            # Boot #1: Stage-1 loads S5_DK.BIN + [m_alpha, m_beta] via phys key poll (0x06642F5C)
+            run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+            assert g.rmem(0x070FC000 + 12, 1) == b"\x01", "Boot #1 failed to set env->loaded=1"
+            assert g.rmem(0x0644F9BE, 4) != stock_power_off_bytes, "0x0644F9BE power-off hook not installed!"
+            log1 = sd_14.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
+            assert "bt=00000001 po=1" in log1, f"Boot #1 S5_DK.LOG missing bt/po: {log1!r}"
+            assert read_ledger(g, ledger_addr)["trace"] == "[A][B]"
+            run_thumb(g, trace_clear_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert read_ledger(g, ledger_addr)["trace"] == "AB"
+
+            # Power Switch OFF -> camera invokes 0x0644F9BE (s5_fw_power_off_dram_sleep)
+            # MUST restore ALL dynamic hooks (including Stage-1 BL @ 0x06642F5C & stock 0x0644F9BE) & clear env->loaded=0!
+            run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert c["power_off_dram_sleep"] == 1, "Stock 0x0644F9BE body did not run after teardown!"
+            assert g.rmem(0x070FC000 + 12, 1) == b"\x00", "env->loaded was NOT cleared on power-off!"
+            assert g.rmem(0x0644F9BE, 4) == stock_power_off_bytes
+            assert g.rmem(0x06642F5C, 4) == stock_phys_gate_bl
+            assert g.rmem(0x064C111C, 4) == stock_egl_term_bytes
+            assert g.rmem(0x064C33EE, 4) == stock_egl_dctx_bytes
+            assert g.rmem(0x064C3CDA, 4) == stock_egl_bytes
+            assert g.rmem(0x0685942A, 4) == stock_om_bytes
+            assert g.rmem(0x073636F2, 4) == stock_osdstr_bytes
+            assert g.rmem(0x073636AC, 4) == stock_osdchr_bytes
+            assert g.rmem(0x066A07F4, 4) == stock_style_bytes
+            assert g.rmem(0x877537A2, 4) == stock_pb3_bytes
+
+            # Update SD card while camera is in dram_sleep (NO DRAM wipe! Battery stays inserted!)
+            sd_14["A:\\MODS\\LIST.TXT"] = b"m_beta.s5p\nm_alpha.s5p\n"
+
+            # Power Switch ON -> 02_loader3 skips NAND load & resumes RTOS; 0x06642F5C hits Stage-1!
+            # Stage-1 MUST automatically reload S5_DK.BIN + UPDATED plugins ([m_beta, m_alpha])!
+            run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+            assert g.rmem(0x070FC000 + 12, 1) == b"\x01", "Warm-boot reload did not complete!"
+            assert g.rmem(0x0644F9BE, 4) != stock_power_off_bytes, "0x0644F9BE hook not re-installed on warm boot!"
+            bg_magic, bg_fails, bg_boots, _ = struct.unpack("<4I", g.rmem(0x07202000, 16))
+            assert bg_magic == 0x47423553 and bg_fails == 0 and bg_boots == 2, f"Unexpected BootGuard: {(bg_magic, bg_fails, bg_boots)}"
+            log2 = sd_14.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
+            assert "bt=00000002 po=1" in log2, f"Warm-boot S5_DK.LOG not refreshed: {log2!r}"
+            assert read_ledger(g, ledger_addr)["trace"] == "[B][A]", "Updated LIST.TXT plugin order NOT applied on warm boot!"
+            run_thumb(g, trace_clear_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert read_ledger(g, ledger_addr)["trace"] == "BA", "Updated plugin hook chain did not run after warm boot!"
+
+        print(
+            "[PASS] QEMU Test 14 (Warm-Reboot / dram_sleep Automatic Plugin & Core Reload Without Pulling Battery): "
+            "0x0644F9BE clean teardown -> env->loaded=0 -> DRAM retained -> Boot #2 auto-reloaded [B][A] (bt=2, po=1)!"
+        )
+
     total_dt = round(time.perf_counter() - t_all, 2)
     report = {
         "status": "PASS",
@@ -1390,19 +1827,20 @@ def main() -> None:
         "elapsed_sec": total_dt,
         "firmware": str(args.firmware),
         "mod_bin": str(args.mod_bin),
-        "tests_passed": 11,
-        "tests_total": 11,
+        "tests_passed": 14,
+        "tests_total": 14,
         "ui_renders": [
             str(DEVKIT_ROOT / "out" / "ui_frame1_full_page1.png"),
             str(DEVKIT_ROOT / "out" / "ui_frame2_subpage_toast.png"),
             str(DEVKIT_ROOT / "out" / "ui_frame3_fusion_page2.png"),
+            str(hw_1024_png),
         ],
         "test9_in_camera_gate": t9_res,
     }
     out_rep = DEVKIT_ROOT / "out" / "qemu_verification_report.json"
     out_rep.parent.mkdir(parents=True, exist_ok=True)
     out_rep.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"\n[PASS] ALL 11/11 DEVKIT + UI + KV QEMU 11.1.0 SCENARIOS PASSED in {total_dt}s -> {out_rep}")
+    print(f"\n[PASS] ALL 14/14 DEVKIT + UI + KV + SLEEP/EGL + REAL-HW-FIDELITY + WARM-REBOOT QEMU 11.1.0 SCENARIOS PASSED in {total_dt}s -> {out_rep}")
 
 
 if __name__ == "__main__":

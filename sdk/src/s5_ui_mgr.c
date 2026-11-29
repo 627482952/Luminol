@@ -31,6 +31,8 @@
 #define VA_PHYS_DISPATCH_REP    0x0663E87Eu
 #define VA_PHYS_DISPATCH_ALT    0x0663FE34u
 #define VA_PHYS_DISPATCH_DIAL   0x0663E3A6u
+#define VA_EGL_TERMINATE        0x064C111Cu
+#define VA_EGL_DESTROY_CONTEXT  0x064C33EEu
 #define VA_EGL_SWAP_BUFFERS     0x064C3CDAu
 #define VA_OSD_GET_CHAR         0x073636ACu
 #define VA_OSD_GET_STR          0x073636F2u
@@ -80,17 +82,23 @@ typedef struct {
 } S5UiNavFrame;
 
 S5UiRuntimeState g_ui_state;
+S5UiDiagState    g_ui_diag;
 
 static S5UiPageSlot s_pages[S5_UI_MAX_PAGES];
 static S5UiItemSlot s_items[S5_UI_MAX_ITEMS];
 static S5UiHudSlot  s_huds[S5_UI_MAX_HUDS];
 static S5UiNavFrame s_nav[S5_UI_NAV_DEPTH];
+#ifndef S5_HOST_TEST
+static char         s_diag_buf[3072];
+static uint32_t     s_last_diag_flush_ms = 0u;
+#endif
 
 static int32_t  s_loading_owner = -1;
 static uint32_t s_last_commit_ms = 0u;
 #ifndef S5_HOST_TEST
 static uint32_t s_poll_seq = 0u;
 static uint32_t s_last_consumed_seq = 0u;
+static uint32_t s_open_guard_until_ms = 0u;
 #endif
 
 static char     s_toast_msg[S5_UI_TOAST_MAX];
@@ -116,31 +124,37 @@ typedef void     (*online_manual_fn)(uint32_t mode, uint32_t flag);
 typedef void     (*soft_key_fn)(uint32_t *ev);
 typedef int      (*phys_gate_fn)(void);
 typedef void     (*phys_disp_fn)(const uint32_t *pkt);
+typedef uint32_t (*egl_term_fn)(uint32_t dpy);
+typedef uint32_t (*egl_destroy_ctx_fn)(uint32_t dpy, uint32_t ctx);
 typedef uint32_t (*egl_swap_fn)(uint32_t dpy, uint32_t surf);
 typedef const uint16_t *(*osd_get_str_fn)(uint32_t str_id);
 typedef uint16_t (*osd_get_char_fn)(uint32_t str_id, uint32_t char_idx);
 
-static online_manual_fn s_next_online_manual = 0;
-static soft_key_fn      s_next_soft_key      = 0;
-static phys_gate_fn     s_next_phys_gate     = 0;
-static phys_disp_fn     s_next_phys_main     = 0;
-static phys_disp_fn     s_next_phys_rep      = 0;
-static phys_disp_fn     s_next_phys_alt      = 0;
-static phys_disp_fn     s_next_phys_dial     = 0;
-static egl_swap_fn      s_next_egl_swap      = 0;
-static osd_get_str_fn   s_next_osd_get_str   = 0;
-static osd_get_char_fn  s_next_osd_get_char  = 0;
+static online_manual_fn   s_next_online_manual = 0;
+static soft_key_fn        s_next_soft_key      = 0;
+static phys_gate_fn       s_next_phys_gate     = 0;
+static phys_disp_fn       s_next_phys_main     = 0;
+static phys_disp_fn       s_next_phys_rep      = 0;
+static phys_disp_fn       s_next_phys_alt      = 0;
+static phys_disp_fn       s_next_phys_dial     = 0;
+static egl_term_fn        s_next_egl_terminate = 0;
+static egl_destroy_ctx_fn s_next_egl_destroy_ctx = 0;
+static egl_swap_fn        s_next_egl_swap      = 0;
+static osd_get_str_fn     s_next_osd_get_str   = 0;
+static osd_get_char_fn    s_next_osd_get_char  = 0;
 
-static S5HookId s_hk_online_manual = S5_HOOK_INVALID_ID;
-static S5HookId s_hk_soft_key      = S5_HOOK_INVALID_ID;
-static S5HookId s_hk_phys_gate     = S5_HOOK_INVALID_ID;
-static S5HookId s_hk_phys_main     = S5_HOOK_INVALID_ID;
-static S5HookId s_hk_phys_rep      = S5_HOOK_INVALID_ID;
-static S5HookId s_hk_phys_alt      = S5_HOOK_INVALID_ID;
-static S5HookId s_hk_phys_dial     = S5_HOOK_INVALID_ID;
-static S5HookId s_hk_egl_swap      = S5_HOOK_INVALID_ID;
-static S5HookId s_hk_osd_get_str   = S5_HOOK_INVALID_ID;
-static S5HookId s_hk_osd_get_char  = S5_HOOK_INVALID_ID;
+static S5HookId s_hk_online_manual   = S5_HOOK_INVALID_ID;
+static S5HookId s_hk_soft_key        = S5_HOOK_INVALID_ID;
+static S5HookId s_hk_phys_gate       = S5_HOOK_INVALID_ID;
+static S5HookId s_hk_phys_main       = S5_HOOK_INVALID_ID;
+static S5HookId s_hk_phys_rep        = S5_HOOK_INVALID_ID;
+static S5HookId s_hk_phys_alt        = S5_HOOK_INVALID_ID;
+static S5HookId s_hk_phys_dial       = S5_HOOK_INVALID_ID;
+static S5HookId s_hk_egl_terminate   = S5_HOOK_INVALID_ID;
+static S5HookId s_hk_egl_destroy_ctx = S5_HOOK_INVALID_ID;
+static S5HookId s_hk_egl_swap        = S5_HOOK_INVALID_ID;
+static S5HookId s_hk_osd_get_str     = S5_HOOK_INVALID_ID;
+static S5HookId s_hk_osd_get_char    = S5_HOOK_INVALID_ID;
 
 /* UTF-16LE dynamic menu label (ZERO 20_osdover.bin NAND modification; reverts to stock if SD removed!) */
 static const uint16_t k_menu_title_lumixtools[11] = {
@@ -270,11 +284,26 @@ static uint32_t ui_collect_l2_tabs(S5UiHandle l1_page, S5UiHandle *out_ids, uint
 
 static uint32_t ui_collect_l1_tabs(S5UiHandle *out_ids, uint32_t max_ids) {
     uint32_t n = 0u;
-    for (uint32_t p = 0u; p < S5_UI_MAX_PAGES && n < max_ids; ++p) {
+    /* 1. Plugin-registered L1 tabs first (strict LIST.TXT order!) */
+    for (uint32_t p = 1u; p < S5_UI_MAX_PAGES && n < max_ids; ++p) {
         if (!s_pages[p].used || s_pages[p].level != S5_UI_PAGE_LEVEL_L1)
             continue;
-        /* Legacy S5_UI_PAGE_ROOT (slot 0) only appears on the L1 rail if plugins registered items/L2 under it! */
-        if (p == 0u && !ui_page_has_any_item(0) && ui_collect_l2_tabs(0, 0, 1u) == 0u)
+        if (s_pages[p].plugin_fourcc == S5_UI_FOURCC_SYS)
+            continue;
+        if (out_ids) out_ids[n] = (S5UiHandle)p;
+        n++;
+    }
+    /* 2. Legacy S5_UI_PAGE_ROOT (slot 0, "插件功能") ONLY if plugins registered items/L2 under it */
+    if (n < max_ids && s_pages[0].used && s_pages[0].level == S5_UI_PAGE_LEVEL_L1 &&
+        (ui_page_has_any_item(0) || ui_collect_l2_tabs(0, 0, 1u) > 0u)) {
+        if (out_ids) out_ids[n] = (S5UiHandle)0;
+        n++;
+    }
+    /* 3. Built-in system L1 tabs ("全局设置") always last */
+    for (uint32_t p = 1u; p < S5_UI_MAX_PAGES && n < max_ids; ++p) {
+        if (!s_pages[p].used || s_pages[p].level != S5_UI_PAGE_LEVEL_L1)
+            continue;
+        if (s_pages[p].plugin_fourcc != S5_UI_FOURCC_SYS)
             continue;
         if (out_ids) out_ids[n] = (S5UiHandle)p;
         n++;
@@ -675,6 +704,8 @@ void s5_ui_open(S5UiHandle page) {
 
     g_ui_state.open_count++;
     g_ui_state.visible = 1u;
+    g_ui_diag.captured = 0u;
+    s5_ui_diag_event("OPEN", (uint32_t)page, g_ui_state.gpu_ready, g_ui_state.egl_epoch);
     ui_commit_now(1);
 }
 
@@ -686,6 +717,10 @@ void s5_ui_close(int save_cfg) {
     if (save_cfg && (g_ui_state.cfg_status == S5_UI_CFG_DIRTY || g_kv_state.dirty != 0u))
         (void)s5_ui_cfg_save();
     g_ui_state.visible = 0u;
+    s5_ui_diag_event("CLOS", (uint32_t)save_cfg, g_ui_state.render_count, g_ui_state.vg_err_cnt);
+#ifndef S5_HOST_TEST
+    s5_ui_flush_diag_log();
+#endif
     ui_commit_now(1);
 }
 
@@ -1002,6 +1037,17 @@ void s5_ui_on_poll_tick(uint32_t elapsed_ms) {
 
     if (need_redraw)
         ui_commit_now(0);
+
+#ifndef S5_HOST_TEST
+    if (g_ui_diag.need_flush && !s5_ui_is_rendering()) {
+        uint32_t dt_flush = g_ui_state.now_ms - s_last_diag_flush_ms;
+        if (s_last_diag_flush_ms == 0u || dt_flush >= 1500u) {
+            g_ui_diag.need_flush = 0u;
+            s_last_diag_flush_ms = g_ui_state.now_ms;
+            s5_ui_flush_diag_log();
+        }
+    }
+#endif
 }
 
 /* ========================= UNIFIED KV CONFIG PERSISTENCE ========================= */
@@ -1086,6 +1132,197 @@ static void ui_append_hex8(char *dst, uint32_t max_len, uint32_t v) {
     ui_strcat_lim(dst, tmp, max_len);
 }
 
+void s5_ui_diag_event(const char *tag, uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t idx = (uint32_t)g_ui_diag.evt_head % S5_UI_DIAG_MAX_EVTS;
+    S5UiDiagEventRec *er = &g_ui_diag.events[idx];
+    er->ms = g_ui_state.now_ms;
+    for (uint32_t i = 0u; i < 4u; ++i)
+        er->tag[i] = (tag && tag[i]) ? tag[i] : ' ';
+    er->a = a;
+    er->b = b;
+    er->c = c;
+    g_ui_diag.evt_head = (uint8_t)((g_ui_diag.evt_head + 1u) % S5_UI_DIAG_MAX_EVTS);
+    if (g_ui_diag.evt_count < S5_UI_DIAG_MAX_EVTS) g_ui_diag.evt_count++;
+    g_ui_diag.need_flush = 1u;
+
+    /* Mirror critical lifecycle/error events to warm-reboot persistent RAM ring log @ 0x07202040 */
+    if (tag && (tag[0] == 'V' || tag[0] == 'E' || tag[0] == 'G' || tag[0] == 'C' || tag[0] == 'P')) {
+        char line[64];
+        line[0] = '[';
+        line[1] = er->tag[0];
+        line[2] = er->tag[1];
+        line[3] = er->tag[2];
+        line[4] = er->tag[3];
+        line[5] = ']';
+        line[6] = ' ';
+        line[7] = '\0';
+        ui_append_hex8(line, sizeof(line), a);
+        ui_strcat_lim(line, " ", sizeof(line));
+        ui_append_hex8(line, sizeof(line), b);
+        ui_strcat_lim(line, " ", sizeof(line));
+        ui_append_hex8(line, sizeof(line), c);
+        ui_strcat_lim(line, "\n", sizeof(line));
+        s5_log_str(line);
+    }
+}
+
+void s5_ui_flush_diag_log(void) {
+#ifdef S5_HOST_TEST
+    return;
+#else
+    char *b = s_diag_buf;
+    const uint32_t cap = (uint32_t)sizeof(s_diag_buf);
+    char nbuf[16];
+    b[0] = '\0';
+
+    ui_strcat_lim(b, "=== S5_UI_DIAG ===\n", cap);
+    ui_strcat_lim(b, "egl dpy=", cap); ui_append_hex8(b, cap, g_ui_diag.dpy);
+    ui_strcat_lim(b, " surf=", cap);   ui_append_hex8(b, cap, g_ui_diag.surf);
+    ui_strcat_lim(b, " ctx=", cap);    ui_append_hex8(b, cap, g_ui_diag.last_ctx);
+    ui_strcat_lim(b, " api=", cap);    ui_append_hex8(b, cap, g_ui_diag.last_api);
+    ui_strcat_lim(b, " draw=", cap);   ui_append_hex8(b, cap, g_ui_diag.last_draw_surf);
+    ui_strcat_lim(b, "\n", cap);
+
+    ui_strcat_lim(b, "surf qw_ok=", cap); ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_diag.qw_ok); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " qw=", cap);     ui_fmt_int(nbuf, sizeof(nbuf), g_ui_diag.qw_val); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " qh_ok=", cap);  ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_diag.qh_ok); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " qh=", cap);     ui_fmt_int(nbuf, sizeof(nbuf), g_ui_diag.qh_val); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " used=", cap);   ui_fmt_int(nbuf, sizeof(nbuf), g_ui_diag.used_w); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, "x", cap);        ui_fmt_int(nbuf, sizeof(nbuf), g_ui_diag.used_h); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, "\n", cap);
+
+    ui_strcat_lim(b, "gpu rdy=", cap); ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_state.gpu_ready); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " reinit=", cap); ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_state.gpu_reinit_cnt); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " ep=", cap);     ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_state.gpu_epoch); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, "/", cap);        ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_state.egl_epoch); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " edst=", cap);   ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_state.egl_destroy_ctx_cnt); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " etrm=", cap);   ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_state.egl_terminate_cnt); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " rnd=", cap);    ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_state.render_count); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " skip=", cap);   ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_state.render_skip_cnt); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, "\n", cap);
+
+    ui_strcat_lim(b, "err vg=", cap);  ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_state.vg_err_cnt); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " last=", cap);   ui_append_hex8(b, cap, g_ui_state.last_vg_err);
+    ui_strcat_lim(b, " stg=", cap);    ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_state.last_vg_stage); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " egl=", cap);    ui_append_hex8(b, cap, g_ui_state.last_egl_err);
+    ui_strcat_lim(b, " ev=", cap);     ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_state.cache_evict_inter); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, "/", cap);        ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_state.cache_evict_intra); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " pb1h=", cap);   ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_state.pb1_heal_cnt); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, "\n", cap);
+
+    ui_strcat_lim(b, "hdl pf=", cap);  ui_append_hex8(b, cap, g_ui_state.paint_fill);
+    ui_strcat_lim(b, " ps=", cap);     ui_append_hex8(b, cap, g_ui_state.paint_stroke);
+    ui_strcat_lim(b, " img=", cap);    ui_append_hex8(b, cap, g_ui_state.img_white);
+    ui_strcat_lim(b, " octx=", cap);   ui_append_hex8(b, cap, g_ui_state.gpu_ctx);
+    ui_strcat_lim(b, " ctr=", cap);    ui_fmt_int(nbuf, sizeof(nbuf), g_ui_diag.prev_ctrans); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, "\n", cap);
+
+    ui_strcat_lim(b, "pb1 osd=", cap); ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_diag.pb1_osd_w); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, "x", cap);        ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_diag.pb1_osd_h); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " mode=", cap);   ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_diag.pb1_mode_idx); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " vp=", cap);     ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_diag.pb1_vp_w); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, "x", cap);        ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_diag.pb1_vp_h); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " msk=", cap);    ui_fmt_int(nbuf, sizeof(nbuf), g_ui_diag.prev_masking); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " sci=", cap);    ui_fmt_int(nbuf, sizeof(nbuf), g_ui_diag.prev_scissor); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, "\n", cap);
+
+    ui_strcat_lim(b, "mat_p=", cap); ui_append_hex8(b, cap, g_ui_diag.mat_path_sx);
+    ui_strcat_lim(b, ",", cap);      ui_append_hex8(b, cap, g_ui_diag.mat_path_sy);
+    ui_strcat_lim(b, ",", cap);      ui_append_hex8(b, cap, g_ui_diag.mat_path_tx);
+    ui_strcat_lim(b, ",", cap);      ui_append_hex8(b, cap, g_ui_diag.mat_path_ty);
+    ui_strcat_lim(b, " mat_i=", cap); ui_append_hex8(b, cap, g_ui_diag.mat_img_sx);
+    ui_strcat_lim(b, ",", cap);      ui_append_hex8(b, cap, g_ui_diag.mat_img_sy);
+    ui_strcat_lim(b, "\n", cap);
+
+    S5UiRailView rv;
+    s5_ui_get_rail_view(&rv);
+    ui_strcat_lim(b, "rail zone=", cap); ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)rv.focus_zone); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " has_l2=", cap);   ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)rv.has_l2); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " l1=", cap);       ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)rv.l1_sel); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, "/", cap);          ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)rv.l1_count); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " l2=", cap);       ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)rv.l2_sel); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, "/", cap);          ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)rv.l2_count); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " rx=", cap);       ui_fmt_int(nbuf, sizeof(nbuf), g_ui_diag.rx); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " rw=", cap);       ui_fmt_int(nbuf, sizeof(nbuf), g_ui_diag.rw); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, "\n", cap);
+
+    for (uint32_t r = 0u; r < g_ui_diag.row_count && r < S5_UI_DIAG_MAX_ROWS; ++r) {
+        ui_strcat_lim(b, "row[", cap); ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)r); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, "] lw=", cap); ui_fmt_int(nbuf, sizeof(nbuf), g_ui_diag.rows[r].lw); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, " vw=", cap);  ui_fmt_int(nbuf, sizeof(nbuf), g_ui_diag.rows[r].vw); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, " bw=", cap);  ui_fmt_int(nbuf, sizeof(nbuf), g_ui_diag.rows[r].lbl_w); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, "/", cap);     ui_fmt_int(nbuf, sizeof(nbuf), g_ui_diag.rows[r].val_w); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, " rx=", cap);  ui_fmt_int(nbuf, sizeof(nbuf), g_ui_diag.rows[r].val_rx); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, "\n", cap);
+    }
+
+    ui_strcat_lim(b, "plg list=", cap); ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_plugin_ledger.list_found); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " cnt=", cap);     ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_plugin_ledger.listed_count); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " ok=", cap);      ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_plugin_ledger.loaded_count); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, " err=", cap);     ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_plugin_ledger.failed_count); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, "\n", cap);
+    for (uint32_t i = 0u; i < g_plugin_ledger.listed_count && i < 8u; ++i) {
+        ui_strcat_lim(b, "  P:", cap); ui_strcat_lim(b, g_plugin_ledger.records[i].name, cap);
+        ui_strcat_lim(b, " st=", cap); ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_plugin_ledger.records[i].status); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, " rc=", cap); ui_fmt_int(nbuf, sizeof(nbuf), g_plugin_ledger.records[i].init_rc); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, "\n", cap);
+    }
+
+    ui_strcat_lim(b, "pages:\n", cap);
+    for (uint32_t p = 0u; p < S5_UI_MAX_PAGES; ++p) {
+        if (!s_pages[p].used) continue;
+        ui_strcat_lim(b, "  pg=", cap); ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)p); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, " lv=", cap);  ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)s_pages[p].level); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, " par=", cap); ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)s_pages[p].parent_page); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, " it=", cap);  ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)s5_ui_collect_visible_items((S5UiHandle)p, 0, S5_UI_MAX_ITEMS)); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, " t=", cap);   ui_strcat_lim(b, s_pages[p].title ? s_pages[p].title : "", cap);
+        ui_strcat_lim(b, "\n", cap);
+    }
+
+    ui_strcat_lim(b, "keys(", cap); ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_diag.key_count); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, "):\n", cap);
+    uint32_t kc = (g_ui_diag.key_count > S5_UI_DIAG_MAX_KEYS) ? S5_UI_DIAG_MAX_KEYS : (uint32_t)g_ui_diag.key_count;
+    for (uint32_t i = 0u; i < kc; ++i) {
+        const S5UiDiagKeyRec *kr = &g_ui_diag.keys[i];
+        ui_strcat_lim(b, "  b0=", cap); ui_append_hex8(b, cap, kr->b0_trig);
+        ui_strcat_lim(b, "/", cap);     ui_append_hex8(b, cap, kr->b0_rep);
+        ui_strcat_lim(b, " b1=", cap);  ui_append_hex8(b, cap, kr->b1_trig);
+        ui_strcat_lim(b, " b2=", cap);  ui_append_hex8(b, cap, kr->b2_trig);
+        ui_strcat_lim(b, " k=", cap);   ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)kr->key); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, " z=", cap);   ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)kr->zone_before); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, "->", cap);    ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)kr->zone_after); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, " l1=", cap);  ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)kr->l1_sel); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, " l2=", cap);  ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)kr->l2_sel); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, " c=", cap);   ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)kr->cursor); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, " d=", cap);   ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)kr->nav_depth); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, "\n", cap);
+    }
+
+    ui_strcat_lim(b, "evts(", cap); ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)g_ui_diag.evt_count); ui_strcat_lim(b, nbuf, cap);
+    ui_strcat_lim(b, "):\n", cap);
+    uint32_t ec = (g_ui_diag.evt_count > S5_UI_DIAG_MAX_EVTS) ? S5_UI_DIAG_MAX_EVTS : (uint32_t)g_ui_diag.evt_count;
+    uint32_t estart = (g_ui_diag.evt_count < S5_UI_DIAG_MAX_EVTS) ? 0u : (uint32_t)g_ui_diag.evt_head;
+    for (uint32_t i = 0u; i < ec; ++i) {
+        const S5UiDiagEventRec *er = &g_ui_diag.events[(estart + i) % S5_UI_DIAG_MAX_EVTS];
+        char tbuf[6];
+        tbuf[0] = er->tag[0]; tbuf[1] = er->tag[1]; tbuf[2] = er->tag[2]; tbuf[3] = er->tag[3]; tbuf[4] = '\0';
+        ui_strcat_lim(b, "  @", cap); ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)er->ms); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, " ", cap);   ui_strcat_lim(b, tbuf, cap);
+        ui_strcat_lim(b, " ", cap);   ui_append_hex8(b, cap, er->a);
+        ui_strcat_lim(b, " ", cap);   ui_append_hex8(b, cap, er->b);
+        ui_strcat_lim(b, " ", cap);   ui_append_hex8(b, cap, er->c);
+        ui_strcat_lim(b, "\n", cap);
+    }
+
+    uint32_t len = 0u;
+    while (len < cap && b[len]) len++;
+    const volatile S5BootstrapEnv *env = (const volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
+    const char *lp = (env->magic == S5_DK_ENV_MAGIC && env->drive_idx != 0u) ? "B:\\S5_UI.LOG" : "A:\\S5_UI.LOG";
+    if (s5_file_write_all(lp, b, len) == S5_OK)
+        g_ui_state.diag_flush_cnt++;
+#endif
+}
+
 static const char *ui_plg_status_text(uint8_t status) {
     switch (status) {
     case S5_PLG_OK:        return "已启用";
@@ -1159,8 +1396,12 @@ static void ui_sys_on_plg_detail(void *ctx) {
 
 static void ui_sys_on_save_cfg(void *ctx) {
     (void)ctx;
-    if (s5_ui_cfg_save() >= 0)
-        s5_ui_toast("配置已保存到 SD 卡", 1500u);
+    int rc = s5_ui_cfg_save();
+#ifndef S5_HOST_TEST
+    s5_ui_flush_diag_log();
+#endif
+    if (rc >= 0)
+        s5_ui_toast("配置与日志已保存到 SD 卡", 1500u);
     else
         s5_ui_toast("保存失败：无 SD 卡", 1500u);
 }
@@ -1266,11 +1507,18 @@ static void ui_hook_online_manual(uint32_t mode, uint32_t flag) {
     (void)mode;
     (void)flag;
     s5_ui_open(S5_UI_PAGE_ROOT);
+    /* Absorb any in-flight/bouncing SET/RIGHT from the native menu press that opened LumixTools! */
+    s_last_consumed_seq = s_poll_seq;
+    s_open_guard_until_ms = g_ui_state.now_ms + 200u;
 }
 
 /* Entry #2: Soft key dispatch (0x064759C6) — used by QEMU & serial test injection */
 static void ui_hook_soft_key(uint32_t *ev) {
     if (ev && ev[1] == 1u) {
+        if ((g_ui_state.visible || g_ui_state.dialog_open) &&
+            s_open_guard_until_ms != 0u && g_ui_state.now_ms < s_open_guard_until_ms) {
+            return;
+        }
         if (s5_ui_handle_key(ev[0]))
             return;
     }
@@ -1294,20 +1542,32 @@ static int ui_try_install_postboot1_hooks(void) {
     int installed = 0;
 
     if (w_str == STOCK_PROLOGUE) {
-        if (s_hk_osd_get_str != S5_HOOK_INVALID_ID) {
+        int was_hooked = (s_hk_osd_get_str != S5_HOOK_INVALID_ID);
+        if (was_hooked) {
             (void)s5_hook_remove(s_hk_osd_get_str);
             s_hk_osd_get_str = S5_HOOK_INVALID_ID;
         }
-        if (s5_hook_inline(VA_OSD_GET_STR, (void *)ui_hook_osd_get_str, &s_hk_osd_get_str, (void **)&s_next_osd_get_str) == S5_HOOK_OK)
+        if (s5_hook_inline(VA_OSD_GET_STR, (void *)ui_hook_osd_get_str, &s_hk_osd_get_str, (void **)&s_next_osd_get_str) == S5_HOOK_OK) {
             installed++;
+            if (was_hooked) {
+                g_ui_state.pb1_heal_cnt++;
+                s5_ui_diag_event("PB1H", 1u, g_ui_state.pb1_heal_cnt, w_str);
+            }
+        }
     }
     if (w_chr == STOCK_PROLOGUE) {
-        if (s_hk_osd_get_char != S5_HOOK_INVALID_ID) {
+        int was_hooked = (s_hk_osd_get_char != S5_HOOK_INVALID_ID);
+        if (was_hooked) {
             (void)s5_hook_remove(s_hk_osd_get_char);
             s_hk_osd_get_char = S5_HOOK_INVALID_ID;
         }
-        if (s5_hook_inline(VA_OSD_GET_CHAR, (void *)ui_hook_osd_get_char, &s_hk_osd_get_char, (void **)&s_next_osd_get_char) == S5_HOOK_OK)
+        if (s5_hook_inline(VA_OSD_GET_CHAR, (void *)ui_hook_osd_get_char, &s_hk_osd_get_char, (void **)&s_next_osd_get_char) == S5_HOOK_OK) {
             installed++;
+            if (was_hooked) {
+                g_ui_state.pb1_heal_cnt++;
+                s5_ui_diag_event("PB1H", 2u, g_ui_state.pb1_heal_cnt, w_chr);
+            }
+        }
     }
     return installed;
 #endif
@@ -1315,17 +1575,19 @@ static int ui_try_install_postboot1_hooks(void) {
 
 static uint32_t ui_decode_phys_pkt(const uint32_t *pkt) {
     if (!pkt) return 0u;
-    /* Hardware-verified bitmasks from DC-S5 V2.9 03_program.bin @ 0x0663EB5A:
+    /* Official DC-S5 V2.9 bitmasks verified directly from 03_program.bin @ 0x06F10054..0x06F10278
+     * and 0x0663EB5A:
      *   pkt[1] (+0x04 b0_trig) & pkt[2] (+0x08 b0_rep):
-     *     bit0 (0x01)=UP, bit1 (0x02)=DOWN, bit2 (0x04)=LEFT, bit3 (0x08)=RIGHT,
-     *     bit4 (0x10)=CENTER/SET, bit5 (0x20)=PLAY, bit7 (0x80)=DELETE/BACK,
-     *     bit13 (0x2000)=Q.MENU, bit15 (0x8000)=DISP,
-     *     bit26 (0x04000000)=Rear Wheel CCW (UP), bit27 (0x08000000)=Rear Wheel CW (DOWN)
+     *     bit0 (0x01)=KEY_LEFT, bit1 (0x02)=KEY_RIGHT, bit2 (0x04)=KEY_UP, bit3 (0x08)=KEY_DOWN,
+     *     bit4 (0x10)=KEY_CENTER, bit5 (0x20)=KEY_PLAY, bit6 (0x40)=KEY_DISPLAY,
+     *     bit7 (0x80)=KEY_DELETE/BACK, bit13 (0x2000)=KEY_Q_MENU,
+     *     bit26 (0x04000000)=CONTROL_DIAL_LEFT (UP), bit27 (0x08000000)=CONTROL_DIAL_RIGHT (DOWN)
      *   pkt[5] (+0x14 b1_trig):
-     *     bits 0,2 (0x05)=Front/Rear Dial CCW (LEFT), bits 1,3 (0x0A)=CW (RIGHT),
-     *     bit14 (0x4000)=BACK, bit21 (0x00200000)=AF-ON/SET
+     *     bits 0,2,4,6 (0x55)=Front/Rear/Grip Dial CCW (DIAL_L),
+     *     bits 1,3,5,7 (0xAA)=Front/Rear/Grip Dial CW  (DIAL_R),
+     *     bit14 (0x4000)=BACK, bit21 (0x00200000)=KEY_SET / AF-ON
      *   pkt[9] (+0x24 b2_trig) & pkt[10] (+0x28 b2_rep) (Joystick + Grip):
-     *     0x01|0x20=UP, 0x02|0x40=DOWN, 0x04|0x80=LEFT, 0x08|0x100=RIGHT, 0x10|0x200=CENTER */
+     *     0x01|0x20=LEFT, 0x02|0x40=RIGHT, 0x04|0x80=UP, 0x08|0x100=DOWN, 0x10|0x200=CENTER */
     uint32_t b0_trig = pkt[1];
     uint32_t b0_rep  = pkt[2];
     uint32_t b1_trig = pkt[5];
@@ -1334,14 +1596,14 @@ static uint32_t ui_decode_phys_pkt(const uint32_t *pkt) {
     uint32_t b0_nav  = b0_trig | b0_rep;
     uint32_t b2_nav  = b2_trig | b2_rep;
 
-    if ((b0_nav & 0x00000001u) || (b2_nav & 0x00000021u) || (b0_trig & 0x04000000u)) return S5_UI_KEY_UP;
-    if ((b0_nav & 0x00000002u) || (b2_nav & 0x00000042u) || (b0_trig & 0x08000000u)) return S5_UI_KEY_DOWN;
-    if ((b0_nav & 0x00000004u) || (b2_nav & 0x00000084u))                            return S5_UI_KEY_LEFT;
-    if ((b0_nav & 0x00000008u) || (b2_nav & 0x00000108u))                            return S5_UI_KEY_RIGHT;
-    if (b1_trig & 0x00000005u)                                                       return S5_UI_KEY_DIAL_L;
-    if (b1_trig & 0x0000000Au)                                                       return S5_UI_KEY_DIAL_R;
+    if ((b0_nav & 0x00000004u) || (b2_nav & 0x00000084u) || (b0_trig & 0x04000000u)) return S5_UI_KEY_UP;
+    if ((b0_nav & 0x00000008u) || (b2_nav & 0x00000108u) || (b0_trig & 0x08000000u)) return S5_UI_KEY_DOWN;
+    if ((b0_nav & 0x00000001u) || (b2_nav & 0x00000021u))                            return S5_UI_KEY_LEFT;
+    if ((b0_nav & 0x00000002u) || (b2_nav & 0x00000042u))                            return S5_UI_KEY_RIGHT;
+    if (b1_trig & 0x00000055u)                                                       return S5_UI_KEY_DIAL_L;
+    if (b1_trig & 0x000000AAu)                                                       return S5_UI_KEY_DIAL_R;
     if ((b0_trig & 0x00000010u) || (b2_trig & 0x00000210u) || (b1_trig & 0x00200000u)) return S5_UI_KEY_CENTER;
-    if (b0_trig & 0x00008000u)                                                       return S5_UI_KEY_DISP;
+    if (b0_trig & 0x00000040u)                                                       return S5_UI_KEY_DISP;
     if ((b0_trig & 0x000020A0u) || (b1_trig & 0x00004000u))                          return S5_UI_KEY_Q_MENU;
     return 0u;
 }
@@ -1357,9 +1619,40 @@ static int __attribute__((used, noinline)) ui_hook_phys_gate_with_pkt(const uint
     if ((g_ui_state.visible || g_ui_state.dialog_open) && pkt) {
         g_ui_state.blocked_phys_events++;
         uint32_t key = ui_decode_phys_pkt(pkt);
-        if (key != 0u && s_last_consumed_seq != s_poll_seq) {
-            s_last_consumed_seq = s_poll_seq;
-            (void)s5_ui_handle_key(key);
+        /* Guard against phantom/residual SET/RIGHT press right after opening LumixTools */
+        if (s_open_guard_until_ms != 0u) {
+            if (g_ui_state.now_ms < s_open_guard_until_ms) {
+                if ((pkt[1] | pkt[2] | pkt[5] | pkt[9]) == 0u) {
+                    s_open_guard_until_ms = 0u; /* Key released -> clear guard immediately! */
+                } else if (key == S5_UI_KEY_CENTER || key == S5_UI_KEY_SET || key == S5_UI_KEY_RIGHT) {
+                    return 1;
+                }
+            } else {
+                s_open_guard_until_ms = 0u;
+            }
+        }
+        if ((pkt[1] | pkt[2] | pkt[5] | pkt[9]) != 0u && s_last_consumed_seq != s_poll_seq) {
+            uint8_t zb = s_focus_zone;
+            if (key != 0u) {
+                s_last_consumed_seq = s_poll_seq;
+                (void)s5_ui_handle_key(key);
+            }
+            uint32_t idx = (uint32_t)g_ui_diag.key_head % S5_UI_DIAG_MAX_KEYS;
+            S5UiDiagKeyRec *kr = &g_ui_diag.keys[idx];
+            kr->b0_trig     = pkt[1];
+            kr->b0_rep      = pkt[2];
+            kr->b1_trig     = pkt[5];
+            kr->b2_trig     = pkt[9];
+            kr->key         = (uint8_t)key;
+            kr->zone_before = zb;
+            kr->zone_after  = s_focus_zone;
+            kr->l1_sel      = s_l1_sel;
+            kr->l2_sel      = s_l2_sel;
+            kr->cursor      = (uint8_t)s_nav[g_ui_state.nav_depth ? (g_ui_state.nav_depth - 1u) : 0u].cursor;
+            kr->nav_depth   = g_ui_state.nav_depth;
+            kr->has_l2      = 0u;
+            g_ui_diag.key_head = (uint8_t)((g_ui_diag.key_head + 1u) % S5_UI_DIAG_MAX_KEYS);
+            if (g_ui_diag.key_count < S5_UI_DIAG_MAX_KEYS) g_ui_diag.key_count++;
         }
         return 1; /* 0x06642F60 (cbnz r0, 0x06642F82) skips native MAIN/REP/ALT! */
     }
@@ -1395,6 +1688,8 @@ static int ui_intercept_phys_pkt(const uint32_t *pkt) {
     uint32_t key = ui_decode_phys_pkt(pkt);
     if (g_ui_state.visible || g_ui_state.dialog_open) {
         g_ui_state.blocked_phys_events++;
+        if (s_open_guard_until_ms != 0u && g_ui_state.now_ms < s_open_guard_until_ms)
+            return 1;
         if (key != 0u && s_last_consumed_seq != s_poll_seq) {
             s_last_consumed_seq = s_poll_seq;
             (void)s5_ui_handle_key(key);
@@ -1433,7 +1728,28 @@ static void ui_hook_phys_dial(const uint32_t *pkt) {
     if (s_next_phys_dial) s_next_phys_dial(pkt);
 }
 
-/* Entry #4: eglSwapBuffers (0x064C3CDA) — OpenVG overlay before native presentation */
+/* Entry #4A: eglDestroyContext (0x064C33EE) — invalidate cached VG handles if our owning context is destroyed!
+ * Called during mode switches (0x0729311A/0x07299350) AND before sleep! */
+static uint32_t ui_hook_egl_destroy_ctx(uint32_t dpy, uint32_t ctx) {
+    s5_ui_on_egl_context_lost(dpy, ctx, 0);
+    return s_next_egl_destroy_ctx ? s_next_egl_destroy_ctx(dpy, ctx) : 0u;
+}
+
+/* Entry #4B: eglTerminate (0x064C111C) — invalidate ALL GPU assets & cleanly dismiss open menu on sleep/GPU reset!
+ * Called by 05_postboot1 @ 0x072ED5BA / 0x072ED5FE / 0x07396004 during Sleep and GPU memory switches. */
+static uint32_t ui_hook_egl_terminate(uint32_t dpy) {
+    s5_ui_on_egl_context_lost(dpy, 0u, 1);
+    if (g_ui_state.visible || g_ui_state.dialog_open) {
+        g_ui_state.visible     = 0u;
+        g_ui_state.dialog_open = 0u;
+        s_dialog.active        = 0u;
+        s_dialog_ctx           = 0;
+        s_dialog_cb            = 0;
+    }
+    return s_next_egl_terminate ? s_next_egl_terminate(dpy) : 0u;
+}
+
+/* Entry #4C: eglSwapBuffers (0x064C3CDA) — OpenVG overlay before native presentation */
 static uint32_t ui_hook_egl_swap(uint32_t dpy, uint32_t surf) {
     if (g_ui_state.visible || g_ui_state.dialog_open || s5_ui_has_active_huds())
         s5_ui_render_overlay(dpy, surf);
@@ -1469,6 +1785,7 @@ static uint16_t ui_hook_osd_get_char(uint32_t str_id, uint32_t char_idx) {
 void s5_ui_init(void) {
     uint8_t *p;
     p = (uint8_t *)&g_ui_state; for (uint32_t i = 0u; i < sizeof(g_ui_state); ++i) p[i] = 0u;
+    p = (uint8_t *)&g_ui_diag;  for (uint32_t i = 0u; i < sizeof(g_ui_diag); ++i)  p[i] = 0u;
     p = (uint8_t *)s_pages;     for (uint32_t i = 0u; i < sizeof(s_pages); ++i) p[i] = 0u;
     p = (uint8_t *)s_items;     for (uint32_t i = 0u; i < sizeof(s_items); ++i) p[i] = 0u;
     p = (uint8_t *)s_huds;      for (uint32_t i = 0u; i < sizeof(s_huds); ++i) p[i] = 0u;
@@ -1480,6 +1797,8 @@ void s5_ui_init(void) {
 #ifndef S5_HOST_TEST
     s_poll_seq = 1u;
     s_last_consumed_seq = 0u;
+    s_open_guard_until_ms = 0u;
+    s_last_diag_flush_ms = 0u;
 #endif
     s_toast_msg[0] = '\0';
     s_toast_expire_ms = 0u;
@@ -1514,6 +1833,8 @@ void s5_ui_install_hooks(void) {
     (void)s5_hook_inline(VA_PHYS_DISPATCH_REP,  (void *)ui_hook_phys_rep,  &s_hk_phys_rep,      (void **)&s_next_phys_rep);
     (void)s5_hook_inline(VA_PHYS_DISPATCH_ALT,  (void *)ui_hook_phys_alt,  &s_hk_phys_alt,      (void **)&s_next_phys_alt);
     (void)s5_hook_inline(VA_PHYS_DISPATCH_DIAL, (void *)ui_hook_phys_dial, &s_hk_phys_dial,     (void **)&s_next_phys_dial);
+    (void)s5_hook_inline(VA_EGL_TERMINATE,      (void *)ui_hook_egl_terminate,   &s_hk_egl_terminate,   (void **)&s_next_egl_terminate);
+    (void)s5_hook_inline(VA_EGL_DESTROY_CONTEXT,(void *)ui_hook_egl_destroy_ctx, &s_hk_egl_destroy_ctx, (void **)&s_next_egl_destroy_ctx);
     (void)s5_hook_inline(VA_EGL_SWAP_BUFFERS,   (void *)ui_hook_egl_swap,  &s_hk_egl_swap,      (void **)&s_next_egl_swap);
     (void)ui_try_install_postboot1_hooks();
 #endif

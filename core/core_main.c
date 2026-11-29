@@ -12,10 +12,11 @@
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
 
-#define CORE_MAGIC           0x33524F43u /* "COR3" */
-#define VA_UNSAFE_PCREL_SITE 0x06832924u /* Real stock cbz r0 -> MUST reject (-5) */
-#define VA_CH4_PROTECTED     0x063C8BE2u /* Ch4 early boot -> MUST block (-2) */
-#define VA_SAFE_UPDATER_GATE 0x070F8000u /* Safe-To-Flash gate -> MUST block (-2) */
+#define CORE_MAGIC              0x33524F43u /* "COR3" */
+#define VA_UNSAFE_PCREL_SITE    0x06832924u /* Real stock cbz r0 -> MUST reject (-5) */
+#define VA_CH4_PROTECTED        0x063C8BE2u /* Ch4 early boot -> MUST block (-2) */
+#define VA_SAFE_UPDATER_GATE    0x070F8000u /* Safe-To-Flash gate -> MUST block (-2) */
+#define VA_POWER_OFF_DRAM_SLEEP 0x0644F9BEu /* Sole dram_sleep / power-off entry in 03_program.bin */
 
 typedef struct {
     uint32_t magic;
@@ -85,11 +86,50 @@ static const S5CoreApi g_core_api = {
     .kv_flush             = s5_kv_flush,
 };
 
+static volatile S5BootstrapEnv *s_boot_env       = 0;
+static S5HookId                 s_hk_power_off   = S5_HOOK_INVALID_ID;
+static void                   (*s_next_power_off)(void) = 0;
+static volatile uint32_t        s_powering_off   = 0u;
+
 static void dummy_stub(void) {}
+
+/* Intercept 0x0644F9BE (s5_fw_power_off_dram_sleep):
+ * On DC-S5 power-switch OFF with battery inserted, firmware enters LPDDR4 self-refresh via
+ * 10_dram_sleep(1), and 02_loader3 (+0x5EC6) skips reloading 03_program from NAND on the next
+ * power-ON. Tear down all dynamic hooks (restoring 03_program/05_postboot1/07_postboot3 to stock
+ * and restoring Stage-1 BL callsites) and clear env->loaded = 0 in pure RAM (zero SD I/O) so
+ * Stage-1 automatically reloads updated S5_DK.BIN + LIST.TXT + .s5p plugins on next power-ON! */
+static void core_hook_power_off(void) {
+    void (*orig_tramp)(void) = s_next_power_off;
+    if (__sync_lock_test_and_set(&s_powering_off, 1u) == 0u) {
+        s5_log_str("[core] pwr_off -> unload for warm-boot reload\n");
+        s5_ui_shutdown();
+        s5_hook_remove_all();
+        s_hk_power_off = S5_HOOK_INVALID_ID;
+        s_next_power_off = 0;
+
+        volatile S5BootstrapEnv *env = s_boot_env
+            ? s_boot_env
+            : (volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
+        if (env && env->magic == S5_DK_ENV_MAGIC) {
+            env->loaded         = 0u;
+            env->probe_attempts = 0u;
+            env->load_err       = S5_LOAD_OK;
+            __asm__ volatile("dmb sy" ::: "memory");
+            s5_dcache_clean((uint32_t)(uintptr_t)env, (uint32_t)sizeof(S5BootstrapEnv));
+        }
+        /* 0x0644F9BE is now restored to stock bytes with 4-core I-Cache synced: call stock directly */
+        ((void (*)(void))(uintptr_t)(VA_POWER_OFF_DRAM_SLEEP | 1u))();
+        return;
+    }
+    if (orig_tramp) orig_tramp();
+}
 
 int core_shutdown(void) {
     s5_ui_shutdown();
     s5_hook_remove_all();
+    s_hk_power_off = S5_HOOK_INVALID_ID;
+    s_next_power_off = 0;
     return (int)s5_hook_active_count();
 }
 
@@ -106,11 +146,17 @@ static void core_append_hex8(char *buf, uint32_t *pos, uint32_t cap, uint32_t v)
 }
 
 static void core_write_diag_log(volatile S5BootstrapEnv *env) {
-    char log[192];
+    char log[224];
     uint32_t pos = 0u;
+    volatile S5BootGuard *bg = (volatile S5BootGuard *)(uintptr_t)S5_BOOT_GUARD_ADDR;
+    uint32_t boots = (bg->magic == S5_BOOT_GUARD_MAGIC) ? bg->total_boots : 0u;
     core_append_str(log, &pos, sizeof(log), "S5_CORE_V3_UI_OK\n");
     core_append_str(log, &pos, sizeof(log), "drv=");
     log[pos++] = (env->drive_idx == 0u) ? 'A' : 'B';
+    core_append_str(log, &pos, sizeof(log), " bt=");
+    core_append_hex8(log, &pos, sizeof(log), boots);
+    core_append_str(log, &pos, sizeof(log), " po=");
+    log[pos++] = (s_hk_power_off != S5_HOOK_INVALID_ID) ? '1' : '0';
     core_append_str(log, &pos, sizeof(log), " plg=");
     core_append_hex8(log, &pos, sizeof(log), (uint32_t)g_core_state.plugins_loaded);
     core_append_str(log, &pos, sizeof(log), " hk=");
@@ -130,6 +176,11 @@ __attribute__((section(".text.s5_devkit_main")))
 int s5_devkit_main(volatile S5BootstrapEnv *env) {
     if (!env || env->magic != S5_DK_ENV_MAGIC || env->abi_major != S5_DK_ABI_MAJOR)
         return -1;
+
+    s_boot_env       = env;
+    s_powering_off   = 0u;
+    s_hk_power_off   = S5_HOOK_INVALID_ID;
+    s_next_power_off = 0;
 
     s5_hook_init();
     s5_ui_init();
@@ -157,6 +208,11 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     /* 3. Install pure-C dynamic UI hooks (Online Manual 0x0685942A, 4-way phys key
      *    anti-penetration, soft key, poll ticker, eglSwapBuffers, & self-healing postboot1). */
     s5_ui_install_hooks();
+
+    /* 4. Install tail power-off / dram_sleep teardown hook (0x0644F9BE) so warm reboots
+     *    (power switch OFF -> ON without pulling battery) cleanly unload hooks & reload SD! */
+    (void)s5_hook_inline(VA_POWER_OFF_DRAM_SLEEP, (void *)core_hook_power_off,
+                         &s_hk_power_off, (void **)&s_next_power_off);
 
     g_core_state.ui_item_count = g_ui_state.item_count;
     g_core_state.ui_page_count = g_ui_state.page_count;

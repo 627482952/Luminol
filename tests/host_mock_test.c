@@ -416,14 +416,25 @@ static void test_ui_framework(void) {
     assert(s5_ui_unregister_item(h_cond) == 0);
     assert(s5_ui_collect_visible_items(S5_UI_PAGE_ROOT, 0, S5_UI_MAX_ITEMS) == 7u);
 
-    /* Hardware-verified physical key bitmasks (0x0663EB5A: 0x01=UP, 0x02=DOWN, 0x04=LEFT, 0x08=RIGHT) */
+    /* Hardware-verified physical key bitmasks (0x06F10054: 0x04=UP, 0x08=DOWN, 0x01=LEFT, 0x02=RIGHT) */
     uint32_t pkt[16] = { 0 };
-    pkt[1] = 0x01u; assert(s5_decode_phys_key(pkt) == S5_KEY_UP);
-    pkt[1] = 0x02u; assert(s5_decode_phys_key(pkt) == S5_KEY_DOWN);
-    pkt[1] = 0x04u; assert(s5_decode_phys_key(pkt) == S5_KEY_LEFT);
-    pkt[1] = 0x08u; assert(s5_decode_phys_key(pkt) == S5_KEY_RIGHT);
+    pkt[1] = 0x04u; assert(s5_decode_phys_key(pkt) == S5_KEY_UP);
+    pkt[1] = 0x08u; assert(s5_decode_phys_key(pkt) == S5_KEY_DOWN);
+    pkt[1] = 0x01u; assert(s5_decode_phys_key(pkt) == S5_KEY_LEFT);
+    pkt[1] = 0x02u; assert(s5_decode_phys_key(pkt) == S5_KEY_RIGHT);
     pkt[1] = 0x10u; assert(s5_decode_phys_key(pkt) == S5_KEY_CENTER);
     pkt[1] = 0x2000u; assert(s5_decode_phys_key(pkt) == S5_KEY_BACK);
+
+    /* Diagnostic event ring capture & wrap-around */
+    g_ui_diag.evt_count = 0u;
+    g_ui_diag.evt_head  = 0u;
+    g_ui_diag.need_flush = 0u;
+    for (uint32_t i = 0u; i < S5_UI_DIAG_MAX_EVTS + 5u; ++i)
+        s5_ui_diag_event("VGER", 0x00041000u + i, 0xCAFE0001u, i);
+    assert(g_ui_diag.evt_count == S5_UI_DIAG_MAX_EVTS);
+    assert(g_ui_diag.evt_head == 5u);
+    assert(g_ui_diag.need_flush == 1u);
+    assert(g_ui_diag.events[4].c == S5_UI_DIAG_MAX_EVTS + 4u);
 }
 
 static int buf_contains_ascii(const uint8_t *buf, uint32_t len, const char *needle) {

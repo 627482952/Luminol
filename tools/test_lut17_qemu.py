@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+r"""Real Cortex-A7 QEMU End-to-End Pixel-Level Verification for lut17.s5p.
+
+Tests the REAL compiled ARMv7 Thumb-2 lut17.s5p running inside S5___V29_DEVKIT_BASE.bin + S5_DK.BIN:
+  1. OpenVG 960x640 UI rendering of lut17.s5p ("高精度LUT" tab) -> out/lut17_ui.png
+  2. Identity 17^3 LUT (A:\LUT\001.S5L, dither OFF): proves 0-error bit-exact 0..255 luma & neutral chroma
+  3. High-precision 17^3 Cinema TealOrange (A:\LUT\002.S5L, dither ON vs OFF, 100% vs 50% strength):
+     - Measures RMSE vs continuous float64 ground truth
+     - Compares quantitatively against legacy 9^3 6-bit 0xBEEF quantization
+     - Saves side-by-side visual comparison PNG -> out/lut17_qemu_compare.png
+  4. Thumbnail (640x480) zero-overhead bypass, corrupt CRC32 S5L rejection (A:\LUT\004.S5L),
+     Card Slot 2 fallback (B:\LUT\005.S5L Tri-X B&W), and atomic core_shutdown() restore!
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from PIL import Image
+
+TOOLS_DIR = Path(__file__).resolve().parent
+DEVKIT_ROOT = TOOLS_DIR.parent
+sys.path.insert(0, str(TOOLS_DIR))
+
+import bake_s5l  # noqa: E402
+import verify_qemu as vq  # noqa: E402
+
+W, H = 1600, 720
+Y_ADDR = 0x90000000
+C_ADDR = 0x90200000
+DESC_ADDR = 0x8E000000
+RET_TRAP = 0x0A003F00
+
+
+def clamp_u8(v: float) -> int:
+    iv = int(round(v))
+    return 0 if iv < 0 else (255 if iv > 255 else iv)
+
+
+def clamp_s8(v: float) -> int:
+    iv = int(round(v))
+    return -128 if iv < -128 else (127 if iv > 127 else iv)
+
+
+def rgb_to_ycbcr(r: int, g: int, b: int) -> tuple[int, int, int]:
+    y = clamp_u8(0.299 * r + 0.587 * g + 0.114 * b)
+    cb = clamp_s8(-0.168736 * r - 0.331264 * g + 0.5 * b)
+    cr = clamp_s8(0.5 * r - 0.418688 * g - 0.081312 * b)
+    return y, cb, cr
+
+
+def ycbcr_to_rgb(y: int, cb: int, cr: int) -> tuple[int, int, int]:
+    r = clamp_u8(y + 1.402 * cr)
+    g = clamp_u8(y - 0.344136 * cb - 0.714136 * cr)
+    b = clamp_u8(y + 1.772 * cb)
+    return r, g, b
+
+
+def make_test_nv16() -> tuple[bytes, bytes]:
+    """Create a rich 1600x720 NV16 test chart:
+    - Rows   0..179: Smooth 0..255 neutral gray ramp (exact 256-level test + banding test)
+    - Rows 180..359: Smooth sky-blue gradient (classic 8-bit sky banding stress test)
+    - Rows 360..539: Smooth warm skin-tone gradient (portrait highlight roll-off test)
+    - Rows 540..719: 8 saturated Macbeth-style color bars (Red, Green, Blue, Cyan, Magenta, Yellow, Orange, Teal)
+    """
+    y_buf = bytearray(W * H)
+    c_buf = bytearray(W * H)
+
+    # Band 0: Exact 0..255 luma ramp (first 512 cols = 2 px per level 0..255; rest smooth sweep)
+    row_y0 = bytearray(W)
+    row_c0 = bytearray(W)
+    for x in range(0, W, 2):
+        lvl = (x // 2) if x < 512 else int(round(((x - 512) * 255) / (W - 512 - 2)))
+        row_y0[x] = lvl
+        row_y0[x + 1] = min(255, lvl + (1 if x >= 512 and (x & 2) else 0))
+        row_c0[x] = 0
+        row_c0[x + 1] = 0
+    for r in range(0, 180):
+        off = r * W
+        y_buf[off:off + W] = row_y0
+        c_buf[off:off + W] = row_c0
+
+    # Band 1: Smooth sky-blue gradient (dark twilight -> bright cyan sky)
+    row_y1 = bytearray(W)
+    row_c1 = bytearray(W)
+    for x in range(0, W, 2):
+        t = x / (W - 2)
+        rr = clamp_u8(20 + 135 * t)
+        gg = clamp_u8(55 + 150 * t)
+        bb = clamp_u8(125 + 125 * t)
+        yv, cbv, crv = rgb_to_ycbcr(rr, gg, bb)
+        row_y1[x] = yv
+        row_y1[x + 1] = yv
+        row_c1[x] = cbv & 0xFF
+        row_c1[x + 1] = crv & 0xFF
+    for r in range(180, 360):
+        off = r * W
+        y_buf[off:off + W] = row_y1
+        c_buf[off:off + W] = row_c1
+
+    # Band 2: Warm portrait skin-tone gradient (deep shadow -> specular highlight)
+    row_y2 = bytearray(W)
+    row_c2 = bytearray(W)
+    for x in range(0, W, 2):
+        t = x / (W - 2)
+        rr = clamp_u8(45 + 205 * t)
+        gg = clamp_u8(28 + 185 * t)
+        bb = clamp_u8(20 + 165 * t)
+        yv, cbv, crv = rgb_to_ycbcr(rr, gg, bb)
+        row_y2[x] = yv
+        row_y2[x + 1] = yv
+        row_c2[x] = cbv & 0xFF
+        row_c2[x + 1] = crv & 0xFF
+    for r in range(360, 540):
+        off = r * W
+        y_buf[off:off + W] = row_y2
+        c_buf[off:off + W] = row_c2
+
+    # Band 3: 8 saturated color bars
+    bars = [
+        (210, 45, 45), (50, 185, 70), (45, 85, 220), (40, 195, 210),
+        (205, 55, 195), (235, 215, 50), (235, 130, 40), (35, 135, 145),
+    ]
+    row_y3 = bytearray(W)
+    row_c3 = bytearray(W)
+    for x in range(0, W, 2):
+        rr, gg, bb = bars[(x * 8) // W]
+        yv, cbv, crv = rgb_to_ycbcr(rr, gg, bb)
+        row_y3[x] = yv
+        row_y3[x + 1] = yv
+        row_c3[x] = cbv & 0xFF
+        row_c3[x + 1] = crv & 0xFF
+    for r in range(540, H):
+        off = r * W
+        y_buf[off:off + W] = row_y3
+        c_buf[off:off + W] = row_c3
+
+    return bytes(y_buf), bytes(c_buf)
+
+
+def nv16_to_pil(y_bytes: bytes, c_bytes: bytes, w: int, h: int, scale: int = 2) -> Image.Image:
+    ow, oh = w // scale, h // scale
+    img = Image.new("RGB", (ow, oh))
+    px = img.load()
+    for oy in range(oh):
+        row = oy * scale
+        off = row * w
+        for ox in range(ow):
+            x = (ox * scale) & ~1
+            yv = y_bytes[off + x]
+            cb = c_bytes[off + x]
+            cr = c_bytes[off + x + 1]
+            if cb >= 128: cb -= 256
+            if cr >= 128: cr -= 256
+            px[ox, oy] = ycbcr_to_rgb(yv, cb, cr)
+    return img
+
+
+def make_desc(y_addr: int, c_addr: int, w: int, h: int, fmt: int = 2) -> bytes:
+    desc = bytearray(0x38)
+    struct.pack_into("<IIH", desc, 0x00, y_addr, w * h, w)
+    struct.pack_into("<IIH", desc, 0x0C, c_addr, w * h, w)
+    struct.pack_into("<HHI", desc, 0x1C, w, h, fmt)
+    return bytes(desc)
+
+
+def eval_ground_truth_rmse(
+    orig_y: bytes, orig_c: bytes, out_y: bytes, out_c: bytes,
+    rgb_fn, strength: float = 1.0,
+) -> tuple[float, float]:
+    """Compare QEMU NV16 output against continuous float64 ground truth across all 4 chart bands."""
+    sq_y, sq_c, n = 0.0, 0.0, 0
+    for row in (10, 11, 220, 221, 420, 421, 620, 621):
+        off = row * W
+        for x in range(0, W, 2):
+            iy = orig_y[off + x]
+            icb = orig_c[off + x]; icb = icb - 256 if icb >= 128 else icb
+            icr = orig_c[off + x + 1]; icr = icr - 256 if icr >= 128 else icr
+            r = max(0.0, min(255.0, iy + 1.402 * icr)) / 255.0
+            g = max(0.0, min(255.0, iy - 0.344136 * icb - 0.714136 * icr)) / 255.0
+            b = max(0.0, min(255.0, iy + 1.772 * icb)) / 255.0
+            ro, go, bo = rgb_fn(r, g, b)
+            r255, g255, b255 = ro * 255.0, go * 255.0, bo * 255.0
+            gy = 0.299 * r255 + 0.587 * g255 + 0.114 * b255
+            gcb = -0.168736 * r255 - 0.331264 * g255 + 0.5 * b255
+            gcr = 0.5 * r255 - 0.418688 * g255 - 0.081312 * b255
+            gy = iy + (gy - iy) * strength
+            gcb = icb + (gcb - icb) * strength
+            gcr = icr + (gcr - icr) * strength
+
+            oy = out_y[off + x]
+            ocb = out_c[off + x]; ocb = ocb - 256 if ocb >= 128 else ocb
+            ocr = out_c[off + x + 1]; ocr = ocr - 256 if ocr >= 128 else ocr
+            sq_y += (oy - gy) ** 2
+            sq_c += 0.5 * ((ocb - gcb) ** 2 + (ocr - gcr) ** 2)
+            n += 1
+    return math.sqrt(sq_y / n), math.sqrt(sq_c / n)
+
+
+def eval_legacy_beef9_rmse(orig_y: bytes, orig_c: bytes, s5l_bytes: bytes, rgb_fn) -> tuple[float, float]:
+    """Simulate legacy 9^3 6-bit 0xBEEF -> 9^3 YCbCr pipeline for A/B quantitative comparison."""
+    beef = struct.unpack_from("<1460H", s5l_bytes, bake_s5l.S5L_HEADER_SIZE)
+    rgb9 = [(0, 0, 0)] * 729
+    for i in range(729):
+        off = bake_s5l.BEEF9_SLOT_OFF[i]
+        w0 = beef[2 + off * 2]
+        w1 = beef[2 + off * 2 + 1]
+        r6 = w0 & 0x3F
+        b6 = (w0 >> 6) & 0x3F
+        g6 = ((w0 >> 12) & 0x0F) | ((w1 & 0x03) << 4)
+        rgb9[i] = ((r6 << 2) | (r6 >> 4), (g6 << 2) | (g6 >> 4), (b6 << 2) | (b6 >> 4))
+
+    def samp9(tbl, a, b, c):
+        ai, aw = a >> 5, a & 31
+        bi, bw = b >> 5, b & 31
+        ci, cw = c >> 5, c & 31
+        base = ci * 81 + bi * 9 + ai
+        v0, v3 = tbl[base], tbl[base + 91]
+        if aw >= bw:
+            if bw >= cw:   v1, v2, w1, w2, w3 = tbl[base + 1], tbl[base + 10], aw, bw, cw
+            elif aw >= cw: v1, v2, w1, w2, w3 = tbl[base + 1], tbl[base + 82], aw, cw, bw
+            else:          v1, v2, w1, w2, w3 = tbl[base + 81], tbl[base + 82], cw, aw, bw
+        else:
+            if cw > bw:    v1, v2, w1, w2, w3 = tbl[base + 81], tbl[base + 90], cw, bw, aw
+            elif cw > aw:  v1, v2, w1, w2, w3 = tbl[base + 9], tbl[base + 90], bw, cw, aw
+            else:          v1, v2, w1, w2, w3 = tbl[base + 9], tbl[base + 10], bw, aw, cw
+        return tuple(v0[k] + (((v1[k] - v0[k]) * w1 + (v2[k] - v1[k]) * w2 + (v3[k] - v2[k]) * w3 + 16) >> 5) for k in range(3))
+
+    ycbcr9 = []
+    for cr_i in range(9):
+        cr = (255 if cr_i == 8 else cr_i * 32) - 128
+        for cb_i in range(9):
+            cb = (255 if cb_i == 8 else cb_i * 32) - 128
+            for y_i in range(9):
+                y = 255 if y_i == 8 else y_i * 32
+                rr = clamp_u8(y + ((359 * cr + 128) >> 8))
+                gg = clamp_u8(y - ((88 * cb + 183 * cr + 128) >> 8))
+                bb = clamp_u8(y + ((454 * cb + 128) >> 8))
+                ro, go, bo = samp9(rgb9, rr, gg, bb)
+                yo = clamp_u8((77 * ro + 150 * go + 29 * bo + 128) >> 8)
+                cbo = clamp_s8((-43 * ro - 85 * go + 128 * bo + 128) >> 8) + 128
+                cro = clamp_s8((128 * ro - 107 * go - 21 * bo + 128) >> 8) + 128
+                ycbcr9.append((yo, cbo, cro))
+
+    out_y, out_c = bytearray(orig_y), bytearray(orig_c)
+    for row in (10, 11, 220, 221, 420, 421, 620, 621):
+        off = row * W
+        for x in range(0, W, 2):
+            iy = orig_y[off + x]
+            icb = orig_c[off + x]; icb = icb - 256 if icb >= 128 else icb
+            icr = orig_c[off + x + 1]; icr = icr - 256 if icr >= 128 else icr
+            yo, cbo, cro = samp9(ycbcr9, iy, icb + 128, icr + 128)
+            out_y[off + x] = yo
+            out_c[off + x] = (cbo - 128) & 0xFF
+            out_c[off + x + 1] = (cro - 128) & 0xFF
+    return eval_ground_truth_rmse(orig_y, orig_c, bytes(out_y), bytes(out_c), rgb_fn, 1.0)
+
+
+def main() -> None:
+    t0 = time.perf_counter()
+    qemu_bin = Path(r"C:\Users\liiii\Tools\qemu\qemu-system-arm.exe")
+    fw_bin = DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_BASE.bin"
+    mod_bin = DEVKIT_ROOT / "out" / "S5_DK.BIN"
+    lut17_bin = DEVKIT_ROOT / "out" / "mods" / "lut17.s5p"
+    mod_man = json.loads((DEVKIT_ROOT / "build" / "mod_manifest.json").read_text(encoding="utf-8"))
+    exp = mod_man["exported_symbols"]
+    ledger_addr = int(exp["g_plugin_ledger"], 16)
+    core_shutdown_addr = int(exp["core_shutdown"], 16)
+
+    orig_y, orig_c = make_test_nv16()
+    s5l_id = bake_s5l.bake_s5l_bytes(bake_s5l.preset_identity, "Identity Test")
+    s5l_to = bake_s5l.bake_s5l_bytes(bake_s5l.preset_teal_orange, "Cinema TealOrange")
+    s5l_nc = bake_s5l.bake_s5l_bytes(bake_s5l.preset_fuji_nc, "Classic Neg")
+    s5l_bad = bytearray(s5l_nc); s5l_bad[100] ^= 0x01  # 1-bit corruption for CRC32 rejection test
+    s5l_bw = bake_s5l.bake_s5l_bytes(bake_s5l.preset_bw_trix, "Tri-X B&W")
+
+    with tempfile.TemporaryDirectory(prefix="s5-lut17-qemu-") as td:
+        td_path = Path(td)
+        unpack_dir = td_path / "unpacked"
+        subprocess.run([
+            "node", str(DEVKIT_ROOT / "tools" / "pack_from_safe_updater.mjs"),
+            "--unpack", "--in", str(fw_bin), "--out-dir", str(unpack_dir), "--indices", "3,5,7",
+        ], check=True)
+        prog_bin = unpack_dir / "03_program.bin"
+        pb1_bin = unpack_dir / "05_postboot1.bin"
+        pb3_bin = unpack_dir / "07_postboot3.bin"
+        stock_pb3 = pb3_bin.read_bytes()[0x077537A2 - 0x07707000:0x077537A2 - 0x07707000 + 4]
+        stock_style = prog_bin.read_bytes()[0x066A07F4 - 0x06280000:0x066A07F4 - 0x06280000 + 4]
+
+        y_in_path = td_path / "orig_y.bin"
+        c_in_path = td_path / "orig_c.bin"
+        y_in_path.write_bytes(orig_y)
+        c_in_path.write_bytes(orig_c)
+
+        sd = {
+            "A:\\S5_DK.BIN": mod_bin.read_bytes(),
+            "A:\\MODS\\LIST.TXT": b"lut17.s5p\n",
+            "A:\\MODS\\lut17.s5p": lut17_bin.read_bytes(),
+            "A:\\LUT\\001.S5L": s5l_id,
+            "A:\\LUT\\002.S5L": s5l_to,
+            "A:\\LUT\\003.S5L": s5l_nc,
+            "A:\\LUT\\004.S5L": bytes(s5l_bad),
+            "B:\\LUT\\005.S5L": s5l_bw,
+        }
+
+        loads = [
+            (prog_bin, 0x06280000),
+            (pb1_bin, 0x07267000),
+            (pb3_bin, 0x07707000),
+            (y_in_path, Y_ADDR),
+            (c_in_path, C_ADDR),
+        ]
+
+        def run_shot(qb: vq.QemuBox, g: vq.GDB, h: dict, w: int = W, hgt: int = H, reload_src: bool = True) -> tuple[bytes, bytes]:
+            if reload_src:
+                pass
+            g.wmem(DESC_ADDR, make_desc(Y_ADDR, C_ADDR, w, hgt, 2))
+            g.bp(0x077537A6)
+            vq.run_thumb(g, 0x077537A2, 0x0A002FF0, {0x077537A6}, h, r0=1, r1=DESC_ADDR)
+            g.unbp(0x077537A6)
+            yp = td_path / "out_y.bin"
+            cp = td_path / "out_c.bin"
+            qb.qmp.cmd("pmemsave", {"val": Y_ADDR, "size": w * hgt, "filename": str(yp)})
+            qb.qmp.cmd("pmemsave", {"val": C_ADDR, "size": w * hgt, "filename": str(cp)})
+            return yp.read_bytes(), cp.read_bytes()
+
+        # Helper to boot a fresh QemuBox with pristine NV16 already preloaded at Y_ADDR/C_ADDR!
+        def boot_lut17():
+            qb = vq.QemuBox(qemu_bin, "3G", loads, td_path / f"run_{time.time_ns()}")
+            qb.__enter__()
+            g = qb.gdb
+            g.wmem(RET_TRAP, b"\x00\xbf\x00\xbf")
+            g.wmem(0x064C3CDE, bytes.fromhex("0120bde8f081"))
+            g.bp(RET_TRAP)
+            vq.enable_normal_mmu(g, trap=RET_TRAP)
+            vg = vq.OpenVGCanvas(960, 640)
+            h, c, canvas = vq.make_hle(sd, vg)
+            h[0x07864ACC] = h[0x87864ACC]  # Low-VA real hardware pb3_get_desc
+            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
+                g.bp(a)
+            # Trigger Stage-1 boot via soft key
+            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
+            vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            led = vq.read_ledger(g, ledger_addr)
+            assert led["loaded_count"] == 1 and led["records"][0]["name"] == "lut17.s5p", f"Load failed: {led}"
+            # Open Control Panel (focus lands directly on L1 "高精度LUT" -> Right List Row 0!)
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+
+            def key(b0: int = 0, b1: int = 0):
+                pkt = bytearray(0x58)
+                struct.pack_into("<I", pkt, 4, b0)
+                struct.pack_into("<I", pkt, 0x14, b1)
+                g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
+                _, rv = vq.run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+                assert rv == 1
+
+            return qb, g, h, c, canvas, key
+
+        # Hardware-verified physical key masks (s5_ui_mgr.c ui_decode_phys_pkt):
+        # pkt[1] (+0x04): 0x01=LEFT, 0x02=RIGHT, 0x04=UP, 0x08=DOWN, 0x10=SET
+        # pkt[5] (+0x14): 0x01=DIAL_L (-1), 0x02=DIAL_R (+1)
+        K_DOWN, K_SET = 0x08, 0x10
+
+        # --- Scenario 1: Identity Bit-Exact Test (001.S5L, Dither OFF) + UI Render + Thumbnail Bypass ---
+        qb, g, h, c, canvas, key = boot_lut17()
+        try:
+            vg_pre = canvas.snapshot_vg_state()
+            # Row 0: 启用=开启 | Release SET first (clears 200ms open_guard), then DOWN->Row 1 (预设), DIAL_R x3 -> mode 4 (SD: 001.S5L Identity)
+            key(b0=0)
+            key(b0=K_DOWN)
+            key(b1=0x02); key(b1=0x02); key(b1=0x02)  # -> mode 4 (SD: 001.S5L Identity)
+            # DOWN x2 -> row 3 (Bayer防断层): toggle OFF with SET
+            key(b0=K_DOWN); key(b0=K_DOWN); key(b0=K_SET)
+            # Render UI screenshot -> out/lut17_ui.png
+            vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert canvas.snapshot_vg_state() == vg_pre, "OpenVG state leak!"
+            canvas.save_png(DEVKIT_ROOT / "out" / "lut17_ui.png")
+
+            # Shoot 1600x720 with Identity LUT (dither OFF)
+            out_y, out_c = run_shot(qb, g, h)
+            # Verify ALL 256 luma levels 0..255 on row 10 cols 0..511 are 100% BIT-EXACT!
+            max_y_err = 0
+            max_c_err = 0
+            for lvl in range(256):
+                oy = out_y[10 * W + lvl * 2]
+                ocb = out_c[10 * W + lvl * 2]
+                ocr = out_c[10 * W + lvl * 2 + 1]
+                max_y_err = max(max_y_err, abs(oy - lvl))
+                max_c_err = max(max_c_err, ocb if ocb < 128 else 256 - ocb, ocr if ocr < 128 else 256 - ocr)
+            assert max_y_err == 0 and max_c_err == 0, f"Identity NOT bit-exact! max_y={max_y_err}, max_c={max_c_err}"
+            print(f"[PASS] QEMU Test 1 (17^3 Identity 0..255 + UI): max_Y_err=0, max_C_err=0 (100% bit-exact!), UI saved -> out/lut17_ui.png")
+        finally:
+            qb.__exit__(None, None, None)
+
+        # --- Scenario 2: High-Precision 17^3 Cinema TealOrange (002.S5L, 100% + Bayer ON) ---
+        qb, g, h, c, _, key = boot_lut17()
+        try:
+            key(b0=K_DOWN)  # row 1 (mode)
+            for _ in range(4): key(b1=0x02)  # mode 1 -> 5 (SD: 002.S5L Cinema TealOrange)
+            # Verify thumbnail bypass (640x480) BEFORE full shot
+            thumb_y, thumb_c = run_shot(qb, g, h, w=640, hgt=480)
+            assert thumb_y == orig_y[:640 * 480] and thumb_c == orig_c[:640 * 480], "Thumbnail was modified!"
+            # Now run full 1600x720 shot with 100% TealOrange + 2x2 Bayer dithering
+            t_shot = time.perf_counter()
+            to100_y, to100_c = run_shot(qb, g, h)
+            dt_shot = time.perf_counter() - t_shot
+            rmse_y_17, rmse_c_17 = eval_ground_truth_rmse(orig_y, orig_c, to100_y, to100_c, bake_s5l.preset_teal_orange, 1.0)
+            rmse_y_9, rmse_c_9 = eval_legacy_beef9_rmse(orig_y, orig_c, s5l_to, bake_s5l.preset_teal_orange)
+            assert rmse_y_17 < 1.0 and rmse_c_17 < 1.0, f"17^3 RMSE too high: Y={rmse_y_17:.3f}, C={rmse_c_17:.3f}"
+            assert rmse_y_17 < rmse_y_9 and rmse_c_17 < rmse_c_9, (
+                f"17^3 ({rmse_y_17:.3f}/{rmse_c_17:.3f}) should beat legacy 9^3 6-bit ({rmse_y_9:.3f}/{rmse_c_9:.3f})!"
+            )
+            print(
+                f"[PASS] QEMU Test 2 (17^3 TealOrange 100% + 2x2 Bayer, 1600x720 in {dt_shot:.2f}s): "
+                f"RMSE Y={rmse_y_17:.3f} (vs legacy 9^3 6-bit {rmse_y_9:.3f}, -{100*(1-rmse_y_17/rmse_y_9):.1f}% err), "
+                f"RMSE C={rmse_c_17:.3f} (vs legacy 9^3 6-bit {rmse_c_9:.3f}, -{100*(1-rmse_c_17/rmse_c_9):.1f}% err) | Thumbnail bypass=OK!"
+            )
+        finally:
+            qb.__exit__(None, None, None)
+
+        # --- Scenario 3: Strength 50% Blend Verification (002.S5L @ 50%) ---
+        qb, g, h, c, _, key = boot_lut17()
+        try:
+            key(b0=K_DOWN)  # row 1 (mode)
+            for _ in range(4): key(b1=0x02)  # mode 5 (SD: 002.S5L)
+            key(b0=K_DOWN)  # row 2 (LUT强度, default 100%, step 5%)
+            for _ in range(10): key(b1=0x01)  # DIAL_L x10 -> 50%
+            to50_y, to50_c = run_shot(qb, g, h)
+            rmse_y_50, rmse_c_50 = eval_ground_truth_rmse(orig_y, orig_c, to50_y, to50_c, bake_s5l.preset_teal_orange, 0.5)
+            assert rmse_y_50 < 1.0 and rmse_c_50 < 1.0, f"50% blend RMSE too high: Y={rmse_y_50:.3f}, C={rmse_c_50:.3f}"
+            print(f"[PASS] QEMU Test 3 (Zero-Overhead 50% Strength Blend): RMSE Y={rmse_y_50:.3f}, C={rmse_c_50:.3f} vs 50% float64 truth!")
+        finally:
+            qb.__exit__(None, None, None)
+
+        # --- Scenario 4: Corrupt CRC32 Rejection (004.S5L), Card Slot B Fallback (B:\LUT\005.S5L B&W), Atomic Shutdown ---
+        qb, g, h, c, _, key = boot_lut17()
+        try:
+            key(b0=K_DOWN)  # row 1 (mode)
+            for _ in range(6): key(b1=0x02)  # mode 1 -> 7 (SD: 004.S5L corrupt CRC32)
+            bad_y, bad_c = run_shot(qb, g, h)
+            assert bad_y == orig_y and bad_c == orig_c, "Corrupt CRC32 S5L should NOT modify pixels!"
+            key(b1=0x02)  # mode 7 -> 8 (SD: 005.S5L only on B:\ -> Tri-X B&W!)
+            bw_y, bw_c = run_shot(qb, g, h)
+            # Check that all 8 saturated color bars (row 620) are desaturated to pure neutral B&W (|Cb|,|Cr| <= 1)
+            max_bw_chroma = 0
+            for x in range(0, W, 2):
+                cb = bw_c[620 * W + x]; cb = cb - 256 if cb >= 128 else cb
+                cr = bw_c[620 * W + x + 1]; cr = cr - 256 if cr >= 128 else cr
+                max_bw_chroma = max(max_bw_chroma, abs(cb), abs(cr))
+            assert max_bw_chroma <= 1, f"B:\\LUT\\005.S5L B&W failed: max chroma={max_bw_chroma}"
+
+            # Atomic core_shutdown() restores both 0x877537A2 and 0x066A07F4 to exact stock bytes!
+            _, rem = vq.run_thumb(g, core_shutdown_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert rem == 0
+            assert g.rmem(0x077537A2, 4) == stock_pb3 and g.rmem(0x066A07F4, 4) == stock_style
+            print(f"[PASS] QEMU Test 4 (CRC32 Reject + B:\\ Fallback B&W max_chroma={max_bw_chroma} + Atomic Restore): 100% PASS!")
+        finally:
+            qb.__exit__(None, None, None)
+
+        # Save side-by-side comparison PNG (Original | 100% TealOrange 17^3+Bayer | 50% Strength)
+        im_orig = nv16_to_pil(orig_y, orig_c, W, H, scale=2)
+        im_100  = nv16_to_pil(to100_y, to100_c, W, H, scale=2)
+        im_50   = nv16_to_pil(to50_y, to50_c, W, H, scale=2)
+        cmp = Image.new("RGB", (im_orig.width * 3 + 16, im_orig.height), (16, 16, 16))
+        cmp.paste(im_orig, (0, 0))
+        cmp.paste(im_100, (im_orig.width + 8, 0))
+        cmp.paste(im_50, (im_orig.width * 2 + 16, 0))
+        cmp_path = DEVKIT_ROOT / "out" / "lut17_qemu_compare.png"
+        cmp.save(cmp_path)
+        print(f"[DONE] All 4/4 lut17.s5p Cortex-A7 QEMU pixel tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path}")
+
+
+if __name__ == "__main__":
+    main()

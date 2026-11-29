@@ -78,11 +78,12 @@ typedef enum {
 #define S5_UI_COL_DARK            1u
 #define S5_UI_COL_MUTED           2u
 
-/* Standard UI key codes (matching Panasonic soft-key & decoded physical keys) */
-#define S5_UI_KEY_UP              3u
-#define S5_UI_KEY_DOWN            4u
-#define S5_UI_KEY_LEFT            5u
-#define S5_UI_KEY_RIGHT           6u
+/* Standard UI key codes (matching verified DC-S5 V2.9 0x0663EB5A / 0x06F10054 table:
+ *   b0 0x01=LEFT->3, 0x02=RIGHT->4, 0x04=UP->5, 0x08=DOWN->6, 0x10=CENTER->7) */
+#define S5_UI_KEY_LEFT            3u
+#define S5_UI_KEY_RIGHT           4u
+#define S5_UI_KEY_UP              5u
+#define S5_UI_KEY_DOWN            6u
 #define S5_UI_KEY_CENTER          7u
 #define S5_UI_KEY_PLAY            8u
 #define S5_UI_KEY_DISP            12u
@@ -205,9 +206,125 @@ typedef struct {
     uint32_t img_white;
     uint32_t img_dark;
     uint32_t img_muted;
+    /* EGL/OpenVG lifecycle & diagnostic telemetry (appended; preserves all prior offsets!) */
+    uint32_t gpu_ctx;                 /* EGLContext that owns paint_fill/paint_stroke/img_white */
+    uint32_t gpu_dpy;                 /* EGLDisplay that owns GPU assets */
+    uint32_t gpu_epoch;               /* egl_epoch when GPU assets were created */
+    uint32_t egl_epoch;               /* Incremented on every eglDestroyContext / eglTerminate */
+    uint32_t egl_destroy_ctx_cnt;     /* Total eglDestroyContext calls observed */
+    uint32_t egl_terminate_cnt;       /* Total eglTerminate calls observed */
+    uint32_t gpu_reinit_cnt;          /* Total times GPU assets were created/recreated */
+    uint32_t render_skip_cnt;         /* Swaps skipped (wrong API/ctx/surface/re-entrant/init fail) */
+    uint32_t vg_err_cnt;              /* Total non-zero vgGetError() observations */
+    uint32_t last_vg_err;             /* Most recent non-zero vgGetError() code */
+    uint32_t last_vg_stage;           /* 1=pre, 2=init, 3=save, 4=draw, 5=restore */
+    uint32_t last_egl_err;            /* Most recent non-EGL_SUCCESS eglGetError() code */
+    uint32_t cache_evict_inter;       /* Inter-frame vgFinish() glyph cache evictions */
+    uint32_t cache_evict_intra;       /* Intra-frame vgFinish() overflow evictions (>128 glyphs) */
+    uint32_t pb1_heal_cnt;            /* 05_postboot1.bin hook self-heal count */
+    uint32_t diag_flush_cnt;          /* Number of S5_UI.LOG diagnostic flushes to SD */
 } S5UiRuntimeState;
 
+/* OpenVG error checkpoint stage IDs (stored in g_ui_state.last_vg_stage) */
+#define S5_UI_VG_STAGE_PRE        1u
+#define S5_UI_VG_STAGE_INIT       2u
+#define S5_UI_VG_STAGE_SAVE       3u
+#define S5_UI_VG_STAGE_DRAW       4u
+#define S5_UI_VG_STAGE_RESTORE    5u
+
+/* Render skip reason codes logged via s5_ui_diag_event("SKIP", reason, a, b) */
+#define S5_UI_SKIP_REENTRANT      1u
+#define S5_UI_SKIP_NOT_VG_API     2u
+#define S5_UI_SKIP_NO_CTX         3u
+#define S5_UI_SKIP_SURF_MISMATCH  4u
+#define S5_UI_SKIP_INIT_FAIL      5u
+
+/* Real-hardware UI diagnostic telemetry (dumped to A:\S5_UI.LOG for zero-guesswork debugging) */
+#define S5_UI_DIAG_MAX_KEYS  16u
+#define S5_UI_DIAG_MAX_ROWS  4u
+#define S5_UI_DIAG_MAX_EVTS  24u
+
+typedef struct {
+    uint32_t ms;
+    char     tag[4];
+    uint32_t a;
+    uint32_t b;
+    uint32_t c;
+} S5UiDiagEventRec;
+
+typedef struct {
+    uint32_t b0_trig;
+    uint32_t b0_rep;
+    uint32_t b1_trig;
+    uint32_t b2_trig;
+    uint8_t  key;
+    uint8_t  zone_before;
+    uint8_t  zone_after;
+    uint8_t  l1_sel;
+    uint8_t  l2_sel;
+    uint8_t  cursor;
+    uint8_t  nav_depth;
+    uint8_t  has_l2;
+} S5UiDiagKeyRec;
+
+typedef struct {
+    int32_t lw;
+    int32_t vw;
+    int32_t lbl_w;
+    int32_t val_w;
+    int32_t val_rx;
+} S5UiDiagRowRec;
+
+typedef struct {
+    uint8_t        captured;
+    uint8_t        need_flush;
+    uint8_t        key_count;
+    uint8_t        key_head;
+    uint32_t       dpy;
+    uint32_t       surf;
+    uint32_t       qw_ok;
+    int32_t        qw_val;
+    uint32_t       qh_ok;
+    int32_t        qh_val;
+    int32_t        used_w;
+    int32_t        used_h;
+    int32_t        prev_masking;
+    int32_t        prev_scissor;
+    uint32_t       mat_path_sx;
+    uint32_t       mat_path_sy;
+    uint32_t       mat_path_tx;
+    uint32_t       mat_path_ty;
+    uint32_t       mat_img_sx;
+    uint32_t       mat_img_sy;
+    uint32_t       mat_img_tx;
+    uint32_t       mat_img_ty;
+    uint16_t       pb1_osd_w;
+    uint16_t       pb1_osd_h;
+    uint32_t       pb1_mode_idx;
+    uint32_t       pb1_vp_w;
+    uint32_t       pb1_vp_h;
+    int32_t        rx;
+    int32_t        rw;
+    uint8_t          row_count;
+    uint8_t          evt_count;
+    uint8_t          evt_head;
+    uint8_t          pad;
+    uint32_t         last_api;
+    uint32_t         last_ctx;
+    uint32_t         last_draw_surf;
+    int32_t          prev_ctrans;
+    S5UiDiagRowRec   rows[S5_UI_DIAG_MAX_ROWS];
+    S5UiDiagKeyRec   keys[S5_UI_DIAG_MAX_KEYS];
+    S5UiDiagEventRec events[S5_UI_DIAG_MAX_EVTS];
+} S5UiDiagState;
+
 extern S5UiRuntimeState g_ui_state;
+extern S5UiDiagState    g_ui_diag;
+
+void s5_ui_flush_diag_log(void);
+void s5_ui_diag_event(const char *tag, uint32_t a, uint32_t b, uint32_t c);
+void s5_ui_on_egl_context_lost(uint32_t dpy, uint32_t ctx, int is_terminate);
+int  s5_ui_is_rendering(void);
 
 /* Internal Core <-> UI Manager API (linked into S5_DEVKIT.BIN) */
 void       s5_ui_init(void);
