@@ -470,7 +470,8 @@ def main() -> None:
             "# ONLY plugins explicitly listed below are loaded (top -> bottom = 1st -> last in hook chain)\n"
             "lut17.s5p\n"
             "v_patch.s5p\n"
-            "# Optional NEON/VFPv4 hardware self-test plugin (uncomment to run in LumixTools):\n"
+            "# Optional plugins (uncomment to enable in LumixTools):\n"
+            "# sfx.s5p\n"
             "# neontst.s5p\n"
         )
         (mods_out_dir / "LIST.TXT").write_text(default_list, encoding="utf-8")
@@ -565,7 +566,7 @@ def main() -> None:
 
     extra_suites: list[str] = []
     if args.with_plugin_tests or args.all_tests:
-        extra_suites.extend(["neon", "vpatch", "lut17"])
+        extra_suites.extend(["neon", "vpatch", "lut17", "sfx"])
     if args.with_pvc03v or args.all_tests:
         extra_suites.append("pvc03v")
     if extra_suites:

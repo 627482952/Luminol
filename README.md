@@ -57,6 +57,7 @@ SD 卡根目录 (槽 1: A:\ 或 槽 2: B:\)
     ├── LIST.TXT           # 严格显式启动顺序与链式 Hook 顺序 (out/mods/LIST.TXT)
     ├── lut17.s5p          # [默认启用] 17³ 直出 JPEG LUT + 监看同步 + 时间水印
     ├── v_patch.s5p        # [默认启用] 视频不限时 + 5.4K/5.9K/ALL-I/码率解锁
+    ├── sfx.s5p            # [可选] 28 槽自定义 WAV 提示音 + DMA-Safe 对焦静音（默认注释）
     └── neontst.s5p        # [可选] NEON/VFPv4 硬件自检（默认在 LIST.TXT 注释）
 ```
 
@@ -94,7 +95,7 @@ python tools/build_devkit.py --verify-only
 # L0 极速预检 & 多层级 QEMU 编排（详细工作流与取证排障见 docs/TESTING_AND_QEMU_GUIDE.md）
 python tools/doctor.py
 python tools/run_qemu_suite.py --list
-python tools/run_qemu_suite.py --tier l2       # 快速 HLE 全套 (core + neon + vpatch + lut17)
+python tools/run_qemu_suite.py --tier l2       # 快速 HLE 全套 (core + neon + vpatch + lut17 + sfx)
 python tools/run_qemu_suite.py                 # L2 + L3 pvc03v 全量编排（失败自动打包取证）
 
 # 单独使用内置 Safe-Updater v2 工具链（构建纯净防变砖固件 / 校验任意固件 / 生成单 bit 拦截测试包）

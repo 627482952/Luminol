@@ -53,7 +53,7 @@
     ```
   - **绝对禁止 `-mfloat-abi=hard`**（会破坏与 `S5CoreApi` 及原厂 Thumb-2 函数的浮点传参 ABI）。
 - **5 道强制自动化门禁**：
-  1. **Gate 1**：解包 Safe-Updater v2 基线，核验 SSOT 注册表 58 符号、17 Hook 指纹、内存零重叠与 3,755+ 中文字库生成。
+  1. **Gate 1**：解包 Safe-Updater v2 基线，核验 SSOT 注册表 60 函数符号、17 Hook 指纹、内存零重叠与 3,755+ 中文字库生成。
   2. **Gate 2**：Host 原生单元测试（Thumb-16/32 序言分类器、链式 Hook 增删/回滚、UI 框架、A/B KV 存储）。
   3. **Gate 3**：ARMv7 交叉编译 + 5 项二进制审计——**FAT32 8.3 文件名**、**Zero-FPU（除非 Opt-in `S5_ALLOW_NEON`）**、**Zero-ARM-BLX**、**单函数静态栈 `<= 1024 B`（禁 VLA）**、**重定位白名单（仅 PC 相对 + 4B 对齐 `R_ARM_ABS32`/`R_ARM_TARGET1`，零未定义符号）**，以及 `.bss` 起始偏移零填充校验。
   4. **Gate 4**：零依赖 5 轮 AES-128-CBC 重打包 + `safe-updater --strict`（`FAIL=0, WARN=0`）硬门禁。

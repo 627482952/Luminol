@@ -88,7 +88,7 @@ flowchart LR
 
 ### 2. 核查目标固件地址与安全红线
 
-- 先查阅单一真相源 [registry/s5_v29.json](../registry/s5_v29.json) 中已验证的 58 个符号与 17 个 Hook 点（完整硬件与原生子系统地址见 [S5_HARDWARE_AND_FIRMWARE_ARCH.md](S5_HARDWARE_AND_FIRMWARE_ARCH.md)）。
+- 先查阅单一真相源 [registry/s5_v29.json](../registry/s5_v29.json) 中已验证的 60 个函数符号、8 个 RAM 状态变量与 17 个 Hook 点（完整硬件与原生子系统地址见 [S5_HARDWARE_AND_FIRMWARE_ARCH.md](S5_HARDWARE_AND_FIRMWARE_ARCH.md)）。
 - 若要 Hook 新地址，必须满足两条硬红线（运行时也会由 `s5_hook` 强制拦截）：
   - **不得落入 49 个硬件保护区间**（47 个 Safe-Updater v2 核心受保护区 + `0x070F8000` 5,144 B 机内刷前门禁 v2 + `0x070FA000` Stage-1 引导器），否则返回 `S5_HOOK_ERR_PROTECTED (-2)`；
   - 若使用 `hook_inline()`，目标函数前 4 字节序言**不得包含 PC 相对加载（`ldr [pc]`/`adr`）、分支（`b`/`bl`/`cbz`/`tbb`）或 `IT` 块**，否则返回 `S5_HOOK_ERR_UNSAFE_PROLOGUE (-5)`；若序言不安全，优先改为对其调用点使用 `hook_bl()`。
