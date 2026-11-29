@@ -8,7 +8,7 @@ Built strictly on top of lumix-s5-safe-updater's S5___V29_SAFE_UPDATER.bin:
       2. 0x070FA000 (~1 KB minimal Stage-1 bootstrapper with ZERO hardcoded feature hooks!)
       3. ONLY 2 transparent bootstrap triggers (0x064759C6 & 0x06642F5C).
   - SD Card Deployment:
-      A:\\S5_DEVKIT.BIN       (Stage-2 Core Runtime: Chained Hook Engine + Explicit LIST.TXT Loader)
+      A:\\S5_DK.BIN           (Stage-2 Core Runtime: Chained Hook Engine + Explicit LIST.TXT Loader)
       A:\\MODS\\LIST.TXT       (Strict explicit startup & chained hook execution order)
       A:\\MODS\\*.s5p          (Independent relocatable "S5P1" plugins; unlisted files NEVER load!)
 """
@@ -423,7 +423,7 @@ def main() -> None:
         syms_obj = build_dir / "s5_fw_syms.o"
         subprocess.run([gcc, "-mcpu=cortex-a7+nofp", "-mthumb", "-c", str(gen_dir / "s5_fw_syms.S"), "-o", str(syms_obj)], check=True)
 
-        # 3A: Build Stage-2 Core Runtime S5_DEVKIT.BIN (pad to exact __s5_bss_start for 0-byte BSS drift!)
+        # 3A: Build Stage-2 Core Runtime S5_DK.BIN (pad to exact __s5_bss_start for 0-byte BSS drift!)
         mod_payload, mod_bss, mod_syms, mod_stk, _ = compile_and_link(
             args.arm_bin,
             [
@@ -438,6 +438,11 @@ def main() -> None:
             syms_obj, gen_dir / "s5_mod.ld", build_dir, "s5_devkit_core",
             extra_ld=["-Wl,-u,core_shutdown", "-Wl,-u,s5_plugin_trace_clear", "-Wl,-u,s5_ui_on_poll_tick"],
         )
+        bss_off = mod_syms["__s5_bss_start"] - MOD_LOAD_VA
+        assert len(mod_payload) <= bss_off
+        if len(mod_payload) < bss_off:
+            mod_payload = mod_payload + b"\x00" * (bss_off - len(mod_payload))
+        assert len(mod_payload) == bss_off
         mod_used = len(mod_payload) + mod_bss
         mod_free = MOD_CODE_LIMIT - mod_used
         print(
@@ -450,11 +455,6 @@ def main() -> None:
                 f"[WARN] MOD_CODE headroom is tight: only {mod_free} B free in 1 MiB Core budget "
                 f"(< {MOD_CODE_WARN_FREE} B threshold)."
             )
-        bss_off = mod_syms["__s5_bss_start"] - MOD_LOAD_VA
-        assert len(mod_payload) <= bss_off
-        if len(mod_payload) < bss_off:
-            mod_payload = mod_payload + b"\x00" * (bss_off - len(mod_payload))
-        assert len(mod_payload) == bss_off
 
         mod_entry = mod_syms["s5_devkit_main"] | 1
         mod_crc = zlib.crc32(mod_payload) & 0xFFFFFFFF
@@ -556,8 +556,8 @@ def main() -> None:
             str(out_fw), "--strict",
         ], check=True)
 
-    # GATE 5: Real QEMU 11.1.0 Cortex-A7 11-Scenario Verification (Chained + LIST.TXT + UI 960x640 OpenVG + KV)
-    print("\n--- [Gate 5] Real QEMU 11.1.0 Cortex-A7 11-Scenario Verification (Chained + LIST.TXT + UI OpenVG + KV) ---")
+    # GATE 5: Real QEMU Cortex-A7 14-Scenario Verification (Chained + LIST.TXT + UI 960x640 OpenVG + KV)
+    print("\n--- [Gate 5] Real QEMU Cortex-A7 14-Scenario Verification (Chained + LIST.TXT + UI OpenVG + KV) ---")
     if args.qemu is None or not args.qemu.is_file():
         raise SystemExit(
             f"qemu-system-arm binary not found: {args.qemu}\n"

@@ -7,7 +7,7 @@ Generates from registry/s5_v29.json:
   - sdk/include/generated/s5_fw_syms.S        (ELF STT_FUNC typed Thumb-2 symbol bindings — prevents GNU ld ARM BLX bug!)
   - sdk/include/generated/s5_loader.ld        (Stage-1 loader @ 0x070FA000, strictly disjoint from 0x070F8000 gate!)
   - sdk/include/generated/s5_pb3_bridge.ld    (Cross-domain postboot3 stub @ 0x879F7900)
-  - sdk/include/generated/s5_mod.ld           (Hot-pluggable SD module S5_DEVKIT.BIN @ 0x07100000)
+  - sdk/include/generated/s5_mod.ld           (Hot-pluggable SD module S5_DK.BIN @ 0x07100000)
   - sdk/include/generated/s5_ida9_sync.py     (IDA Pro 9.3 Python 3 sync script)
 """
 

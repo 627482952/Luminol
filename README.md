@@ -10,6 +10,7 @@
 | [docs/DEVKIT_ENGINEERING_GUIDE.md](docs/DEVKIT_ENGINEERING_GUIDE.md) | **核心工程开发手册**：15 条实机铁律、休眠/关机生命周期、视频/Open Gate、ISP LUT/CDU 直出 JPEG、NEON Opt-in 与 16 条历史踩坑总录 |
 | [docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md](docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md) | **DC-S5 硬件特性与原生固件架构参考**：SoC/多核/协处理器、MMU、外设 MMIO、UPD-v2 48 分区、启动链与原生子系统实现 |
 | [FIRMWARE_FEATURES.md](FIRMWARE_FEATURES.md) | DevKit 分层内存映射、Hook/插件/KV 基础设施功能定义 |
+| [qemu/README.md](qemu/README.md) | **L3 全启动链硬件级 QEMU (`pvc03v`)**：完整 `loader1→program` 启动链、DMP OpenVG 960×640 GUI、硬件按键矩阵与零私有 dump 镜像构建（与 Gate 5 HLE 互补） |
 | [safe-updater/docs/SPEC.md](safe-updater/docs/SPEC.md) | Safe-Updater v2 防变砖校验、23 硬锁分区与 47 保护区规范 |
 
 ## 核心架构
@@ -76,14 +77,26 @@ pip install -r requirements.txt
 # 首次从官方原厂 S5___V29.bin 一键构建 Safe-Updater v2 基线 + DevKit 底座 + Core + 全部 .S5P 插件并跑完 5 道门禁
 python tools/build_devkit.py --official <path/to/S5___V29.bin>
 
-# 已有 build/S5___V29_SAFE_UPDATER_V2.bin 时，全量构建底座固件 + Core 运行时 + 全部 .S5P 插件，并自动跑完 5 道门禁 + QEMU 11 场景验证
+# 已有 build/S5___V29_SAFE_UPDATER_V2.bin 时，全量构建底座固件 + Core 运行时 + 全部 .S5P 插件，并自动跑完 5 道门禁 + QEMU 14 场景验证
 python tools/build_devkit.py
+
+# 构建并同时执行全部插件专项 QEMU 套件（neon + v_patch + lut17）
+python tools/build_devkit.py --with-plugin-tests
 
 # 日常迭代（不重打 90MB NAND 固件，仅重编 S5_DK.BIN 与 plugins/*.c -> *.s5p，仍强制跑全量验证）
 python tools/build_devkit.py --mod-only
 
-# 仅复核现有产物（Safe-Updater v2 --strict + QEMU 仿真）
+# 仅复核现有产物（Safe-Updater v2 --strict + QEMU 14 场景仿真）
 python tools/build_devkit.py --verify-only
+
+# 极速预检（< 1s，检查工具链/QEMU/字体/产物 CRC/MOD_CODE 余量/文档防漂移）
+python tools/doctor.py
+python tools/check_docs.py
+
+# 统一多层级 QEMU 编排器（L2 HLE core/neon/vpatch/lut17 + L3 pvc03v 全启动链；失败自动打包取证目录）
+python tools/run_qemu_suite.py
+python tools/run_qemu_suite.py --only core,neon,vpatch,lut17
+python tools/test_pvc03v_fullchain.py --require-pvc03v   # 需先通过 ./qemu/build_qemu.sh 编译 pvc03v QEMU
 
 # 单独使用内置 Safe-Updater v2 工具链（构建纯净防变砖固件 / 校验任意固件 / 生成单 bit 拦截测试包）
 node safe-updater/tools/build_s5_v29_safe_updater.mjs --official <S5___V29.bin> --out build/S5___V29_SAFE_UPDATER_V2.bin
