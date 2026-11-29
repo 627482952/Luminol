@@ -767,7 +767,7 @@ def cmd_unlock_flash(args: argparse.Namespace) -> int:
         print("  1. UNPLUG the USB cable WITHOUT powering off the camera!")
         print("     (Leaving USB plugged in lets background polling re-grey the menu item.)")
         print("  2. Insert the SD card staged by `deploy_sd.py stage-first-flash` into Slot 1")
-        print("     (contains verified 8.3 `S5___V20.BIN` + `S5_DK.BIN` + `MODS/`).")
+        print("     (contains verified 8.3 `S5___V30.BIN` [Ver 3.0 shell -> Ver 2.0 body] + `S5_DK.BIN` + `MODS/`).")
         print("  3. Ensure genuine Panasonic battery >= 80% charged.")
         print("  4. Open Camera MENU -> Setup (Wrench) -> Others -> Version Disp. -> Firmware Update.")
         print("  5. Confirm update and DO NOT power off or remove SD/battery until camera reboots.")

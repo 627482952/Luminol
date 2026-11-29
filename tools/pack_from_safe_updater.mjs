@@ -28,8 +28,8 @@ const ENTRY_SIZE = 0x5C;
 const DATA_BASE = 0x200;
 const PROG_BASE_LOW = 0x06280000;
 const GATE_VA = 0x070F8000;
-const GATE_SIZE = 5144;
-const EXPECTED_GATE_SHA256 = 'ef2559ce686d67843234b2c1ea8f4ebaf6a0fe452d1588df4466b4073b4951e1';
+const GATE_SIZE = 5224;
+const EXPECTED_GATE_SHA256 = '592421bf06e434da079623a1dba3c44259d3acd6ccdf3c3a1016778d7d9f5668';
 const AES5_KEY = Buffer.from('194364775255595d04e48de2b15e5c2c', 'hex');
 
 // 5-Round AES-128-CBC T-table engine (matches lumix-s5-safe-updater byte-for-byte)
@@ -237,11 +237,13 @@ function cmdPack(baseBin, progPath, pb3Path, osdPath, outBin, versionBcd, verifi
 
   fs.renameSync(tmpOut, outBin);
   const finalSha = sha256(raw);
+  const bodyVer = progPlain.readUInt16LE(0x063B0000 - PROG_BASE_LOW);
   const manifest = {
     base_safe_updater: path.resolve(baseBin),
     output: path.resolve(outBin),
     size_bytes: raw.length,
     version_bcd: '0x' + versionBcd.toString(16).padStart(4, '0'),
+    body_version_bcd: '0x' + bodyVer.toString(16).padStart(4, '0'),
     outer_crc32: '0x' + crc.toString(16).padStart(8, '0'),
     sha256: finalSha,
     in_camera_safe_gate_sha256: gateSha,
@@ -263,7 +265,7 @@ function main() {
     const indices = idxStr.split(',').map((s) => parseInt(s.trim(), 10));
     cmdUnpack(get('--in'), get('--out-dir'), indices);
   } else if (args.includes('--pack')) {
-    const ver = parseInt(get('--version-bcd', '0x0200'), 0);
+    const ver = parseInt(get('--version-bcd', '0x0300'), 0);
     cmdPack(get('--base'), get('--program'), get('--postboot3'), get('--osdover'), get('--out'), ver, get('--verifier', DEFAULT_VERIFIER));
   } else {
     console.error('Usage: --unpack --in <fw.bin> --out-dir <dir> [--indices 3,7,20]  |  --pack --base <safe.bin> --program <03.bin> [--postboot3 <07.bin>] [--osdover <20.bin>] --out <out.bin>');

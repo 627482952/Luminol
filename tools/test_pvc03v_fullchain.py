@@ -54,6 +54,7 @@ LIVE_DRAM_ANCHORS = (
     ("stage1_bootstrapper", 0x070FA000),
     ("trigger_soft_key_bl", 0x064759C6),
     ("trigger_phys_key_bl", 0x06642F5C),
+    ("body_version_pair", 0x063B0000),
 )
 
 
@@ -209,7 +210,7 @@ def main() -> int:
     print(
         f"[PASS] L3 pvc03v Full-Chain Boot ({dt:.1f}s, flash={cache_tag}): "
         f"960x640 UI ready in {boot_s:.1f}s (bright={boot_bright}), "
-        f"live DRAM anchors 4/4 intact, MENU/SET transition diff={diff_px:,} px, "
+        f"live DRAM anchors {len(LIVE_DRAM_ANCHORS)}/{len(LIVE_DRAM_ANCHORS)} intact, MENU/SET transition diff={diff_px:,} px, "
         f"NAND PROGRAM=0 -> {args.out_png}"
     )
     return 0

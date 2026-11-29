@@ -240,7 +240,7 @@
 ### 5.1 安全刷机与 USB 服务模式（`04DA:2370`）解锁规范
 
 1. **刷前强制校验**：任何固件包写入 SD 卡前必须经 `node safe-updater/tools/verify_s5_v29_flash_safety.mjs <file.bin> --strict` 校验（核验 48 分区元数据、23 硬锁分区、9 头魔数、47 核心保护区 `1,965,682 B`、`hdr[0x20..0x23] == 0x00010004`、`0x0681E9DE ∈ {0xD009, 0xE00A}`）。
-2. **FAT32 刷机文件名**：`<= 32 GB` FAT32 卡菜单刷机务必使用 8.3 短名（默认底座包 Ver 2.0 对应 `S5___V20.BIN`，由 `tools/deploy_sd.py stage-first-flash` 自动命名并做全量读回 SHA-256），否则菜单不识别（`0xA402`）。
+2. **FAT32 刷机文件名**：`<= 32 GB` FAT32 卡菜单刷机务必使用 8.3 短名（默认底座包外壳 Ver 3.0 对应 `S5___V30.BIN`，刷完机身显示 Ver 2.0，由 `tools/deploy_sd.py stage-first-flash` 自动命名并做全量读回 SHA-256），否则菜单不识别（`0xA402`）。
 3. **首次从官方原厂解锁刷机（USB `04DA:2370`，完整步骤见 [NEW_CAMERA_DEPLOY_GUIDE.md](NEW_CAMERA_DEPLOY_GUIDE.md)）**：
    - 左肩拨盘 **单拍** + 按住 **`AF-ON` + `PLAY`** 开机进通道 3 服务模式；Linux/macOS 用 `pyusb`/`libusb`，Windows 用 Zadig 为 `04DA:2370` (Interface 0) 绑定 **WinUSB**。
    - **先备份 512 KiB 活体 EEPROM**（`tools/s5_usb_deploy.py backup-eeprom`，尤其 `eep_adj @ 0x862E0000`, 128 KiB 每台机身唯一工厂传感器/WB/IBIS 校准！）。

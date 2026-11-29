@@ -59,8 +59,9 @@ const EXPECTED_DATA_TOTAL_LEN = 0x0560D800;
 
 // 已知合法机内 Safe-To-Flash 硬门禁载荷指纹（均位于 0x070F8000）
 const KNOWN_GATES = [
-  { id: 'v2',        label: 'Safe-To-Flash 硬门禁 v2 (通道 4 与附件直通，无门禁自保限制)', size: 5144, sha256: 'ef2559ce686d67843234b2c1ea8f4ebaf6a0fe452d1588df4466b4073b4951e1', legacy: false },
-  { id: 'v1-legacy', label: 'Safe-To-Flash 硬门禁 v1 (旧版，建议升级 v2)',                  size: 1340, sha256: '7633946aebd3b5dc166708b5920f52f97b685f8ba005a208f469c83fb3a990f1', legacy: true  },
+  { id: 'v2.1',      label: 'Safe-To-Flash 硬门禁 v2.1 (通道 4 与附件直通 + 0x063B0000 机身显示版本校验)', size: 5224, sha256: '592421bf06e434da079623a1dba3c44259d3acd6ccdf3c3a1016778d7d9f5668', legacy: false },
+  { id: 'v2',        label: 'Safe-To-Flash 硬门禁 v2 (通道 4 与附件直通，无门禁自保限制)',                  size: 5144, sha256: 'ef2559ce686d67843234b2c1ea8f4ebaf6a0fe452d1588df4466b4073b4951e1', legacy: false },
+  { id: 'v1-legacy', label: 'Safe-To-Flash 硬门禁 v1 (旧版，建议升级 v2)',                                 size: 1340, sha256: '7633946aebd3b5dc166708b5920f52f97b685f8ba005a208f469c83fb3a990f1', legacy: true  },
 ];
 
 // lock:
@@ -138,7 +139,8 @@ const V29_PARTITION_MAGIC_CHECKS = new Map([
 
 // 官方 V2.9 03_program.bin 中 47 个核心受保护代码/数据区间（合计 1,965,682 B）
 const V29_PROTECTED_PROGRAM_REGIONS = [
-  { name: 'rtos_boot_vectors_early',          desc: 'ARM 异常向量、EEPROM 模板与 RTOS 早启动初始化',                   lo: 0x06280000, hi: 0x063C88AE, sha256: 'a4320a7152d698d4dcc61cdfb3dec2fc5675ad5051d3039e6e1ddd29831c9161' },
+  { name: 'rtos_boot_vectors_pre_ver',        desc: 'ARM 异常向量、EEPROM 模板与早启动初始化 (0x063B0000 机身版本前)', lo: 0x06280000, hi: 0x063B0000, sha256: 'c651a8f9443a363b65ec831ba50da3550087e54ad2e2b287fbb33ce152e618c5' },
+  { name: 'rtos_boot_early_post_ver',         desc: 'RTOS 早启动初始化 (0x063B0004 机身版本后)',                       lo: 0x063B0004, hi: 0x063C88AE, sha256: '64b7dd938d940b5319e10948898fa7c80f54909f1d9cd877374edd57f5971ad2' },
   { name: 'uiTSK001_early_boot_ch4_gate',     desc: 'uiTSK001 入口与通道 4 早期门控 (0x063C8BE2)',                     lo: 0x063C88AE, hi: 0x063C9000, sha256: '137c96a01c6e09720d259618590d78a5b26926213ce7b27960ae1d187f7c3c13' },
   { name: 'ch4_sd_mount_and_flash_launcher',  desc: '通道 4 进度回调、挂起任务/挂载 SD/选包启动 (0x063CA778)',         lo: 0x063CA778, hi: 0x063CA960, sha256: '1f48102f066cd81dd740361f9ace91139219bdae73d629d2b84b9f98f913432e' },
   { name: 'nand_emmc_ll_driver',              desc: 'NAND/eMMC 底层块/ECC/BBT 硬件驱动',                              lo: 0x06403540, hi: 0x06407820, sha256: '4efd122bc2826f6fa11273f20a70b9b9209f4676303fc02b8d0e59e7a43ad893' },
@@ -734,6 +736,18 @@ function main() {
       fail(`镜头/附件子固件开关非法: 0x0681E9DE=${hex16(vSubVer)}（仅允许官方 0xD009 或合法修复值 0xE00A；0xE009 等异常值会破坏镜头更新）`);
     } else {
       ok(`镜头/附件子固件开关正常: 0x0681E9DE=${hex16(vSubVer)}`);
+    }
+
+    // 3.4 校验 03_program.bin 机身显示版本号 (0x063B0000 / 0x063B0002)
+    const bodyVer0 = u16At(0x063B0000);
+    const bodyVer1 = u16At(0x063B0002);
+    if (bodyVer0 !== bodyVer1 || !isValidBcd16(bodyVer0) || bodyVer0 > 0x0290) {
+      fail(`机身显示版本号非法: 0x063B0000=${hex16(bodyVer0)}, 0x063B0002=${hex16(bodyVer1)}（必须两处一致、非零合法 BCD 且 <= 0x0290）`);
+    } else {
+      const maj = (bodyVer0 >> 8) & 0xF;
+      const min = (bodyVer0 >> 4) & 0xF;
+      const note = bodyVer0 < 0x0290 ? '（< V2.9，应急可原生过版本门直刷官方 S5___V29.bin）' : '（官方 V2.9）';
+      ok(`机身显示版本号检查通过: 0x063B0000/02=${hex16(bodyVer0)} (Ver.${maj}.${min}) ${note}`);
     }
   }
 

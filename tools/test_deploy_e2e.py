@@ -219,7 +219,7 @@ def run_live_pvc03v_svc_tests(fw_path: Path, qemu_bin: Path, require_pvc03v: boo
         print(f"[SKIP] {msg}")
         return 0
 
-    prep = ensure_pvc03v_flash(fw_path)
+    prep = ensure_pvc03v_flash(fw_path, cache_dir=DEVKIT_ROOT / "build" / "pvc03v_stock_v29")
     flash_path = Path(prep["flash_path"])
     loader1_path = Path(prep["loader1"])
     program_path = Path(prep["program"])
@@ -419,6 +419,12 @@ def run_live_pvc03v_svc_tests(fw_path: Path, qemu_bin: Path, require_pvc03v: boo
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Luminol new-camera deployment E2E test suite")
     add_common_qemu_args(ap)
+    ap.add_argument(
+        "--stock-v29-fw",
+        type=Path,
+        default=DEVKIT_ROOT / "build" / "S5___V29_SAFE_UPDATER_V2.bin",
+        help="Stock-0x0290-body UPD used to emulate a fresh V2.90 camera in Part B pvc03v SVC tests",
+    )
     ap.add_argument("--official", type=Path, default=None, help="Optional official S5___V29.bin to also verify positive make-rescue")
     ap.add_argument("--offline-only", action="store_true", help="Run only Part A offline SD tests (skip QEMU pvc03v)")
     ap.add_argument("--require-pvc03v", action="store_true", help="Fail instead of skipping if QEMU lacks pvc03v")
@@ -433,8 +439,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.offline_only:
         qemu_bin = resolve_qemu_bin(args.qemu)
+        svc_fw = args.stock_v29_fw.resolve() if args.stock_v29_fw.is_file() else args.firmware.resolve()
         run_live_pvc03v_svc_tests(
-            fw_path=args.firmware.resolve(),
+            fw_path=svc_fw,
             qemu_bin=qemu_bin,
             require_pvc03v=args.require_pvc03v,
         )

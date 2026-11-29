@@ -7,7 +7,7 @@
 | 文档 | 定位与核心内容 |
 | :--- | :--- |
 | [docs/PLUGIN_LIFECYCLE_GUIDE.md](docs/PLUGIN_LIFECYCLE_GUIDE.md) | **新手入门与全生命周期构建手册**：依赖安装、插件代码模板、5 门禁构建命令、SD 卡部署与卸载演进 |
-| [docs/NEW_CAMERA_DEPLOY_GUIDE.md](docs/NEW_CAMERA_DEPLOY_GUIDE.md) | **全新 DC-S5 新机部署与应急救砖指南**：跨平台 USB 服务模式 EEPROM 备份、纯 RAM 首次解锁（Ver 2.0 `S5___V20.BIN`）、SD 卡防呆配卡/热更新与通道 4 救砖 |
+| [docs/NEW_CAMERA_DEPLOY_GUIDE.md](docs/NEW_CAMERA_DEPLOY_GUIDE.md) | **全新 DC-S5 新机部署与应急救砖指南**：跨平台 USB 服务模式 EEPROM 备份、纯 RAM 首次解锁（3.0 外壳 `S5___V30.BIN` → 2.0 实装机身）、SD 卡防呆配卡/热更新与通道 4 救砖 |
 | [docs/DEVKIT_ENGINEERING_GUIDE.md](docs/DEVKIT_ENGINEERING_GUIDE.md) | **核心工程开发手册**：15 条实机铁律、休眠/关机生命周期、视频/Open Gate、ISP LUT/CDU 直出 JPEG、NEON Opt-in 与 16 条历史踩坑总录 |
 | [docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md](docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md) | **DC-S5 硬件特性与原生固件架构参考**：SoC/多核/协处理器、MMU、外设 MMIO、UPD-v2 48 分区、启动链与原生子系统实现 |
 | [docs/TESTING_AND_QEMU_GUIDE.md](docs/TESTING_AND_QEMU_GUIDE.md) | **测试工作流与双层 QEMU 仿真指南（L0～L3）**：`doctor` / `check_docs`、L2 HLE vs L3 `pvc03v` 互补分工、命令速查与失败取证排障 |

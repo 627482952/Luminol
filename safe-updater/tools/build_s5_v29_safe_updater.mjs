@@ -49,11 +49,11 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 
 const OFFICIAL_SHA256 = 'b2ec4aeec209693b874df8dfdf11fc85b38fa4675b44ec554b7a167f430827e1';
-// v2 Safe Updater 确定性期望校验值（通道 4 & 附件 UPD v2 直通 + 菜单全校验，不含门禁自保限制）
-const EXPECTED_GATE_V2_SHA256 = 'ef2559ce686d67843234b2c1ea8f4ebaf6a0fe452d1588df4466b4073b4951e1';
-const EXPECTED_PROG_V2_SHA256 = 'c4ecc5ae8c0b70dc4de68f85e8323b6006cfad381d2ace29cf730d33eab14287';
-const EXPECTED_V300_V2_CRC32 = 0x3A39F700;
-const EXPECTED_V300_V2_PKG_SHA256 = 'c276590c4cba42de5b8e36a36313a8130924399df730ea20c8423e1d54729bd3';
+// v2.1 Safe Updater 确定性期望校验值（通道 4 & 附件 UPD v2 直通 + 菜单全校验 + 0x063B0000/02 机身显示版本合法性校验）
+const EXPECTED_GATE_V2_SHA256 = '592421bf06e434da079623a1dba3c44259d3acd6ccdf3c3a1016778d7d9f5668';
+const EXPECTED_PROG_V2_SHA256 = '72e4a3662907e2cbc751945ca952e7b39ce3448613cd3a6fc881e6b5ecc9e755';
+const EXPECTED_V300_V2_CRC32 = 0x3585E685;
+const EXPECTED_V300_V2_PKG_SHA256 = 'd54c3f20926f48d07a0ebc9d6f5655ae5722ac595bc90438032d81a826d3c0c9';
 
 const PROG_BASE_LOW = 0x06280000;
 const GATE_CAVE_VA = 0x070F8000;
@@ -158,9 +158,10 @@ const UPDATER_GUARDS = [
   [0x068C704C - PROG_BASE_LOW, 0x2801],
 ];
 
-// 47 个官方 V2.9 核心受保护区（合计 1,965,682 B，覆盖内核/中断/校准保活/事件125/加解密/NAND/SD/.data）
+// 48 个官方 V2.9 核心受保护区（合计 1,965,678 B，精确避让 0x063B0000..0x063B0004 4B 机身显示版本号并单独强检合法性）
 const PROTECTED_REGIONS = [
-  { lo: 0x06280000, hi: 0x063C88AE, sha256: 'a4320a7152d698d4dcc61cdfb3dec2fc5675ad5051d3039e6e1ddd29831c9161' },
+  { lo: 0x06280000, hi: 0x063B0000, sha256: 'c651a8f9443a363b65ec831ba50da3550087e54ad2e2b287fbb33ce152e618c5' },
+  { lo: 0x063B0004, hi: 0x063C88AE, sha256: '64b7dd938d940b5319e10948898fa7c80f54909f1d9cd877374edd57f5971ad2' },
   { lo: 0x063C88AE, hi: 0x063C9000, sha256: '137c96a01c6e09720d259618590d78a5b26926213ce7b27960ae1d187f7c3c13' },
   { lo: 0x063CA778, hi: 0x063CA960, sha256: '1f48102f066cd81dd740361f9ace91139219bdae73d629d2b84b9f98f913432e' },
   { lo: 0x06403540, hi: 0x06407820, sha256: '4efd122bc2826f6fa11273f20a70b9b9209f4676303fc02b8d0e59e7a43ad893' },
@@ -640,6 +641,20 @@ function buildInCameraGatePayloadV2(baseVa) {
   bne('fail_exit');
   label('subver_ok');
 
+  // 8b2. 机身显示版本号校验（0x063B0000 == 0x063B0002、非零、且 <= 0x0290，允许 0x0200 Ver.2.0 便于原生过版本门回刷官方 V2.9）
+  ldrLit(0, 'lit_bodyver_off');    // 0x063B0000 - 0x06280000 = 0x130000
+  ldrRegW(0, 9, 0);                // r0 = (ver1 << 16) | ver0
+  lsrsImm(1, 0, 16);               // r1 = ver1
+  lslsImm(0, 0, 16);
+  lsrsImm(0, 0, 16);               // r0 = ver0
+  cmpReg(0, 1);
+  bne('fail_exit');
+  cmpImm(0, 0);
+  beq('fail_exit');
+  ldrLit(1, 'lit_0290');           // 0x00000290
+  cmpReg(0, 1);
+  bhi('fail_exit');
+
   // 8c. 共享钩子防崩守卫（不设门禁自保限制：允许移除门禁还原 41 98 64 23，也允许任意升级/替换
   //     0x070F8000 门禁，但禁止损坏 0x068C7274 指令或跳转至未写入的全 FF 空洞导致通道 4 崩溃）
   ldrLit(0, 'lit_hook_off');       // 0x068C7274 - 0x06280000
@@ -684,6 +699,8 @@ function buildInCameraGatePayloadV2(baseVa) {
   emitLit('lit_subver_off', 0x0681E9DE - PROG_BASE_LOW);
   emitLit('lit_d009', 0x0000D009);
   emitLit('lit_e00a', 0x0000E00A);
+  emitLit('lit_bodyver_off', 0x063B0000 - PROG_BASE_LOW);
+  emitLit('lit_0290', 0x00000290);
   emitLit('lit_hook_off', HOOK_VA - PROG_BASE_LOW);
   emitLit('lit_stock_hook', 0x23649841);
   emitLit('lit_gate_bw', encodeBW(HOOK_VA, GATE_CAVE_VA).readUInt32LE(0));
