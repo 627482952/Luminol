@@ -5,6 +5,7 @@
 > - **新手入门与构建流水线**：[PLUGIN_LIFECYCLE_GUIDE.md](PLUGIN_LIFECYCLE_GUIDE.md)（环境安装、插件模板、5 门禁构建命令与 SD 卡部署）  
 > - **核心工程与专项实战（本文）**：[DEVKIT_ENGINEERING_GUIDE.md](DEVKIT_ENGINEERING_GUIDE.md)  
 > - **硬件特性与原生固件架构**：[S5_HARDWARE_AND_FIRMWARE_ARCH.md](S5_HARDWARE_AND_FIRMWARE_ARCH.md)（SoC、MMU、外设 MMIO、UPD-v2 48 分区、启动链与原生子系统）  
+> - **测试工作流与双层 QEMU 仿真**：[TESTING_AND_QEMU_GUIDE.md](TESTING_AND_QEMU_GUIDE.md)（L0～L3 自动化验证、双层 QEMU 互补分工与失败取证）  
 > - **安全刷机规范**：[safe-updater/docs/SPEC.md](../safe-updater/docs/SPEC.md)  
 >
 > **证据标注约定**：`[实机]` = DC-S5 V2.9 真机实测/日志确认；`[反汇编]` = 官方解密固件 ARMv7 反汇编实证；`[QEMU]` = QEMU Cortex-A7 仿真验证。
@@ -56,7 +57,7 @@
   2. **Gate 2**：Host 原生单元测试（Thumb-16/32 序言分类器、链式 Hook 增删/回滚、UI 框架、A/B KV 存储）。
   3. **Gate 3**：ARMv7 交叉编译 + 5 项二进制审计——**FAT32 8.3 文件名**、**Zero-FPU（除非 Opt-in `S5_ALLOW_NEON`）**、**Zero-ARM-BLX**、**单函数静态栈 `<= 1024 B`（禁 VLA）**、**重定位白名单（仅 PC 相对 + 4B 对齐 `R_ARM_ABS32`/`R_ARM_TARGET1`，零未定义符号）**，以及 `.bss` 起始偏移零填充校验。
   4. **Gate 4**：零依赖 5 轮 AES-128-CBC 重打包 + `safe-updater --strict`（`FAIL=0, WARN=0`）硬门禁。
-  5. **Gate 5**：真实 `qemu-system-arm` (Cortex-A7) 11 场景仿真（开 1:1 MMU + 严格 FAT32 8.3 `0xA402` 复现 + OpenVG 像素/越界/128B 对齐断言 + 机内 Safe-To-Flash 门禁实跑 + KV A/B 断电回滚与策略 A 清理）。
+  5. **Gate 5**：真实 `qemu-system-arm` (Cortex-A7) 14 场景仿真（开 1:1 MMU + 严格 FAT32 8.3 `0xA402` 复现 + OpenVG 像素/越界/128B 对齐断言 + 机内 Safe-To-Flash 门禁实跑 + KV A/B 断电回滚与策略 A 清理 + 休眠 EGL 重建 + `dram_sleep` 热启清理）；可选通过 `tools/run_qemu_suite.py` 串联 3 个插件专项套件及 L3 `pvc03v` 全启动链硬件级冒烟测试（详见 [qemu/README.md](../qemu/README.md)）。
 
 ---
 

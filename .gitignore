@@ -1,6 +1,7 @@
 # Build & output artifacts
 build/
 out/
+qemu/build/
 sdk/include/generated/
 __pycache__/
 *.o

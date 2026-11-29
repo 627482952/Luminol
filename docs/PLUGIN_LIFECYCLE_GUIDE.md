@@ -6,6 +6,7 @@
 > - **新手入门与构建流水线（本文）**：[PLUGIN_LIFECYCLE_GUIDE.md](PLUGIN_LIFECYCLE_GUIDE.md)  
 > - **核心工程与专项实战**：[DEVKIT_ENGINEERING_GUIDE.md](DEVKIT_ENGINEERING_GUIDE.md)（15 条实机铁律、休眠/关机生命周期、视频/Open Gate/LUT/直出 JPEG/NEON 实战与 16 条历史踩坑总录）  
 > - **硬件特性与原生固件架构**：[S5_HARDWARE_AND_FIRMWARE_ARCH.md](S5_HARDWARE_AND_FIRMWARE_ARCH.md)（SoC、MMU、外设 MMIO、UPD-v2 48 分区、启动链与原生子系统）  
+> - **测试工作流与双层 QEMU 仿真**：[TESTING_AND_QEMU_GUIDE.md](TESTING_AND_QEMU_GUIDE.md)（L0 `doctor` / `check_docs`、L2 HLE vs L3 `pvc03v` 与失败取证排障）  
 > - **安全刷机规范**：[safe-updater/docs/SPEC.md](../safe-updater/docs/SPEC.md)
 
 ---
@@ -32,7 +33,7 @@
 | **Pillow** (`PIL`) + **numpy** + **思源黑体 / Noto Sans SC** | `Pillow 11+` / `numpy 1.26+`<br/>`NotoSansSC-VF.ttf` 或 `SourceHanSansSC-Regular.otf` | 重编 `S5_DK.BIN` 内置 3,755+ 常用汉字（GB2312 一级全覆盖 + 源码扫描补充）2-bit 抗锯齿字库 (`tools/gen_font_pack.py`) 及 QEMU OpenVG 像素级验证 | `pip install -r requirements.txt`；字体自动探测系统字体目录 / `S5_FONT_PATH`（可用 `--font` 覆盖） |
 | **Node.js**（零外部 npm 依赖） | `>= 20.15.0`（内置 `zlib.crc32`） | 运行 5 轮 AES-128-CBC 拆包/打包器 (`tools/pack_from_safe_updater.mjs`) 与内置 `safe-updater/` 强制 `--strict` 防变砖校验 | 系统 `PATH` 中的 `node` |
 | **宿主 C 编译器** (`gcc`) | GCC / MinGW | 编译并运行 Gate 2 Host 单元测试 (`tests/host_mock_test.c`) | 系统 `PATH` 中的 `gcc` |
-| **QEMU ARM** (`qemu-system-arm`) | `11.1.0` | 运行 Gate 5 真实 Cortex-A7 11 场景仿真测试套件 (`tools/verify_qemu.py`)，验证链式 Hook、UI/弹窗 OpenVG 渲染、KV A/B 持久存储与机内门禁 | 自动探测 `S5_QEMU` / 系统 `PATH`（可用 `--qemu` 覆盖） |
+| **QEMU ARM** (`qemu-system-arm`) | `8.2.2+` / `11.1.0` | 运行 Gate 5 真实 Cortex-A7 14 场景仿真测试套件 (`tools/verify_qemu.py`)，验证链式 Hook、UI/弹窗 OpenVG 渲染、KV A/B 持久存储、休眠/热启与机内门禁；通过 `./qemu/build_qemu.sh` 编译后还可运行 L3 `pvc03v` 全启动链仿真 | 自动探测 `S5_QEMU` / `qemu/build/qemu-system-arm` / 系统 `PATH`（可用 `--qemu` 覆盖） |
 | **Safe-Updater 基线包** | `S5___V29_SAFE_UPDATER_V2.bin` | 由内置 [safe-updater/](../safe-updater/README.md) 从官方 `S5___V29.bin` 生成的防变砖 V2.9 基线镜像（用于拆出纯净 `03_program` / `05_postboot1` / `07_postboot3` 校验符号与打包） | `build/S5___V29_SAFE_UPDATER_V2.bin`（首次构建可传 `--official <S5___V29.bin>` 自动生成，或用 `--safe-updater` 覆盖） |
 
 ### 环境一键自检
@@ -53,7 +54,7 @@ qemu-system-arm --version | head -n 1
 flowchart LR
     S1["1. 规划与寻址<br/>查 s5_v29.json<br/>定形态/菜单层级/Hook 点"] --> S2["2. 编码实现<br/>plugins/my_mod.c<br/>纯 C + S5CoreApi"]
     S2 --> S3["3. 编译与静态门禁<br/>8.3 / Zero-FPU / 栈<=1KB<br/>Reloc 白名单 -> .s5p"]
-    S3 --> S4["4. 自动化验证<br/>Host 单测 + Safe-Updater<br/>+ QEMU 11 场景仿真"]
+    S3 --> S4["4. 自动化验证<br/>Host 单测 + Safe-Updater<br/>+ QEMU 14 场景仿真"]
     S4 --> S5["5. SD 卡部署与灰度<br/>拷入 A:\MODS\<br/>显式写入 LIST.TXT"]
     S5 --> S6["6. 维护与演进<br/>全局设置查状态 / 改顺序<br/>停用自动清理 KV"]
     S6 -.->|"迭代仅重编 .s5p<br/>0 次擦写 NAND"| S2
@@ -303,7 +304,7 @@ python tools/build_devkit.py --mod-only
 # 全量构建（含 Stage-1 引导器与 90MB 底座固件 S5___V29_DEVKIT_BASE.bin，47/48 分区 0 字节差异）
 python tools/build_devkit.py
 
-# 仅复核现有产物（Safe-Updater v2 --strict + QEMU 11 场景）
+# 仅复核现有产物（Safe-Updater v2 --strict + QEMU 14 场景）
 python tools/build_devkit.py --verify-only
 ```
 
@@ -345,7 +346,7 @@ python tools/build_devkit.py --verify-only
 
 ---
 
-## 六、阶段 4：自动化测试与 QEMU 11 场景仿真验证
+## 六、阶段 4：自动化测试与双层 QEMU（14 场景 HLE + `pvc03v` 全启动链）仿真验证
 
 每次构建均自动串联 5 道门禁，任何一道失败均阻止发布：
 
@@ -354,10 +355,10 @@ flowchart LR
     G1["Gate 1<br/>SSOT 注册表核验<br/>+ 3,755+ 中文字库"] --> G2["Gate 2<br/>Host 单元测试<br/>Hook + UI + 弹窗 + KV"]
     G2 --> G3["Gate 3<br/>ARMv7 交叉编译<br/>+ 5 项静态安全审计"]
     G3 --> G4["Gate 4<br/>Safe-Updater v2<br/>--strict 防变砖校验"]
-    G4 --> G5["Gate 5<br/>QEMU 11.1.0<br/>Cortex-A7 11 场景实测"]
+    G4 --> G5["Gate 5<br/>QEMU Cortex-A7<br/>14 场景实测"]
 ```
 
-其中 Gate 5（`tools/verify_qemu.py`）覆盖 **11 组真实 ARMv7 仿真场景**，包括无卡直通、热插卡加载、双卡槽 CRC 容灾、连续崩溃熔断、显式 `LIST.TXT` 隔离、正/反序链式 Hook 与原子卸载、机内刷前门禁实时跑通、**OpenVG 960×640 全屏纯黑/全局设置/模态弹窗/3,755+ 汉字实机级出图校验（含 128B 对齐与 VG 状态零污染断言）**，以及统一 KV A/B 断电回滚与策略 A 自动清理。
+其中 Gate 5（`tools/verify_qemu.py`）覆盖 **14 组真实 ARMv7 仿真场景**，包括无卡直通、热插卡加载、双卡槽 CRC 容灾、连续崩溃熔断、显式 `LIST.TXT` 隔离、正/反序链式 Hook 与原子卸载、机内刷前门禁实时跑通、**OpenVG 960×640 全屏纯黑/全局设置/模态弹窗/3,755+ 汉字实机级出图校验（含 128B 对齐与 VG 状态零污染断言）**、统一 KV A/B 断电回滚与策略 A 自动清理、休眠/唤醒 EGL 上下文拆毁重建、1024×768/NEON 实机保真以及 `dram_sleep` 免拔电池热启自清理。此外可通过 `tools/doctor.py` 做 `< 1s` 环境/产物/文档预检，或通过 `tools/run_qemu_suite.py` 串联 3 个插件专项套件与 L3 `pvc03v` 全启动链硬件级仿真（见 [qemu/README.md](../qemu/README.md)）。
 
 ### 常见构建与加载错误码速查
 

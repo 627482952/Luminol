@@ -8,7 +8,7 @@ Built strictly on top of lumix-s5-safe-updater's S5___V29_SAFE_UPDATER.bin:
       2. 0x070FA000 (~1 KB minimal Stage-1 bootstrapper with ZERO hardcoded feature hooks!)
       3. ONLY 2 transparent bootstrap triggers (0x064759C6 & 0x06642F5C).
   - SD Card Deployment:
-      A:\\S5_DEVKIT.BIN       (Stage-2 Core Runtime: Chained Hook Engine + Explicit LIST.TXT Loader)
+      A:\\S5_DK.BIN           (Stage-2 Core Runtime: Chained Hook Engine + Explicit LIST.TXT Loader)
       A:\\MODS\\LIST.TXT       (Strict explicit startup & chained hook execution order)
       A:\\MODS\\*.s5p          (Independent relocatable "S5P1" plugins; unlisted files NEVER load!)
 """
@@ -32,6 +32,11 @@ from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
 DEVKIT_ROOT = Path(__file__).resolve().parent.parent
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+from qemu_common import find_default_qemu  # noqa: E402
+
 SAFE_UPDATER_DIR = DEVKIT_ROOT / "safe-updater"
 SAFE_UPDATER_BUILD = SAFE_UPDATER_DIR / "tools" / "build_s5_v29_safe_updater.mjs"
 SAFE_UPDATER_VERIFY = SAFE_UPDATER_DIR / "tools" / "verify_s5_v29_flash_safety.mjs"
@@ -83,27 +88,6 @@ def resolve_arm_tool(arm_bin: Path | None, tool: str) -> str:
     )
 
 
-def find_default_qemu() -> Path | None:
-    for env_key in ("S5_QEMU", "QEMU_ARM"):
-        v = os.environ.get(env_key)
-        if v and Path(v).is_file():
-            return Path(v)
-    found = shutil.which("qemu-system-arm")
-    if found:
-        return Path(found).resolve()
-    candidates = [
-        Path.home() / "Tools" / "qemu" / _exe("qemu-system-arm"),
-    ]
-    if os.name == "nt":
-        for prog_dir in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
-            if prog_dir:
-                candidates.append(Path(prog_dir) / "qemu" / "qemu-system-arm.exe")
-    for c in candidates:
-        if c.is_file():
-            return c
-    return None
-
-
 DEFAULT_ARM_BIN = find_default_arm_bin()
 DEFAULT_QEMU = find_default_qemu()
 
@@ -114,6 +98,8 @@ BOOT_ENV_CLEAR_SIZE = 0x4000
 APP_STATE_VA = 0x07200000
 APP_STATE_CLEAR_SIZE = 0x8000  # 16 KB app state + 16 KB Low-VA trampoline pool
 MOD_LOAD_VA = 0x07100000
+MOD_CODE_LIMIT = 0x00100000  # 1 MiB Stage-2 Core budget (0x07100000..0x071FFFFF)
+MOD_CODE_WARN_FREE = 16384
 S5_DK_HDR_MAGIC = 0x4B443553   # "S5DK"
 S5_DK_ABI_MAJOR = 3
 S5_PLG_HDR_MAGIC = 0x31503553  # "S5P1"
@@ -330,6 +316,21 @@ def main() -> None:
     ap.add_argument("--version-bcd", default="0x0300")
     ap.add_argument("--mod-only", action="store_true")
     ap.add_argument("--verify-only", action="store_true")
+    ap.add_argument(
+        "--with-plugin-tests",
+        action="store_true",
+        help="Also run standalone L2 plugin QEMU E2E suites (neon, v_patch, lut17) via run_qemu_suite.py",
+    )
+    ap.add_argument(
+        "--with-pvc03v",
+        action="store_true",
+        help="Also run L3 full-chain pvc03v QEMU boot smoke test after Gate 5",
+    )
+    ap.add_argument(
+        "--all-tests",
+        action="store_true",
+        help="Run all L2 plugin suites AND L3 pvc03v full-chain smoke test after Gate 5",
+    )
     args = ap.parse_args()
 
     t0 = time.perf_counter()
@@ -413,7 +414,7 @@ def main() -> None:
         syms_obj = build_dir / "s5_fw_syms.o"
         subprocess.run([gcc, "-mcpu=cortex-a7+nofp", "-mthumb", "-c", str(gen_dir / "s5_fw_syms.S"), "-o", str(syms_obj)], check=True)
 
-        # 3A: Build Stage-2 Core Runtime S5_DEVKIT.BIN (pad to exact __s5_bss_start for 0-byte BSS drift!)
+        # 3A: Build Stage-2 Core Runtime S5_DK.BIN (pad to exact __s5_bss_start for 0-byte BSS drift!)
         mod_payload, mod_bss, mod_syms, mod_stk, _ = compile_and_link(
             args.arm_bin,
             [
@@ -428,12 +429,23 @@ def main() -> None:
             syms_obj, gen_dir / "s5_mod.ld", build_dir, "s5_devkit_core",
             extra_ld=["-Wl,-u,core_shutdown", "-Wl,-u,s5_plugin_trace_clear", "-Wl,-u,s5_ui_on_poll_tick"],
         )
-        print(f"[PASS] Gate 3 [s5_devkit_core]: payload={len(mod_payload)} B, bss={mod_bss} B, Zero-FPU=OK, Zero-ARM-BLX=OK, max_stack={mod_stk} B")
         bss_off = mod_syms["__s5_bss_start"] - MOD_LOAD_VA
         assert len(mod_payload) <= bss_off
         if len(mod_payload) < bss_off:
             mod_payload = mod_payload + b"\x00" * (bss_off - len(mod_payload))
         assert len(mod_payload) == bss_off
+        mod_used = len(mod_payload) + mod_bss
+        mod_free = MOD_CODE_LIMIT - mod_used
+        print(
+            f"[PASS] Gate 3 [s5_devkit_core]: payload={len(mod_payload)} B, bss={mod_bss} B, "
+            f"total={mod_used}/{MOD_CODE_LIMIT} B (free={mod_free} B), "
+            f"Zero-FPU=OK, Zero-ARM-BLX=OK, max_stack={mod_stk} B"
+        )
+        if mod_free < MOD_CODE_WARN_FREE:
+            print(
+                f"[WARN] MOD_CODE headroom is tight: only {mod_free} B free in 1 MiB Core budget "
+                f"(< {MOD_CODE_WARN_FREE} B threshold)."
+            )
 
         mod_entry = mod_syms["s5_devkit_main"] | 1
         mod_crc = zlib.crc32(mod_payload) & 0xFFFFFFFF
@@ -468,6 +480,8 @@ def main() -> None:
             "total_bytes": len(mod_hdr) + len(mod_payload),
             "payload_bytes": len(mod_payload),
             "bss_bytes": mod_bss,
+            "mod_code_limit_bytes": MOD_CODE_LIMIT,
+            "mod_code_free_bytes": MOD_CODE_LIMIT - (len(mod_payload) + mod_bss),
             "entry_addr": f"0x{mod_entry:08X}",
             "crc32": f"0x{mod_crc:08X}",
             "sha256": hashlib.sha256(mod_hdr + mod_payload).hexdigest(),
@@ -533,8 +547,8 @@ def main() -> None:
             str(out_fw), "--strict",
         ], check=True)
 
-    # GATE 5: Real QEMU 11.1.0 Cortex-A7 11-Scenario Verification (Chained + LIST.TXT + UI 960x640 OpenVG + KV)
-    print("\n--- [Gate 5] Real QEMU 11.1.0 Cortex-A7 11-Scenario Verification (Chained + LIST.TXT + UI OpenVG + KV) ---")
+    # GATE 5: Real QEMU Cortex-A7 14-Scenario Verification (Chained + LIST.TXT + UI 960x640 OpenVG + KV)
+    print("\n--- [Gate 5] Real QEMU Cortex-A7 14-Scenario Verification (Chained + LIST.TXT + UI OpenVG + KV) ---")
     if args.qemu is None or not args.qemu.is_file():
         raise SystemExit(
             f"qemu-system-arm binary not found: {args.qemu}\n"
@@ -548,6 +562,24 @@ def main() -> None:
         "--mod-manifest", str(build_dir / "mod_manifest.json"),
         "--qemu", str(args.qemu),
     ], check=True)
+
+    extra_suites: list[str] = []
+    if args.with_plugin_tests or args.all_tests:
+        extra_suites.extend(["neon", "vpatch", "lut17"])
+    if args.with_pvc03v or args.all_tests:
+        extra_suites.append("pvc03v")
+    if extra_suites:
+        print(f"\n--- [Gate 5+] Extended Multi-Tier QEMU Suites ({', '.join(extra_suites)}) ---")
+        subprocess.run([
+            sys.executable, str(DEVKIT_ROOT / "tools" / "run_qemu_suite.py"),
+            "--only", ",".join(extra_suites),
+            "--skip-doctor",
+            "--firmware", str(out_fw),
+            "--mod-bin", str(out_mod),
+            "--mods-dir", str(mods_out_dir),
+            "--mod-manifest", str(build_dir / "mod_manifest.json"),
+            "--qemu", str(args.qemu),
+        ], check=True)
 
     dt = round(time.perf_counter() - t0, 2)
     print("\n========================================================================")

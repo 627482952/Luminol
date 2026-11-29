@@ -14,6 +14,7 @@ Tests the REAL compiled ARMv7 Thumb-2 lut17.s5p running inside S5___V29_DEVKIT_B
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import struct
@@ -279,12 +280,14 @@ def eval_legacy_beef9_rmse(orig_y: bytes, orig_c: bytes, s5l_bytes: bytes, rgb_f
 
 
 def main() -> None:
+    ap = vq.add_common_qemu_args(argparse.ArgumentParser(description="Real Cortex-A7 QEMU E2E test for lut17.s5p"))
+    args = ap.parse_args()
     t0 = time.perf_counter()
-    qemu_bin = Path(r"C:\Users\liiii\Tools\qemu\qemu-system-arm.exe")
-    fw_bin = DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_BASE.bin"
-    mod_bin = DEVKIT_ROOT / "out" / "S5_DK.BIN"
-    lut17_bin = DEVKIT_ROOT / "out" / "mods" / "lut17.s5p"
-    mod_man = json.loads((DEVKIT_ROOT / "build" / "mod_manifest.json").read_text(encoding="utf-8"))
+    qemu_bin = vq.resolve_qemu_bin(args.qemu)
+    fw_bin = args.firmware
+    mod_bin = args.mod_bin
+    lut17_bin = args.mods_dir / "lut17.s5p"
+    mod_man = json.loads(args.mod_manifest.read_text(encoding="utf-8"))
     exp = mod_man["exported_symbols"]
     ledger_addr = int(exp["g_plugin_ledger"], 16)
     core_shutdown_addr = int(exp["core_shutdown"], 16)

@@ -1,0 +1,81 @@
+--- a/hw/timer/arm_timer.c
++++ b/hw/timer/arm_timer.c
+@@ -36,6 +36,7 @@
+     int freq;
+     int int_level;
+     qemu_irq irq;
++    bool load_rearms_oneshot; /* S5 opt-in: LOAD restarts an enabled one-shot. */
+ } arm_timer_state;
+ 
+ /* Check all active timers, and schedule the next timer interrupt.  */
+@@ -59,6 +60,14 @@
+     case 6: /* TimerBGLoad */
+         return s->limit;
+     case 1: /* TimerValue */
++        /* pvc03v bring-up: the firmware uses the SP804 as a free-running
++         * time base but programs only the interrupt-enable bit, leaving
++         * ENABLE clear.  Return a virtual decrementing count in that case
++         * so delay loops make progress instead of spinning on zero. */
++        if (!(s->control & TIMER_CTRL_ENABLE)) {
++            return 0xFFFFFFFFu -
++                   (uint32_t)(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1000);
++        }
+         return ptimer_get_count(s->timer);
+     case 2: /* TimerControl */
+         return s->control;
+@@ -107,6 +116,18 @@
+         s->limit = value;
+         ptimer_transaction_begin(s->timer);
+         arm_timer_recalibrate(s, 1);
++        /*
++         * ARM DDI 0271D 2.2.6: writing LOAD retriggers an enabled one-shot.
++         * QEMU's ptimer stops internally after expiry even though the guest
++         * ENABLE bit remains set; the original S5 startup code rearms later
++         * stages by writing only LOAD.  Opt-in so other boards keep the
++         * existing QEMU behaviour.
++         */
++        if (s->load_rearms_oneshot &&
++            (s->control & TIMER_CTRL_ENABLE) &&
++            (s->control & TIMER_CTRL_ONESHOT)) {
++            ptimer_run(s->timer, 1);
++        }
+         ptimer_transaction_commit(s->timer);
+         break;
+     case 1: /* TimerValue */
+@@ -202,6 +223,7 @@
+     uint32_t freq0, freq1;
+     int level[2];
+     qemu_irq irq;
++    bool load_rearms_oneshot;
+ };
+ 
+ static const uint8_t sp804_ids[] = {
+@@ -216,6 +238,10 @@
+ {
+     SP804State *s = (SP804State *)opaque;
+ 
++    if (getenv("PVC03V_SP804_TRACE")) {
++        fprintf(stderr, "pvc03v.sp804: irq=%d level=%d merge=%d\n",
++                irq, level, s->level[0] || s->level[1]);
++    }
+     s->level[irq] = level;
+     qemu_set_irq(s->irq, s->level[0] || s->level[1]);
+ }
+@@ -305,6 +331,8 @@
+ 
+     s->timer[0] = arm_timer_init(s->freq0);
+     s->timer[1] = arm_timer_init(s->freq1);
++    s->timer[0]->load_rearms_oneshot = s->load_rearms_oneshot;
++    s->timer[1]->load_rearms_oneshot = s->load_rearms_oneshot;
+     s->timer[0]->irq = qemu_allocate_irq(sp804_set_irq, s, 0);
+     s->timer[1]->irq = qemu_allocate_irq(sp804_set_irq, s, 1);
+ }
+@@ -390,6 +418,8 @@
+ static Property sp804_properties[] = {
+     DEFINE_PROP_UINT32("freq0", SP804State, freq0, 1000000),
+     DEFINE_PROP_UINT32("freq1", SP804State, freq1, 1000000),
++    DEFINE_PROP_BOOL("load-rearms-oneshot", SP804State,
++                     load_rearms_oneshot, false),
+     DEFINE_PROP_END_OF_LIST(),
+ };
+ 
