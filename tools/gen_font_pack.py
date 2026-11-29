@@ -87,7 +87,23 @@ def gb2312_level1_hanzi() -> list[str]:
     return out
 
 
-def load_source_han_sans(size: int, weight: int, override: Path | None = None) -> tuple[ImageFont.FreeTypeFont, Path]:
+def _pick_ttc_sc_index(font_path: Path, size: int) -> int:
+    """For TTC/OTC collections (e.g. NotoSansCJK-Regular.ttc), select the Simplified Chinese face."""
+    if font_path.suffix.lower() not in (".ttc", ".otc"):
+        return 0
+    for idx in range(16):
+        try:
+            f = ImageFont.truetype(str(font_path), size, index=idx)
+            family, _style = f.getname()
+            fam_u = family.upper()
+            if "SC" in fam_u.split() or fam_u.endswith("SC") or "SIMPLIFIED" in fam_u:
+                return idx
+        except OSError:
+            break
+    return 0
+
+
+def load_source_han_sans(size: int, weight: int, override: Path | None = None) -> tuple[ImageFont.FreeTypeFont, Path, int]:
     paths = ([override] if override else []) + candidate_font_paths()
     font_path = next((p for p in paths if p and p.exists()), None)
     if font_path is None:
@@ -95,14 +111,15 @@ def load_source_han_sans(size: int, weight: int, override: Path | None = None) -
             "Source Han Sans SC / Noto Sans SC font not found! "
             "Install Noto Sans SC / Source Han Sans SC, set S5_FONT_PATH, or pass --font <path>."
         )
-    font = ImageFont.truetype(str(font_path), size)
+    face_idx = _pick_ttc_sc_index(font_path, size)
+    font = ImageFont.truetype(str(font_path), size, index=face_idx)
     try:
         axes = font.get_variation_axes()
         if axes:
             font.set_variation_by_axes([weight])
     except OSError:
         pass
-    return font, font_path
+    return font, font_path, face_idx
 
 
 def scan_c_string_chars(scan_dirs: list[Path]) -> set[str]:
@@ -275,8 +292,8 @@ def build_font_header(
     font_override: Path | None = None,
 ) -> None:
     MAX_CELL = 28
-    font27, used_path = load_source_han_sans(27, 450, font_override)
-    font21, _ = load_source_han_sans(21, 450, font_override)
+    font27, used_path, face_idx = load_source_han_sans(27, 450, font_override)
+    font21, _, _ = load_source_han_sans(21, 450, font_override)
 
     gb_l1 = gb2312_level1_hanzi()
     scanned = scan_c_string_chars(scan_dirs)
@@ -357,11 +374,19 @@ def build_font_header(
     ]
     out_header.write_text("\n".join(lines), encoding="utf-8")
     total_ro = len(entries) * 12 + len(blob)
+    face_label = f"{used_path.name}"
+    if used_path.suffix.lower() in (".ttc", ".otc"):
+        face_label += f" [index={face_idx}, {font27.getname()[0]}]"
     print(
-        f"[PASS] Generated {out_header.name} ({used_path.name}): "
+        f"[PASS] Generated {out_header.name} ({face_label}): "
         f"{len(chars_s0)} Style-0 (GB2312 L1={len(gb_l1)} + ASCII/punct) + {len(chars_s1)} Style-1 native glyphs, "
         f"2-bit AA blob={len(blob):,} B, table={len(entries)*12:,} B, total_rodata={total_ro:,} B"
     )
+    if total_ro > 542_000:
+        print(
+            f"[WARN] Font rodata {total_ro:,} B exceeds safe S5_DK.BIN 1 MB budget (~542,000 B); "
+            f"link may overflow MOD_CODE. Prefer variable font NotoSansSC-VF.ttf via --font or S5_FONT_PATH."
+        )
 
 
 def main() -> None:

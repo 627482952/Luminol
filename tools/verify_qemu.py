@@ -48,10 +48,13 @@ def find_default_qemu() -> Path | None:
         v = os.environ.get(env_key)
         if v and Path(v).is_file():
             return Path(v)
+    exe = "qemu-system-arm.exe" if os.name == "nt" else "qemu-system-arm"
+    local_built = DEVKIT_ROOT / "qemu" / "build" / exe
+    if local_built.is_file():
+        return local_built
     found = shutil.which("qemu-system-arm")
     if found:
         return Path(found).resolve()
-    exe = "qemu-system-arm.exe" if os.name == "nt" else "qemu-system-arm"
     candidates = [Path.home() / "Tools" / "qemu" / exe]
     if os.name == "nt":
         for prog_dir in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
@@ -63,6 +66,27 @@ def find_default_qemu() -> Path | None:
     return None
 
 
+def resolve_qemu_bin(override: Path | None = None) -> Path:
+    """Resolve qemu-system-arm from CLI override, S5_QEMU/QEMU_ARM, local pvc03v build, or PATH."""
+    cand = override if override is not None else find_default_qemu()
+    if cand is None or not cand.is_file():
+        raise SystemExit(
+            f"qemu-system-arm binary not found: {cand}\n"
+            f"Install QEMU ARM and add it to PATH, build ./qemu/build_qemu.sh, "
+            f"set S5_QEMU, or pass --qemu <path>."
+        )
+    return cand
+
+
+def add_common_qemu_args(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    ap.add_argument("--firmware", type=Path, default=DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_BASE.bin")
+    ap.add_argument("--mod-bin", type=Path, default=DEVKIT_ROOT / "out" / "S5_DK.BIN")
+    ap.add_argument("--mods-dir", type=Path, default=DEVKIT_ROOT / "out" / "mods")
+    ap.add_argument("--mod-manifest", type=Path, default=DEVKIT_ROOT / "build" / "mod_manifest.json")
+    ap.add_argument("--qemu", type=Path, default=None, help="Path to qemu-system-arm binary (default: auto-detect S5_QEMU/PATH)")
+    return ap
+
+
 DEFAULT_QEMU = find_default_qemu()
 IDENTITY = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
 
@@ -71,6 +95,15 @@ def pick_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def pick_port_pair() -> tuple[int, int]:
+    """Bind two distinct ephemeral TCP ports simultaneously to eliminate qp == gp races."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, \
+         socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
+        s1.bind(("127.0.0.1", 0))
+        s2.bind(("127.0.0.1", 0))
+        return s1.getsockname()[1], s2.getsockname()[1]
 
 
 def connect_tcp(port: int, proc: subprocess.Popen, timeout: float = 15.0) -> socket.socket:
@@ -244,10 +277,24 @@ class QemuBox:
     def __init__(self, qemu_bin: Path, ram: str, loads: list[tuple[Path, int]], log_dir: Path):
         self.qemu_bin, self.ram, self.loads, self.log_dir = qemu_bin, ram, loads, log_dir
         self.proc = self.qmp = self.gdb = self.errf = None
+        self.stderr_path = self.log_dir / "qemu-stderr.log"
+
+    def _stderr_tail(self, max_lines: int = 20) -> str:
+        try:
+            if self.errf and not self.errf.closed:
+                self.errf.flush()
+            if self.stderr_path.is_file():
+                lines = self.stderr_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                tail = [ln for ln in lines[-max_lines:] if ln.strip()]
+                if tail:
+                    return "\n".join(tail)
+        except OSError:
+            pass
+        return ""
 
     def __enter__(self):
         self.log_dir.mkdir(parents=True, exist_ok=True)
-        qp, gp = pick_port(), pick_port()
+        qp, gp = pick_port_pair()
         cmd = [
             str(self.qemu_bin), "-M", "none", "-cpu", "cortex-a7", "-m", self.ram,
             "-S", "-accel", "tcg,thread=single", "-display", "none", "-monitor", "none",
@@ -257,11 +304,18 @@ class QemuBox:
         ]
         for p, a in self.loads:
             cmd += ["-device", f"loader,file={p},addr=0x{a:x},force-raw=on"]
-        self.errf = (self.log_dir / "qemu-stderr.log").open("wb")
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=self.errf)
-        self.qmp = QMP(connect_tcp(qp, self.proc))
-        self.gdb = GDB(connect_tcp(gp, self.proc))
-        return self
+        self.errf = self.stderr_path.open("wb")
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=self.errf)
+            self.qmp = QMP(connect_tcp(qp, self.proc))
+            self.gdb = GDB(connect_tcp(gp, self.proc))
+            return self
+        except Exception as exc:
+            tail = self._stderr_tail()
+            self.__exit__(None, None, None)
+            if tail:
+                raise type(exc)(f"{exc}\n--- qemu-stderr.log (tail) ---\n{tail}") from exc
+            raise
 
     def __exit__(self, *_):
         if self.qmp:
@@ -270,15 +324,26 @@ class QemuBox:
             except Exception:
                 pass
             self.qmp.close()
+            self.qmp = None
         if self.gdb:
             self.gdb.close()
+            self.gdb = None
         if self.proc:
             try:
                 self.proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+                try:
+                    self.proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+            self.proc = None
         if self.errf:
-            self.errf.close()
+            try:
+                self.errf.close()
+            except OSError:
+                pass
+            self.errf = None
 
 
 def u32_to_f32(u: int) -> float:
@@ -981,18 +1046,9 @@ def test_in_camera_safe_gate(qemu_bin: Path, fw_bin: Path, prog_bin: Path, comp_
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--firmware", type=Path, default=DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_BASE.bin")
-    ap.add_argument("--mod-bin", type=Path, default=DEVKIT_ROOT / "out" / "S5_DK.BIN")
-    ap.add_argument("--mods-dir", type=Path, default=DEVKIT_ROOT / "out" / "mods")
-    ap.add_argument("--mod-manifest", type=Path, default=DEVKIT_ROOT / "build" / "mod_manifest.json")
-    ap.add_argument("--qemu", type=Path, default=DEFAULT_QEMU, help="Path to qemu-system-arm binary (default: auto-detect PATH/S5_QEMU)")
+    ap = add_common_qemu_args(argparse.ArgumentParser())
     args = ap.parse_args()
-    if args.qemu is None or not args.qemu.is_file():
-        raise SystemExit(
-            f"qemu-system-arm binary not found: {args.qemu}\n"
-            f"Install QEMU ARM and add it to PATH, set S5_QEMU, or pass --qemu <path>."
-        )
+    args.qemu = resolve_qemu_bin(args.qemu)
 
     t_all = time.perf_counter()
     mod_bytes = args.mod_bin.read_bytes()

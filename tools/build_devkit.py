@@ -88,6 +88,9 @@ def find_default_qemu() -> Path | None:
         v = os.environ.get(env_key)
         if v and Path(v).is_file():
             return Path(v)
+    local_built = DEVKIT_ROOT / "qemu" / "build" / _exe("qemu-system-arm")
+    if local_built.is_file():
+        return local_built
     found = shutil.which("qemu-system-arm")
     if found:
         return Path(found).resolve()
@@ -114,6 +117,8 @@ BOOT_ENV_CLEAR_SIZE = 0x4000
 APP_STATE_VA = 0x07200000
 APP_STATE_CLEAR_SIZE = 0x8000  # 16 KB app state + 16 KB Low-VA trampoline pool
 MOD_LOAD_VA = 0x07100000
+MOD_CODE_LIMIT = 0x00100000  # 1 MiB Stage-2 Core budget (0x07100000..0x071FFFFF)
+MOD_CODE_WARN_FREE = 16384
 S5_DK_HDR_MAGIC = 0x4B443553   # "S5DK"
 S5_DK_ABI_MAJOR = 3
 S5_PLG_HDR_MAGIC = 0x31503553  # "S5P1"
@@ -330,6 +335,11 @@ def main() -> None:
     ap.add_argument("--version-bcd", default="0x0300")
     ap.add_argument("--mod-only", action="store_true")
     ap.add_argument("--verify-only", action="store_true")
+    ap.add_argument(
+        "--with-plugin-tests",
+        action="store_true",
+        help="Also run standalone plugin QEMU E2E suites (neon, v_patch, lut17) after Gate 5",
+    )
     args = ap.parse_args()
 
     t0 = time.perf_counter()
@@ -428,7 +438,18 @@ def main() -> None:
             syms_obj, gen_dir / "s5_mod.ld", build_dir, "s5_devkit_core",
             extra_ld=["-Wl,-u,core_shutdown", "-Wl,-u,s5_plugin_trace_clear", "-Wl,-u,s5_ui_on_poll_tick"],
         )
-        print(f"[PASS] Gate 3 [s5_devkit_core]: payload={len(mod_payload)} B, bss={mod_bss} B, Zero-FPU=OK, Zero-ARM-BLX=OK, max_stack={mod_stk} B")
+        mod_used = len(mod_payload) + mod_bss
+        mod_free = MOD_CODE_LIMIT - mod_used
+        print(
+            f"[PASS] Gate 3 [s5_devkit_core]: payload={len(mod_payload)} B, bss={mod_bss} B, "
+            f"total={mod_used}/{MOD_CODE_LIMIT} B (free={mod_free} B), "
+            f"Zero-FPU=OK, Zero-ARM-BLX=OK, max_stack={mod_stk} B"
+        )
+        if mod_free < MOD_CODE_WARN_FREE:
+            print(
+                f"[WARN] MOD_CODE headroom is tight: only {mod_free} B free in 1 MiB Core budget "
+                f"(< {MOD_CODE_WARN_FREE} B threshold)."
+            )
         bss_off = mod_syms["__s5_bss_start"] - MOD_LOAD_VA
         assert len(mod_payload) <= bss_off
         if len(mod_payload) < bss_off:
@@ -468,6 +489,8 @@ def main() -> None:
             "total_bytes": len(mod_hdr) + len(mod_payload),
             "payload_bytes": len(mod_payload),
             "bss_bytes": mod_bss,
+            "mod_code_limit_bytes": MOD_CODE_LIMIT,
+            "mod_code_free_bytes": MOD_CODE_LIMIT - (len(mod_payload) + mod_bss),
             "entry_addr": f"0x{mod_entry:08X}",
             "crc32": f"0x{mod_crc:08X}",
             "sha256": hashlib.sha256(mod_hdr + mod_payload).hexdigest(),
@@ -548,6 +571,18 @@ def main() -> None:
         "--mod-manifest", str(build_dir / "mod_manifest.json"),
         "--qemu", str(args.qemu),
     ], check=True)
+
+    if args.with_plugin_tests:
+        print("\n--- [Gate 5+] Standalone Plugin Cortex-A7 QEMU E2E Suites (neon + v_patch + lut17) ---")
+        for script_name in ("test_neon_qemu.py", "test_vpatch_qemu.py", "test_lut17_qemu.py"):
+            subprocess.run([
+                sys.executable, str(DEVKIT_ROOT / "tools" / script_name),
+                "--firmware", str(out_fw),
+                "--mod-bin", str(out_mod),
+                "--mods-dir", str(mods_out_dir),
+                "--mod-manifest", str(build_dir / "mod_manifest.json"),
+                "--qemu", str(args.qemu),
+            ], check=True)
 
     dt = round(time.perf_counter() - t0, 2)
     print("\n========================================================================")
