@@ -15,6 +15,7 @@
  *      Pass-2 rate-control deduplication (zero double-baking, zero 07_postboot3 touches).
  */
 #include "s5_plugin_abi.h"
+#include "s5_prof.h"
 #include <arm_neon.h>
 
 /* Verified Panasonic DC-S5 (MC801 V2.9) CDU Hardware JPEG Encoder hooks:
@@ -49,7 +50,6 @@
 #define ADDR_LIVE_CLOCK        0x08AA047Au /* Verified 0x06795EBE: u16 yr, u8 mon,day,hr,min,sec */
 
 /* Verified Panasonic DC-S5 (MC801 V2.9) 3-Core SMP uITRON RTOS addresses (03_program.bin) */
-#define ADDR_RTOS_TICK_MS      0x08AB6398u /* Core-0 1ms system tick counter (0x068E8074 ISR) */
 #define ADDR_RTOS_MAX_TID      0x08AA7FD4u /* Max valid task ID (0 in single-core QEMU) */
 #define ADDR_RTOS_TCB_TBL      0x08E15798u /* TCB pointer table [tid - 1] */
 #define FN_CRE_TSK             0x063BF4ADu /* int32_t cre_tsk(int32_t tid, const S5Ctsk *) */
@@ -144,23 +144,14 @@ typedef struct {
     uint32_t dt_ms;     /* RTOS 1ms wall-clock duration for this encode pass */
 } Lut17DiagRec;
 
-typedef struct {
-    uint64_t cyc_inv;   /* pre-row D-Cache clean+inv + dsb */
-    uint64_t cyc_pix;   /* NEON 17^3 tetrahedral kernel + tail */
-    uint64_t cyc_cln;   /* post-row D-Cache clean */
-    uint64_t cyc_wait;  /* SMP tail barrier wait */
-    uint32_t w;
-    uint32_t h;
-    uint32_t dt_ms;
-    uint32_t cpu_core;
-    uint32_t sctlr;
-    uint32_t par_y;
-    uint32_t par_lut;
-    uint32_t rows_done[3]; /* 0=main, 1=worker0, 2=worker1 */
-    uint32_t w_core[2];    /* actual MPIDR core observed by workers */
-    uint8_t  smp_used;     /* 1 if 3-core SMP dispatch ran on this frame */
-    uint8_t  cached_flags; /* bit0=y_cached, bit1=c_cached */
-} Lut17ProfStats;
+enum {
+    PROF_PH_INV  = 0u,
+    PROF_PH_PIX  = 1u,
+    PROF_PH_CLN  = 2u,
+    PROF_PH_WAIT = 3u,
+    PROF_PH_STMP = 4u,
+    PROF_PH_CNT  = 5u,
+};
 
 typedef struct {
     uint32_t y_va;
@@ -233,7 +224,7 @@ static char             s_active_title[24];
 /* Lock-free in-RAM diagnostic ring & hardware micro-profiler (flushed ONLY on UI click) */
 static Lut17DiagRec     s_diag_ring[DIAG_RING_MAX];
 static uint32_t         s_diag_wr     = 0u;
-static Lut17ProfStats   s_prof;
+static S5ProfSession    s_prof;
 
 /* 3-Core SMP dynamic 16-row work-stealing pool state */
 static S5LutJob         s_job         __attribute__((aligned(32)));
@@ -245,93 +236,8 @@ static uint32_t         s_w_pri       = 0u;
 static int32_t          s_w_rc[6]     = { 0, 0, 0, 0, 0, 0 }; /* cre0,aff0,sta0,cre1,aff1,sta1 */
 
 /* ============================================================================
- * Small Zero-Dependency Helpers (Hardware PMU, MMU PAR, SMP Atomics)
+ * Small Zero-Dependency Helpers (Strict Alignment Safe)
  * ============================================================================ */
-
-static inline uint32_t read_rtos_ms(void) {
-    return *(const volatile uint32_t *)(uintptr_t)ADDR_RTOS_TICK_MS;
-}
-
-static inline void pmu_enable_self(void) {
-    uint32_t pmcr = 0u;
-    __asm__ volatile("mrc p15, 0, %0, c9, c12, 0" : "=r"(pmcr));
-    /* E=1 (enable), D=0 (1:1 cycle precision) without disturbing existing counters */
-    pmcr = (pmcr & ~0x08u) | 0x01u;
-    __asm__ volatile("mcr p15, 0, %0, c9, c12, 0" :: "r"(pmcr));
-    __asm__ volatile("mcr p15, 0, %0, c9, c12, 1" :: "r"(0x80000000u));
-    __asm__ volatile("isb");
-}
-
-static inline uint32_t pmu_read_cyc(void) {
-    uint32_t c;
-    __asm__ volatile("mrc p15, 0, %0, c9, c13, 0" : "=r"(c));
-    return c;
-}
-
-static inline uint32_t read_mpidr_core(void) {
-    uint32_t v;
-    __asm__ volatile("mrc p15, 0, %0, c0, c0, 5" : "=r"(v));
-    return v & 3u;
-}
-
-static inline uint32_t read_sctlr(void) {
-    uint32_t v;
-    __asm__ volatile("mrc p15, 0, %0, c1, c0, 0" : "=r"(v));
-    return v;
-}
-
-static inline uint32_t read_mmu_par(uint32_t va) {
-    uint32_t par = 0u;
-    __asm__ volatile(
-        "mcr p15, 0, %1, c7, c8, 0\n\t"
-        "isb\n\t"
-        "mrc p15, 0, %0, c7, c4, 0"
-        : "=r"(par) : "r"(va) : "memory");
-    return par;
-}
-
-static inline uint32_t atomic_fetch_add_u32(volatile uint32_t *ptr, uint32_t val) {
-    uint32_t old, tmp, st;
-    __asm__ volatile(
-        "1:\n\t"
-        "ldrex %0, [%3]\n\t"
-        "add   %1, %0, %4\n\t"
-        "strex %2, %1, [%3]\n\t"
-        "cmp   %2, #0\n\t"
-        "bne   1b\n\t"
-        : "=&r"(old), "=&r"(tmp), "=&r"(st)
-        : "r"(ptr), "r"(val)
-        : "cc", "memory");
-    return old;
-}
-
-static inline void atomic_or_u32(volatile uint32_t *ptr, uint32_t mask) {
-    uint32_t tmp, st;
-    __asm__ volatile(
-        "1:\n\t"
-        "ldrex %0, [%2]\n\t"
-        "orr   %0, %0, %3\n\t"
-        "strex %1, %0, [%2]\n\t"
-        "cmp   %1, #0\n\t"
-        "bne   1b\n\t"
-        : "=&r"(tmp), "=&r"(st)
-        : "r"(ptr), "r"(mask)
-        : "cc", "memory");
-}
-
-static inline void atomic_and_not_u32(volatile uint32_t *ptr, uint32_t mask) {
-    uint32_t tmp, st;
-    __asm__ volatile(
-        "1:\n\t"
-        "ldrex %0, [%2]\n\t"
-        "bic   %0, %0, %3\n\t"
-        "strex %1, %0, [%2]\n\t"
-        "cmp   %1, #0\n\t"
-        "bne   1b\n\t"
-        : "=&r"(tmp), "=&r"(st)
-        : "r"(ptr), "r"(mask)
-        : "cc", "memory");
-}
 
 static inline uint8_t clamp_u8(int32_t v) {
     uint32_t out;
@@ -1086,13 +992,13 @@ static void apply_lut17_nv16_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
     const uint8x8_t tbl_23 = vld1_u8(BCAST_23);
 
     for (uint32_t row = r_start; row < r_end; ++row) {
-        uint32_t t0 = prof ? pmu_read_cyc() : 0u;
+        uint32_t t0 = prof ? s5_prof_cyc() : 0u;
         uint32_t y_row_va = y_va + row * ys;
         uint32_t c_row_va = c_va + row * cs;
         if (y_cached) dcache_clean_inv_span(y_row_va, span);
         if (c_cached) dcache_clean_inv_span(c_row_va, span);
         if (y_cached || c_cached) __asm__ volatile("dsb sy" ::: "memory");
-        uint32_t t1 = prof ? pmu_read_cyc() : 0u;
+        uint32_t t1 = prof ? s5_prof_cyc() : 0u;
 
         uint8_t *y_row = (uint8_t *)(uintptr_t)y_row_va;
         int8_t  *c_row = (int8_t  *)(uintptr_t)c_row_va;
@@ -1200,11 +1106,11 @@ static void apply_lut17_nv16_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
                                  cb_w >= cr_w, d0, d1, y_row + x, c_row + x);
         }
 
-        uint32_t t2 = prof ? pmu_read_cyc() : 0u;
+        uint32_t t2 = prof ? s5_prof_cyc() : 0u;
         if (y_cached) dcache_clean_span(y_row_va, span);
         if (c_cached) dcache_clean_span(c_row_va, span);
         if (prof) {
-            uint32_t t3 = pmu_read_cyc();
+            uint32_t t3 = s5_prof_cyc();
             prof->cyc_inv += (uint64_t)(uint32_t)(t1 - t0);
             prof->cyc_pix += (uint64_t)(uint32_t)(t2 - t1);
             prof->cyc_cln += (uint64_t)(uint32_t)(t3 - t2);
@@ -1218,14 +1124,14 @@ static void smp_worker_entry(uint32_t idx) {
     if (idx > 1u) idx = 0u;
     for (;;) {
         (void)fn_tslp(-1); /* TMO_FEVR: zero CPU usage between shots */
-        pmu_enable_self();
-        s_job.w_core[idx] = read_mpidr_core();
+        s5_prof_pmu_enable();
+        s_job.w_core[idx] = s5_prof_core_id();
         /* Dekker barrier: announce active_mask BEFORE checking running! */
-        atomic_or_u32(&s_job.active_mask, 1u << idx);
+        s5_atomic_or_u32(&s_job.active_mask, 1u << idx);
         __asm__ volatile("dmb sy" ::: "memory");
         if (s_job.running) {
             for (;;) {
-                uint32_t r0 = atomic_fetch_add_u32(&s_job.next_row, 16u);
+                uint32_t r0 = s5_atomic_fetch_add_u32(&s_job.next_row, 16u);
                 if (r0 >= s_job.h) break;
                 uint32_t r1 = r0 + 16u;
                 if (r1 > s_job.h) r1 = s_job.h;
@@ -1237,7 +1143,7 @@ static void smp_worker_entry(uint32_t idx) {
             __asm__ volatile("dsb sy" ::: "memory");
         }
         __asm__ volatile("dmb sy" ::: "memory");
-        atomic_and_not_u32(&s_job.active_mask, 1u << idx);
+        s5_atomic_and_not_u32(&s_job.active_mask, 1u << idx);
         __asm__ volatile("dsb sy" ::: "memory");
     }
 }
@@ -1314,9 +1220,9 @@ static void smp_ensure_init(uint32_t cur_core) {
 
 static void apply_lut17_nv16(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t h,
                              uint32_t ys, uint32_t cs, int y_cached, int c_cached, int use_dith,
-                             Lut17ProfStats *out_prof) {
+                             S5ProfSession *out_prof) {
     Lut17StripProf sp = { 0u, 0u, 0u };
-    uint32_t cur_core = read_mpidr_core();
+    uint32_t cur_core = s5_prof_core_id();
     uint64_t cyc_wait = 0u;
     uint8_t  smp_used = 0u;
 
@@ -1353,7 +1259,7 @@ static void apply_lut17_nv16(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t 
 
         /* Main core steals dynamic 16-row chunks in parallel with Core 1 & Core 2 */
         for (;;) {
-            uint32_t r0 = atomic_fetch_add_u32(&s_job.next_row, 16u);
+            uint32_t r0 = s5_atomic_fetch_add_u32(&s_job.next_row, 16u);
             if (r0 >= h) break;
             uint32_t r1 = r0 + 16u;
             if (r1 > h) r1 = h;
@@ -1366,7 +1272,7 @@ static void apply_lut17_nv16(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t 
         s_job.running = 0u;
         __asm__ volatile("dmb sy" ::: "memory");
 
-        uint32_t tw_prev = pmu_read_cyc();
+        uint32_t tw_prev = s5_prof_cyc();
         uint32_t spins = 0u;
         while (s_job.active_mask != 0u) {
             if (++spins < 4096u) {
@@ -1375,11 +1281,11 @@ static void apply_lut17_nv16(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t 
                 (void)fn_tslp(1); /* yield 1ms even in worst-case preemption */
                 spins = 0u;
             }
-            uint32_t tw_now = pmu_read_cyc();
+            uint32_t tw_now = s5_prof_cyc();
             cyc_wait += (uint64_t)(uint32_t)(tw_now - tw_prev);
             tw_prev = tw_now;
         }
-        uint32_t tw_end = pmu_read_cyc();
+        uint32_t tw_end = s5_prof_cyc();
         cyc_wait += (uint64_t)(uint32_t)(tw_end - tw_prev);
     } else {
         apply_lut17_nv16_strip(y_va, c_va, w, 0u, h, ys, cs,
@@ -1394,14 +1300,15 @@ static void apply_lut17_nv16(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t 
     __asm__ volatile("dsb sy" ::: "memory");
 
     if (out_prof) {
-        out_prof->cyc_inv      = sp.cyc_inv;
-        out_prof->cyc_pix      = sp.cyc_pix;
-        out_prof->cyc_cln      = sp.cyc_cln;
-        out_prof->cyc_wait     = cyc_wait;
+        out_prof->phase_cyc[PROF_PH_INV]  = sp.cyc_inv;
+        out_prof->phase_cyc[PROF_PH_PIX]  = sp.cyc_pix;
+        out_prof->phase_cyc[PROF_PH_CLN]  = sp.cyc_cln;
+        out_prof->phase_cyc[PROF_PH_WAIT] = cyc_wait;
         out_prof->cpu_core     = cur_core;
-        out_prof->rows_done[0] = s_job.rows_done[0];
-        out_prof->rows_done[1] = s_job.rows_done[1];
-        out_prof->rows_done[2] = s_job.rows_done[2];
+        out_prof->core_work[0] = s_job.rows_done[0];
+        out_prof->core_work[1] = s_job.rows_done[1];
+        out_prof->core_work[2] = s_job.rows_done[2];
+        out_prof->main_units   = w * s_job.rows_done[0];
         out_prof->w_core[0]    = s_job.w_core[0];
         out_prof->w_core[1]    = s_job.w_core[1];
         out_prof->smp_used     = smp_used;
@@ -1644,12 +1551,12 @@ static const uint8_t SEG7_MASK[10] = {
 };
 
 static uint32_t glyph_advance_256(char ch) {
-    if (ch >= '0' && ch <= '9') return 196u;
-    if (ch == '\'')             return 82u;
-    if (ch == ':')              return 96u;
-    if (ch == '.')              return 90u;
-    if (ch == ' ')              return 112u;
-    return 120u;
+    if (ch >= '0' && ch <= '9') return 224u;
+    if (ch == '\'')             return 96u;
+    if (ch == ':')              return 114u;
+    if (ch == '.')              return 106u;
+    if (ch == ' ')              return 132u;
+    return 138u;
 }
 
 /* Compute minimum squared distance in 0..256 normalized glyph space to any active LED segment */
@@ -1700,27 +1607,32 @@ static inline void quartz_blend_ycbcr(uint8_t y_in, int8_t cb_in, int8_t cr_in,
     if (b < 0) b = 0; else if (b > 255) b = 255;
 
     if (d2 < r_halo2) {
-        /* 1. Red emulsion halation bloom (quadratic radial falloff) */
+        /* 1. Pure luminous red-orange emulsion halation (screen/additive ONLY — never darkens photo!) */
         uint32_t t    = ((r_halo2 - d2) * 255u) / r_halo2;
         uint32_t halo = (t * t) >> 8;
-        int32_t  wr   = (int32_t)((halo * 208u) >> 8);
-        int32_t  wg   = (int32_t)((halo * 96u)  >> 8);
-        int32_t  wb   = (int32_t)((halo * 112u) >> 8);
+        int32_t  wr   = (int32_t)((halo * 168u) >> 8);
+        int32_t  wg   = (int32_t)((halo * 30u)  >> 8);
+        int32_t  wb   = (int32_t)((halo * 6u)   >> 8);
         r = r + (((255 - r) * wr) >> 8);
-        g = g + (((34  - g) * wg) >> 8);
-        b = b + (((6   - b) * wb) >> 8);
+        g = g + (((255 - g) * wg) >> 8);
+        b = b + (((255 - b) * wb) >> 8);
 
-        /* 2. Luminous quartz orange-red LED core with warm filament spine */
+        /* 2. Soft-focus translucent quartz orange-red LED core (~68% max opacity so texture shows through) */
         if (d2 < r_aa2) {
             uint32_t core;
-            int32_t  lr = 255, lg = 58, lb = 12;
+            int32_t  lr = 255, lg = 64, lb = 16;
             if (d2 <= r_core2) {
-                core = 242u;
-                uint32_t hot = ((r_core2 - d2) * 48u) / (r_core2 ? r_core2 : 1u);
-                lg += (int32_t)hot;        /* 58 -> 106 warm fiery orange-red center */
-                lb += (int32_t)(hot >> 1); /* 12 -> 36 */
+                /* Gentle optical peak at filament spine: 156..178 / 256 (~61%..70% translucent) */
+                uint32_t hot = ((r_core2 - d2) * 255u) / (r_core2 ? r_core2 : 1u);
+                core = 156u + ((hot * 22u) >> 8);
+                lg  += (int32_t)((hot * 44u) >> 8); /* 64 -> 108 warm vintage amber-red spine */
+                lb  += (int32_t)((hot * 20u) >> 8); /* 16 -> 36 */
             } else {
-                core = ((r_aa2 - d2) * 242u) / (r_aa2 - r_core2);
+                /* Smooth optical blur falloff across LED bar edge (even at 24MP 6000x4000!) */
+                uint32_t u = ((r_aa2 - d2) * 255u) / (r_aa2 - r_core2);
+                /* Smoothstep-like S-curve: (u*u*(768 - 2*u)) >> 16, approximated cleanly */
+                uint32_t s = (u * u) >> 8;
+                core = (s * 156u) >> 8;
             }
             r = r + (((lr - r) * (int32_t)core) >> 8);
             g = g + (((lg - g) * (int32_t)core) >> 8);
@@ -1771,10 +1683,10 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
         total_adv256 += a;
     }
     /* Trim trailing inter-digit kerning on the rightmost character */
-    if (total_adv256 > 44u) total_adv256 -= 44u;
+    if (total_adv256 > 72u) total_adv256 -= 72u;
 
     uint32_t text_w = (total_adv256 * dh + 128u) >> 8;
-    uint32_t pad_px = ((44u * dh) >> 8) + 2u;
+    uint32_t pad_px = ((48u * dh) >> 8) + 2u;
     uint32_t margin_r = (w * 55u) / 1000u;
     uint32_t margin_b = (h * 58u) / 1000u;
     if (text_w + margin_r + pad_px * 2u + 8u >= w) return;
@@ -1804,12 +1716,12 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
         c_px1[i] = (uint16_t)(cx + cw + pad_px);
     }
 
-    /* Scale-adaptive AA & optical halation radii in 0..256 normalized glyph units */
+    /* Optical soft-focus LED bar profile (fixed in glyph units so 24MP stays film-soft, never vector-hard!) */
     uint32_t aa_pad  = (256u * 3u) / (dh * 4u);
-    if (aa_pad < 3u) aa_pad = 3u;
-    uint32_t r_core  = (dh < 32u) ? 11u : 12u;
-    uint32_t r_aa    = r_core + aa_pad;
-    uint32_t r_halo  = 42u;
+    if (aa_pad < 9u) aa_pad = 9u;
+    uint32_t r_core  = 8u;
+    uint32_t r_aa    = r_core + aa_pad; /* >= 17: smooth optical LED blur across every bar edge */
+    uint32_t r_halo  = 46u;
     uint32_t r_core2 = r_core * r_core;
     uint32_t r_aa2   = r_aa * r_aa;
     uint32_t r_halo2 = r_halo * r_halo;
@@ -2024,29 +1936,13 @@ static void lut17_cdu_process(uint8_t site, void *param) {
     rec->y_sample = *(const volatile uint32_t *)(uintptr_t)y_va;
     rec->c_sample = *(const volatile uint32_t *)(uintptr_t)c_va;
 
-    /* Enable Cortex-A7 PMCCNTR (1:1 cycle counter) & snapshot MMU/RTOS telemetry */
-    pmu_enable_self();
-    uint32_t ms0 = read_rtos_ms();
-    uint32_t cyc0 = pmu_read_cyc();
-    Lut17ProfStats cur_prof;
-    cur_prof.cyc_inv      = 0u;
-    cur_prof.cyc_pix      = 0u;
-    cur_prof.cyc_cln      = 0u;
-    cur_prof.cyc_wait     = 0u;
-    cur_prof.w            = w;
-    cur_prof.h            = h;
-    cur_prof.dt_ms        = 0u;
-    cur_prof.cpu_core     = read_mpidr_core();
-    cur_prof.sctlr        = read_sctlr();
-    cur_prof.par_y        = read_mmu_par(y_va);
-    cur_prof.par_lut      = read_mmu_par((uint32_t)(uintptr_t)s_lut17_act);
-    cur_prof.rows_done[0] = h;
-    cur_prof.rows_done[1] = 0u;
-    cur_prof.rows_done[2] = 0u;
-    cur_prof.w_core[0]    = 9u;
-    cur_prof.w_core[1]    = 9u;
-    cur_prof.smp_used     = 0u;
-    cur_prof.cached_flags = (uint8_t)((y_cached ? 1u : 0u) | (c_cached ? 2u : 0u));
+    /* Start s5_prof.h hardware profiling session (1ms RTOS tick @ 0x08AB6394 + PMCCNTR + MMU PAR) */
+    static const char *const PROF_NAMES[PROF_PH_CNT] = { "inv", "pix", "cln", "wait", "stmp" };
+    S5ProfSession cur_prof;
+    s5_prof_begin(&cur_prof, PROF_NAMES, (uint8_t)PROF_PH_CNT, w, h,
+                  y_va, (uint32_t)(uintptr_t)s_lut17_act);
+    cur_prof.unit_phase_idx = PROF_PH_PIX;
+    cur_prof.flags          = (uint8_t)((y_cached ? 1u : 0u) | (c_cached ? 2u : 0u));
 
     /* Apply NEON SIMD 17^3 Direct-YCbCr tetrahedral LUT (+ optional 3-core SMP & 2x2 Bayer) */
     if (do_lut) {
@@ -2054,25 +1950,27 @@ static void lut17_cdu_process(uint8_t site, void *param) {
         if (fmt_48 != 0u) {
             apply_lut17_nv16(y_va, c_va, w, h, y_stride, c_stride, y_cached, c_cached, use_dith, &cur_prof);
         } else {
+            uint32_t tc0 = s5_prof_cyc();
             apply_lut17_nv12(y_va, c_va, w, h, y_stride, c_stride, y_cached, c_cached, use_dith);
-            cur_prof.cyc_pix = (uint64_t)(uint32_t)(pmu_read_cyc() - cyc0);
+            s5_prof_add_cyc(&cur_prof, PROF_PH_PIX, s5_prof_cyc() - tc0);
         }
     }
 
     /* Apply Retro 35mm Film Camera Quartz Red Date Stamp AFTER LUT (keeps red glow on B&W too!) */
     if (do_stamp) {
+        uint32_t ts0 = s5_prof_cyc();
         apply_quartz_date_stamp(y_va, c_va, w, h, y_stride, c_stride,
                                 fmt_48, y_cached, c_cached, !do_lut);
+        s5_prof_add_cyc(&cur_prof, PROF_PH_STMP, s5_prof_cyc() - ts0);
     }
     __asm__ volatile("dsb sy" ::: "memory");
 
-    uint32_t dt_ms = read_rtos_ms() - ms0;
-    rec->dt_ms = dt_ms;
-    cur_prof.dt_ms = dt_ms;
+    s5_prof_end(&cur_prof);
+    rec->dt_ms = cur_prof.dt_ms;
 
     /* Preserve the largest still frame (e.g. 6000x4000) so smaller previews (1920x1280) never clobber it */
-    if (s_prof.w == 0u || (w * h) >= (s_prof.w * s_prof.h))
-        s_prof = cur_prof;
+    if (s_prof.dim_w == 0u || (w * h) >= (s_prof.dim_w * s_prof.dim_h))
+        s5_prof_copy(&s_prof, &cur_prof);
 
     rec->status = 0u;
     s_diag_wr++;
@@ -2152,79 +2050,7 @@ static int flush_diag_log(void) {
     }
     str_append(s_log_buf, &pos, cap, "\r\n");
 
-    if (s_prof.w > 0u) {
-        uint64_t tot64 = s_prof.cyc_inv + s_prof.cyc_pix + s_prof.cyc_cln + s_prof.cyc_wait;
-        uint32_t k_tot = (uint32_t)(tot64 >> 10);
-        uint32_t cyc_m = k_tot / 977u;
-        uint32_t mhz = (s_prof.dt_ms > 0u) ? (((k_tot / s_prof.dt_ms) * 1024u) / 1000u) : 0u;
-        uint32_t main_px = s_prof.w * s_prof.rows_done[0];
-        uint32_t k_px = (main_px >= 1024u) ? (main_px >> 10) : 1u;
-        uint32_t c_per_px = (uint32_t)(s_prof.cyc_pix >> 10) / k_px;
-
-        uint32_t u_tot = (uint32_t)(tot64 >> 14);
-        uint32_t p_inv  = u_tot ? ((uint32_t)(s_prof.cyc_inv  >> 14) * 100u) / u_tot : 0u;
-        uint32_t p_pix  = u_tot ? ((uint32_t)(s_prof.cyc_pix  >> 14) * 100u) / u_tot : 0u;
-        uint32_t p_cln  = u_tot ? ((uint32_t)(s_prof.cyc_cln  >> 14) * 100u) / u_tot : 0u;
-        uint32_t p_wait = u_tot ? ((uint32_t)(s_prof.cyc_wait >> 14) * 100u) / u_tot : 0u;
-
-        str_append(s_log_buf, &pos, cap, "cpu: core=");
-        str_append_u32(s_log_buf, &pos, cap, s_prof.cpu_core);
-        str_append(s_log_buf, &pos, cap, " sctlr=");
-        str_append_hex32(s_log_buf, &pos, cap, s_prof.sctlr);
-        str_append(s_log_buf, &pos, cap, " par_y=");
-        str_append_hex32(s_log_buf, &pos, cap, s_prof.par_y);
-        str_append(s_log_buf, &pos, cap, " par_lut=");
-        str_append_hex32(s_log_buf, &pos, cap, s_prof.par_lut);
-        str_append(s_log_buf, &pos, cap, " cf=");
-        str_append_u32(s_log_buf, &pos, cap, (uint32_t)s_prof.cached_flags);
-        str_append(s_log_buf, &pos, cap, "\r\n");
-
-        str_append(s_log_buf, &pos, cap, "prof: ");
-        str_append_u32(s_log_buf, &pos, cap, s_prof.w);
-        str_append(s_log_buf, &pos, cap, "x");
-        str_append_u32(s_log_buf, &pos, cap, s_prof.h);
-        str_append(s_log_buf, &pos, cap, " dt=");
-        str_append_u32(s_log_buf, &pos, cap, s_prof.dt_ms);
-        str_append(s_log_buf, &pos, cap, "ms cyc=");
-        str_append_u32(s_log_buf, &pos, cap, cyc_m);
-        str_append(s_log_buf, &pos, cap, "M (");
-        str_append_u32(s_log_buf, &pos, cap, mhz);
-        str_append(s_log_buf, &pos, cap, "MHz) c/px=");
-        str_append_u32(s_log_buf, &pos, cap, c_per_px);
-        str_append(s_log_buf, &pos, cap, " smp=");
-        str_append_u32(s_log_buf, &pos, cap, (uint32_t)s_prof.smp_used);
-        str_append(s_log_buf, &pos, cap, "\r\n");
-
-        str_append(s_log_buf, &pos, cap, "  phase%: inv=");
-        str_append_u32(s_log_buf, &pos, cap, p_inv);
-        str_append(s_log_buf, &pos, cap, "% pix=");
-        str_append_u32(s_log_buf, &pos, cap, p_pix);
-        str_append(s_log_buf, &pos, cap, "% cln=");
-        str_append_u32(s_log_buf, &pos, cap, p_cln);
-        str_append(s_log_buf, &pos, cap, "% wait=");
-        str_append_u32(s_log_buf, &pos, cap, p_wait);
-        str_append(s_log_buf, &pos, cap, "% (M: ");
-        str_append_u32(s_log_buf, &pos, cap, (uint32_t)(s_prof.cyc_inv >> 10) / 977u);
-        str_append(s_log_buf, &pos, cap, "/");
-        str_append_u32(s_log_buf, &pos, cap, (uint32_t)(s_prof.cyc_pix >> 10) / 977u);
-        str_append(s_log_buf, &pos, cap, "/");
-        str_append_u32(s_log_buf, &pos, cap, (uint32_t)(s_prof.cyc_cln >> 10) / 977u);
-        str_append(s_log_buf, &pos, cap, "/");
-        str_append_u32(s_log_buf, &pos, cap, (uint32_t)(s_prof.cyc_wait >> 10) / 977u);
-        str_append(s_log_buf, &pos, cap, ")\r\n");
-
-        str_append(s_log_buf, &pos, cap, "  rows(m/w0/w1): ");
-        str_append_u32(s_log_buf, &pos, cap, s_prof.rows_done[0]);
-        str_append(s_log_buf, &pos, cap, "/");
-        str_append_u32(s_log_buf, &pos, cap, s_prof.rows_done[1]);
-        str_append(s_log_buf, &pos, cap, "/");
-        str_append_u32(s_log_buf, &pos, cap, s_prof.rows_done[2]);
-        str_append(s_log_buf, &pos, cap, " wcores=");
-        str_append_u32(s_log_buf, &pos, cap, s_prof.w_core[0]);
-        str_append(s_log_buf, &pos, cap, ",");
-        str_append_u32(s_log_buf, &pos, cap, s_prof.w_core[1]);
-        str_append(s_log_buf, &pos, cap, "\r\n");
-    }
+    s5_prof_format_report(&s_prof, "par_y", "par_lut", s_log_buf, &pos, cap);
 
     uint32_t total = s_diag_wr;
     uint32_t start = (total > DIAG_RING_MAX) ? (total - DIAG_RING_MAX) : 0u;
@@ -2387,7 +2213,7 @@ static void set_stamp_size(void *ctx, int32_t v) {
 static void set_smp_en(void *ctx, int32_t v) {
     (void)ctx;
     s_smp_en = v ? 1 : 0;
-    s_prof.w = 0u; /* reset cached profiler snapshot for clean A/B comparison */
+    s_prof.dim_w = 0u; /* reset cached profiler snapshot for clean A/B comparison */
 }
 
 static void on_export_log(void *ctx) {
@@ -2410,13 +2236,13 @@ static void format_status(void *ctx, char *buf, uint32_t max_len) {
     } else if (s_jpg_hits > 0u) {
         str_append(buf, &pos, max_len, "已烘:");
         str_append_u32(buf, &pos, max_len, s_jpg_hits);
-        if (s_prof.w > 0u) {
+        if (s_prof.dim_w > 0u) {
+            S5ProfSummary ps;
+            s5_prof_summarize(&s_prof, &ps);
             str_append(buf, &pos, max_len, " ");
             str_append_u32(buf, &pos, max_len, s_prof.dt_ms);
             str_append(buf, &pos, max_len, "ms ");
-            uint32_t cores = 1u + (s_prof.rows_done[1] > 0u ? 1u : 0u) +
-                                  (s_prof.rows_done[2] > 0u ? 1u : 0u);
-            str_append_u32(buf, &pos, max_len, cores);
+            str_append_u32(buf, &pos, max_len, ps.active_cores);
             str_append(buf, &pos, max_len, "核");
         } else {
             str_append(buf, &pos, max_len, " ");

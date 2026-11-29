@@ -443,21 +443,23 @@ def main() -> None:
         # 3B: Build Independent Relocatable .S5P Plugins (zero external symbols, R_ARM_ABS32 audited)
         plugin_srcs = sorted((DEVKIT_ROOT / "plugins").glob("*.c"))
         assert plugin_srcs, "No plugin sources found in plugins/"
+        expected_s5p = {f"{p.stem}.s5p" for p in plugin_srcs}
+        for stale in mods_out_dir.glob("*.s5p"):
+            if stale.name not in expected_s5p:
+                stale.unlink()
         plugin_infos = [
             build_s5p_plugin(args.arm_bin, psrc, gen_dir / "s5_plugin.ld", build_dir, mods_out_dir)
             for psrc in plugin_srcs
         ]
 
-        # Write default explicit A:\MODS\LIST.TXT (strict FAT32 8.3; clean pure-UI demo enabled by default!)
+        # Write default explicit A:\MODS\LIST.TXT (strict FAT32 8.3; lut17 + v_patch enabled by default!)
         default_list = (
             "# Lumix DC-S5 Explicit Mod Startup & Chained Hook Order (FAT32 8.3)\n"
             "# ONLY plugins explicitly listed below are loaded (top -> bottom = 1st -> last in hook chain)\n"
-            "ui_demo.s5p\n"
-            "# Optional KV persistence test plugin (uncomment to test A/B KV save/load & prune):\n"
-            "# m_kvtest.s5p\n"
-            "# Optional hook-chaining demo plugins (uncomment to test multi-mod chaining):\n"
-            "# m_alpha.s5p\n"
-            "# m_beta.s5p\n"
+            "lut17.s5p\n"
+            "v_patch.s5p\n"
+            "# Optional NEON/VFPv4 hardware self-test plugin (uncomment to run in LumixTools):\n"
+            "# neontst.s5p\n"
         )
         (mods_out_dir / "LIST.TXT").write_text(default_list, encoding="utf-8")
 

@@ -89,13 +89,13 @@ static uint32_t s_hooks_ok     = 0u;
 
 /* User-configurable unlock switches (auto-persisted via DevKit UI TLV) */
 static int32_t  s_unlim_time   = 1; /* Remove 15m / 29m59s / 30m rec time limit */
-static int32_t  s_unlock_og    = 1; /* 6K Open Gate (0xED/0xEE) & 5.4K Open Gate (0xEF) */
-static int32_t  s_unlock_59k   = 1; /* 5.9K 16:9 (0xF4/0xF3/0xF2/0xF1) */
-static int32_t  s_unlock_alli  = 1; /* C4K/4K/4K-A 400M & FHD 200M 4:2:2 10-bit ALL-I */
-static int32_t  s_unlock_extra = 1; /* 4K-A 150M 4:2:2, C4K/4K 24p 4:2:2, C4K 60p/50p HEVC */
+static int32_t  s_unlock_og    = 1; /* 5.4K Open Gate 25p PAL (0xEF; fits 84MB/core VCL pool) */
+static int32_t  s_unlock_59k   = 1; /* 5.9K 16:9 (0xF4/0xF1 NTSC, 0xF3 PAL) */
+static int32_t  s_unlock_alli  = 1; /* C4K/4K/4K-A 400M & FHD 200M 4:2:2 10-bit ALL-I (NTSC) */
+static int32_t  s_unlock_extra = 1; /* C4K/4K-A 60p/50p HEVC & 4K-A 150M 4:2:2 10-bit */
 static int32_t  s_exp_54k30    = 0; /* Experimental 5.4K OG 29.97p NTSC (0xF0, default OFF) */
 static int32_t  s_bitrate_idx  = 2; /* 0=200M, 1=250M, 2=300M(default), 3=350M, 4=400M */
-static int32_t  s_boost_4k60   = 0; /* Optional HEVC boost for C4K/4K 60p/50p (default OFF) */
+static int32_t  s_boost_4k60   = 0; /* Optional HEVC boost for C4K/4K/4K-A 60p/50p (default OFF) */
 
 /* Ring buffers for modified RCP 116-byte profiles and 12-byte RC bounds */
 static uint32_t s_prof_ring[4][29];
@@ -110,42 +110,46 @@ static const char *const BITRATE_LABELS[5] = {
 };
 
 /* ============================================================================
- * Mode Tables (Categorized by Feature Group & Frequency Domain)
+ * Mode Tables (Strictly Matched to 0x066B777E FPS Domains & 0x0773E3A0 VCL Pool)
+ *
+ * Firmware constraints verified on real DC-S5 (MC801 V2.9) hardware & disassembly:
+ *   1. 0x066B777E (MOV QID sanitizer @ 0x066B7892..0x066B78D0):
+ *      - NTSC (0x08CC59EC == 0) ONLY permits fps_code in {0=23.98p, 3=29.97p, 7=59.94p};
+ *        all 24.00p (fps_code=1) QIDs (0xEE/F2/9A/AC/BB/D3/99/AB/BA) are reverted to 0x00BE (1080p 100M).
+ *      - PAL  (0x08CC59EC == 1) ONLY permits fps_code in {2=25.00p, 6=50.00p};
+ *        stock 0x070C4F98 has NO 25p/50p 400M ALL-I rows, so placing NTSC QIDs in PAL reverts to 0x00BF.
+ *   2. 0x0773E3A0 (07_postboot3.bin HEVC VCL work-memory pool allocator):
+ *      - Allocates fixed DC-S5 ceilings: 0x4D=91MB, 0x4F=40MB*2, 0x50=44MB*2 (84MB/core), 0x16=50MB.
+ *      - 5.9K (0x1056..0x1059) & 5.4K OG (0x1054/0x1055) require w2=34M + w3=50M = 84MB/core (exact fit).
+ *      - 6K OG (0x00ED / 0x1053, 5952x3968) requires w2=39M + w3=61M = 100MB/core (+32MB overflow)
+ *        and 0x065B04D2[2]=61MB (+11MB over 50MB) -> crashes immediately on REC start; intentionally excluded.
  * ============================================================================ */
 
-/* Group 1: Open Gate 3:2 (Full-Sensor HEVC 10-bit) */
-static const uint16_t QIDS_OG_NTSC[]    = { 0x00EDu, 0x00EEu };          /* 6K 23.98p, 6K 24.00p */
-static const uint16_t QIDS_OG_PAL[]     = { 0x00EFu };                   /* 5.4K 25.00p */
-static const uint16_t QIDS_OG_EXP_N[]   = { 0x00F0u };                   /* 5.4K 29.97p (opt-in) */
+/* Group 1: Open Gate 3:2 (Full-Sensor 5.4K HEVC 10-bit; 84MB/core VCL pool safe) */
+static const uint16_t QIDS_OG_PAL[]     = { 0x00EFu };                   /* 5.4K OG 25.00p (fps=2) */
+static const uint16_t QIDS_OG_EXP_N[]   = { 0x00F0u };                   /* 5.4K OG 29.97p (fps=3, opt-in) */
 
-/* Group 2: 5.9K 16:9 (5888x3312 HEVC 10-bit) */
-static const uint16_t QIDS_59K_NTSC[]   = { 0x00F4u, 0x00F2u, 0x00F1u }; /* 29.97p, 24.00p, 23.98p */
-static const uint16_t QIDS_59K_PAL[]    = { 0x00F3u };                   /* 25.00p */
+/* Group 2: 5.9K 16:9 (5888x3312 HEVC 10-bit; 84MB/core VCL pool safe) */
+static const uint16_t QIDS_59K_NTSC[]   = { 0x00F4u, 0x00F1u };          /* 29.97p (fps=3), 23.98p (fps=0) */
+static const uint16_t QIDS_59K_PAL[]    = { 0x00F3u };                   /* 25.00p (fps=2) */
 
-/* Group 3: ALL-Intra 4:2:2 10-bit (C4K/4K/4K-A 400M, FHD 200M) */
+/* Group 3: ALL-Intra 4:2:2 10-bit (C4K/4K/4K-A 400M, FHD 200M; NTSC fps=0/3/7 only in stock UI table) */
 static const uint16_t QIDS_ALLI_NTSC[]  = {
-    0x0090u, 0x0098u, 0x009Au, /* C4K 29.97p / 23.98p / 24.00p 400M ALL-I */
-    0x00A3u, 0x00A9u, 0x00ACu, /* 4K  29.97p / 23.98p / 24.00p 400M ALL-I */
-    0x00B5u, 0x00B8u, 0x00BBu, /* 4K-A 29.97p / 23.98p / 24.00p 400M ALL-I */
-    0x00BCu, 0x00CAu, 0x00D0u, 0x00D3u, /* FHD 59.94p / 29.97p / 23.98p / 24.00p 200M ALL-I */
-};
-static const uint16_t QIDS_ALLI_PAL[]   = {
-    0x0090u,                   /* C4K 25.00p 400M ALL-I */
-    0x00A3u,                   /* 4K  25.00p 400M ALL-I */
-    0x00B5u,                   /* 4K-A 25.00p 400M ALL-I */
-    0x00BCu, 0x00CAu,          /* FHD 50.00p / 25.00p 200M ALL-I */
+    0x0090u, 0x0098u,          /* C4K  29.97p / 23.98p 400M ALL-I */
+    0x00A3u, 0x00A9u,          /* 4K   29.97p / 23.98p 400M ALL-I */
+    0x00B5u, 0x00B8u,          /* 4K-A 29.97p / 23.98p 400M ALL-I */
+    0x00BCu, 0x00CAu, 0x00D0u, /* FHD  59.94p / 29.97p / 23.98p 200M ALL-I */
 };
 
-/* Group 4: Extra 4:2:2 10-bit LongGOP, 4K-A 4:3, 24.00p, & C4K 60p/50p 10-bit HEVC */
+/* Group 4: Extra C4K/4K-A 60p/50p 10-bit HEVC & 4K-A 4:3 150M 4:2:2 10-bit */
 static const uint16_t QIDS_EXTRA_NTSC[] = {
-    0x008Bu,                   /* C4K 59.94p 200M 4:2:0 10-bit HEVC */
-    0x0099u,                   /* C4K 24.00p 150M 4:2:2 10-bit LongGOP */
-    0x00ABu,                   /* 4K  24.00p 150M 4:2:2 10-bit LongGOP */
-    0x00B4u, 0x00B7u, 0x00BAu, /* 4K-A 29.97p / 23.98p / 24.00p 150M 4:2:2 10-bit */
+    0x008Bu,                   /* C4K  59.94p 200M 4:2:0 10-bit HEVC (fps=7) */
+    0x00AEu,                   /* 4K-A 59.94p 200M 4:2:0 10-bit HEVC (fps=7) */
+    0x00B4u, 0x00B7u,          /* 4K-A 29.97p / 23.98p 150M 4:2:2 10-bit (fps=3/0) */
 };
 static const uint16_t QIDS_EXTRA_PAL[]  = {
-    0x008Cu,                   /* C4K 50.00p 200M 4:2:0 10-bit HEVC */
-    0x00B4u,                   /* 4K-A 25.00p 150M 4:2:2 10-bit */
+    0x008Cu,                   /* C4K  50.00p 200M 4:2:0 10-bit HEVC (fps=6) */
+    0x00AFu,                   /* 4K-A 50.00p 200M 4:2:0 10-bit HEVC (fps=6) */
 };
 
 #define ARR_LEN(a) ((uint32_t)(sizeof(a) / sizeof((a)[0])))
@@ -176,9 +180,8 @@ static int list_contains_u16(const uint16_t *arr, uint32_t n, uint16_t v) {
 }
 
 static int is_qid_unlocked(uint16_t base_qid, int is_pal) {
-    if (s_unlock_og) {
-        if (!is_pal && list_contains_u16(QIDS_OG_NTSC, ARR_LEN(QIDS_OG_NTSC), base_qid)) return 1;
-        if (is_pal  && list_contains_u16(QIDS_OG_PAL,  ARR_LEN(QIDS_OG_PAL),  base_qid)) return 1;
+    if (s_unlock_og && is_pal) {
+        if (list_contains_u16(QIDS_OG_PAL, ARR_LEN(QIDS_OG_PAL), base_qid)) return 1;
     }
     if (s_exp_54k30 && !is_pal) {
         if (list_contains_u16(QIDS_OG_EXP_N, ARR_LEN(QIDS_OG_EXP_N), base_qid)) return 1;
@@ -187,9 +190,8 @@ static int is_qid_unlocked(uint16_t base_qid, int is_pal) {
         if (!is_pal && list_contains_u16(QIDS_59K_NTSC, ARR_LEN(QIDS_59K_NTSC), base_qid)) return 1;
         if (is_pal  && list_contains_u16(QIDS_59K_PAL,  ARR_LEN(QIDS_59K_PAL),  base_qid)) return 1;
     }
-    if (s_unlock_alli) {
-        if (!is_pal && list_contains_u16(QIDS_ALLI_NTSC, ARR_LEN(QIDS_ALLI_NTSC), base_qid)) return 1;
-        if (is_pal  && list_contains_u16(QIDS_ALLI_PAL,  ARR_LEN(QIDS_ALLI_PAL),  base_qid)) return 1;
+    if (s_unlock_alli && !is_pal) {
+        if (list_contains_u16(QIDS_ALLI_NTSC, ARR_LEN(QIDS_ALLI_NTSC), base_qid)) return 1;
     }
     if (s_unlock_extra) {
         if (!is_pal && list_contains_u16(QIDS_EXTRA_NTSC, ARR_LEN(QIDS_EXTRA_NTSC), base_qid)) return 1;
@@ -199,29 +201,30 @@ static int is_qid_unlocked(uint16_t base_qid, int is_pal) {
 }
 
 /* HEVC high-res encoder modes:
- *   0x1052/0x1053 = 6K Open Gate 24.00p / 23.98p
  *   0x1054/0x1055 = 5.4K Open Gate 29.97p / 25.00p
  *   0x1056..0x1059 = 5.9K 29.97p / 25.00p / 24.00p / 23.98p
  * Optional 4K60/50p HEVC:
- *   0x1049/0x104A = C4K 59.94p / 50.00p HEVC
- *   0x1024/0x1025 = 4K  59.94p / 50.00p HEVC
+ *   0x1049/0x104A = C4K  59.94p / 50.00p HEVC
+ *   0x1024/0x1025 = 4K   59.94p / 50.00p HEVC
+ *   0x1062/0x1063 = 4K-A 59.94p / 50.00p HEVC
  */
 static int is_boosted_enc_mode(uint32_t enc_mode) {
-    if (enc_mode >= 0x1052u && enc_mode <= 0x1059u)
+    if (enc_mode >= 0x1054u && enc_mode <= 0x1059u)
         return 1;
     if (s_boost_4k60) {
         if (enc_mode == 0x1049u || enc_mode == 0x104Au ||
-            enc_mode == 0x1024u || enc_mode == 0x1025u)
+            enc_mode == 0x1024u || enc_mode == 0x1025u ||
+            enc_mode == 0x1062u || enc_mode == 0x1063u)
             return 1;
     }
     return 0;
 }
 
 static int is_boosted_rec_mode(uint32_t rec_mode) {
-    /* 0x02A9..0x02AE = 6K OG (23p/24p), 5.4K OG (29p/25p), 5.9K (29p/25p/23p/24p) */
-    if (rec_mode >= 0x02A9u && rec_mode <= 0x02AEu)
+    /* 0x02AB..0x02AE = 5.4K OG (29p/25p), 5.9K (29p/25p/23p/24p) */
+    if (rec_mode >= 0x02ABu && rec_mode <= 0x02AEu)
         return 1;
-    if (s_boost_4k60 && (rec_mode == 0x02AFu || rec_mode == 0x02BCu))
+    if (s_boost_4k60 && (rec_mode == 0x02AFu || rec_mode == 0x02BCu || rec_mode == 0x02C7u))
         return 1;
     return 0;
 }
@@ -239,9 +242,11 @@ static void sync_dram_ui_row_bitrates(void) {
             break;
         if (row[1] != 6u)
             continue;
-        if (qid >= 0x00EDu && qid <= 0x00F4u) {
+        if (qid >= 0x00EFu && qid <= 0x00F4u) {
             row[5] = mbps;
-        } else if (qid == 0x008Bu || qid == 0x008Cu || qid == 0x009Bu || qid == 0x009Cu) {
+        } else if (qid == 0x008Bu || qid == 0x008Cu ||
+                   qid == 0x009Bu || qid == 0x009Cu ||
+                   qid == 0x00AEu || qid == 0x00AFu) {
             row[5] = s_boost_4k60 ? mbps : 200u;
         }
     }
@@ -356,7 +361,6 @@ static void hook_copy_menu_list(uint16_t *dst, const uint16_t *src) {
         cnt++;
 
     if (!is_pal) {
-        if (s_unlock_og)    menu_append_group(dst, &cnt, QIDS_OG_NTSC,    ARR_LEN(QIDS_OG_NTSC));
         if (s_exp_54k30)    menu_append_group(dst, &cnt, QIDS_OG_EXP_N,   ARR_LEN(QIDS_OG_EXP_N));
         if (s_unlock_59k)   menu_append_group(dst, &cnt, QIDS_59K_NTSC,   ARR_LEN(QIDS_59K_NTSC));
         if (s_unlock_alli)  menu_append_group(dst, &cnt, QIDS_ALLI_NTSC,  ARR_LEN(QIDS_ALLI_NTSC));
@@ -364,7 +368,6 @@ static void hook_copy_menu_list(uint16_t *dst, const uint16_t *src) {
     } else {
         if (s_unlock_og)    menu_append_group(dst, &cnt, QIDS_OG_PAL,     ARR_LEN(QIDS_OG_PAL));
         if (s_unlock_59k)   menu_append_group(dst, &cnt, QIDS_59K_PAL,    ARR_LEN(QIDS_59K_PAL));
-        if (s_unlock_alli)  menu_append_group(dst, &cnt, QIDS_ALLI_PAL,   ARR_LEN(QIDS_ALLI_PAL));
         if (s_unlock_extra) menu_append_group(dst, &cnt, QIDS_EXTRA_PAL,  ARR_LEN(QIDS_EXTRA_PAL));
     }
 
@@ -560,7 +563,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         {
             .plugin_fourcc = FOURCC_VPAT, .item_id = 2u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "6K/5.4K 片门全开",
+            .label = "5.4K片门全开(PAL)",
             .ctx = &s_unlock_og, .get_val = vp_get_i32, .set_val = vp_set_bool,
         },
         {
@@ -572,7 +575,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         {
             .plugin_fourcc = FOURCC_VPAT, .item_id = 4u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "400M ALL-Intra",
+            .label = "400M ALL-I(NTSC)",
             .ctx = &s_unlock_alli, .get_val = vp_get_i32, .set_val = vp_set_bool,
         },
         {
@@ -584,7 +587,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         {
             .plugin_fourcc = FOURCC_VPAT, .item_id = 6u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "实验5.4K 30p",
+            .label = "实验5.4K30p(NTSC)",
             .ctx = &s_exp_54k30, .get_val = vp_get_i32, .set_val = vp_set_exp_54k30,
         },
     };
@@ -600,7 +603,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         {
             .plugin_fourcc = FOURCC_VPAT, .item_id = 10u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "6K/5.9K/5.4K码率",
+            .label = "5.9K/5.4K 码率",
             .enum_labels = BITRATE_LABELS, .enum_count = 5u,
             .ctx = &s_bitrate_idx, .get_val = vp_get_i32, .set_val = vp_set_bitrate,
         },

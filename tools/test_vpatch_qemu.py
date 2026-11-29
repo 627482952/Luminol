@@ -72,6 +72,7 @@ FN_MENU_BUILD             = 0x066930B6
 VA_MENU_BUILD_AFTER_COPY  = 0x06693108
 FN_COMMIT_QID_INNER       = 0x067E71DC
 VA_COMMIT_AFTER_STORE     = 0x067E72D8
+FN_SANITIZE_MOV_QID       = 0x066B777E
 FN_RCP_GET_ACTIVE_PROFILE = 0x06547BA4
 FN_RCP_GET_RC_BOUNDS_12B  = 0x06547F4C
 FN_REC_MODE_GET_BPS       = 0x0656DDAA
@@ -238,10 +239,10 @@ def main() -> None:
             assert lim_active == 0, f"Expected unlimited (0), got {lim_active}"
             assert max_sec_active == 0x00057E3F, f"Expected 99h59m59s (0x57E3F), got {max_sec_active:#x}"
 
-            # Also verify 6K Open Gate (0x00ED) returns unlimited (0)
-            g.wmem(ADDR_ACTIVE_MOV_QID, struct.pack("<H", 0x00ED))
+            # Also verify 5.9K 23.98p (0x00F1) returns unlimited (0)
+            g.wmem(ADDR_ACTIVE_MOV_QID, struct.pack("<H", 0x00F1))
             _, lim_og = vq.run_thumb(g, FN_REC_TIME_LIMIT, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
-            assert lim_og == 0, f"Expected unlimited (0) in 6K OG, got {lim_og}"
+            assert lim_og == 0, f"Expected unlimited (0) in 5.9K, got {lim_og}"
             g.wmem(ADDR_ACTIVE_MOV_QID, struct.pack("<H", 0x008D))
             print(f"[PASS] QEMU Test 2 (Recording Time Limit 0x06826102): active=0 (unlimited vs stock 1800s), max_sec=0x{max_sec_active:X}")
 
@@ -249,21 +250,23 @@ def main() -> None:
             # Test 3: Non-Destructive Menu Injection (NTSC + PAL) & Whitelist Check
             # ------------------------------------------------------------------
             expected_ntsc = [
-                0x00ED, 0x00EE,                         # 6K Open Gate 23.98p / 24.00p
-                0x00F4, 0x00F2, 0x00F1,                 # 5.9K 29.97p / 24.00p / 23.98p
-                0x0090, 0x0098, 0x009A,                 # C4K ALL-I 400M
-                0x00A3, 0x00A9, 0x00AC,                 # 4K ALL-I 400M
-                0x00B5, 0x00B8, 0x00BB,                 # 4K-A ALL-I 400M
-                0x00BC, 0x00CA, 0x00D0, 0x00D3,         # FHD ALL-I 200M
-                0x008B, 0x0099, 0x00AB,                 # C4K 60p HEVC, C4K/4K 24p 4:2:2
-                0x00B4, 0x00B7, 0x00BA,                 # 4K-A 150M 4:2:2
+                0x00F4, 0x00F1,                         # 5.9K 29.97p / 23.98p (fps=3/0, 84MB pool safe)
+                0x0090, 0x0098,                         # C4K  29.97p / 23.98p 400M ALL-I
+                0x00A3, 0x00A9,                         # 4K   29.97p / 23.98p 400M ALL-I
+                0x00B5, 0x00B8,                         # 4K-A 29.97p / 23.98p 400M ALL-I
+                0x00BC, 0x00CA, 0x00D0,                 # FHD  59.94p / 29.97p / 23.98p 200M ALL-I
+                0x008B, 0x00AE,                         # C4K / 4K-A 59.94p 200M HEVC
+                0x00B4, 0x00B7,                         # 4K-A 29.97p / 23.98p 150M 4:2:2
             ]
             expected_pal = [
-                0x00EF,                                 # 5.4K Open Gate 25.00p
-                0x00F3,                                 # 5.9K 25.00p
-                0x0090, 0x00A3, 0x00B5, 0x00BC, 0x00CA, # PAL ALL-I 400M/200M
-                0x008C, 0x00B4,                         # C4K 50p HEVC, 4K-A 25p 4:2:2
+                0x00EF,                                 # 5.4K Open Gate 25.00p (fps=2, 84MB pool safe)
+                0x00F3,                                 # 5.9K 25.00p (fps=2, 84MB pool safe)
+                0x008C, 0x00AF,                         # C4K / 4K-A 50.00p 200M HEVC (fps=6)
             ]
+            # Excluded: 6K OG (0x00ED, overflows 0x0773E3A0 84MB/core VCL pool -> crashes on REC),
+            # 24.00p Cinema modes (fps=1 -> reverted to 0x00BE in NTSC), and experimental 0x00F0 (OFF by default)
+            excluded_ntsc = [0x00ED, 0x00EE, 0x00F0, 0x00F2, 0x009A, 0x00AC, 0x00BB, 0x00D3, 0x0099, 0x00AB, 0x00BA]
+            excluded_pal  = [0x00ED, 0x0090, 0x00A3, 0x00B5, 0x00BC, 0x00CA, 0x00B4]
 
             # NTSC menu build
             g.wmem(ADDR_SYS_FREQ_PAL, b"\x00")
@@ -273,14 +276,15 @@ def main() -> None:
             assert ntsc_qids[:len(stock_ntsc_qids)] == stock_ntsc_qids, "Stock NTSC entries were modified!"
             for q in expected_ntsc:
                 assert q in ntsc_qids, f"Missing NTSC unlocked QID 0x{q:04X}"
-            assert 0x00F0 not in ntsc_qids, "Experimental 0x00F0 should be OFF by default!"
-            for ff_q in (0x00ED, 0x00EE, 0x00F1, 0x00F2, 0x00F4):
+            for bad in excluded_ntsc:
+                assert bad not in ntsc_qids, f"Excluded NTSC QID 0x{bad:04X} must NOT be injected!"
+            for ff_q in (0x00F1, 0x00F4):
                 assert (ff_q | 0x8000) not in ntsc_qids, f"Full-frame-only 0x{ff_q:04X} must NOT have 0x8000 crop alias!"
-            # Verify whitelist 0x064629B2 accepts every unlocked NTSC QID, rejects 0x80ED..0x80F4 & 0x00F0
+            # Verify whitelist 0x064629B2 accepts every unlocked NTSC QID, rejects excluded & 0x80F1/0x80F4
             for q in expected_ntsc:
                 _, ok = vq.run_thumb(g, FN_MENU_QID_ALLOWED, 0x0A002FF0, {RET_TRAP}, h, r0=q, lr=RET_TRAP)
                 assert ok == 1, f"0x064629B2 rejected NTSC QID 0x{q:04X}!"
-            for bad_q in (0x00F0, 0x80ED, 0x80EE, 0x80F1, 0x80F2, 0x80F4):
+            for bad_q in excluded_ntsc + [0x80F1, 0x80F4]:
                 _, ok = vq.run_thumb(g, FN_MENU_QID_ALLOWED, 0x0A002FF0, {RET_TRAP}, h, r0=bad_q, lr=RET_TRAP)
                 assert ok == 0, f"0x064629B2 should reject 0x{bad_q:04X}!"
 
@@ -291,31 +295,27 @@ def main() -> None:
             assert pal_qids[:len(stock_pal_qids)] == stock_pal_qids, "Stock PAL entries were modified!"
             for q in expected_pal:
                 assert q in pal_qids, f"Missing PAL unlocked QID 0x{q:04X}"
+            for bad in excluded_pal:
+                assert bad not in pal_qids, f"Excluded PAL QID 0x{bad:04X} must NOT be injected!"
             for ff_q in (0x00EF, 0x00F3):
                 assert (ff_q | 0x8000) not in pal_qids, f"Full-frame-only PAL 0x{ff_q:04X} must NOT have 0x8000 alias!"
             for q in expected_pal:
                 _, ok = vq.run_thumb(g, FN_MENU_QID_ALLOWED, 0x0A002FF0, {RET_TRAP}, h, r0=q, lr=RET_TRAP)
                 assert ok == 1, f"0x064629B2 rejected PAL QID 0x{q:04X}!"
-            for bad_q in (0x80EF, 0x80F3):
+            for bad_q in excluded_pal + [0x80EF, 0x80F3]:
                 _, ok = vq.run_thumb(g, FN_MENU_QID_ALLOWED, 0x0A002FF0, {RET_TRAP}, h, r0=bad_q, lr=RET_TRAP)
-                assert ok == 0, f"0x064629B2 should reject PAL crop 0x{bad_q:04X}!"
+                assert ok == 0, f"0x064629B2 should reject PAL 0x{bad_q:04X}!"
 
             g.wmem(ADDR_SYS_FREQ_PAL, b"\x00")
             print(
-                f"[PASS] QEMU Test 3 (Non-Destructive Menu + Whitelist + FF Crop Guard): "
+                f"[PASS] QEMU Test 3 (Non-Destructive Menu + Whitelist + FF Crop + 6K Crash Guard): "
                 f"NTSC {len(stock_ntsc_qids)}->{len(ntsc_qids)} entries, PAL {len(stock_pal_qids)}->{len(pal_qids)} entries, 0 stock overwritten!"
             )
 
             # ------------------------------------------------------------------
-            # Test 4: Real Firmware MOV Commit Path (0x067E71DC -> 0x067E6DA4)
+            # Test 4: Real Firmware MOV Commit (0x067E71DC) & Sanitizer (0x066B777E)
             # ------------------------------------------------------------------
-            commit_qids = [
-                0x0090, 0x0098, 0x009A, 0x00A3, 0x00A9, 0x00AC,
-                0x00B4, 0x00B5, 0x00B7, 0x00B8, 0x00BA, 0x00BB,
-                0x00BC, 0x00CA, 0x00D0, 0x00D3,
-                0x008B, 0x008C, 0x0099, 0x00AB,
-                0x00ED, 0x00EE, 0x00EF, 0x00F1, 0x00F2, 0x00F3, 0x00F4,
-            ]
+            commit_qids = expected_ntsc + expected_pal + [0x00F0]
             for q in commit_qids:
                 # Direct classifier check
                 _, fmt = vq.run_thumb(g, FN_QID_TO_FORMAT, 0x0A002FF0, {RET_TRAP}, h, r0=q, lr=RET_TRAP)
@@ -333,7 +333,25 @@ def main() -> None:
                 assert got_fmt == 6 and got_sh_fmt == 6, f"Commit 0x{q:04X}: fmt={got_fmt}/{got_sh_fmt} != 6"
                 assert got_qid == q and got_sh_qid == q, f"Commit 0x{q:04X}: qid=0x{got_qid:04X}/0x{got_sh_qid:04X}"
 
-            print(f"[PASS] QEMU Test 4 (Real Firmware MOV Commit 0x067E71DC): {len(commit_qids)}/{len(commit_qids)} hidden MOV QIDs committed format=6 & shadow=OK!")
+            # Real firmware sanitizer 0x066B777E regression gate: ZERO modes revert to 1080p 100M (0x00BE/0x00BF)!
+            g.wmem(ADDR_ACTIVE_FMT, b"\x06")
+            g.wmem(0x08CC5485, b"\x00")  # Full-frame readout
+            g.wmem(ADDR_SYS_FREQ_PAL, b"\x00")
+            for q in expected_ntsc:
+                g.wmem(ADDR_CFG_SHADOW_MOV_QID, struct.pack("<H", q))
+                _, sanitized = vq.run_thumb(g, FN_SANITIZE_MOV_QID, 0x0A002FF0, {RET_TRAP}, h, r0=0, lr=RET_TRAP)
+                assert sanitized == q, f"NTSC sanitizer 0x066B777E REVERTED 0x{q:04X} -> 0x{sanitized:04X}!"
+            g.wmem(ADDR_SYS_FREQ_PAL, b"\x01")
+            for q in expected_pal:
+                g.wmem(ADDR_CFG_SHADOW_MOV_QID, struct.pack("<H", q))
+                _, sanitized = vq.run_thumb(g, FN_SANITIZE_MOV_QID, 0x0A002FF0, {RET_TRAP}, h, r0=0, lr=RET_TRAP)
+                assert sanitized == q, f"PAL sanitizer 0x066B777E REVERTED 0x{q:04X} -> 0x{sanitized:04X}!"
+            g.wmem(ADDR_SYS_FREQ_PAL, b"\x00")
+
+            print(
+                f"[PASS] QEMU Test 4 (MOV Commit 0x067E71DC + Sanitizer 0x066B777E Zero-Revert): "
+                f"{len(expected_ntsc)}/{len(expected_ntsc)} NTSC & {len(expected_pal)}/{len(expected_pal)} PAL QIDs passed with 0 reverts to 1080p 100M!"
+            )
 
             # ------------------------------------------------------------------
             # Test 5: Complete End-to-End Bitrate Pipeline (300M default -> 400M -> 200M)
@@ -344,8 +362,8 @@ def main() -> None:
                 expected_rc0 = (206_249 * expected_mbps) // 200
                 expected_rc1 = (185_624 * expected_mbps) // 200
 
-                # All 8 high-res HEVC modes: 6K OG (0x1052/53), 5.4K OG (0x1054/55), 5.9K (0x1056..59)
-                for enc_mode in range(0x1052, 0x105A):
+                # All 6 active high-res HEVC modes: 5.4K OG (0x1054/55) + 5.9K (0x1056..59)
+                for enc_mode in range(0x1054, 0x105A):
                     setup_rcp_ctx(g, enc_mode, rate_pct=100)
                     _, prof_ptr = vq.run_thumb(g, FN_RCP_GET_ACTIVE_PROFILE, 0x0A002FF0, {RET_TRAP}, h, r0=1, lr=RET_TRAP)
                     assert prof_ptr != 0, f"0x06547BA4(1) returned NULL for enc=0x{enc_mode:04X}"
@@ -361,23 +379,24 @@ def main() -> None:
                     assert abs(rc12[0] - expected_rc0) <= 1, f"enc 0x{enc_mode:04X}: rc12[0]={rc12[0]} != {expected_rc0}"
                     assert abs(rc12[1] - expected_rc1) <= 1, f"enc 0x{enc_mode:04X}: rc12[1]={rc12[1]} != {expected_rc1}"
 
-                # Master rec_mode_get_bps (0x0656DDAA) for 0x02A9..0x02AE
-                for rec_mode in range(0x02A9, 0x02AF):
+                # Master rec_mode_get_bps (0x0656DDAA) for 0x02AB..0x02AE
+                for rec_mode in range(0x02AB, 0x02AF):
                     _, bps = vq.run_thumb(g, FN_REC_MODE_GET_BPS, 0x0A002FF0, {RET_TRAP}, h, r0=rec_mode, lr=RET_TRAP)
                     assert bps == expected_bps, f"rec_mode 0x{rec_mode:04X}: bps={bps} != {expected_bps}"
 
-                # Live DRAM UI rows 0x08AA45E0 for 0x00ED..0x00F4
-                for q in range(0x00ED, 0x00F5):
+                # Live DRAM UI rows 0x08AA45E0 for 0x00EF..0x00F4
+                for q in range(0x00EF, 0x00F5):
                     ui_mbps = read_ui_row_mbps(g, q)
                     assert ui_mbps == expected_mbps, f"DRAM UI row 0x{q:04X}: w[5]={ui_mbps} != {expected_mbps}"
 
-                # 4K60 HEVC (0x1049, 0x008B) check
+                # 4K60 / 4K-A 60p HEVC (0x1049/0x1062, 0x008B/0x00AE) check
                 exp_4k60 = expected_mbps if expect_4k60_boost else 200
-                setup_rcp_ctx(g, 0x1049, rate_pct=100)
-                _, prof4k = vq.run_thumb(g, FN_RCP_GET_ACTIVE_PROFILE, 0x0A002FF0, {RET_TRAP}, h, r0=1, lr=RET_TRAP)
-                p4k = struct.unpack("<29I", g.rmem(prof4k, 116))
-                assert p4k[6] == exp_4k60 * 1_000_000, f"4K60 0x1049 w[6]={p4k[6]} != {exp_4k60}M"
-                assert read_ui_row_mbps(g, 0x008B) == exp_4k60, f"4K60 UI row 0x008B != {exp_4k60}"
+                for em4k, q4k in ((0x1049, 0x008B), (0x1062, 0x00AE)):
+                    setup_rcp_ctx(g, em4k, rate_pct=100)
+                    _, prof4k = vq.run_thumb(g, FN_RCP_GET_ACTIVE_PROFILE, 0x0A002FF0, {RET_TRAP}, h, r0=1, lr=RET_TRAP)
+                    p4k = struct.unpack("<29I", g.rmem(prof4k, 116))
+                    assert p4k[6] == exp_4k60 * 1_000_000, f"4K60 0x{em4k:04X} w[6]={p4k[6]} != {exp_4k60}M"
+                    assert read_ui_row_mbps(g, q4k) == exp_4k60, f"4K60 UI row 0x{q4k:04X} != {exp_4k60}"
 
                 # Verify ALL-I modes (400M Intra: 0x2039/0x2024/0x2011/0x2009) & stock 100M HEVC (0x105D) remain untouched!
                 for enc_untouched, want_bps in (
@@ -418,7 +437,7 @@ def main() -> None:
 
             print(
                 "[PASS] QEMU Test 5 (End-to-End HEVC Bitrate 0x06547BA4 + 0x06547F4C + 0x0656DDAA + 0x08AA45E0): "
-                "all 8 modes (6K/5.4K/5.9K) verified @ 300M (w18=288M, rc12=309373/278436), 400M (+4K60), & 200M; ALL-I untouched!"
+                "all 6 modes (5.4K/5.9K) verified @ 300M (w18=288M, rc12=309373/278436), 400M (+4K60/4K-A60), & 200M; ALL-I untouched!"
             )
 
             # ------------------------------------------------------------------

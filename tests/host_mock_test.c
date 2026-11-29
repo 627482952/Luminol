@@ -212,12 +212,12 @@ static void test_ui_framework(void) {
     g_plugin_ledger.list_found   = 1u;
     g_plugin_ledger.listed_count = 2u;
     g_plugin_ledger.loaded_count = 2u;
-    strcpy(g_plugin_ledger.records[0].name, "m_alpha.s5p");
+    strcpy(g_plugin_ledger.records[0].name, "lut17.s5p");
     g_plugin_ledger.records[0].status       = S5_PLG_OK;
     g_plugin_ledger.records[0].payload_size = 1276u;
     g_plugin_ledger.records[0].bss_size     = 96u;
     g_plugin_ledger.records[0].load_base    = 0x07208000u;
-    strcpy(g_plugin_ledger.records[1].name, "m_beta.s5p");
+    strcpy(g_plugin_ledger.records[1].name, "v_patch.s5p");
     g_plugin_ledger.records[1].status       = S5_PLG_OK;
     g_plugin_ledger.records[1].payload_size = 1192u;
     g_plugin_ledger.records[1].bss_size     = 28u;
@@ -365,9 +365,9 @@ static void test_ui_framework(void) {
     assert(rv.focus_zone == S5_UI_FOCUS_L2);
     assert(s5_ui_handle_key(S5_UI_KEY_RIGHT) == 1); /* L2 -> LIST (2 plugins!) */
     assert(s5_ui_collect_visible_items(s5_ui_get_current_page(), 0, S5_UI_MAX_ITEMS) == 2u);
-    assert(s5_ui_handle_key(S5_UI_KEY_SET) == 1);   /* open m_alpha.s5p detail modal dialog */
+    assert(s5_ui_handle_key(S5_UI_KEY_SET) == 1);   /* open lut17.s5p detail modal dialog */
     assert(s5_ui_is_dialog_open() == 1);
-    assert(strcmp(s5_ui_get_active_dialog()->title, "m_alpha.s5p") == 0);
+    assert(strcmp(s5_ui_get_active_dialog()->title, "lut17.s5p") == 0);
     assert(s5_ui_handle_key(S5_UI_KEY_SET) == 1);   /* dismiss detail dialog */
     assert(s5_ui_is_dialog_open() == 0);
     assert(s5_ui_handle_key(S5_UI_KEY_LEFT) == 1);  /* LIST -> L2 */
@@ -456,15 +456,15 @@ static void test_kv_service(void) {
     s5_kv_set_loading_owner("__core__");
     assert(s5_kv_open_self() == S5_KV_INVALID_HANDLE);
 
-    /* Open scoped handles for m_alpha, m_beta, and system __core__ */
-    s5_kv_set_loading_owner("M_ALPHA.S5P");
+    /* Open scoped handles for lut17, v_patch, and system __core__ */
+    s5_kv_set_loading_owner("LUT17.S5P");
     S5KvHandle ha = s5_kv_open_self();
-    assert(ha >= 0 && strcmp(s5_kv_mod_name(ha), "m_alpha") == 0);
+    assert(ha >= 0 && strcmp(s5_kv_mod_name(ha), "lut17") == 0);
     s5_kv_set_loading_owner(0);
 
-    s5_kv_set_loading_owner("m_beta.s5p");
+    s5_kv_set_loading_owner("v_patch.s5p");
     S5KvHandle hb = s5_kv_open_self();
-    assert(hb >= 0 && hb != ha && strcmp(s5_kv_mod_name(hb), "m_beta") == 0);
+    assert(hb >= 0 && hb != ha && strcmp(s5_kv_mod_name(hb), "v_patch") == 0);
     s5_kv_set_loading_owner(0);
 
     S5KvHandle hsys = s5_kv_open_internal(S5_KV_SYS_MOD_NAME, 1u);
@@ -478,9 +478,9 @@ static void test_kv_service(void) {
     assert(s5_kv_set_str(ha, "k_str", "hello_s5") == S5_KV_OK);
     assert(s5_kv_set_blob(ha, "k_blob", blob_in, sizeof(blob_in)) == S5_KV_OK);
 
-    /* Same key in m_beta MUST be isolated from m_alpha */
+    /* Same key in v_patch MUST be isolated from lut17 */
     assert(s5_kv_set_i32(hb, "k_i32", 42) == S5_KV_OK);
-    assert(s5_kv_set_str(hb, "secret", "beta_only_payload") == S5_KV_OK);
+    assert(s5_kv_set_str(hb, "secret", "vpatch_only_payload") == S5_KV_OK);
     assert(s5_kv_set_i32(hsys, "sys_flag", 7) == S5_KV_OK);
 
     /* Overwrite string with longer & shorter strings to exercise pool compaction */
@@ -513,7 +513,7 @@ static void test_kv_service(void) {
     /* Cold reboot: MUST pick Slot B (gen=2, k_i32=555) */
     s5_kv_init(0u);
     assert(g_kv_state.generation == 2u && g_kv_state.active_slot == 2u && g_kv_state.load_ok_slots == 3u);
-    ha = s5_kv_open_internal("m_alpha.s5p", 0u);
+    ha = s5_kv_open_internal("lut17.s5p", 0u);
     int32_t v_i32 = 0; uint32_t v_u32 = 0u; int64_t v_i64 = 0;
     char v_str[32]; uint8_t v_blob[16]; uint32_t blen = 0u;
     assert(s5_kv_get_i32(ha, "k_i32", &v_i32) == S5_KV_OK && v_i32 == 555);
@@ -529,27 +529,27 @@ static void test_kv_service(void) {
     v_files[idx_b].data[24] ^= 0x80u;
     s5_kv_init(0u);
     assert(g_kv_state.generation == 1u && g_kv_state.active_slot == 1u && g_kv_state.load_ok_slots == 1u);
-    ha = s5_kv_open_internal("m_alpha", 0u);
+    ha = s5_kv_open_internal("lut17", 0u);
     assert(s5_kv_get_i32(ha, "k_i32", &v_i32) == S5_KV_OK && v_i32 == -98765);
 
-    /* Strategy A Prune: Disable m_beta (only m_alpha in LIST.TXT) -> m_beta scrubbed from RAM AND BOTH A/B slots! */
-    const char *enabled_only_a[1] = { "m_alpha.s5p" };
+    /* Strategy A Prune: Disable v_patch (only lut17 in LIST.TXT) -> v_patch scrubbed from RAM AND BOTH A/B slots! */
+    const char *enabled_only_a[1] = { "lut17.s5p" };
     assert(s5_kv_prune_disabled(enabled_only_a, 1u) == 1);
     assert(g_kv_state.pruned_mods == 1u && g_kv_state.pruned_entries == 2u);
 
     int idx_a = vsd_find("A:\\S5_UD_A.BIN");
     idx_b = vsd_find("A:\\S5_UD_B.BIN");
     assert(idx_a >= 0 && idx_b >= 0);
-    assert(!buf_contains_ascii(v_files[idx_a].data, v_files[idx_a].len, "m_beta"));
-    assert(!buf_contains_ascii(v_files[idx_a].data, v_files[idx_a].len, "beta_only_payload"));
-    assert(!buf_contains_ascii(v_files[idx_b].data, v_files[idx_b].len, "m_beta"));
-    assert(!buf_contains_ascii(v_files[idx_b].data, v_files[idx_b].len, "beta_only_payload"));
+    assert(!buf_contains_ascii(v_files[idx_a].data, v_files[idx_a].len, "v_patch"));
+    assert(!buf_contains_ascii(v_files[idx_a].data, v_files[idx_a].len, "vpatch_only_payload"));
+    assert(!buf_contains_ascii(v_files[idx_b].data, v_files[idx_b].len, "v_patch"));
+    assert(!buf_contains_ascii(v_files[idx_b].data, v_files[idx_b].len, "vpatch_only_payload"));
 
-    /* Cold reboot after prune: m_alpha & __core__ intact; re-opening m_beta is completely empty! */
+    /* Cold reboot after prune: lut17 & __core__ intact; re-opening v_patch is completely empty! */
     s5_kv_init(0u);
     assert(g_kv_state.load_ok_slots == 3u);
-    ha   = s5_kv_open_internal("m_alpha", 0u);
-    hb   = s5_kv_open_internal("m_beta", 0u);
+    ha   = s5_kv_open_internal("lut17", 0u);
+    hb   = s5_kv_open_internal("v_patch", 0u);
     hsys = s5_kv_open_internal(S5_KV_SYS_MOD_NAME, 1u);
     assert(s5_kv_get_i32(ha, "k_i32", &v_i32) == S5_KV_OK && v_i32 == -98765);
     assert(s5_kv_get_i32(hsys, "sys_flag", &v_i32) == S5_KV_OK && v_i32 == 7);

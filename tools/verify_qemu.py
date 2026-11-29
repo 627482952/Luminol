@@ -1,26 +1,25 @@
 #!/usr/bin/env python3
-"""Gate 5: Real QEMU 11.1.0 Cortex-A7 10-Scenario Verification Suite.
+"""Gate 5: Real QEMU 11.1.0 Cortex-A7 14-Scenario Verification Suite (Production Plugins Only).
 
-Decrypts 03_program.bin, stock 07_postboot3.bin, and 20_osdover.bin STRAIGHT BACK OUT of
-out/S5___V29_DEVKIT_BASE.bin and verifies every invariant on real Cortex-A7 execution:
+Decrypts 03_program.bin, 05_postboot1.bin, 07_postboot3.bin, and 20_osdover.bin STRAIGHT BACK OUT of
+out/S5___V29_DEVKIT_BASE.bin and verifies every invariant on real Cortex-A7 execution using ONLY
+the 3 production plugins (lut17.s5p, v_patch.s5p, neontst.s5p):
 
   Test 1 : No SD Card -> 100% stock passthrough (0 hooks installed)
   Test 2 : Corrupt A:\\S5_DK.BIN -> CRC32 reject (err=3) + Dual-slot B:\\ fallback
   Test 3 : SD Hot-Insert Recovery -> empty boot -> insert SD -> physical button loads cleanly
   Test 4 : Boot-Loop Breaker (0x07202000, safely outside 20_osdover @ 0x0F000000!) -> auto safe_mode=1
-  Test 5 : Strict Explicit-Only LIST.TXT Policy (5A no LIST.TXT -> 0 plugins; 5B unlisted NEVER loads)
-  Test 6 : Forward Chained Execution Order (Alpha -> Beta -> Stock) + Atomic core_shutdown() restore
-  Test 7 : Reversed Order Proof (LIST.TXT = [mod_beta, mod_alpha]) -> "[B][A]", "BA", "ba", "21"
-  Test 8 : Fault Isolation inside LIST.TXT (corrupt mod_alpha skipped, mod_beta loads & runs)
-  Test 9 : LIVE In-Camera Safe-To-Flash Gate (0x068C7274 -> 0x070F8000): Valid PASS / 1-bit Ch4 ABORT
-  Test 10: Full DevKit Dynamic UI Framework + OpenVG 1.0.1/DMP 960x640 Pixel-Level Verification:
-           - Verifies 20_osdover.bin pointer table redirect: 在线使用手册 -> 自定义控制面板
-           - Opens via Setup -> Others -> Online Manual BL (0x0685942A), stock QR dialog skipped
-           - Renders 3 real 960x640 OpenVG PNG frames (Full Page 1/2, Alpha Subpage, Fusion Page 2/2)
-           - Asserts 12-state OpenVG context invariance & 0 per-frame GPU handle leaks
-           - Verifies 4-way Pure-C Physical-Key Anti-Penetration (0x0663EB5A/E87E/FE34/E3A6)
-           - Verifies L3 Dynamic Refresh (100ms ticker + FNV-1a dirty-diff skip vs mutation redraw)
-           - Verifies TLV A:\\S5_DK.CFG save & cold-reboot automatic plugin restoration
+  Test 5 : Strict Explicit-Only LIST.TXT Policy (5A no LIST.TXT -> 0 plugins; 5B unlisted neontst NEVER loads)
+  Test 6 : Forward Production Load ([lut17, v_patch]) + All 10 Plugin Hooks Live + Atomic core_shutdown() restore
+  Test 7 : Reversed Order Proof (LIST.TXT = [v_patch, lut17]) -> exact reversed ledger order
+  Test 8 : Fault Isolation inside LIST.TXT (corrupt lut17 skipped with CRC err=3, v_patch loads cleanly)
+  Test 9 : LIVE In-Camera Safe-To-Flash Gate v2 (0x068C7274 -> 0x070F8000): Valid PASS / 1-bit Ch4 ABORT
+  Test 10: Default Shipped LIST.TXT (lut17 + v_patch) + 05_postboot1 Dynamic Rename ("LumixTools") + Self-Heal
+           + Real 1024x768 EGL Surface / 960x640 LCD Scanout + OpenVG Context Invariance + Modal Dialog + S5_UI.LOG
+  Test 11: Unified A/B KV User Data Service (lut17 + v_patch) + Power-Loss Fallback + Strategy A Prune + Corrupt Retention
+  Test 12: Sleep/Wake EGL Context Teardown + Same-Addr Ctx Reuse + Wrong-API Skip + Strict Handle Safety
+  Test 13: Real DC-S5 V2.9 Hardware Fidelity (MMU Alias + 1024x768 Panasonic mat_p + neontst 15/15 NEON + lv_lut_apply)
+  Test 14: Warm-Reboot (dram_sleep Self-Refresh, Battery Inserted) Automatic Core & Plugin Reload
 """
 
 from __future__ import annotations
@@ -997,11 +996,9 @@ def main() -> None:
 
     t_all = time.perf_counter()
     mod_bytes = args.mod_bin.read_bytes()
-    alpha_bytes = (args.mods_dir / "m_alpha.s5p").read_bytes()
-    beta_bytes = (args.mods_dir / "m_beta.s5p").read_bytes()
-    unlisted_bytes = (args.mods_dir / "m_unlst.s5p").read_bytes()
-    demo_bytes = (args.mods_dir / "ui_demo.s5p").read_bytes()
-    kvtest_bytes = (args.mods_dir / "m_kvtest.s5p").read_bytes()
+    lut17_bytes = (args.mods_dir / "lut17.s5p").read_bytes()
+    vpatch_bytes = (args.mods_dir / "v_patch.s5p").read_bytes()
+    neontst_bytes = (args.mods_dir / "neontst.s5p").read_bytes()
 
     mod_man = json.loads(args.mod_manifest.read_text(encoding="utf-8"))
     exp = mod_man["exported_symbols"]
@@ -1046,6 +1043,14 @@ def main() -> None:
         stock_osdstr_bytes = pb1_raw[0x073636F2 - 0x07267000:0x073636F2 - 0x07267000 + 4]
         stock_osdchr_bytes = pb1_raw[0x073636AC - 0x07267000:0x073636AC - 0x07267000 + 4]
         stock_pb3_bytes    = pb3_raw[0x877537A2 - 0x87707000:0x877537A2 - 0x87707000 + 4]
+        stock_lut17_sites  = {
+            va: prog_raw[va - 0x06280000:va - 0x06280000 + 4]
+            for va in (0x066AE7C4, 0x0677A6E6, 0x06890D38)
+        }
+        stock_vpatch_sites = {
+            va: prog_raw[va - 0x06280000:va - 0x06280000 + 4]
+            for va in (0x06826102, 0x067E6DA4, 0x0646287E, 0x06693104, 0x065AF25C, 0x065A6742, 0x0656DDAA)
+        }
 
         # Authentic DC-S5 V2.9 physical load layout (verified from 03_program.bin @ 0x06F52BB4 / 0x06F52BD4):
         # 07_postboot3 loads at Low-VA 0x07707000 and is automatically mirrored at High-VA 0x87707000 by MMU!
@@ -1112,9 +1117,9 @@ def main() -> None:
         # Test 5A: Strict Explicit-Only Policy — *.s5p exist WITHOUT LIST.TXT -> 0 plugins loaded!
         sd_5a = {
             "A:\\S5_DK.BIN": mod_bytes,
-            "A:\\MODS\\m_alpha.s5p": alpha_bytes,
-            "A:\\MODS\\m_beta.s5p": beta_bytes,
-            "A:\\MODS\\m_unlst.s5p": unlisted_bytes,
+            "A:\\MODS\\lut17.s5p": lut17_bytes,
+            "A:\\MODS\\v_patch.s5p": vpatch_bytes,
+            "A:\\MODS\\neontst.s5p": neontst_bytes,
         }
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t5a") as qb:
             g, h, _, _ = init_box(qb, sd_5a)
@@ -1123,21 +1128,21 @@ def main() -> None:
             led = read_ledger(g, ledger_addr)
             assert led["magic"] == 0x474C5053
             assert led["list_found"] == 0 and led["listed_count"] == 0 and led["loaded_count"] == 0
-            assert led["trace"] == ""
-            assert g.rmem(0x066A07F4, 4) == stock_style_bytes and g.rmem(0x877537A2, 4) == stock_pb3_bytes
+            for va, exp_b in {**stock_lut17_sites, **stock_vpatch_sites}.items():
+                assert g.rmem(va, 4) == exp_b, f"Unlisted plugin patched 0x{va:08X}!"
             print("[PASS] QEMU Test 5A (Strict Explicit-Only, No LIST.TXT): 3 .s5p on SD -> 0 plugins loaded!")
 
-        # Tests 5B & 6: Forward LIST.TXT = [mod_alpha, mod_beta] + Atomic core_shutdown()
-        list_ab = (
+        # Tests 5B & 6: Forward LIST.TXT = [lut17.s5p, v_patch.s5p] (neontst.s5p unlisted) + Atomic core_shutdown()
+        list_lv = (
             b"\xef\xbb\xbf# Explicit forward order\r\n"
-            b"   m_alpha.s5p  \r\n\r\nm_beta.s5p\nM_ALPHA.S5P\n../evil.s5p\n"
+            b"   lut17.s5p  \r\n\r\nv_patch.s5p\nLUT17.S5P\n../evil.s5p\n"
         )
         sd_6 = {
             "A:\\S5_DK.BIN": mod_bytes,
-            "A:\\MODS\\LIST.TXT": list_ab,
-            "A:\\MODS\\m_alpha.s5p": alpha_bytes,
-            "A:\\MODS\\m_beta.s5p": beta_bytes,
-            "A:\\MODS\\m_unlst.s5p": unlisted_bytes,
+            "A:\\MODS\\LIST.TXT": list_lv,
+            "A:\\MODS\\lut17.s5p": lut17_bytes,
+            "A:\\MODS\\v_patch.s5p": vpatch_bytes,
+            "A:\\MODS\\neontst.s5p": neontst_bytes,
         }
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t6") as qb:
             g, h, c, _ = init_box(qb, sd_6)
@@ -1148,32 +1153,20 @@ def main() -> None:
 
             cs = struct.unpack("<2I4i3I", g.rmem(core_state_addr, 36))
             assert cs[0] == 0x33524F43 and cs[1] == 1 and cs[2] == -5 and cs[3] == -2 and cs[4] == -2 and cs[5] == 2
-            assert cs[6] == 13 and cs[7] == 5 and cs[8] == 1  # 8 plugin items + 5 Global Settings items (2 plugins + 3 cfg), 5 pages (Slot0, SubA, 全局设置, 插件列表, 配置管理), 1 hud!
 
             led = read_ledger(g, ledger_addr)
             assert led["list_found"] == 1 and led["listed_count"] == 2 and led["loaded_count"] == 2
-            assert led["trace"] == "[A][B]" and "X" not in led["trace"]
-            print("[PASS] QEMU Test 5B (Explicit LIST.TXT + Unlisted Isolation): loaded=[mod_alpha, mod_beta], startup='[A][B]'")
+            assert led["records"][0]["name"] == "lut17.s5p" and led["records"][0]["status"] == 0
+            assert led["records"][1]["name"] == "v_patch.s5p" and led["records"][1]["status"] == 0
+            assert all(r["name"] != "neontst.s5p" for r in led["records"])
+            print("[PASS] QEMU Test 5B (Explicit LIST.TXT + Unlisted Isolation): loaded=[lut17.s5p, v_patch.s5p], neontst.s5p untouched!")
 
-            run_thumb(g, trace_clear_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
-            _, egl_rv = run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            assert egl_rv == 1 and c["vg_clears"] == 2 and read_ledger(g, ledger_addr)["trace"] == "AB"
-
-            run_thumb(g, trace_clear_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
-            _, rv_vlog = run_thumb(g, 0x066A07F4, 0x0A002FF0, {RET_TRAP}, h, r0=0x0B, lr=RET_TRAP)
-            _, rv_c1   = run_thumb(g, 0x066A07F4, 0x0A002FF0, {RET_TRAP}, h, r0=0x1E, lr=RET_TRAP)
-            _, rv_c2   = run_thumb(g, 0x066A07F4, 0x0A002FF0, {RET_TRAP}, h, r0=0x1F, lr=RET_TRAP)
-            _, rv_std  = run_thumb(g, 0x066A07F4, 0x0A002FF0, {RET_TRAP}, h, r0=0x01, lr=RET_TRAP)
-            assert (rv_vlog, rv_c1, rv_c2, rv_std) == (1, 1, 1, 0)
-            assert read_ledger(g, ledger_addr)["trace"] == "abababab"
-
-            run_thumb(g, trace_clear_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
-            g.wmem(0x8E000000, struct.pack("<I", 0x90000000) + bytes(0x1C) + struct.pack("<I", 2) + bytes(0x14))
-            g.wmem(0x90000000, bytes([100]))
-            g.bp(0x877537A6)
-            run_thumb(g, 0x877537A2, 0x0A002FF0, {0x877537A6}, h, r0=1, r1=0x8E000000)
-            g.unbp(0x877537A6)
-            assert c["pb3_get_desc"] == 1 and read_ledger(g, ledger_addr)["trace"] == "12" and g.rmem(0x90000000, 1)[0] == 115
+            # Verify all 3 lut17 hooks + 7 v_patch hooks are actively patched live!
+            for va, exp_b in {**stock_lut17_sites, **stock_vpatch_sites}.items():
+                assert g.rmem(va, 4) != exp_b, f"Expected live hook @ 0x{va:08X}!"
+            # Verify v_patch rec_time_limit hook returns 0 (unlimited)
+            _, rtl_rv = run_thumb(g, 0x06826102, 0x0A002FF0, {RET_TRAP}, h, r0=0, lr=RET_TRAP)
+            assert rtl_rv == 0, f"v_patch rec_time_limit expected 0, got {rtl_rv}"
 
             _, rem_active = run_thumb(g, core_shutdown_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert rem_active == 0
@@ -1181,74 +1174,96 @@ def main() -> None:
             assert g.rmem(0x064C33EE, 4) == stock_egl_dctx_bytes
             assert g.rmem(0x064C3CDA, 4) == stock_egl_bytes
             assert g.rmem(0x0644F9BE, 4) == stock_power_off_bytes
-            assert g.rmem(0x066A07F4, 4) == stock_style_bytes
             assert g.rmem(0x0685942A, 4) == stock_om_bytes
             assert g.rmem(0x073636F2, 4) == stock_osdstr_bytes
             assert g.rmem(0x073636AC, 4) == stock_osdchr_bytes
-            assert g.rmem(0x877537A2, 4) == stock_pb3_bytes
-            print("[PASS] QEMU Test 6 (Forward Chain Alpha->Beta->Stock + Atomic Restore across program/pb1/pb3): 100% PASS!")
+            for va, exp_b in {**stock_lut17_sites, **stock_vpatch_sites}.items():
+                assert g.rmem(va, 4) == exp_b, f"core_shutdown failed to restore 0x{va:08X}!"
+            print("[PASS] QEMU Test 6 (Forward Load [lut17, v_patch] + 10 Live Hooks + Atomic Restore across program/pb1): 100% PASS!")
 
-        # Test 7: Reversed LIST.TXT Order [mod_beta, mod_alpha]
+        # Test 7: Reversed LIST.TXT Order [v_patch.s5p, lut17.s5p]
         sd_7 = {
             "A:\\S5_DK.BIN": mod_bytes,
-            "A:\\MODS\\LIST.TXT": b"m_beta.s5p\nm_alpha.s5p\n",
-            "A:\\MODS\\m_alpha.s5p": alpha_bytes,
-            "A:\\MODS\\m_beta.s5p": beta_bytes,
+            "A:\\MODS\\LIST.TXT": b"v_patch.s5p\nlut17.s5p\n",
+            "A:\\MODS\\lut17.s5p": lut17_bytes,
+            "A:\\MODS\\v_patch.s5p": vpatch_bytes,
         }
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t7") as qb:
             g, h, _, _ = init_box(qb, sd_7)
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
-            assert read_ledger(g, ledger_addr)["trace"] == "[B][A]"
-            run_thumb(g, trace_clear_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
-            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            assert read_ledger(g, ledger_addr)["trace"] == "BA"
-            run_thumb(g, trace_clear_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
-            run_thumb(g, 0x066A07F4, 0x0A002FF0, {RET_TRAP}, h, r0=0x1E, lr=RET_TRAP)
-            assert read_ledger(g, ledger_addr)["trace"] == "ba"
-            print("[PASS] QEMU Test 7 (Reversed LIST.TXT Order Beta->Alpha->Stock): '[B][A]', 'BA', 'ba'!")
+            led7 = read_ledger(g, ledger_addr)
+            assert led7["loaded_count"] == 2
+            assert led7["records"][0]["name"] == "v_patch.s5p" and led7["records"][0]["status"] == 0
+            assert led7["records"][1]["name"] == "lut17.s5p" and led7["records"][1]["status"] == 0
+            print("[PASS] QEMU Test 7 (Reversed LIST.TXT Order [v_patch.s5p, lut17.s5p]): exact reversed load order verified!")
 
         # Test 8: Fault Isolation inside LIST.TXT
-        bad_alpha = bytearray(alpha_bytes); bad_alpha[40] ^= 0x01
+        bad_lut17 = bytearray(lut17_bytes); bad_lut17[40] ^= 0x01
         sd_8 = {
             "A:\\S5_DK.BIN": mod_bytes,
-            "A:\\MODS\\LIST.TXT": b"m_alpha.s5p\nm_beta.s5p\n",
-            "A:\\MODS\\m_alpha.s5p": bytes(bad_alpha),
-            "A:\\MODS\\m_beta.s5p": beta_bytes,
+            "A:\\MODS\\LIST.TXT": b"lut17.s5p\nv_patch.s5p\n",
+            "A:\\MODS\\lut17.s5p": bytes(bad_lut17),
+            "A:\\MODS\\v_patch.s5p": vpatch_bytes,
         }
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t8") as qb:
             g, h, c, _ = init_box(qb, sd_8)
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             led = read_ledger(g, ledger_addr)
-            assert led["loaded_count"] == 1 and led["failed_count"] == 1 and led["records"][0]["status"] == 3 and led["trace"] == "[B]"
-            print("[PASS] QEMU Test 8 (Fault Isolation in LIST.TXT): Corrupt mod_alpha skipped (CRC err=3), mod_beta loaded!")
+            assert led["loaded_count"] == 1 and led["failed_count"] == 1
+            assert led["records"][0]["name"] == "lut17.s5p" and led["records"][0]["status"] == 3
+            assert led["records"][1]["name"] == "v_patch.s5p" and led["records"][1]["status"] == 0
+            print("[PASS] QEMU Test 8 (Fault Isolation in LIST.TXT): Corrupt lut17.s5p skipped (CRC err=3), v_patch.s5p loaded!")
 
         # Test 9: LIVE In-Camera Safe-To-Flash Gate v2 (0x068C7274 -> 0x070F8000)
         t9_res = test_in_camera_safe_gate(args.qemu, args.firmware, prog_bin, tbl_bin, td_path)
 
-        # Test 10: Full End-to-End DevKit Dynamic UI Framework + OpenVG 960x640 Rendering + L3 Dynamic Refresh + TLV!
-        sd_10 = {
-            "A:\\S5_DK.BIN": mod_bytes,
-            "A:\\MODS\\LIST.TXT": b"m_alpha.s5p\nm_beta.s5p\n",
-            "A:\\MODS\\m_alpha.s5p": alpha_bytes,
-            "A:\\MODS\\m_beta.s5p": beta_bytes,
-        }
+        # Test 10: Default Shipped LIST.TXT (lut17.s5p + v_patch.s5p) + 05_postboot1 Dynamic Rename & Self-Heal
+        #          + Real DC-S5 1024x768 EGL Surface / Mode-0 960x640 Rear LCD Scanout + OpenVG Invariance + Modal Dialog!
         out_png_dir = DEVKIT_ROOT / "out"
-        vg10 = OpenVGCanvas(960, 640)
-        vg_pre = vg10.snapshot_vg_state()
+        sd_default = {
+            "A:\\S5_DK.BIN": mod_bytes,
+            "A:\\MODS\\LIST.TXT": (args.mods_dir / "LIST.TXT").read_bytes(),
+            "A:\\MODS\\lut17.s5p": lut17_bytes,
+            "A:\\MODS\\v_patch.s5p": vpatch_bytes,
+            "A:\\MODS\\neontst.s5p": neontst_bytes,
+        }
+        vg_def = OpenVGCanvas(1024, 768)
+        vg_def_pre = vg_def.snapshot_vg_state()
+        with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t10def") as qb:
+            g, h, c, canvas = init_box(qb, sd_default, vg_def)
+            # Populate exact Panasonic postboot1 Mode-0 Rear LCD display descriptor (0x07287E56 / 0x0728823E):
+            g.wmem(0x0B14BFC0, struct.pack("<III", 0, 0xFFFFFFFF, 0))
+            g.wmem(0x0B3742EC, struct.pack("<HH", 1024, 768))
+            g.wmem(0x0B352D38, struct.pack("<IIHH", 0xCAFE0000, 2, 1024, 768))
+            disp0 = bytearray(0x38)
+            struct.pack_into("<ff", disp0, 0x00, 4.0 / 3.0, 4.0 / 3.0)
+            struct.pack_into("<ii", disp0, 0x10, 0, 0)
+            struct.pack_into("<II", disp0, 0x18, 960, 640)
+            struct.pack_into("<II", disp0, 0x20, 720, 480)
+            struct.pack_into("<I",  disp0, 0x2C, 0x0B352D38)
+            struct.pack_into("<II", disp0, 0x30, 1024, 768)
+            g.wmem(0x0B352DE8, bytes(disp0))
 
-        with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t10a") as qb:
-            g, h, c, canvas = init_box(qb, sd_10, vg10)
-            # Seed non-zero stock beep register so toggle mute test observes real write 0x1234 -> 0
-            g.wmem(0x06E35134, struct.pack("<I", 0x1234))
+            def assert_inside_lcd_960x640(label: str):
+                right_leak = float(np.max(canvas.fb[:, 961:, :3]))
+                bottom_leak = float(np.max(canvas.fb[641:, :, :3]))
+                assert right_leak == 0.0 and bottom_leak == 0.0, (
+                    f"{label}: UI leaked outside 960x640 LCD scanout! right={right_leak} bottom={bottom_leak}"
+                )
+                chevron_band = float(np.max(canvas.fb[72:610, 895:915, :3]))
+                assert chevron_band > 0.1, f"{label}: expected UI content visible near x=904 inside 960px LCD!"
 
-            # Boot Core + Plugins via soft key
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
 
-            # 10.0: Verify REAL 05_postboot1.bin Dynamic Menu Rename Hooks (0x073636F2 & 0x073636AC)!
-            #       ZERO bytes patched in 20_osdover.bin or 05_postboot1.bin in NAND!
+            # 10.0: Verify default LIST.TXT loads ONLY [lut17.s5p, v_patch.s5p] (neontst.s5p commented out!)
+            led_d = read_ledger(g, ledger_addr)
+            assert led_d["loaded_count"] == 2 and led_d["listed_count"] == 2
+            assert led_d["records"][0]["name"] == "lut17.s5p" and led_d["records"][1]["name"] == "v_patch.s5p"
+
+            # 10.1: Verify REAL 05_postboot1.bin Dynamic Menu Rename Hooks (0x073636F2 & 0x073636AC) + Self-Heal!
             def read_utf16(ptr: int) -> str:
                 raw = g.rmem(ptr, 64)
                 end = 0
@@ -1256,350 +1271,172 @@ def main() -> None:
                     end += 2
                 return raw[:end].decode("utf-16le")
 
-            # Seed stock DRAM pointer table [0x0D171800 + 0x0849*4] -> 0x0A003400 for passthrough check!
             g.wmem(0x0A003400, "StockOther".encode("utf-16le") + b"\x00\x00")
             g.wmem(0x0D171800 + 0x0849 * 4, struct.pack("<I", 0x0A003400))
-
-            for lang_id, expected_title in [
-                (6, "LumixTools"),
-                (7, "LumixTools"),
-                (1, "LumixTools"),
-            ]:
+            for lang_id in (6, 7, 1):
                 g.wmem(0x0B1C3D68, bytes([lang_id]))
                 _, str_ptr = run_thumb(g, 0x073636F2, 0x0A002FF0, {RET_TRAP}, h, r0=0x084A, lr=RET_TRAP)
-                got_title = read_utf16(str_ptr)
-                assert got_title == expected_title, f"osd_get_str(lang={lang_id}): {got_title!r} != {expected_title!r}"
-                # Also verify osd_get_char(0x084A, idx) character-by-character!
+                assert read_utf16(str_ptr) == "LumixTools"
                 chars = []
-                for ci in range(len(expected_title) + 1):
+                for ci in range(len("LumixTools") + 1):
                     _, ch = run_thumb(g, 0x073636AC, 0x0A002FF0, {RET_TRAP}, h, r0=0x084A, r1=ci, lr=RET_TRAP)
                     chars.append(ch & 0xFFFF)
-                assert chars[-1] == 0
-                assert struct.pack(f"<{len(chars)-1}H", *chars[:-1]).decode("utf-16le") == expected_title
-
-            # Non-target str_id (0x0849) MUST pass through cleanly to real stock 05_postboot1 code!
+                assert chars[-1] == 0 and struct.pack(f"<{len(chars)-1}H", *chars[:-1]).decode("utf-16le") == "LumixTools"
             g.wmem(0x0B1C3D68, bytes([6]))
             _, other_ptr = run_thumb(g, 0x073636F2, 0x0A002FF0, {RET_TRAP}, h, r0=0x0849, lr=RET_TRAP)
             assert other_ptr == 0x0A003400 and read_utf16(other_ptr) == "StockOther"
 
-            # 10.0b: Simulate async 05_postboot1.bin NAND DMA overwriting 0x073636F2/AC back to stock AFTER boot!
-            #        Verify 8 poll ticks @ 0x06642F5C automatically self-heal both hooks without user action!
+            # Async 05_postboot1 DMA overwrite self-heal (8 poll ticks @ 0x06642F5C)
             g.wmem(0x073636F2, stock_osdstr_bytes)
             g.wmem(0x073636AC, stock_osdchr_bytes)
-            g.bp(0x06642F60)
             for _ in range(8):
                 run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
-            g.unbp(0x06642F60)
-            assert g.rmem(0x073636F2, 4) != stock_osdstr_bytes, "postboot1 self-heal did not re-hook 0x073636F2"
-            assert g.rmem(0x073636AC, 4) != stock_osdchr_bytes, "postboot1 self-heal did not re-hook 0x073636AC"
+            assert g.rmem(0x073636F2, 4) != stock_osdstr_bytes and g.rmem(0x073636AC, 4) != stock_osdchr_bytes
             _, healed_ptr = run_thumb(g, 0x073636F2, 0x0A002FF0, {RET_TRAP}, h, r0=0x084A, lr=RET_TRAP)
             assert read_utf16(healed_ptr) == "LumixTools"
 
-            # 10A: Open via Setup -> Others -> Online Manual ("LumixTools") @ 0x0685942A!
+            # 10.2: Open LumixTools -> render default L1 "LUT" (L1-only wide layout) inside 960x640!
             run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             ust = read_ui_state(g, ui_state_addr)
             assert ust["visible"] == 1 and ust["open_count"] == 1 and c["orig_online_manual"] == 0
-
-            # 10B: Render Frame 1 (Full-Screen Official Replica, Page 1/2) & assert complete VG state invariance!
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            assert canvas.snapshot_vg_state() == vg_pre, "OpenVG context (incl. VG_MASKING/VG_CLEAR_COLOR) polluted after Frame 1!"
+            assert canvas.snapshot_vg_state() == vg_def_pre
             assert len(canvas.paints) == 2 and len(canvas.images) == 1
-            assert canvas.path_draws >= 15 and canvas.subimg_draws > 40
-            canvas.save_png(out_png_dir / "ui_frame1_full_page1.png")
+            assert_inside_lcd_960x640("default_lut17")
+            canvas.save_png(out_png_dir / "lut17_ui.png", crop=(960, 640))
 
-            # 10C: Real Hardware Physical Key Bitmasks (verified from 0x06F10054: 0x04=UP, 0x08=DOWN, 0x01=LEFT, 0x02=RIGHT, 0x10=SET, 0x2000=Q)
-            #      Tests BOTH direct 0x06642F5C gate capture ([sp+0x48]) AND 4-way backup hooks!
-            def send_phys_gate(b0_trig: int):
-                pkt = bytearray(0x58)
-                struct.pack_into("<I", pkt, 4, b0_trig)
-                g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
-                _, gate_rv = run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
-                assert gate_rv == 1, f"0x06642F5C gate MUST return 1 while UI open (skips native dispatch!), got {gate_rv}"
-
-            def send_phys_pkt(b0_trig: int, target_fn: int = 0x0663EB5A):
-                # Advance poll gate with empty [sp+0x48] packet first, then invoke backup dispatch hook directly
-                g.wmem(0x0A002FF0 + 0x48, bytes(0x58))
-                run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
-                pkt = bytearray(0x58)
-                struct.pack_into("<I", pkt, 4, b0_trig)
-                g.wmem(0x0A003200, bytes(pkt))
-                run_thumb(g, target_fn, 0x0A002FF0, {RET_TRAP}, h, r0=0x0A003200, lr=RET_TRAP)
-
-            # Verify phantom SET right after open is absorbed, then idle release clears guard!
-            send_phys_gate(0x10)              # Phantom residual SET within open-guard -> MUST be ignored!
-            send_phys_gate(0x00)              # Idle tick (button released) -> clears open-guard immediately!
-            send_phys_gate(0x10)              # Real CENTER (bit 4) -> LUT 槽位 = 机内 1!
-            send_phys_gate(0x08)              # DOWN   (bit 3) via direct 0x06642F5C gate -> row 1 (对焦提示音静音)
-            send_phys_pkt(0x10, 0x0663FE34)   # CENTER (bit 4) -> Mute ON via dispatch_alt!
-            assert struct.unpack("<I", g.rmem(0x06E35134, 4))[0] == 0, "Beep register 0x06E35134 was not muted!"
-
-            # Enter row 2 ("Alpha 扩展设置" subpage) via RIGHT (bit 1) through direct gate & render Frame 2!
-            send_phys_pkt(0x08, 0x0663E3A6)   # DOWN  (bit 3) -> row 2 (Alpha 扩展设置)
-            send_phys_gate(0x02)              # RIGHT (bit 1) -> push subpage via direct gate!
-            assert c["orig_phys_disp"] == 0, f"Physical keys leaked to stock! leaked={c['orig_phys_disp']}"
-            ust = read_ui_state(g, ui_state_addr)
-            assert ust["nav_depth"] == 2 and ust["blocked_phys_events"] >= 5
-
-            # Mutate INT stepper (+20% -> 70%) & trigger Toast action, render Frame 2!
-            send_phys_gate(0x10)              # fast_step +20% (50 -> 70%)
-            send_phys_gate(0x08)              # DOWN (bit 3) -> 弹出测试提示
-            send_phys_gate(0x10)              # SET -> toast!
-            paints_f1, imgs_f1 = len(canvas.paints), len(canvas.images)
-            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            assert canvas.snapshot_vg_state() == vg_pre, "OpenVG context polluted after Frame 2!"
-            assert len(canvas.paints) == paints_f1 and len(canvas.images) == imgs_f1, "GPU handle leak on Frame 2!"
-            canvas.save_png(out_png_dir / "ui_frame2_subpage_toast.png")
-
-            # Pop back to Root (Q.MENU = 0x2000), enable LUT 生效格调 (row 3) & HUD (row 4), move to row 5 (LIVE)!
-            send_phys_gate(0x2000)            # Q.MENU -> pop to root
-            assert read_ui_state(g, ui_state_addr)["nav_depth"] == 1
-            send_phys_gate(0x08)              # row 3: LUT 生效格调
-            send_phys_gate(0x10)              # toggle ON (unlocks all Photo Styles!)
-            send_phys_gate(0x08)              # row 4: 实时取景浮层 (Beta HUD)
-            send_phys_gate(0x10)              # toggle HUD ON
-            send_phys_gate(0x08)              # row 5: 实时帧数监控 (LIVE)
-
-            # 10D: Verify L3 Dynamic Refresh (100ms ticker + dirty-diff skip vs mutation redraw)!
-            run_thumb(g, ui_tick_addr, 0x0A002FF0, {RET_TRAP}, h, r0=100, lr=RET_TRAP)
-            u_t0 = read_ui_state(g, ui_state_addr)
-            run_thumb(g, ui_tick_addr, 0x0A002FF0, {RET_TRAP}, h, r0=100, lr=RET_TRAP)
-            u_t1 = read_ui_state(g, ui_state_addr)
-            assert u_t1["live_skipped_nochange"] > u_t0["live_skipped_nochange"], "L3 dirty-diff skip failed!"
-
-            # Render Frame 3 (Full-Width Pure-Black Mutated Root + Beta frame counter!)
-            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            assert canvas.snapshot_vg_state() == vg_pre, "OpenVG context polluted after Frame 3!"
-            assert len(canvas.paints) == paints_f1 and len(canvas.images) == imgs_f1
-            canvas.save_png(out_png_dir / "ui_frame3_mutated.png")
-
-            # Now L3 ticker MUST detect mutated frame counter and fire live_diff_redraws!
-            u_pre = read_ui_state(g, ui_state_addr)
-            run_thumb(g, ui_tick_addr, 0x0A002FF0, {RET_TRAP}, h, r0=100, lr=RET_TRAP)
-            u_post = read_ui_state(g, ui_state_addr)
-            assert u_post["live_diff_redraws"] > u_pre["live_diff_redraws"], "L3 dynamic refresh failed to detect change!"
-
-            # 10E: Close with Q -> auto-saves unified A:\S5_UD_A.BIN KV store!
-            send_phys_gate(0x2000)
-            ust_closed = read_ui_state(g, ui_state_addr)
-            assert ust_closed["visible"] == 0 and "A:\\S5_UD_A.BIN" in sd_10 and ust_closed["cfg_saved_records"] >= 4
-
-        # 10F: Cold-Reboot QEMU with saved A:\S5_UD_A.BIN -> assert ALL plugin & UI settings restored!
-        with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t10b") as qb:
-            g, h, _, _ = init_box(qb, sd_10)
-            g.wmem(0x06E35134, struct.pack("<I", 0x1234))
-            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
-            run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
-            ust_cold = read_ui_state(g, ui_state_addr)
-            assert ust_cold["cfg_status"] == 1 and ust_cold["cfg_loaded_records"] >= 4
-            assert struct.unpack("<I", g.rmem(0x06E35134, 4))[0] == 0, "Beep mute failed to restore from KV!"
-            # Beta's restored all_styles=1 MUST unlock stock Standard style (0x01)!
-            _, rv_std_restored = run_thumb(g, 0x066A07F4, 0x0A002FF0, {RET_TRAP}, h, r0=0x01, lr=RET_TRAP)
-            assert rv_std_restored == 1, "Beta all_styles=1 failed to restore from KV!"
-
-        # 10G: Verify Default Shipped Pure-UI Plugin (ui_demo.s5p ONLY) at real DC-S5 hardware
-        #      1024x768 EGL surface with Mode-0 960x640 Rear LCD scanout window (0x0B352DE8)!
-        sd_demo = {
-            "A:\\S5_DK.BIN": mod_bytes,
-            "A:\\MODS\\LIST.TXT": (args.mods_dir / "LIST.TXT").read_bytes(),
-            "A:\\MODS\\ui_demo.s5p": demo_bytes,
-        }
-        vg_demo = OpenVGCanvas(1024, 768)
-        vg_demo_pre = vg_demo.snapshot_vg_state()
-        with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t10demo") as qb:
-            g, h, _, canvas = init_box(qb, sd_demo, vg_demo)
-            # Populate exact Panasonic postboot1 Mode-0 Rear LCD display descriptor (0x07287E56 / 0x0728823E):
-            #   EGL surface = 1024x768 (surf=2), physically visible LCD scanout = top-left 960x640!
-            g.wmem(0x0B14BFC0, struct.pack("<III", 0, 0xFFFFFFFF, 0))  # disp_idx=0, mode0=0 (LCD)
-            g.wmem(0x0B3742EC, struct.pack("<HH", 1024, 768))
-            g.wmem(0x0B352D38, struct.pack("<IIHH", 0xCAFE0000, 2, 1024, 768))  # S5EglWin {win, egl_surf=2, w, h}
-            disp0 = bytearray(0x38)
-            struct.pack_into("<ff", disp0, 0x00, 4.0 / 3.0, 4.0 / 3.0)
-            struct.pack_into("<ii", disp0, 0x10, 0, 0)         # off_x=0, off_y=0
-            struct.pack_into("<II", disp0, 0x18, 960, 640)     # vis_w=960, vis_h=640
-            struct.pack_into("<II", disp0, 0x20, 720, 480)     # log_w=720, log_h=480
-            struct.pack_into("<I",  disp0, 0x2C, 0x0B352D38)   # win_ptr -> egl_surf=2
-            struct.pack_into("<II", disp0, 0x30, 1024, 768)    # surf_w=1024, surf_h=768
-            g.wmem(0x0B352DE8, bytes(disp0))
-
-            def assert_inside_lcd_960x640(label: str):
-                # Allow 1px PIL AA fringe at exact x=960 / y=640 boundary of full-span divider lines
-                right_leak = float(np.max(canvas.fb[:, 961:, :3]))
-                bottom_leak = float(np.max(canvas.fb[641:, :, :3]))
-                assert right_leak == 0.0 and bottom_leak == 0.0, (
-                    f"{label}: UI leaked outside 960x640 LCD scanout! right={right_leak} bottom={bottom_leak}"
-                )
-                # Confirm right-side chrome (chevron around x=904 & scrollbar around x=940..946) is visible!
-                chevron_band = float(np.max(canvas.fb[72:610, 895:915, :3]))
-                assert chevron_band > 0.1, f"{label}: expected chevron/row visible near x=904 inside 960px LCD!"
-
-            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
-            run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
-            led_d = read_ledger(g, ledger_addr)
-            assert led_d["loaded_count"] == 1 and led_d["records"][0]["name"] == "ui_demo.s5p"
-            # Open panel, render clean registered-only 4-row full-width pure-black root!
-            run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
-            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            assert canvas.snapshot_vg_state() == vg_demo_pre
-            assert_inside_lcd_960x640("ui_demo_root")
-            canvas.save_png(out_png_dir / "ui_demo_root.png", crop=(960, 640))
-
-            def demo_gate(b0: int):
+            def def_gate(b0: int):
                 pkt = bytearray(0x58); struct.pack_into("<I", pkt, 4, b0)
                 g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
                 _, rv = run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
                 assert rv == 1
 
-            # Release tick after open, then Row 2 ("弹出框测试"): Open 2-button Modal Dialog Popup & render ui_demo_dialog.png! (0x08=DOWN, 0x10=SET)
-            demo_gate(0x00)
-            demo_gate(0x08); demo_gate(0x08); demo_gate(0x10)
+            # Phantom SET guard check + release tick
+            def_gate(0x10); def_gate(0x00)
+            # Navigate L1: LEFT(LIST->L1) -> DOWN("LUT" -> "视频解锁") -> RIGHT(L1->L2) -> RIGHT(L2->LIST)
+            def_gate(0x01); def_gate(0x08); def_gate(0x02); def_gate(0x02)
+            paints_f1, imgs_f1 = len(canvas.paints), len(canvas.images)
+            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert canvas.snapshot_vg_state() == vg_def_pre
+            assert len(canvas.paints) == paints_f1 and len(canvas.images) == imgs_f1, "GPU handle leak!"
+            assert_inside_lcd_960x640("default_vpatch")
+            canvas.save_png(out_png_dir / "vpatch_ui.png", crop=(960, 640))
+
+            # Navigate L1 -> "全局设置" -> L2 "插件列表" -> SET on row 0 (lut17.s5p) opens Plugin Detail Modal Dialog!
+            def_gate(0x01); def_gate(0x01); def_gate(0x08); def_gate(0x02); def_gate(0x02)
+            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert canvas.snapshot_vg_state() == vg_def_pre
+            assert_inside_lcd_960x640("default_global")
+
+            def_gate(0x10)
             assert read_ui_state(g, ui_state_addr)["dialog_open"] == 1
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            assert canvas.snapshot_vg_state() == vg_demo_pre
-            canvas.save_png(out_png_dir / "ui_demo_dialog.png", crop=(960, 640))
-            # Confirm dialog with SET -> closes dialog cleanly!
-            demo_gate(0x10)
+            assert canvas.snapshot_vg_state() == vg_def_pre
+            def_gate(0x10)
             assert read_ui_state(g, ui_state_addr)["dialog_open"] == 0
+            assert c["orig_phys_disp"] == 0, f"Physical keys leaked to stock! leaked={c['orig_phys_disp']}"
 
-            # Left Rail L2 Navigation: LEFT(0x01: LIST->L2) -> DOWN(0x08: "汉字字库") -> RIGHT(0x02: L2->LIST) -> render ui_demo_font_zh.png!
-            demo_gate(0x01); demo_gate(0x08); demo_gate(0x02)
-            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            assert canvas.snapshot_vg_state() == vg_demo_pre
-            assert_inside_lcd_960x640("ui_demo_font_zh")
-            canvas.save_png(out_png_dir / "ui_demo_font_zh.png", crop=(960, 640))
-
-            # Left Rail L1-Only Showcase: LEFT(0x01: LIST->L2) -> LEFT(0x01: L2->L1) -> DOWN(0x08: "快捷示例") -> RIGHT(0x02: L1->LIST)!
-            demo_gate(0x01); demo_gate(0x01); demo_gate(0x08); demo_gate(0x02)
-            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            assert canvas.snapshot_vg_state() == vg_demo_pre
-            assert_inside_lcd_960x640("ui_demo_l1_only")
-            canvas.save_png(out_png_dir / "ui_demo_l1_only.png", crop=(960, 640))
-
-            # Built-in L1 "全局设置" -> L2 "插件列表": LEFT(0x01: LIST->L1) -> DOWN(0x08: "全局设置") -> RIGHT(0x02: L1->L2) -> RIGHT(0x02: L2->LIST)!
-            demo_gate(0x01); demo_gate(0x08); demo_gate(0x02); demo_gate(0x02)
-            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            assert canvas.snapshot_vg_state() == vg_demo_pre
-            assert_inside_lcd_960x640("ui_demo_global")
-            canvas.save_png(out_png_dir / "ui_demo_global.png", crop=(960, 640))
-
-            # Press SET on row 0 (ui_demo.s5p) -> opens Plugin Detail Modal Dialog!
-            demo_gate(0x10)
-            assert read_ui_state(g, ui_state_addr)["dialog_open"] == 1
-            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            assert canvas.snapshot_vg_state() == vg_demo_pre
-            canvas.save_png(out_png_dir / "ui_demo_plg_info.png", crop=(960, 640))
-            assert "A:\\S5_UI.LOG" in sd_demo and b"=== S5_UI_DIAG ===" in sd_demo["A:\\S5_UI.LOG"]
-            assert b"qw=1024 qh_ok=1 qh=768 used=960x640" in sd_demo["A:\\S5_UI.LOG"], sd_demo["A:\\S5_UI.LOG"].decode("utf-8", "replace")
-            assert b"vp=960x640" in sd_demo["A:\\S5_UI.LOG"], sd_demo["A:\\S5_UI.LOG"].decode("utf-8", "replace")
+            # Close menu -> flushes S5_UI.LOG
+            def_gate(0x2000)
+            assert "A:\\S5_UI.LOG" in sd_default and b"=== S5_UI_DIAG ===" in sd_default["A:\\S5_UI.LOG"]
+            assert b"qw=1024 qh_ok=1 qh=768 used=960x640" in sd_default["A:\\S5_UI.LOG"]
+            assert b"vp=960x640" in sd_default["A:\\S5_UI.LOG"]
 
         print(
-            "[PASS] QEMU Test 10 (Pure-Black Left L1/L2 Vertical Rails + No Footer + Global Settings Plugin List + Modal Dialog + 3,755+ ZH + ui_demo.s5p): "
-            "20_osdover=0B diff, VG_MASKING/SCISSORING/CLEAR_COLOR=CLEAN, 9 PNGs, 0 GPU leaks!"
+            "[PASS] QEMU Test 10 (Default Shipped [lut17.s5p, v_patch.s5p] + 05_postboot1 Rename/Self-Heal + "
+            "960x640 LCD Scanout + Modal Dialog + OpenVG Invariance): 20_osdover=0B diff, 0 GPU leaks!"
         )
 
-        # Test 11: Dedicated Key-Value User Data Service + m_kvtest.s5p + Strategy A Prune + A/B Power-Loss Recovery!
+        # Test 11: Unified Key-Value User Data Service (lut17.s5p + v_patch.s5p) + A/B Power-Loss Recovery + Strategy A Prune!
         sd_11 = {
             "A:\\S5_DK.BIN": mod_bytes,
-            "A:\\MODS\\LIST.TXT": b"m_alpha.s5p\nm_kvtest.s5p\n",
-            "A:\\MODS\\m_alpha.s5p": alpha_bytes,
-            "A:\\MODS\\m_kvtest.s5p": kvtest_bytes,
+            "A:\\MODS\\LIST.TXT": b"lut17.s5p\nv_patch.s5p\n",
+            "A:\\MODS\\lut17.s5p": lut17_bytes,
+            "A:\\MODS\\v_patch.s5p": vpatch_bytes,
         }
 
-        # 11A: Fresh Boot #1 -> m_kvtest writes all 5 KV types + sync flush (Slot A, gen=1); mutate m_alpha UI & save (Slot B, gen=2)
-        with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t11a") as qb:
-            g, h, _, _ = init_box(qb, sd_11)
-            g.wmem(0x06E35134, struct.pack("<I", 0x1234))
-            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
-            run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
-            led11 = read_ledger(g, ledger_addr)
-            kv11 = read_kv_state(g, kv_state_addr)
-            assert led11["loaded_count"] == 2 and led11["trace"] == "[A]KN1", f"11A trace={led11['trace']!r}"
-            assert kv11["magic"] == 0x5453564B and kv11["generation"] == 1 and kv11["active_slot"] == 1
-            assert "A:\\S5_UD_A.BIN" in sd_11
-
-            # Open UI, release tick, toggle m_alpha beep mute (row 1: DOWN=0x08, SET=0x10, Q=0x2000) -> sync flush to Slot B (gen=2)!
-            run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
-            for b0 in (0x00, 0x08, 0x10, 0x2000):
+        def press_phys(g, h, keys):
+            for b0 in keys:
                 pkt = bytearray(0x58); struct.pack_into("<I", pkt, 4, b0)
                 g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
                 run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
-            kv11_after = read_kv_state(g, kv_state_addr)
-            assert kv11_after["generation"] == 2 and kv11_after["active_slot"] == 2 and "A:\\S5_UD_B.BIN" in sd_11
 
-        # 11B: Cold Reboot #2 -> restores all 5 KV types of m_kvtest (boot 1 -> 2, trace "[A]KR2") & m_alpha mute!
-        with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t11b") as qb:
+        # 11A: Fresh Boot #1 -> toggle lut17 row 0 & v_patch row 0 -> close (Slot A, gen=1), then re-open & toggle -> Slot B (gen=2)
+        with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t11a") as qb:
             g, h, _, _ = init_box(qb, sd_11)
-            g.wmem(0x06E35134, struct.pack("<I", 0x1234))
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
-            led11b = read_ledger(g, ledger_addr)
-            kv11b = read_kv_state(g, kv_state_addr)
-            assert led11b["trace"] == "[A]KR2", f"11B restore failed: trace={led11b['trace']!r}"
-            assert kv11b["load_ok_slots"] == 3 and kv11b["generation"] == 3 and kv11b["active_slot"] == 1
-            assert struct.unpack("<I", g.rmem(0x06E35134, 4))[0] == 0
+            led11 = read_ledger(g, ledger_addr)
+            assert led11["loaded_count"] == 2
 
-        # 11C: Power-Loss Recovery -> corrupt newer Slot A (gen=3) by 1 bit -> MUST fall back to Slot B (gen=2, boot=1 -> KR2)!
-        bad_slot_a = bytearray(sd_11["A:\\S5_UD_A.BIN"])
-        bad_slot_a[24] ^= 0x01
-        sd_11["A:\\S5_UD_A.BIN"] = bytes(bad_slot_a)
+            # Open UI, release guard, toggle lut17 row 0 (启用直出LUT), go L1->"视频解锁"->L2->LIST, toggle v_patch row 0, Q -> flush Slot A (gen=1)
+            run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            press_phys(g, h, (0x00, 0x10, 0x01, 0x08, 0x02, 0x02, 0x10, 0x2000))
+            kv11_a = read_kv_state(g, kv_state_addr)
+            assert kv11_a["magic"] == 0x5453564B and kv11_a["generation"] == 1 and kv11_a["active_slot"] == 1
+            assert "A:\\S5_UD_A.BIN" in sd_11 and b"lut17" in sd_11["A:\\S5_UD_A.BIN"] and b"v_patch" in sd_11["A:\\S5_UD_A.BIN"]
+
+            # Re-open UI, toggle again, Q -> flush Slot B (gen=2)
+            run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            press_phys(g, h, (0x00, 0x10, 0x2000))
+            kv11_b = read_kv_state(g, kv_state_addr)
+            assert kv11_b["generation"] == 2 and kv11_b["active_slot"] == 2 and "A:\\S5_UD_B.BIN" in sd_11
+
+        # 11B: Cold Reboot #2 -> loads both A/B slots cleanly, picks newer Slot B (gen=2)
+        with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t11b") as qb:
+            g, h, _, _ = init_box(qb, sd_11)
+            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
+            run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            kv11b = read_kv_state(g, kv_state_addr)
+            ust11b = read_ui_state(g, ui_state_addr)
+            assert kv11b["load_ok_slots"] == 3 and kv11b["generation"] == 2 and kv11b["active_slot"] == 2
+            assert ust11b["cfg_status"] == 1 and ust11b["cfg_loaded_records"] >= 2
+
+        # 11C: Power-Loss Recovery -> corrupt newer Slot B (gen=2) by 1 bit -> MUST fall back to Slot A (gen=1)!
+        bad_slot_b = bytearray(sd_11["A:\\S5_UD_B.BIN"])
+        bad_slot_b[24] ^= 0x01
+        sd_11["A:\\S5_UD_B.BIN"] = bytes(bad_slot_b)
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t11c") as qb:
             g, h, _, _ = init_box(qb, sd_11)
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
-            led11c = read_ledger(g, ledger_addr)
             kv11c = read_kv_state(g, kv_state_addr)
-            assert kv11c["load_ok_slots"] == 2, f"11C expected only Slot B valid, got {kv11c['load_ok_slots']}"
-            assert led11c["trace"] == "[A]KR2", f"11C fallback failed: trace={led11c['trace']!r}"
+            assert kv11c["load_ok_slots"] == 1 and kv11c["generation"] == 1 and kv11c["active_slot"] == 1
 
-        # 11D: Strategy A Prune -> remove m_kvtest.s5p from LIST.TXT -> ENTIRE m_kvtest namespace purged from RAM & BOTH A/B slots!
-        sd_11["A:\\MODS\\LIST.TXT"] = b"m_alpha.s5p\n"
+        # 11D: Strategy A Prune -> remove v_patch.s5p from LIST.TXT -> ENTIRE v_patch namespace purged from RAM & BOTH A/B slots!
+        sd_11["A:\\MODS\\LIST.TXT"] = b"lut17.s5p\n"
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t11d") as qb:
             g, h, _, _ = init_box(qb, sd_11)
-            g.wmem(0x06E35134, struct.pack("<I", 0x1234))
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             kv11d = read_kv_state(g, kv_state_addr)
-            assert kv11d["pruned_mods"] == 1 and kv11d["pruned_entries"] >= 5, f"11D prune failed: {kv11d}"
-            assert b"m_kvtest" not in sd_11["A:\\S5_UD_A.BIN"], "11D stale m_kvtest leaked in Slot A!"
-            assert b"m_kvtest" not in sd_11["A:\\S5_UD_B.BIN"], "11D stale m_kvtest leaked in Slot B!"
-            assert struct.unpack("<I", g.rmem(0x06E35134, 4))[0] == 0, "11D m_alpha data damaged by prune!"
+            assert kv11d["pruned_mods"] == 1 and kv11d["pruned_entries"] >= 1, f"11D prune failed: {kv11d}"
+            assert b"v_patch" not in sd_11["A:\\S5_UD_A.BIN"], "11D stale v_patch leaked in Slot A!"
+            assert b"v_patch" not in sd_11["A:\\S5_UD_B.BIN"], "11D stale v_patch leaked in Slot B!"
+            assert b"lut17" in sd_11["A:\\S5_UD_A.BIN"] and b"lut17" in sd_11["A:\\S5_UD_B.BIN"]
 
-        # 11E: Re-enable m_kvtest.s5p -> MUST start completely fresh ("KN1", NOT "KR*")!
-        sd_11["A:\\MODS\\LIST.TXT"] = b"m_alpha.s5p\nm_kvtest.s5p\n"
+        # 11E: Strategy A Listed-But-Corrupt Retention -> corrupt lut17.s5p 1 bit while still listed -> data RETAINED!
+        sd_11["A:\\MODS\\lut17.s5p"] = bytes(bad_lut17)
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t11e") as qb:
             g, h, _, _ = init_box(qb, sd_11)
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             led11e = read_ledger(g, ledger_addr)
-            assert led11e["trace"] == "[A]KN1", f"11E expected clean KN1 after prune, got {led11e['trace']!r}"
-
-        # 11F: Strategy A Listed-But-Corrupt Retention -> corrupt m_kvtest.s5p 1 bit while still listed -> data RETAINED!
-        bad_kvtest = bytearray(kvtest_bytes); bad_kvtest[40] ^= 0x01
-        sd_11["A:\\MODS\\m_kvtest.s5p"] = bytes(bad_kvtest)
-        with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t11f1") as qb:
-            g, h, _, _ = init_box(qb, sd_11)
-            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
-            run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
-            led11f1 = read_ledger(g, ledger_addr)
-            kv11f1 = read_kv_state(g, kv_state_addr)
-            assert led11f1["failed_count"] == 1 and kv11f1["pruned_mods"] == 0
-        sd_11["A:\\MODS\\m_kvtest.s5p"] = kvtest_bytes
-        with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t11f2") as qb:
-            g, h, _, _ = init_box(qb, sd_11)
-            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
-            run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
-            led11f2 = read_ledger(g, ledger_addr)
-            assert led11f2["trace"] == "[A]KR2", f"11F data lost on transient corrupt mod: {led11f2['trace']!r}"
+            kv11e = read_kv_state(g, kv_state_addr)
+            assert led11e["failed_count"] == 1 and kv11e["pruned_mods"] == 0
+            assert b"lut17" in sd_11["A:\\S5_UD_A.BIN"]
 
         print(
-            "[PASS] QEMU Test 11 (KV User Data Service + m_kvtest.s5p): "
-            "5-type A/B sync save/restore (KN1->KR2), 1-bit Slot-A fallback, Strategy-A dual-slot prune & clean re-enable, listed-corrupt retention!"
+            "[PASS] QEMU Test 11 (KV User Data Service + lut17/v_patch): "
+            "A/B sync save/restore, 1-bit Slot-B fallback, Strategy-A dual-slot prune & listed-corrupt retention!"
         )
 
         # Test 12: Sleep/Wake EGL Context Teardown + Non-Sleep Multi-Context / Wrong-API Guard + Stale-Handle Zero-Tolerance + VG Error Capture -> A:\S5_UI.LOG!
         sd_12 = {
             "A:\\S5_DK.BIN": mod_bytes,
-            "A:\\MODS\\LIST.TXT": b"ui_demo.s5p\n",
-            "A:\\MODS\\ui_demo.s5p": demo_bytes,
+            "A:\\MODS\\LIST.TXT": b"lut17.s5p\nv_patch.s5p\n",
+            "A:\\MODS\\lut17.s5p": lut17_bytes,
+            "A:\\MODS\\v_patch.s5p": vpatch_bytes,
         }
         vg12 = OpenVGCanvas(960, 640)
         vg12.strict_handles = True  # ANY stale handle passed to vgSetPaint / vgSetParameter / vgDrawSubImageDMP -> immediate AssertionError!
@@ -1643,7 +1480,6 @@ def main() -> None:
             u12 = read_ui_state(g, ui_state_addr)
             assert u12["gpu_ready"] == 1 and u12["gpu_reinit_cnt"] == 2 and u12["vg_err_cnt"] == 0
             assert u12["render_count"] == 2
-            # Verify framebuffer is NOT black (Chinese text + Lumix amber highlight rendered after wake!)
             non_black_px = int(np.sum(np.max(canvas.fb[:, :, :3], axis=2) > 0.1))
             assert non_black_px > 10000, f"Post-sleep render looks black! non_black_px={non_black_px}"
 
@@ -1667,34 +1503,24 @@ def main() -> None:
         )
 
         # Test 13: Real DC-S5 V2.9 Hardware Fidelity Suite (calibrated directly from real hardware S5_UI.LOG & NEON.LOG!)
-        #   13A: Authentic Low-VA (0x07707000 Cached) <-> High-VA (0x87707000 Uncached) MMU alias & Low-VA 0x077537A2 execution
-        #   13B: Real 1024x768 OSD surface + Panasonic non-identity mat_p (2.67x/-2.67x) + real EGL handles (0x0D77CA40 / 0x0D758200)
-        #   13C: Real Cortex-A7 NEON/VFPv4-D32 (CPACR=0x00F00000, FPEXC=0x40000000) + dly_tsk + FS_SEEK enforcement (neontst.s5p)
-        #   13D: Real ISP lv_lut_apply (0x066AE6BC) 0xBEEF/1 black-screen guard
         hw_1024_png = DEVKIT_ROOT / "out" / "ui_hw_1024x768.png"
-        neon_s5p_path = args.mods_dir / "neontst.s5p"
-        has_neon_mod = neon_s5p_path.is_file()
         sd_13_hw: dict[str, bytes] = {
             "A:\\S5_DK.BIN": mod_bytes,
-            "A:\\MODS\\LIST.TXT": b"ui_demo.s5p\nneontst.s5p\n" if has_neon_mod else b"ui_demo.s5p\n",
-            "A:\\MODS\\ui_demo.s5p": demo_bytes,
+            "A:\\MODS\\LIST.TXT": b"lut17.s5p\nneontst.s5p\n",
+            "A:\\MODS\\lut17.s5p": lut17_bytes,
+            "A:\\MODS\\neontst.s5p": neontst_bytes,
         }
-        if has_neon_mod:
-            sd_13_hw["A:\\MODS\\neontst.s5p"] = neon_s5p_path.read_bytes()
 
         vg13 = OpenVGCanvas(1024, 768)
         vg13.strict_handles = True
         vg13.egl_ctx = 0x0D77CA40
         vg13.egl_draw_surf = 0x0D758200
-        # Exact Panasonic pre-swap VG_MATRIX_PATH_USER_TO_SURFACE captured from real DC-S5 S5_UI.LOG:
-        # mat_p=0x402AAAAB (+2.6667), 0xC02AAAAB (-2.6667), 0x412AAAAB (+10.6667), 0x4392AAAA (+293.3333)
         vg13.matrices[0x1400] = [
             u32_to_f32(0x402AAAAB), 0.0, 0.0,
             0.0, u32_to_f32(0xC02AAAAB), 0.0,
             u32_to_f32(0x412AAAAB), u32_to_f32(0x4392AAAA), 1.0,
         ]
         vg13_pre = vg13.snapshot_vg_state()
-        neon_hw_tag = "skipped"
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t13_hw") as qb:
             g, h, c, canvas = init_box(qb, sd_13_hw, vg13)
 
@@ -1703,16 +1529,14 @@ def main() -> None:
             assert g.rmem(0x877537A2, 4) == stock_pb3_bytes, "High-VA 0x877537A2 does not mirror Low-VA!"
             pb3_lit = struct.unpack("<I", g.rmem(0x07753918, 4))[0]
             assert pb3_lit == 0x079A3D18, f"Unexpected 07_postboot3 literal pool @ 0x07753918: 0x{pb3_lit:08X}"
-            # Confirm writes to Low-VA mirror to High-VA (same physical DRAM!)
             g.wmem(0x0E000100, b"S5MMUALI")
             assert g.rmem(0x8E000100, 8) == b"S5MMUALI", "MMU 0x80000000 alias does not mirror 0x00000000 PA!"
-            # Execute Low-VA 0x077537A2 -> calls Low-VA 0x07864ACC cleanly!
             g.bp(0x077537A6)
             run_thumb(g, 0x077537A2, 0x0A002FF0, {0x077537A6}, h, r0=1, r1=0x0E000000)
             g.unbp(0x077537A6)
             assert c["pb3_get_desc_low"] == 1 and c["pb3_get_desc_high"] == 0
 
-            # Boot DevKit Core + plugins
+            # Boot DevKit Core + [lut17, neontst]
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             assert c["fs_seek"] >= 1, "FS_SEEK(fd,0,1) should be invoked on S5_DK.LOG write!"
@@ -1726,21 +1550,12 @@ def main() -> None:
             canvas.save_png(hw_1024_png)
 
             # 13C: Run neontst.s5p 15/15 NEON hardware suite using native enable_normal_mmu CPACR/FPEXC + dly_tsk!
-            if has_neon_mod:
-                def hw_key(b0: int):
-                    pkt = bytearray(0x58)
-                    struct.pack_into("<I", pkt, 4, b0)
-                    g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
-                    _, rv = run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
-                    assert rv == 1
-
-                # Clear 200ms open_guard, move LEFT(LIST->L2)->LEFT(L2->L1)->DOWN(演示->快捷)->DOWN(快捷->NEON)->RIGHT(L1->LIST)->SET!
-                hw_key(0x00)
-                hw_key(0x01); hw_key(0x01); hw_key(0x08); hw_key(0x08); hw_key(0x02); hw_key(0x10)
-                neon_log = sd_13_hw.get("A:\\NEON.LOG", b"").decode("utf-8", errors="replace")
-                assert "PASS=15/15 FAIL=0" in neon_log, f"13C NEON failed in authentic QEMU:\n{neon_log}"
-                assert c["dly_tsk"] >= 16 and c["dly_ms"] >= 170, f"13C dly_tsk not exercised: {c}"
-                neon_hw_tag = f"15/15 PASS (dly_tsk={c['dly_tsk']}, fs_seek={c['fs_seek']})"
+            # lut17 is L1-only: clear open_guard -> LEFT(LIST->L1) -> DOWN("LUT" -> "NEON测试") -> RIGHT(L1->LIST) -> SET!
+            press_phys(g, h, (0x00, 0x01, 0x08, 0x02, 0x10))
+            neon_log = sd_13_hw.get("A:\\NEON.LOG", b"").decode("utf-8", errors="replace")
+            assert "PASS=15/15 FAIL=0" in neon_log, f"13C NEON failed in authentic QEMU:\n{neon_log}"
+            assert c["dly_tsk"] >= 16 and c["dly_ms"] >= 170, f"13C dly_tsk not exercised: {c}"
+            neon_hw_tag = f"15/15 PASS (dly_tsk={c['dly_tsk']}, fs_seek={c['fs_seek']})"
 
             # 13D: Verify ISP lv_lut_apply (0x066AE6BC) 0xBEEF/1 guard accepts valid buffer!
             g.wmem(0x0E001000, struct.pack("<HH", 0xBEEF, 1))
@@ -1754,30 +1569,25 @@ def main() -> None:
         )
 
         # Test 14: Warm-Reboot (dram_sleep Self-Refresh, Battery Inserted) Automatic Core & Plugin Reload!
-        # Simulates the real DC-S5 power-switch OFF -> swap/update SD plugins -> power-switch ON cycle
-        # WITHOUT wiping DRAM (since 02_loader3 +0x5EC6 skips NAND load of 03_program when battery stays in!).
         sd_14: dict[str, bytes] = {
             "A:\\S5_DK.BIN": mod_bytes,
-            "A:\\MODS\\LIST.TXT": b"m_alpha.s5p\nm_beta.s5p\n",
-            "A:\\MODS\\m_alpha.s5p": alpha_bytes,
-            "A:\\MODS\\m_beta.s5p": beta_bytes,
+            "A:\\MODS\\LIST.TXT": b"lut17.s5p\nv_patch.s5p\n",
+            "A:\\MODS\\lut17.s5p": lut17_bytes,
+            "A:\\MODS\\v_patch.s5p": vpatch_bytes,
         }
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t14_warm") as qb:
             g, h, c, _ = init_box(qb, sd_14)
 
-            # Boot #1: Stage-1 loads S5_DK.BIN + [m_alpha, m_beta] via phys key poll (0x06642F5C)
+            # Boot #1: Stage-1 loads S5_DK.BIN + [lut17, v_patch] via phys key poll (0x06642F5C)
             run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
             assert g.rmem(0x070FC000 + 12, 1) == b"\x01", "Boot #1 failed to set env->loaded=1"
             assert g.rmem(0x0644F9BE, 4) != stock_power_off_bytes, "0x0644F9BE power-off hook not installed!"
             log1 = sd_14.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
             assert "bt=00000001 po=1" in log1, f"Boot #1 S5_DK.LOG missing bt/po: {log1!r}"
-            assert read_ledger(g, ledger_addr)["trace"] == "[A][B]"
-            run_thumb(g, trace_clear_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
-            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            assert read_ledger(g, ledger_addr)["trace"] == "AB"
+            led14a = read_ledger(g, ledger_addr)
+            assert led14a["records"][0]["name"] == "lut17.s5p" and led14a["records"][1]["name"] == "v_patch.s5p"
 
             # Power Switch OFF -> camera invokes 0x0644F9BE (s5_fw_power_off_dram_sleep)
-            # MUST restore ALL dynamic hooks (including Stage-1 BL @ 0x06642F5C & stock 0x0644F9BE) & clear env->loaded=0!
             run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert c["power_off_dram_sleep"] == 1, "Stock 0x0644F9BE body did not run after teardown!"
             assert g.rmem(0x070FC000 + 12, 1) == b"\x00", "env->loaded was NOT cleared on power-off!"
@@ -1789,14 +1599,13 @@ def main() -> None:
             assert g.rmem(0x0685942A, 4) == stock_om_bytes
             assert g.rmem(0x073636F2, 4) == stock_osdstr_bytes
             assert g.rmem(0x073636AC, 4) == stock_osdchr_bytes
-            assert g.rmem(0x066A07F4, 4) == stock_style_bytes
-            assert g.rmem(0x877537A2, 4) == stock_pb3_bytes
+            for va, exp_b in {**stock_lut17_sites, **stock_vpatch_sites}.items():
+                assert g.rmem(va, 4) == exp_b, f"power_off failed to restore 0x{va:08X}!"
 
             # Update SD card while camera is in dram_sleep (NO DRAM wipe! Battery stays inserted!)
-            sd_14["A:\\MODS\\LIST.TXT"] = b"m_beta.s5p\nm_alpha.s5p\n"
+            sd_14["A:\\MODS\\LIST.TXT"] = b"v_patch.s5p\nlut17.s5p\n"
 
-            # Power Switch ON -> 02_loader3 skips NAND load & resumes RTOS; 0x06642F5C hits Stage-1!
-            # Stage-1 MUST automatically reload S5_DK.BIN + UPDATED plugins ([m_beta, m_alpha])!
+            # Power Switch ON -> Stage-1 MUST automatically reload S5_DK.BIN + UPDATED plugins ([v_patch, lut17])!
             run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
             assert g.rmem(0x070FC000 + 12, 1) == b"\x01", "Warm-boot reload did not complete!"
             assert g.rmem(0x0644F9BE, 4) != stock_power_off_bytes, "0x0644F9BE hook not re-installed on warm boot!"
@@ -1804,14 +1613,12 @@ def main() -> None:
             assert bg_magic == 0x47423553 and bg_fails == 0 and bg_boots == 2, f"Unexpected BootGuard: {(bg_magic, bg_fails, bg_boots)}"
             log2 = sd_14.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
             assert "bt=00000002 po=1" in log2, f"Warm-boot S5_DK.LOG not refreshed: {log2!r}"
-            assert read_ledger(g, ledger_addr)["trace"] == "[B][A]", "Updated LIST.TXT plugin order NOT applied on warm boot!"
-            run_thumb(g, trace_clear_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
-            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            assert read_ledger(g, ledger_addr)["trace"] == "BA", "Updated plugin hook chain did not run after warm boot!"
+            led14b = read_ledger(g, ledger_addr)
+            assert led14b["records"][0]["name"] == "v_patch.s5p" and led14b["records"][1]["name"] == "lut17.s5p"
 
         print(
             "[PASS] QEMU Test 14 (Warm-Reboot / dram_sleep Automatic Plugin & Core Reload Without Pulling Battery): "
-            "0x0644F9BE clean teardown -> env->loaded=0 -> DRAM retained -> Boot #2 auto-reloaded [B][A] (bt=2, po=1)!"
+            "0x0644F9BE clean teardown -> env->loaded=0 -> DRAM retained -> Boot #2 auto-reloaded [v_patch, lut17] (bt=2, po=1)!"
         )
 
     total_dt = round(time.perf_counter() - t_all, 2)

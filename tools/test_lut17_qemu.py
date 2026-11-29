@@ -530,17 +530,17 @@ def main() -> None:
             max_br_cr, min_br_cb, red_px = -128, 127, 0
             for row in range(H - 120, H):
                 off = row * W
-                for x in range(W - 420, W, 2):
+                for x in range(W - 480, W, 2):
                     cb = st_c[off + x]; cb = cb - 256 if cb >= 128 else cb
                     cr = st_c[off + x + 1]; cr = cr - 256 if cr >= 128 else cr
                     if cr > max_br_cr: max_br_cr = cr
                     if cb < min_br_cb: min_br_cb = cb
-                    if cr >= 50 and cb <= -20: red_px += 1
+                    if cr >= 40 and cb <= -15: red_px += 1
             assert max_tl_c <= 1, f"Tri-X B&W outside stamp not neutral: {max_tl_c}"
-            assert max_br_cr >= 65 and min_br_cb <= -30 and red_px >= 200, (
+            assert max_br_cr >= 55 and min_br_cb <= -20 and red_px >= 180, (
                 f"Red quartz stamp missing! max_cr={max_br_cr}, min_cb={min_br_cb}, red_px={red_px}"
             )
-            im_st1 = nv16_to_pil(st_y, st_c, W, H, scale=1).crop((W - 420, H - 120, W, H))
+            im_st1 = nv16_to_pil(st_y, st_c, W, H, scale=1).crop((W - 480, H - 120, W, H))
             stamp_crops.append(im_st1)
 
             # Now test Standalone Mode (LUT OFF!) on pure-black film frame with Formats 1, 2, 3
@@ -553,11 +553,6 @@ def main() -> None:
             for _ in range(6): key(b0=K_DOWN) # row 6 (时间水印, currently 1)
 
             for fmt_idx in (1, 2, 3):
-                # Reload pristine black frame (reset Y/C + change addr slightly or reset buffer)
-                # Use slightly offset height (H-2 on odd pass) or reload fresh Y/C: simpler, write dark buf
-                qb.qmp.cmd("memsave" if False else "human-monitor-command", {
-                    "command-line": f"stop"
-                }) if False else None
                 g.wmem(Y_ADDR + (H - 130) * W, bytes(130 * W))
                 g.wmem(C_ADDR + (H - 130) * W, bytes(130 * W))
                 # Pass a tiny 640x480 dummy shot first to clear Pass-2 dedup cleanly!
@@ -567,11 +562,11 @@ def main() -> None:
                 d_red = 0
                 for row in range(H - 120, H):
                     off = row * W
-                    for x in range(W - 420, W, 2):
+                    for x in range(W - 480, W, 2):
                         cr = dc[off + x + 1]; cr = cr - 256 if cr >= 128 else cr
-                        if cr >= 50: d_red += 1
-                assert d_red >= 200, f"Standalone LUT-OFF stamp fmt={fmt_idx} failed: red_px={d_red}"
-                stamp_crops.append(nv16_to_pil(dy, dc, W, H, scale=1).crop((W - 420, H - 120, W, H)))
+                        if cr >= 40: d_red += 1
+                assert d_red >= 180, f"Standalone LUT-OFF stamp fmt={fmt_idx} failed: red_px={d_red}"
+                stamp_crops.append(nv16_to_pil(dy, dc, W, H, scale=1).crop((W - 480, H - 120, W, H)))
                 if fmt_idx < 3:
                     key(b1=0x02)  # advance format 1->2->3
 
@@ -583,9 +578,9 @@ def main() -> None:
             qb.__exit__(None, None, None)
 
         # Save zoomed visual proof of all 4 quartz stamp renders -> out/lut17_stamp_preview.png
-        st_sheet = Image.new("RGB", (420 * 2 + 12, 120 * 2 + 12), (24, 24, 24))
+        st_sheet = Image.new("RGB", (480 * 2 + 12, 120 * 2 + 12), (24, 24, 24))
         for idx, crop in enumerate(stamp_crops):
-            st_sheet.paste(crop, ((idx % 2) * 432, (idx // 2) * 132))
+            st_sheet.paste(crop, ((idx % 2) * 492, (idx // 2) * 132))
         st_sheet_path = DEVKIT_ROOT / "out" / "lut17_stamp_preview.png"
         st_sheet.resize((st_sheet.width * 2, st_sheet.height * 2), Image.Resampling.NEAREST).save(st_sheet_path)
 

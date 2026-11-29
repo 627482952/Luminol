@@ -1,10 +1,10 @@
 # Panasonic Lumix DC-S5 (MC801 V2.9) DevKit 固件完整功能定义
 
 > **目标机型**：Panasonic Lumix DC-S5 (`MC801`) 官方 V2.9 固件  
-> **安全底座**：`lumix-s5-safe-updater` (`S5___V29_SAFE_UPDATER.bin`)  
-> **当前 ABI 版本**：DevKit ABI v3（`S5DK`） + 可重定位插件 ABI v1（`S5P1`）  
-> **核心定位**：防变砖 NAND 底座 + SD 热加载核心运行时 + 尾插双向链表动态链式 Hook 引擎 + 严格显式 `LIST.TXT` 多插件体系 + 强制 5 门禁自动化验证管线。  
-> **说明**：当前固件聚焦于底层安全底座与通用插件运行基础设施，**尚未内置面向最终摄影用户的正式业务 Mod**；内置的 `m_alpha.s5p` / `m_beta.s5p` / `m_unlst.s5p`（严格遵循松下 FAT32 8.3 命名规范）为端到端验证链式 Hook、跨地址域挂载与显式清单隔离的参考示范插件。
+> **安全底座**：内置 [safe-updater/](safe-updater/README.md)（`S5___V29_SAFE_UPDATER_V2.bin`，47 核心保护区 + 23 硬锁分区 + 5,144 B 机内门禁 v2）  
+> **当前 ABI 版本**：DevKit ABI v3（`S5DK`） + 可重定位插件 ABI v2（`S5P1`）  
+> **核心定位**：防变砖 NAND 底座 + SD 热加载核心运行时 + 尾插双向链表动态链式 Hook 引擎 + 全屏纯黑动态 UI / 统一 A/B KV 存储 + 严格显式 `LIST.TXT` 多插件体系 + 强制 5 门禁自动化验证管线。  
+> **配套文档**：入门构建见 [docs/PLUGIN_LIFECYCLE_GUIDE.md](docs/PLUGIN_LIFECYCLE_GUIDE.md)；工程铁律与专项插件实战见 [docs/DEVKIT_ENGINEERING_GUIDE.md](docs/DEVKIT_ENGINEERING_GUIDE.md)；硬件特性与原生固件实现见 [docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md](docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md)。
 
 ---
 
@@ -16,16 +16,15 @@
 
 | 虚拟地址区间 | 大小 | 所属域 / 归属 | 功能说明 |
 |---|---|---|---|
-| `0x070F8000..0x070F9FFF` | 8 KB | `03_program.bin`（**LOCKED**） | `lumix-s5-safe-updater` 机内 Safe-To-Flash 刷前硬门禁（1,340 B，严禁修改） |
-| `0x070FA000..0x070FBFFF` | 8 KB | `03_program.bin`（DevKit） | Stage-1 极简引导器（996 B，`bss=0`，纯 C 零汇编，零硬编码业务 Hook） |
+| `0x070F8000..0x070F9FFF` | 8 KB | `03_program.bin`（**LOCKED**） | `lumix-s5-safe-updater` v2 机内 Safe-To-Flash 刷前硬门禁（5,144 B，严禁修改） |
+| `0x070FA000..0x070FBFFF` | 8 KB | `03_program.bin`（DevKit） | Stage-1 极简引导器（984 B，`bss=0`，纯 C 零汇编，零硬编码业务 Hook） |
 | `0x070FC000..0x070FFFFF` | 16 KB | `03_program.bin`（共享） | `S5BootstrapEnv`（`+0x0000`）、原子自旋锁（`+0x0100`）、4 KB 32B 对齐 DMA 缓冲（`+0x0400`） |
-| `0x07100000..0x071FFFFF` | 1 MB | `03_program.bin`（SD 运行时） | Stage-2 核心运行时 `A:\S5_DK.BIN`（或 `B:\`，严格 8.3）加载区（RWX） |
-| `0x07200000..0x07203FFF` | 16 KB | `03_program.bin`（SD 运行时） | 共享运行时状态区 |
-| `0x07204000..0x07207FFF` | 16 KB | `03_program.bin`（Hook 引擎） | Low-VA 动态 Hook 蹦床池（32 B/槽，服务 `03_program.bin`） |
+| `0x07100000..0x071FFFFF` | 1 MB | `03_program.bin`（SD 运行时） | Stage-2 核心运行时 `A:\S5_DK.BIN`（或 `B:\`，严格 8.3）加载区（RWX，含 3,755+ 汉字 2-bit 字库） |
+| `0x07200000..0x07201FFF` | 8 KB | `03_program.bin`（SD 运行时） | 共享运行时状态区 |
+| `0x07202000..0x07203FFF` | 8 KB | `03_program.bin`（持久暂存区） | `S5BootGuard` 连续崩溃熔断器（`+0x0000`, `"S5BG"`）与 4 KB 持久环形诊断日志（`+0x0040`, `"S5LG"`）<br/>⚠️ 已从历史 `0x0F300000` 迁出（`0x0F300000` 为 `20_osdover` 英文指针表，严禁写入） |
+| `0x07204000..0x07207FFF` | 16 KB | `03_program.bin`（Hook 引擎） | Low-VA 动态 Hook 蹦床池（32 B/槽，服务 `03_program.bin` / `05_postboot1.bin`） |
 | `0x07208000..0x07266FFF` | ~380 KB | `03_program.bin`（插件区） | `.S5P` 可重定位插件运行竞技场（RWX，按 32 B 对齐分配） |
 | `0x879F7900..0x879FB8FF` | 16 KB | `07_postboot3.bin`（Hook 引擎） | High-VA 动态 Hook 蹦床池（32 B/槽，直接复用运行时 RWX 尾洞，**NAND 中 0 字节改动**） |
-| `0x0F300000..0x0F30003F` | 64 B | 暖重启持久 RAM | `S5BootGuard` 防开机死循环熔断器（`S5BG`） |
-| `0x0F300040..0x0F30FFFF` | ~64 KB | 暖重启持久 RAM | 4 KB 持久环形诊断日志（`S5LG`）及预留空间 |
 
 ---
 
@@ -34,13 +33,13 @@
 - **输出文件**：`out/S5___V29_DEVKIT_BASE.bin`（90,238,464 B，容器 BCD 版本 `0x0300`，外层 CRC32 `0x2C9EABAA`）
 - **最小侵入原则**：全部 48 个组件中 **47/48 与官方 V2.9 0 字节差异**（含 `loader1~3`、休眠/校准/`zboot` 及 `07_postboot3.bin`），仅改动 `[3]program`。
 
-### 2.1 继承自 `lumix-s5-safe-updater` 的硬件防砖能力（100% 完整保留）
-1. **机内 Safe-To-Flash 刷前硬门禁（`0x068C7274 -> 0x070F8000`）**：机身执行后续固件更新写入 NAND 前，自动计算全部 14 个通道 4 救砖受保护区的 SHA-256，任意 1 bit 篡改即刻中止刷写（跳转 `0x068C7236`），确保 0 字节落盘。
+### 2.1 继承自 `safe-updater/` v2 的硬件防砖能力（100% 完整保留）
+1. **机内 Safe-To-Flash 刷前硬门禁 v2（`0x068C7274 -> 0x070F8000`，5,144 B）**：机身执行常规菜单固件更新写入 NAND 前，自动校验 48 分区元数据、23 个硬锁分区（含外部 STM32 `[32] usbcharge` 与全部校准/持久库）、9 项运行期头魔数与全部 **47 个核心保护区（1,965,682 B）** 的 SHA-256，任意 1 bit 篡改即刻中止刷写（跳转 `0x068C7236`），确保 0 字节落盘；同时通过两级栈帧精确直通**通道 4 应急盲刷**（`LR=0x063CA895`）与**附件 UPD v2 更新**（`LR=0x068C749B`）。
 2. **安全刷机策略补丁**：
    - `0x068C704E = 0xE023`：关闭 ECDSA 签名拦截，同时强制保留逐组件 SHA-256 完整性校验。
    - `0x0681E9A2 = 0xBF00`：服务模式更新按钮防变灰（恒亮可点）。
    - `0x06867D12 = 0xBF00`：放行自由升降级与同版重刷，同时保留 `MC801` 机型强校验。
-3. **14/14 通道 4 应急盲刷保护区 0 字节改动**：共 1,432,552 B（早启动、通道 4 按键/SD 检测、文件系统、NAND 写盘引擎、SHA-256 校验、硬重启链路）完整无损。
+3. **47/47 核心保护区 + 23/23 硬锁分区 0 字节改动**：覆盖早启动、RTOS 内核/IRQ/驱动、TID 254 与通道 4 盲刷、Phase C 校准保活、NAND/SD/FS、加解密与硬重启链路完整无损。
 
 ### 2.2 Stage-1 极简 SD 热加载引导器（`loader/s5_devkit_loader.c`，996 B）
 1. **极简双触发点（100% 原厂透传）**：
@@ -54,7 +53,7 @@
    - 清零 `.bss` 后执行 4 核 `ICIALLUIS` + `ICIALLU` + `BPIALL` + `DSB/ISB` 指令缓存同步。
 4. **并发与防死循环保护**：
    - 原子自旋锁（`0x070FC100`）防止多核/重入并发加载。
-   - `S5BootGuard`（`0x0F300000`）：调用 Core 入口前将 `consecutive_fail++` 并落入持久 RAM，入口返回 `0` 后清零；若连续异常重启达 **2 次**，自动进入 `safe_mode = 1`（返回码 `S5_LOAD_ERR_SAFE_MODE = 5`）并彻底回退至 100% 原厂行为。
+   - `S5BootGuard`（`0x07202000`）：调用 Core 入口前将 `consecutive_fail++` 并落入持久 RAM，入口返回 `0` 后清零；若连续异常重启达 **2 次**，自动进入 `safe_mode = 1`（返回码 `S5_LOAD_ERR_SAFE_MODE = 5`）并彻底回退至 100% 原厂行为。
 
 ---
 
@@ -85,7 +84,7 @@
 |---|---|---|
 | `S5_HOOK_OK` | `0` | 安装或移除成功 |
 | `S5_HOOK_ERR_INVAL` | `-1` | 空指针、奇数调用点或非法 Hook ID |
-| `S5_HOOK_ERR_PROTECTED` | `-2` | 命中 **16 区间硬件红线防火墙**（14 个通道 4 区 + `0x070F8000` 门禁 + `0x070FA000` 引导器） |
+| `S5_HOOK_ERR_PROTECTED` | `-2` | 命中 **49 区间硬件红线防火墙**（47 个 Safe-Updater v2 核心保护区 + `0x070F8000` 门禁 + `0x070FA000` 引导器） |
 | `S5_HOOK_ERR_NOT_BL` | `-3` | `s5_hook_bl` 目标处不是 32-bit Thumb-2 `BL` 指令 |
 | `S5_HOOK_ERR_RANGE` | `-4` | 超出 ±16 MiB 跳转范围且同域蹦床不可达 |
 | `S5_HOOK_ERR_UNSAFE_PROLOGUE` | `-5` | 序言包含 PC 相对/分支/`IT`/`POP {PC}`/`TBB`/`TBH` 等不可重定位指令 |
@@ -130,21 +129,21 @@
 
 ---
 
-## 4. 第三层：内置参考示范插件（`plugins/` -> `out/mods/*.s5p`）
+## 4. 第三层：内置正式插件（`plugins/` -> `out/mods/*.s5p`）
 
-| 插件文件 | 大小 / 重定位 | 是否在默认 `LIST.TXT` | 已实现钩子与功能 |
+| 插件文件 | 编译特性 / 重定位 | 默认 `LIST.TXT` | 已实现钩子与功能 |
 |---|---|---|---|
-| `m_alpha.s5p` | 8.3 规范 / `R_ARM_ABS32` | 是（第 1 位） | 1. Inline Hook `eglSwapBuffers` (`0x064C3CDA`)：绘制底部背景条并透传；<br>2. Inline Hook `lv_style_gate` (`0x066A07F4`)：放行 Photo Style `0x1E`（Custom 1）；<br>3. Cross-Domain BL Hook `07_postboot3` (`0x877537A2`)：对图像描述符 `Y[0]` 执行 `+10` 并刷 D-Cache |
-| `m_beta.s5p` | 8.3 规范 / `R_ARM_ABS32` | 是（第 2 位） | 链式挂载至与 `m_alpha` **完全相同的 3 个目标**：<br>1. `eglSwapBuffers` 上叠加前景条；<br>2. `lv_style_gate` 放行 Photo Style `0x1F`（Custom 2）；<br>3. `07_postboot3` 对 `Y[0]` 执行 `+5`（与 `m_alpha` 串联叠加共 `+15`） |
-| `m_unlst.s5p` | 48 B / 0 条 / 栈 8 B | **否（故意省略）** | 隔离守卫插件：仅用于反向验证未列入 `LIST.TXT` 的文件绝对不会被加载执行 |
+| `lut17.s5p` | NEON Opt-in (`softfp`) / `R_ARM_ABS32` | **默认启用（第 1 位）** | 1. BL Hook `0x066AE7C4`（Live View 格调门控）：全格调解锁取景 LUT；<br>2. BL Hook `0x0677A6E6` / `0x06890D38`（CDU 硬件 JPEG 编码器 Site A/B）：17³ Direct-YCbCr 高精度直出 LUT + 2×2 Bayer 防断层 + 3 核 SMP/NEON 加速 + 胶片时间水印（直读 RTC `0x08AA047A`） |
+| `v_patch.s5p` | Zero-FPU / `R_ARM_ABS32` | **默认启用（第 2 位）** | 7 处全在 `03_program` 的安全 Hook（`0x06826102` / `0x067E6DA4` / `0x0646287E` / `0x06693104` / `0x065AF25C` / `0x065A6742` / `0x0656DDAA`）：解除录制时长、5.4K 片门全开 (PAL) / 5.9K 16:9 / 400M ALL-I (NTSC) / 4K-A / C4K60 与高码率控制 |
+| `neontst.s5p` | NEON Opt-in (`softfp`) / `R_ARM_ABS32` | 默认注释（可选） | Cortex-A7 NEON/VFPv4-D32 15 项硬件自检套件（写入 `A:\NEON.LOG`），取消 `LIST.TXT` 注释即可在面板运行 |
 
 ---
 
 ## 5. 固件符号真源与工程化构建验证能力（`registry/` & `tools/`）
 
 ### 5.1 单一真源符号注册表（`registry/s5_v29.json` + `tools/sdkgen.py`）
-- 维护 **23 个已核验原厂 Thumb-2 函数符号**（文件系统 6 个、OpenVG/EGL/UI 7 个、输入/ISP/LUT 4 个、RTOS/音频/ADC/libc/SHA-256 5 个、`07_postboot3` 1 个）、**7 个关键 RAM 状态变量**（Photo Style、LUT 槽位与指针表、LCD/HDMI 开关、驱动拨盘 ADC、对焦提示音长度）以及 **7 个目标 Hook 字节指纹**。
-- 自动生成：`s5_fw_api.h`、`s5_redlines.h`（16 区间防火墙）、`s5_fw_syms.S`（带 `STT_FUNC` 类型声明，防止 GNU `ld` 错误生成 ARM 模式 `BLX`）、三套链接脚本（`s5_loader.ld` / `s5_mod.ld` / `s5_plugin.ld`）以及 `s5_ida9_sync.py`（IDA Pro 9.3 符号与原型同步脚本）。
+- 维护 **58 个已核验原厂 Thumb-2 函数符号**（文件系统 6 个、EGL/OpenVG/DMP/UI 34 个、OSD 3 个、输入/按键 6 个、ISP/RTOS/音频/休眠/加密 9 个）、**7 个关键 RAM 状态变量**（Photo Style、LUT 槽位与指针表、LCD/HDMI 开关、驱动拨盘 ADC、对焦提示音长度）以及 **17 个目标 Hook 字节指纹**（完整扩展符号见 [docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md](docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md)）。
+- 自动生成：`s5_fw_api.h`、`s5_redlines.h`（49 区间防火墙）、`s5_fw_syms.S`（带 `STT_FUNC` 类型声明，防止 GNU `ld` 错误生成 ARM 模式 `BLX`）、三套链接脚本（`s5_loader.ld` / `s5_mod.ld` / `s5_plugin.ld`）以及 `s5_ida9_sync.py`（IDA Pro 9.3 符号与原型同步脚本）。
 
 ### 5.2 强制 5 门禁构建与自动化验证管线（`tools/build_devkit.py`）
 每次执行构建（全量 / `--mod-only` / `--verify-only`）均强制串联以下 5 道门禁：
@@ -157,11 +156,12 @@
    - Test 2：损坏 `A:\S5_DK.BIN` -> CRC32 拒绝（`err=3`）并自动回退 `B:\`
    - Test 3：开机无卡后热插卡 -> 实体按键（`0x06642F5C`）触发自动加载
    - Test 4：`0x07202000` 连续失败 2 次 -> 自动触发 `safe_mode=1` 熔断
-   - Test 5A / 5B：无 `LIST.TXT` 时加载 0 个插件；有 `LIST.TXT`（含 BOM/注释/重复/路径穿越）时仅按顺序加载显式项（`[A][B]`），`m_unlst.s5p` 绝不运行
-   - Test 6：正向链式顺序 `Alpha -> Beta -> Stock`（`egl="AB"`、`lv_style="ab"` 实跑原厂函数、跨地址域 `07_postboot3="12"` 且 `Y[0] 100->115`）+ `core_shutdown()` 逐字节原子恢复原厂
-   - Test 7：翻转 `LIST.TXT` 为 `[m_beta.s5p, m_alpha.s5p]` -> 无需重编译，启动与三处 Hook 顺序同步翻转为 `[B][A]` / `"BA"` / `"ba"` / `"21"`
-   - Test 8：篡改 `m_alpha.s5p` 1 bit -> 记录 `CRC err=3` 并跳过，`m_beta.s5p` 正常加载运行（`"B"`）
+   - Test 5A / 5B：无 `LIST.TXT` 时 3 个 `.s5p` 均不加载；有 `LIST.TXT`（含 BOM/注释/重复/路径穿越）时仅加载显式项 `[lut17.s5p, v_patch.s5p]`，未列出的 `neontst.s5p` 绝不运行
+   - Test 6：正向加载 `[lut17.s5p, v_patch.s5p]`、核验 10 处业务 Hook 全激活 + `core_shutdown()` 逐字节原子恢复原厂
+   - Test 7：翻转 `LIST.TXT` 为 `[v_patch.s5p, lut17.s5p]` -> 无需重编译，台账加载顺序同步翻转
+   - Test 8：篡改 `lut17.s5p` 1 bit -> 记录 `CRC err=3` 并跳过，`v_patch.s5p` 正常加载运行
    - Test 9：实跑机内 Safe-To-Flash v2 门禁（`0x068C7274 -> 0x070F8000`）-> 合法固件放行 `0x068C7278`，篡改通道 4 区 1 bit 立即中止 `0x068C7236`
+   - Test 10–14：默认 `LIST.TXT` 全屏 OpenVG `960×640` 渲染与弹窗、`05_postboot1` 动态改名与自愈、统一 A/B KV 断电回滚与策略 A 自动清理、休眠/唤醒 EGL 上下文重建、真实 `1024×768` + `neontst.s5p` 15/15 NEON 实测、以及 `0x0644F9BE` (`dram_sleep`) 免拔电池开关机热重载
 
 ---
 
@@ -174,12 +174,14 @@
 ```text
 SD 卡根目录
 ├── S5_DK.BIN              # 来自 out/S5_DK.BIN（Stage-2 核心运行时）
-├── S5_DK.CFG              # 自动生成的 TLV 配置文件
+├── S5_UD_A.BIN            # 自动生成的统一 KV A/B 持久数据槽 A
+├── S5_UD_B.BIN            # 自动生成的统一 KV A/B 持久数据槽 B
 ├── S5_DK.LOG              # 自动生成的启动自检日志
 └── MODS\
-    ├── LIST.TXT           # 来自 out/mods/LIST.TXT（显式定义启动顺序与链式 Hook 顺序）
-    ├── m_alpha.s5p        # 来自 out/mods/m_alpha.s5p（主名 <= 8 字符）
-    └── m_beta.s5p         # 来自 out/mods/m_beta.s5p（主名 <= 8 字符）
+    ├── LIST.TXT           # 来自 out/mods/LIST.TXT（默认启用 lut17.s5p 与 v_patch.s5p）
+    ├── lut17.s5p          # [默认启用] 17³ 直出 JPEG LUT + 实时监看同步 + 时间水印
+    ├── v_patch.s5p        # [默认启用] 视频不限时 + 5.4K/5.9K/ALL-I/码率解锁
+    └── neontst.s5p        # [可选] NEON/VFPv4 硬件自检（默认注释）
 ```
 
 ### 常用命令

@@ -1,7 +1,12 @@
 # Lumix DC-S5 (V2.9) DevKit 插件开发全生命周期指南
 
 > **适用版本**：`lumix-s5-devkit`（Stage-1 ABI v3 + `"S5P1"` 可重定位插件 + `S5CoreApi` v2 全屏纯黑动态 UI / 模态弹出框 / 链式 Hook / 统一 A/B KV 存储体系）  
-> **目标读众**：希望为 Panasonic Lumix DC-S5 (`MC801` V2.9) 编写、编译、验证、发布和维护独立 `.S5P` 插件的开发者。
+> **定位**：快速上手与 6 阶段端到端构建/部署教程，适合首次编写 `.S5P` 插件的开发者。  
+> **配套文档体系**：  
+> - **新手入门与构建流水线（本文）**：[PLUGIN_LIFECYCLE_GUIDE.md](PLUGIN_LIFECYCLE_GUIDE.md)  
+> - **核心工程与专项实战**：[DEVKIT_ENGINEERING_GUIDE.md](DEVKIT_ENGINEERING_GUIDE.md)（15 条实机铁律、休眠/关机生命周期、视频/Open Gate/LUT/直出 JPEG/NEON 实战与 16 条历史踩坑总录）  
+> - **硬件特性与原生固件架构**：[S5_HARDWARE_AND_FIRMWARE_ARCH.md](S5_HARDWARE_AND_FIRMWARE_ARCH.md)（SoC、MMU、外设 MMIO、UPD-v2 48 分区、启动链与原生子系统）  
+> - **安全刷机规范**：[safe-updater/docs/SPEC.md](../safe-updater/docs/SPEC.md)
 
 ---
 
@@ -72,7 +77,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- |
 | **无菜单（纯后台插件）** | 纯底层补丁 / 后台 Hook / 自动逻辑 | 不调用 `ui_add_l1_tab` / `ui_register_item` | 不占任何纵向条槽位 | **是**（显示 `已启用`，按 `SET` 查内存与基址） |
 | **仅一级菜单（单纵向条）** | 仅 1 组参数，无需二级分类 | `l1 = api->ui_add_l1_tab("插件名", FOURCC)`，再直接 `api->ui_register_item(l1, &item)` | 选中该项时**自动隐藏二级纵向条**，右侧内容区展宽 | **是** |
-| **一级 + 二级菜单（双纵向条）** | 选项丰富，需要多个子分类（参考 [ui_demo.c](../plugins/ui_demo.c)） | `l1 = api->ui_add_l1_tab("插件名", FOURCC)` → `l2 = api->ui_add_l2_tab(l1, "子分类")` → `api->ui_register_item(l2, &item)` | 选中该一级项时**自动展开左侧二级纵向条** | **是** |
+| **一级 + 二级菜单（双纵向条）** | 选项丰富，需要多个子分类（参考 [v_patch.c](../plugins/v_patch.c)） | `l1 = api->ui_add_l1_tab("插件名", FOURCC)` → `l2 = api->ui_add_l2_tab(l1, "子分类")` → `api->ui_register_item(l2, &item)` | 选中该一级项时**自动展开左侧二级纵向条** | **是** |
 | **兼容旧式直挂根页** | 早期直接往 `S5_UI_PAGE_ROOT` 注册的插件 | `api->ui_register_item(S5_UI_PAGE_ROOT, &item)` | 仅当有条目直挂根页时自动生成 `插件功能` 一级条；否则不显示 | **是** |
 | **附加取景 HUD / 模态弹窗** | 取景器叠加、危险操作二次确认、状态详情提示 | `api->ui_register_hud()` / `api->ui_show_dialog()` | 弹窗带 72% 压暗遮罩，居中浮于纯黑界面或取景画面之上 | **是** |
 
@@ -82,7 +87,7 @@ flowchart LR
 
 ### 2. 核查目标固件地址与安全红线
 
-- 先查阅单一真相源 [registry/s5_v29.json](../registry/s5_v29.json) 中已验证的 46 个符号与 14 个 Hook 点。
+- 先查阅单一真相源 [registry/s5_v29.json](../registry/s5_v29.json) 中已验证的 58 个符号与 17 个 Hook 点（完整硬件与原生子系统地址见 [S5_HARDWARE_AND_FIRMWARE_ARCH.md](S5_HARDWARE_AND_FIRMWARE_ARCH.md)）。
 - 若要 Hook 新地址，必须满足两条硬红线（运行时也会由 `s5_hook` 强制拦截）：
   - **不得落入 49 个硬件保护区间**（47 个 Safe-Updater v2 核心受保护区 + `0x070F8000` 5,144 B 机内刷前门禁 v2 + `0x070FA000` Stage-1 引导器），否则返回 `S5_HOOK_ERR_PROTECTED (-2)`；
   - 若使用 `hook_inline()`，目标函数前 4 字节序言**不得包含 PC 相对加载（`ldr [pc]`/`adr`）、分支（`b`/`bl`/`cbz`/`tbb`）或 `IT` 块**，否则返回 `S5_HOOK_ERR_UNSAFE_PROLOGUE (-5)`；若序言不安全，优先改为对其调用点使用 `hook_bl()`。
@@ -107,7 +112,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **严格 FAT32 8.3 文件名** | 松下 FAT32 驱动 `0x067DBF38 -> 0x06678908` **不支持 VFAT 长文件名 (LFN)**：`cmp r4, #8` 与 `cmp r3, #4` 对任意主名 `> 8` 或扩展名 `> 3` 的路径段直接返回 **`0xA402`**（所有 `<= 32 GB` FAT32 SDHC 卡必触发） | `plugins/<stem>.c`、输出 `<stem>.s5p` 及插件读写的所有 SD 目录/文件名**必须严格符合 ASCII 8.3**（主名 `1..8` 字符、扩展名 `<= 3` 字符、仅 `[A-Za-z0-9_-]`，严禁空格与中文）；Gate 3 与 QEMU `fs_open` 均强制拦截 |
 | **零外部链接符号** | `.s5p` 独立编译（`-nostdlib`），链接期不依赖任何固件符号或 libc | 仅 `#include "s5_plugin_abi.h"`，全部能力经 `const S5CoreApi *api` 调用；需要字符串/内存拷贝时写轻量 `static` 辅助函数 |
-| **零 FPU / NEON 指令** | 相机 RTOS 中断与任务上下文可能不保存 VFP 寄存器 | 严禁使用 `float` / `double` 运算，全部用定点数或预编码 IEEE-754 位模式 |
+| **默认零 FPU / NEON（支持显式 Opt-in）** | 默认保持零浮点以降低栈压与中断风险；经实机验证 RTOS 完整保存 VFPv4-D32 (`d0..d31` + `FPSCR`) | 日常插件全部使用定点数或预编码 IEEE-754 位模式；重算力图像插件可在源文件前 1024 B 加入 `/* S5_ALLOW_NEON */` 按需启用 `-mfpu=neon-vfpv4 -mfloat-abi=softfp`（详见 [DEVKIT_ENGINEERING_GUIDE.md](DEVKIT_ENGINEERING_GUIDE.md)） |
 | **零堆分配 (`malloc`)** | 裸机无通用堆管理器，防止内存碎片与泄漏 | 状态全部声明为 `static` 全局变量（自动放入 `.bss`，加载器保证清零） |
 | **零非对齐访问** | ARMv7 Device/严格对齐域会直接触发 Data Abort | 编译参数强制 `-mno-unaligned-access`，反序列化字节流逐字节拼装 |
 | **持久化 `next_fn_slot`** | 链式 Hook 引擎会在后续插件挂载/卸载时动态改写 `*next_fn_slot` | 传入 `hook_bl` / `hook_inline` 的 `&s_next_fn` **必须是 `static` 全局变量地址，严禁传栈局部变量地址** |
@@ -199,7 +204,7 @@ int s5_plugin_init(const S5CoreApi *api) {
             s_strength = saved_str;
     }
 
-    /* 挂载动态链式 Hook */
+    /* 挂载动态链式 Hook（注：此处仅演示 hook_inline 语法；真实 LUT 业务插件请改用 hook_bl(0x066AE7C4) 避免污染回放/测光，详见 DEVKIT_ENGINEERING_GUIDE.md） */
     if (api->hook_inline(VA_LV_STYLE_GATE, (void *)my_lv_style_gate,
                          &s_id_style, (void **)&s_next_style) != S5_HOOK_OK) {
         return -2;
@@ -316,7 +321,7 @@ python tools/build_devkit.py --verify-only
 2. **零基址链接**：使用 `sdk/include/generated/s5_plugin.ld`（`ORIGIN = 0x00000000`）并开启 `-Wl,--emit-relocs` 保留完整重定位节。
 3. **5 道自动化静态安全审计**：
    - **FAT32 8.3 文件名门禁**：校验 `plugins/<stem>.c` 主干 `len(stem) <= 8` 且仅含 ASCII `[A-Za-z0-9_-]`，防止松下 FAT32 解析器 (`0x06678908`) 在实机报 `0xA402` 拒载；
-   - **Zero-FPU 门禁**：Capstone 反汇编整个 `.text`，发现任何 VFP/NEON 指令立即中止构建；
+   - **Zero-FPU 门禁**：Capstone 反汇编整个 `.text`，发现任何 VFP/NEON 指令立即中止构建（若插件前 1024 B 显式声明 `/* S5_ALLOW_NEON */`，则自动切至 `-mfpu=neon-vfpv4 -mfloat-abi=softfp` 放行，绝不允许 `-mfloat-abi=hard`）；
    - **Zero-ARM-BLX 门禁**：禁止任何立即数 `blx #...`（防止误切 ARM 模式）；
    - **栈预算门禁**：解析 `.su` 文件，任何函数栈 `> 1024 B` 或存在动态栈分配立即失败；
    - **重定位白名单门禁**：校验 ELF 所有重定位条目——**零未定义外部符号**，仅允许 PC 相对重定位与 4 字节对齐的 `R_ARM_ABS32 (2)` / `R_ARM_TARGET1 (38)`。
@@ -358,7 +363,7 @@ flowchart LR
 
 | 阶段 / 错误码 | 含义 | 常见原因与修复 |
 | :--- | :--- | :--- |
-| `FAT32 8.3 Gate FAILED` | 插件文件名超出 FAT32 8.3 上限 | 将 `plugins/<stem>.c` 缩短至 `<= 8` ASCII 字符（如 `mod_alpha.c` -> `m_alpha.c`），否则实机 FAT32 `0x06678908` 必返 `0xA402` |
+| `FAT32 8.3 Gate FAILED` | 插件文件名超出 FAT32 8.3 上限 | 将 `plugins/<stem>.c` 缩短至 `<= 8` ASCII 字符（如 `my_long_mod.c` -> `my_mod.c`），否则实机 FAT32 `0x06678908` 必返 `0xA402` |
 | `Zero-FPU Gate FAILED` | 检测到 VFP/NEON 指令 | 代码中误写了 `float`/`double` 或隐式浮点除法，改为整数运算 |
 | `Stack Gate FAILED` | 单函数栈帧 `> 1024 B` 或动态栈 | 把大数组（如缓冲/结构体数组）改为 `static` 全局变量，禁用 VLA |
 | `Reloc Gate FAILED: undefined external symbol` | 引用了未定义外部符号 | 误调了 `memcpy`/`strlen`/`s5_fw_*` 等外部函数，改走 `api->*` 或写 `static` 实现 |
@@ -385,8 +390,10 @@ SD 卡根目录 (A:\ 或 B:\)
 ├── S5_UD_B.BIN            # 自动生成的统一 KV A/B 持久数据槽 B（无需手动创建）
 ├── S5_DK.LOG              # 核心启动自检日志（无需手动创建）
 └── MODS\
-    ├── LIST.TXT           # 严格显式启用清单（决定启动顺序、链式 Hook 顺序、UI 顺序）
-    ├── ui_demo.s5p        # 默认启用的纯 UI + 模态弹窗验证插件（零硬件 Hook）
+    ├── LIST.TXT           # 严格显式启用清单（默认启用 lut17.s5p 与 v_patch.s5p）
+    ├── lut17.s5p          # 默认启用：17³ 直出 JPEG LUT + 实时监看同步 + 时间水印
+    ├── v_patch.s5p        # 默认启用：视频不限时 + 5.4K/5.9K/ALL-I/码率解锁
+    ├── neontst.s5p        # 可选自检（默认注释）：NEON/VFPv4 硬件自检
     └── my_mod.s5p         # 只有写入 LIST.TXT 且符合 8.3 规范才会被加载！
 ```
 
@@ -396,8 +403,9 @@ SD 卡根目录 (A:\ 或 B:\)
 # 以 # 开头的行为注释，自动忽略空行、UTF-8 BOM、前后空白与重复项（大小写不敏感）
 # 自上而下决定：1) 插件 init 顺序  2) 同目标链式 Hook 执行顺序  3) 控制面板 UI 排列顺序
 # 所有插件文件名必须符合 FAT32 8.3（主名 <= 8 ASCII 字符，扩展名 .s5p）
-ui_demo.s5p
-my_mod.s5p
+lut17.s5p
+v_patch.s5p
+# neontst.s5p
 ```
 
 - **严格显式白名单**：目录里未写入 `LIST.TXT` 的 `.s5p` **绝不会被加载**；没有 `LIST.TXT` 则加载 0 个插件（但仍可打开控制面板进入「全局设置」）。
@@ -421,3 +429,5 @@ my_mod.s5p
 - **调整插件优先级**：直接调换 `LIST.TXT` 中的行序，下次开机立即按新顺序执行链式 Hook 与排列 UI，**无需重新编译任何文件**。
 - **配置隔离与向前兼容**：统一 KV 存储以规范化插件名隔离命名空间，UI 持久化控件以 `ui_<item_id>` 键名存入对应插件空间。修改某个配置项的语义或取值范围时，请分配新的 `item_id` 或 KV key 以避免读取旧值。
 - **ABI 版本演进**：插件入口强制校验 `api->abi_major == S5_PLUGIN_ABI_MAJOR`；当 Core 升级主 ABI 版本时，旧版 `.s5p` 会被安全拒绝（`S5_PLG_ERR_HDR`）而非带病崩溃，只需用新头文件重新编译即可升级。
+
+> **进阶开发必读**：编写涉及**视频码率/Open Gate**、**ISP LUT / 静态直出 JPEG (CDU)**、**自定义 OpenVG HUD / 休眠与关机生命周期**、**3 核 SMP + NEON 加速**或**无串口实机排障**的插件前，请务必阅读 [DEVKIT_ENGINEERING_GUIDE.md](DEVKIT_ENGINEERING_GUIDE.md) 与 [S5_HARDWARE_AND_FIRMWARE_ARCH.md](S5_HARDWARE_AND_FIRMWARE_ARCH.md)。

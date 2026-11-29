@@ -2,6 +2,16 @@
 
 基于内置 [safe-updater/](safe-updater/README.md)（机内 Safe-To-Flash 硬门禁 v2 与防变砖校验器）从零干净构建的 **Panasonic Lumix DC-S5 (MC801) V2.9** 现代 C 开发套件。
 
+## 文档导航
+
+| 文档 | 定位与核心内容 |
+| :--- | :--- |
+| [docs/PLUGIN_LIFECYCLE_GUIDE.md](docs/PLUGIN_LIFECYCLE_GUIDE.md) | **新手入门与全生命周期构建手册**：依赖安装、插件代码模板、5 门禁构建命令、SD 卡部署与卸载演进 |
+| [docs/DEVKIT_ENGINEERING_GUIDE.md](docs/DEVKIT_ENGINEERING_GUIDE.md) | **核心工程开发手册**：15 条实机铁律、休眠/关机生命周期、视频/Open Gate、ISP LUT/CDU 直出 JPEG、NEON Opt-in 与 16 条历史踩坑总录 |
+| [docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md](docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md) | **DC-S5 硬件特性与原生固件架构参考**：SoC/多核/协处理器、MMU、外设 MMIO、UPD-v2 48 分区、启动链与原生子系统实现 |
+| [FIRMWARE_FEATURES.md](FIRMWARE_FEATURES.md) | DevKit 分层内存映射、Hook/插件/KV 基础设施功能定义 |
+| [safe-updater/docs/SPEC.md](safe-updater/docs/SPEC.md) | Safe-Updater v2 防变砖校验、23 硬锁分区与 47 保护区规范 |
+
 ## 核心架构
 
 1. **NAND 底座（刷机一次，永不重刷，`47/48` 分区与官方 V2.9 0 字节差异）**
@@ -15,7 +25,7 @@
      - 采用 **尾插法 (Tail-Append)**：先启动的 Mod 位于链头，后启动的 Mod 追加到链尾，链尾指向原厂蹦床/原函数。
      - 执行顺序严格保证：`目标函数 -> Mod 1 -> Mod 2 -> ... -> 原厂实现`（完全等价于 `LIST.TXT` 行序）。
      - 支持 O(1) 摘除任意节点（链头 / 链中 / 链尾）；当链清空时，自动原位恢复 100% 原厂机器码并释放蹦床槽位。
-     - 内置 **16 区间硬件红线防火墙**（14 个通道 4 救砖区 + `0x070F8000` 刷前门禁 + `0x070FA000` 引导器）和 **Thumb-16/32 PC 相对指令安全分析器**。
+     - 内置 **49 区间硬件红线防火墙**（47 个 Safe-Updater v2 核心保护区 + `0x070F8000` 刷前门禁 + `0x070FA000` 引导器）和 **Thumb-16/32 PC 相对指令安全分析器**。
    - **严格显式 `LIST.TXT` 可重定位插件加载器 (`sdk/src/s5_plugin_mgr.c`)**：
      - 仅读取 `A:\MODS\LIST.TXT`（回退 `B:\MODS\LIST.TXT`），支持 UTF-8 BOM、`#` 注释、空白裁剪、去重、路径穿越拦截。
      - **严禁目录自动扫描**：未在 `LIST.TXT` 中显式列出的 `.s5p` 文件**绝不加载**；不存在 `LIST.TXT` 时加载 0 个插件。
@@ -38,20 +48,23 @@
 ```text
 SD 卡根目录 (槽 1: A:\ 或 槽 2: B:\)
 ├── S5_DK.BIN              # Stage-2 核心运行时 (out/S5_DK.BIN)
-├── S5_DK.CFG              # 自动生成的 TLV 配置文件（8.3 规范）
+├── S5_UD_A.BIN            # 自动生成的统一 KV A/B 持久数据槽 A（8.3 规范）
+├── S5_UD_B.BIN            # 自动生成的统一 KV A/B 持久数据槽 B（8.3 规范）
 ├── S5_DK.LOG              # 自动生成的启动诊断日志（8.3 规范）
 └── MODS\
     ├── LIST.TXT           # 严格显式启动顺序与链式 Hook 顺序 (out/mods/LIST.TXT)
-    ├── m_alpha.s5p        # 插件 #1 (out/mods/m_alpha.s5p，主名 <= 8 字符)
-    └── m_beta.s5p         # 插件 #2 (out/mods/m_beta.s5p，主名 <= 8 字符)
+    ├── lut17.s5p          # [默认启用] 17³ 直出 JPEG LUT + 监看同步 + 时间水印
+    ├── v_patch.s5p        # [默认启用] 视频不限时 + 5.4K/5.9K/ALL-I/码率解锁
+    └── neontst.s5p        # [可选] NEON/VFPv4 硬件自检（默认在 LIST.TXT 注释）
 ```
 
 `LIST.TXT` 示例（自上而下决定启动顺序与链式 Hook 执行顺序）：
 
 ```text
-# 仅此处显式列出的插件会被加载，且 Hook 执行顺序严格按行序：m_alpha -> m_beta -> 原厂
-m_alpha.s5p
-m_beta.s5p
+# 仅此处显式列出的插件会被加载，且 Hook 执行顺序严格按行序自上而下
+lut17.s5p
+v_patch.s5p
+# neontst.s5p
 ```
 
 ## 常用构建与强制 5 门禁验证命令

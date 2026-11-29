@@ -9,11 +9,11 @@
 /* ============================================================================
  * Lumix DC-S5 Relocatable Plugin ABI ("S5P1" / Core API v2) — Strictly Explicit LIST.TXT Only
  *
- * Deployment on SD card:
- *   A:\S5_DEVKIT.BIN         (Stage-2 Core Runtime: Chained Hook Engine + UI Framework + Plugin Loader)
+ * Deployment on SD card (strict FAT32 8.3):
+ *   A:\S5_DK.BIN             (Stage-2 Core Runtime: Chained Hook Engine + UI Framework + Plugin Loader)
  *   A:\MODS\LIST.TXT         (Explicit startup, hook, & UI order, 1 filename per line!)
- *   A:\MODS\mod_alpha.s5p    (Relocatable independent plugin #1)
- *   A:\MODS\mod_beta.s5p     (Relocatable independent plugin #2)
+ *   A:\MODS\lut17.s5p        (Relocatable independent plugin #1: 17^3 Direct JPEG LUT + ISP Sync)
+ *   A:\MODS\v_patch.s5p      (Relocatable independent plugin #2: Video Specs / Bitrate Unlock)
  *
  * Rules:
  *   - Plugins NOT explicitly listed in LIST.TXT are NEVER loaded!
