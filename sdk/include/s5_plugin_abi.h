@@ -21,11 +21,17 @@
  *     strictly match LIST.TXT line order!
  * ============================================================================ */
 
-#define S5_PLUGIN_HDR_MAGIC       0x31503553u  /* "S5P1" */
-#define S5_PLUGIN_ABI_MAJOR       2u
-#define S5_PLUGIN_ARENA_ADDR      0x07208000u
-#define S5_PLUGIN_ARENA_SIZE      0x0005F000u  /* ~380 KB RWX */
-#define S5_PLUGIN_MAX_COUNT       16u
+#define S5_PLUGIN_HDR_MAGIC        0x31503553u  /* "S5P1" */
+#define S5_PLUGIN_ABI_MAJOR        2u
+#define S5_PLUGIN_ARENA_ADDR       0x07205000u  /* Arena 0 primary: 392 KB RWX (0x07205000..0x07266FFF) */
+#define S5_PLUGIN_ARENA_SIZE       0x00062000u
+#define S5_PLUGIN_ARENA1_ADDR      0x071E0000u  /* Arena 1 core-tail: 128 KB RWX (0x071E0000..0x071FFFFF) */
+#define S5_PLUGIN_ARENA1_SIZE      0x00020000u
+#define S5_PLUGIN_ARENA2_ADDR      0x070DD000u  /* Arena 2 pre-gate cave: 108 KB RWX (0x070DD000..0x070F7FFF) */
+#define S5_PLUGIN_ARENA2_SIZE      0x0001B000u
+#define S5_PLUGIN_ARENA_SEG_COUNT  3u
+#define S5_PLUGIN_ARENA_TOTAL_SIZE (S5_PLUGIN_ARENA_SIZE + S5_PLUGIN_ARENA1_SIZE + S5_PLUGIN_ARENA2_SIZE) /* 628 KB */
+#define S5_PLUGIN_MAX_COUNT        16u
 #define S5_PLUGIN_NAME_MAX        32u
 #define S5_PLUGIN_TRACE_MAX       64u
 

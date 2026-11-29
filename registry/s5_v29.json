@@ -14,14 +14,16 @@
       "osdover":   { "low_va": "0x0F000000", "high_va": "0x8F000000", "size": "0x00A00000", "component": null, "note": "20_osdover.bin (10 MiB FDL Font + EN string table @ 0x0F300000; DO NOT use as scratch RAM)" }
     },
     "memory_map": {
-      "safe_updater_gate": { "addr": "0x070F8000", "size": "0x00002000", "owner": "lumix-s5-safe-updater", "desc": "LOCKED 8KB reserved for in-camera Safe-To-Flash gate v2 (5,144B)" },
+      "plugin_arena_2":    { "addr": "0x070DD000", "size": "0x0001B000", "owner": "sd_module",             "desc": "Plugin Arena 2 (108KB RWX in 03_program tail cave, 1.7KB after .data @ 0x070DC95C, live pvc03v 100% 0xFF)" },
+      "safe_updater_gate": { "addr": "0x070F8000", "size": "0x00002000", "owner": "lumix-s5-safe-updater", "desc": "LOCKED 8KB reserved for in-camera Safe-To-Flash gate v2.1 (5,224B)" },
       "loader_code":       { "addr": "0x070FA000", "size": "0x00002000", "owner": "lumix-s5-devkit",       "desc": "Stage-1 minimal bootstrapper (8KB RWX, zero hardcoded feature hooks)" },
       "abi_region":        { "addr": "0x070FC000", "size": "0x00004000", "owner": "shared",                "desc": "S5BootstrapEnv (+0x0000), lock (+0x0100), 4KB DMA (+0x0400)" },
-      "mod_code":          { "addr": "0x07100000", "size": "0x00100000", "owner": "sd_module",             "desc": "Hot-pluggable SD module S5_DK.BIN (1MB RWX)" },
+      "mod_code":          { "addr": "0x07100000", "size": "0x000E0000", "owner": "sd_module",             "desc": "Hot-pluggable SD module S5_DK.BIN (896KB RWX, <= Stage-1 1MB limit)" },
+      "plugin_arena_1":    { "addr": "0x071E0000", "size": "0x00020000", "owner": "sd_module",             "desc": "Plugin Arena 1 (128KB RWX reclaimed from 1MB Core slot tail)" },
       "app_state":         { "addr": "0x07200000", "size": "0x00002000", "owner": "sd_module",             "desc": "Core/UI shared runtime state (8KB)" },
       "persist_scratch":   { "addr": "0x07202000", "size": "0x00002000", "owner": "shared",                "desc": "Boot-loop breaker (+0x00) & 4KB ring log (+0x40) safely inside 03_program cave (avoids 20_osdover @ 0x0F000000!)" },
-      "low_tramp_pool":    { "addr": "0x07204000", "size": "0x00004000", "owner": "sd_module",             "desc": "Low-VA Dynamic Hook Trampoline Pool (512 x 32B RWX)" },
-      "plugin_arena":      { "addr": "0x07208000", "size": "0x0005F000", "owner": "sd_module",             "desc": "Expansion arena (~380KB RWX)" },
+      "low_tramp_pool":    { "addr": "0x07204000", "size": "0x00001000", "owner": "sd_module",             "desc": "Low-VA Dynamic Hook Trampoline Pool (128 x 32B RWX = 2x S5_HOOK_MAX_NODES)" },
+      "plugin_arena":      { "addr": "0x07205000", "size": "0x00062000", "owner": "sd_module",             "desc": "Plugin Arena 0 primary (392KB RWX; total 3-segment arena = 628KB)" },
       "high_tramp_pool":   { "addr": "0x879F7900", "size": "0x00004000", "owner": "sd_module",             "desc": "High-VA Dynamic Hook Trampoline Pool in 07_postboot3 RWX RAM (0B NAND patch!)" }
     }
   },

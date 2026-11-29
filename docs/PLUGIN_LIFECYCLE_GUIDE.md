@@ -98,7 +98,7 @@ flowchart LR
 | 资源项 | 当前上限 | 说明 |
 | :--- | :--- | :--- |
 | 单个 `.s5p` 链接上限 | `256 KB` | `sdk/include/generated/s5_plugin.ld`（由 `tools/sdkgen.py` 自动生成） |
-| 多插件共享竞技场 | `~380 KB` RWX (`0x07208000..0x07266FFF`) | 最多同时加载 `S5_PLUGIN_MAX_COUNT = 16` 个插件 |
+| 多插件共享竞技场 | **`628 KB` RWX**（3 段 Best-Fit：`0x07205000` 392K + `0x071E0000` 128K + `0x070DD000` 108K） | 最多同时加载 `S5_PLUGIN_MAX_COUNT = 16` 个插件，零重刷 NAND |
 | 单函数静态栈帧 | `<= 1024 B`（禁止 VLA） | RTOS 任务栈约 `4 KB`，Gate 3 强制审计 |
 | 全局 UI 槽位上限 | 分类/页面 `24` / 条目 `96` / HUD `4` / 每页 `7` 行 | `S5_UI_MAX_PAGES`、`S5_UI_MAX_ITEMS`、`S5_UI_MAX_HUDS`、`S5_UI_ROWS_PER_PAGE` |
 | 单插件 KV 存储配额 | `4 KB`（全局池 `16 KB`，最多 `160` 条目） | 详见第四章第 5 节 KV 用户数据服务 |
@@ -372,7 +372,7 @@ flowchart LR
 | `S5_PLG_ERR_OPEN (1)` / `FS 0xA402` | 找不到插件文件或违反 FAT32 8.3 命名 | 检查 `LIST.TXT` 拼写与 `A:\MODS\` 文件名是否一致，并确认目录名与文件名均满足主名 `<= 8`、扩展名 `<= 3` 的 ASCII 8.3 规范 |
 | `S5_PLG_ERR_HDR (2)` | 头部或 ABI 版本不匹配 | 重新用匹配当前 `S5_PLUGIN_ABI_MAJOR` 的 SDK 编译插件 |
 | `S5_PLG_ERR_CRC (3)` | SD 卡文件损坏 | 重新拷贝 `.s5p` 文件并安全弹出 SD 卡 |
-| `S5_PLG_ERR_OOM (4)` | 插件竞技场 (~380 KB) 不足 | 缩减 `.bss` 静态数组或减少同时启用的重型插件 |
+| `S5_PLG_ERR_OOM (4)` | 3 段式插件竞技场（628 KiB：`392K + 128K + 108K`）剩余空间不足 | 缩减 `.bss` 静态数组或减少同时启用的重型插件 |
 | `S5_PLG_ERR_INIT (6)` | `s5_plugin_init()` 返回非 0 | 查看「全局设置」插件详情弹窗中的返回码（UI 项已自动回滚），检查目标 Hook 是否返回 `-2/-5/-7` |
 | `S5_HOOK_ERR_PROTECTED (-2)` | 命中 49 区间硬件红线 | 严禁 Hook 47 个 Safe-Updater v2 核心保护区 / Safe-To-Flash 门禁 / Stage-1 引导器区间 |
 | `S5_HOOK_ERR_UNSAFE_PROLOGUE (-5)` | 函数序言含 PC 相对指令 | 改用 `api->hook_bl()` 挂接该函数的调用点 |

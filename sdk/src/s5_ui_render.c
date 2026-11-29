@@ -68,15 +68,16 @@
 #define F32_2_0                0x40000000u
 
 /* Dynamic GPU Glyph Cache geometry:
- *   - 448 (multiple of 16) x 224 (multiple of 8) = 401,408 B (392 KB)
- *   - 16 cols x 8 rows = 128 fixed 28x28 cells (fits 27px Style 0 & 21px Style 1 natively!)
+ *   - 336 (multiple of 16) x 168 (multiple of 8) = 225,792 B (220.5 KB, saves 171.5 KB for plugin arena!)
+ *   - 12 cols x 6 rows = 72 fixed 28x28 cells (fits 27px Style 0 & 21px Style 1 natively,
+ *     with vgFinish()-synchronized LRU eviction if a dense frame exceeds 72 unique glyphs!)
  *   - STRICT 128-byte alignment required by Panasonic DMP 0x065E7BFE (`lsls r3, r3, #0x19`)! */
-#define CACHE_W                448u
-#define CACHE_H                224u
+#define CACHE_W                336u
+#define CACHE_H                168u
 #define CACHE_CELL             28u
-#define CACHE_COLS             (CACHE_W / CACHE_CELL)  /* 16 */
-#define CACHE_ROWS             (CACHE_H / CACHE_CELL)  /* 8  */
-#define CACHE_SLOTS            (CACHE_COLS * CACHE_ROWS) /* 128 */
+#define CACHE_COLS             (CACHE_W / CACHE_CELL)  /* 12 */
+#define CACHE_ROWS             (CACHE_H / CACHE_CELL)  /* 6  */
+#define CACHE_SLOTS            (CACHE_COLS * CACHE_ROWS) /* 72 */
 
 typedef struct {
     uint32_t key;        /* (color_id << 24) | (style << 16) | cp; 0 = empty */

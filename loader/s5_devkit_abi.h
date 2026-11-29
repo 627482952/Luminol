@@ -8,15 +8,17 @@
  * Built strictly on top of lumix-s5-safe-updater (47/48 partitions 0-byte diff!)
  *
  * Non-colliding 03_program.bin tail RWX cave map (0x070DC95C..0x07267000):
- *   0x070F8000..0x070F9FFF (  8 KB) : LOCKED — lumix-s5-safe-updater In-Camera Gate (1,340 B)
+ *   0x070DD000..0x070F7FFF (108 KB) : Plugin Arena 2 (pre-gate 03_program tail cave, 100% 0xFF)
+ *   0x070F8000..0x070F9FFF (  8 KB) : LOCKED — lumix-s5-safe-updater In-Camera Gate v2.1 (5,224 B)
  *   0x070FA000..0x070FBFFF (  8 KB) : Stage-1 Minimal Bootstrapper (ZERO hardcoded feature hooks!)
  *   0x070FC000..0x070FFFFF ( 16 KB) : S5BootstrapEnv (+0x0000), Spinlock (+0x0100), 4KB DMA (+0x0400)
- *   0x07100000..0x071FFFFF (  1 MB) : Hot-pluggable SD module A:\S5_DEVKIT.BIN (or B:\)
+ *   0x07100000..0x071DFFFF (896 KB) : Hot-pluggable SD module A:\S5_DK.BIN (or B:\, <= Stage-1 1MB cap)
+ *   0x071E0000..0x071FFFFF (128 KB) : Plugin Arena 1 (reclaimed from 1MB Core slot tail)
  *   0x07200000..0x07201FFF (  8 KB) : App/UI shared runtime state
  *   0x07202000..0x07203FFF (  8 KB) : S5BootGuard (+0x00) & 4KB diagnostic ring log (+0x40)
  *                                     (safely inside 03_program cave — avoids 20_osdover @ 0x0F000000!)
- *   0x07204000..0x07207FFF ( 16 KB) : Low-VA Dynamic Hook Trampoline Pool (512 x 32B slots)
- *   0x07208000..0x07266FFF (~380KB) : Expansion / plugin arena
+ *   0x07204000..0x07204FFF (  4 KB) : Low-VA Dynamic Hook Trampoline Pool (128 x 32B slots = 2x max hooks)
+ *   0x07205000..0x07266FFF (392 KB) : Plugin Arena 0 primary (total 3-segment arena = 628 KB RWX)
  *
  * High-VA Dynamic Hook Trampoline Pool (07_postboot3.bin tail RWX cave — 0 bytes patched in NAND!):
  *   0x879F7900..0x879FB8FF ( 16 KB) : High-VA Dynamic Hook Trampoline Pool (512 x 32B slots)
@@ -34,7 +36,7 @@
 #define S5_BOOT_GUARD_ADDR        0x07202000u
 #define S5_PERSIST_LOG_ADDR       0x07202040u
 #define S5_LOW_TRAMP_POOL_ADDR    0x07204000u
-#define S5_LOW_TRAMP_POOL_SIZE    0x00004000u
+#define S5_LOW_TRAMP_POOL_SIZE    0x00001000u
 #define S5_HIGH_TRAMP_POOL_ADDR   0x879F7900u
 #define S5_HIGH_TRAMP_POOL_SIZE   0x00004000u
 

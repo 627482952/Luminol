@@ -41,11 +41,16 @@ EXPECTED_UPD_SIZE = 90_238_464
 S5_DK_MAGIC = 0x4B443553   # "S5DK"
 S5_DK_ABI = 3
 MOD_LOAD_VA = 0x07100000
-MOD_CODE_LIMIT = 0x00100000
+MOD_CODE_LIMIT = 0x000E0000  # 896 KiB (0x07100000..0x071DFFFF)
 
 S5_PLG_MAGIC = 0x31503553  # "S5P1"
 S5_PLG_ABI = 2
-PLUGIN_ARENA_LIMIT = 0x07267000 - 0x07208000  # 389,120 B (~380 KiB)
+# 3-segment safe 03_program tail RWX plugin arenas (matches sdk/src/s5_plugin_mgr.c Best-Fit 1:1):
+#   Arena 0: 0x07205000..0x07266FFF (392 KiB)
+#   Arena 1: 0x071E0000..0x071FFFFF (128 KiB)
+#   Arena 2: 0x070DD000..0x070F7FFF (108 KiB)
+PLUGIN_ARENA_SEGMENTS = (0x00062000, 0x00020000, 0x0001B000)
+PLUGIN_ARENA_LIMIT = sum(PLUGIN_ARENA_SEGMENTS)  # 643,072 B (628 KiB)
 PLUGIN_MAX_COUNT = 16
 
 FAT32_83_STEM_RE = re.compile(r"^[A-Za-z0-9_-]{1,8}$")
@@ -231,17 +236,44 @@ def verify_s5p_plugin(path: Path) -> dict[str, Any]:
     crc_calc = zlib.crc32(raw[32:]) & 0xFFFFFFFF
     if crc_calc != crc_hdr:
         raise RuntimeError(f"{path.name}: CRC32 mismatch hdr=0x{crc_hdr:08X} calc=0x{crc_calc:08X}")
-    # Loader aligns each plugin allocation to 32 bytes in the 380 KiB arena
+    # Loader aligns each plugin allocation to 32 bytes; peak includes temporary reloc table
+    peak_bytes = max(payload_sz + bss_sz, payload_sz + reloc_cnt * 4)
     arena_bytes = ((payload_sz + bss_sz + 31) // 32) * 32
     return {
         "name": path.name,
         "size_bytes": len(raw),
         "payload_bytes": payload_sz,
         "bss_bytes": bss_sz,
+        "peak_bytes": peak_bytes,
         "arena_bytes": arena_bytes,
         "reloc_count": reloc_cnt,
         "crc32": f"0x{crc_hdr:08X}",
     }
+
+
+def simulate_best_fit_arenas(enabled: list[str], plg_map: dict[str, dict[str, Any]]) -> tuple[bool, int, str | None]:
+    """Mirror sdk/src/s5_plugin_mgr.c Best-Fit 3-segment arena placement exactly."""
+    rem = list(PLUGIN_ARENA_SEGMENTS)
+    total_used = 0
+    for name in enabled:
+        info = plg_map.get(name.lower())
+        if info is None:
+            continue
+        peak = info["peak_bytes"]
+        commit = info["arena_bytes"]
+        best_i = -1
+        best_rem = 1 << 30
+        for i, r in enumerate(rem):
+            if r >= peak and r < best_rem:
+                best_rem = r
+                best_i = i
+        if best_i < 0:
+            return False, total_used, (
+                f"plugin '{name}' (peak {peak:,} B) does not fit in remaining 3-segment arenas {rem}"
+            )
+        rem[best_i] -= commit
+        total_used += commit
+    return True, total_used, None
 
 
 def parse_list_txt(text: str) -> list[str]:
@@ -335,18 +367,12 @@ def _stage_mods_tree(
     if len(enabled) > PLUGIN_MAX_COUNT:
         raise RuntimeError(f"LIST.TXT enables {len(enabled)} plugins (max {PLUGIN_MAX_COUNT})")
 
-    arena_used = 0
     for name in enabled:
         if not is_valid_fat32_83(name):
             raise RuntimeError(f"LIST.TXT entry violates FAT32 8.3: {name}")
-        low = name.lower()
-        if low in plugin_infos:
-            arena_used += plugin_infos[low]["arena_bytes"]
-    if arena_used > PLUGIN_ARENA_LIMIT:
-        raise RuntimeError(
-            f"Enabled plugins ({', '.join(enabled)}) require {arena_used:,} B > "
-            f"arena limit {PLUGIN_ARENA_LIMIT:,} B!"
-        )
+    fits, arena_used, fit_err = simulate_best_fit_arenas(enabled, plugin_infos)
+    if not fits:
+        raise RuntimeError(f"Enabled plugins ({', '.join(enabled)}) exceed 628 KiB 3-segment arena: {fit_err}")
 
     copied: list[dict[str, Any]] = []
     copied.append(copy_and_verify(mod_bin, target / "S5_DK.BIN", "S5_DK.BIN"))
@@ -610,22 +636,20 @@ def run_audit(target: Path) -> dict[str, Any]:
             enabled = parse_list_txt(list_path.read_text(encoding="utf-8", errors="replace"))
             missing: list[str] = []
             bad_names: list[str] = []
-            arena_used = 0
             for name in enabled:
                 if not is_valid_fat32_83(name):
                     bad_names.append(name)
                 elif name.lower() not in plg_map:
                     missing.append(name)
-                else:
-                    arena_used += plg_map[name.lower()]["arena_bytes"]
+            fits, arena_used, fit_err = simulate_best_fit_arenas(enabled, plg_map)
             if bad_names:
                 add("mods.list_txt", "FAIL", f"non-8.3 entries in LIST.TXT: {', '.join(bad_names)}")
             elif missing:
                 add("mods.list_txt", "FAIL", f"LIST.TXT references missing .s5p: {', '.join(missing)}")
             elif len(enabled) > PLUGIN_MAX_COUNT:
                 add("mods.list_txt", "FAIL", f"LIST.TXT enables {len(enabled)} plugins (max {PLUGIN_MAX_COUNT})")
-            elif arena_used > PLUGIN_ARENA_LIMIT:
-                add("mods.list_txt", "FAIL", f"enabled plugins require {arena_used:,} B > {PLUGIN_ARENA_LIMIT:,} B arena")
+            elif not fits:
+                add("mods.list_txt", "FAIL", f"3-segment arena OOM: {fit_err}")
             else:
                 add(
                     "mods.list_txt", "PASS",

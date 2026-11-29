@@ -16,14 +16,16 @@
 
 | 虚拟地址区间 | 大小 | 所属域 / 归属 | 功能说明 |
 |---|---|---|---|
-| `0x070F8000..0x070F9FFF` | 8 KB | `03_program.bin`（**LOCKED**） | `lumix-s5-safe-updater` v2 机内 Safe-To-Flash 刷前硬门禁（5,144 B，严禁修改） |
+| `0x070DD000..0x070F7FFF` | 108 KB | `03_program.bin`（插件区 Arena 2） | `.S5P` 插件竞技场副段 2（门禁前全 `0xFF` 尾洞，Best-Fit 分配） |
+| `0x070F8000..0x070F9FFF` | 8 KB | `03_program.bin`（**LOCKED**） | `lumix-s5-safe-updater` v2.1 机内 Safe-To-Flash 刷前硬门禁（5,224 B，严禁修改） |
 | `0x070FA000..0x070FBFFF` | 8 KB | `03_program.bin`（DevKit） | Stage-1 极简引导器（984 B，`bss=0`，纯 C 零汇编，零硬编码业务 Hook） |
 | `0x070FC000..0x070FFFFF` | 16 KB | `03_program.bin`（共享） | `S5BootstrapEnv`（`+0x0000`）、原子自旋锁（`+0x0100`）、4 KB 32B 对齐 DMA 缓冲（`+0x0400`） |
-| `0x07100000..0x071FFFFF` | 1 MB | `03_program.bin`（SD 运行时） | Stage-2 核心运行时 `A:\S5_DK.BIN`（或 `B:\`，严格 8.3）加载区（RWX，含 3,755+ 汉字 2-bit 字库） |
+| `0x07100000..0x071DFFFF` | 896 KB | `03_program.bin`（SD 运行时） | Stage-2 核心运行时 `A:\S5_DK.BIN`（或 `B:\`，严格 8.3）加载区（RWX，含 3,755+ 汉字 2-bit 字库与 `336×168` 72 槽缓存，实占 ~865 KB） |
+| `0x071E0000..0x071FFFFF` | 128 KB | `03_program.bin`（插件区 Arena 1） | `.S5P` 插件竞技场副段 1（回收原 Core 尾部空间，Best-Fit 分配，零重刷 NAND） |
 | `0x07200000..0x07201FFF` | 8 KB | `03_program.bin`（SD 运行时） | 共享运行时状态区 |
 | `0x07202000..0x07203FFF` | 8 KB | `03_program.bin`（持久暂存区） | `S5BootGuard` 连续崩溃熔断器（`+0x0000`, `"S5BG"`）与 4 KB 持久环形诊断日志（`+0x0040`, `"S5LG"`）<br/>⚠️ 已从历史 `0x0F300000` 迁出（`0x0F300000` 为 `20_osdover` 英文指针表，严禁写入） |
-| `0x07204000..0x07207FFF` | 16 KB | `03_program.bin`（Hook 引擎） | Low-VA 动态 Hook 蹦床池（32 B/槽，服务 `03_program.bin` / `05_postboot1.bin`） |
-| `0x07208000..0x07266FFF` | ~380 KB | `03_program.bin`（插件区） | `.S5P` 可重定位插件运行竞技场（RWX，按 32 B 对齐分配） |
+| `0x07204000..0x07204FFF` | 4 KB | `03_program.bin`（Hook 引擎） | Low-VA 动态 Hook 蹦床池（128 × 32 B 槽，2× 节点上限，服务 `03_program.bin` / `05_postboot1.bin`） |
+| `0x07205000..0x07266FFF` | 392 KB | `03_program.bin`（插件区 Arena 0） | `.S5P` 插件竞技场主段（与 Arena 1/2 合计 **628 KiB RWX**，按 32 B 对齐 Best-Fit 分配） |
 | `0x879F7900..0x879FB8FF` | 16 KB | `07_postboot3.bin`（Hook 引擎） | High-VA 动态 Hook 蹦床池（32 B/槽，直接复用运行时 RWX 尾洞，**NAND 中 0 字节改动**） |
 
 ---
@@ -101,7 +103,7 @@
    - 文件布局：`[S5PluginHeader (32 B)] [payload (4B 对齐)] [relocs (reloc_count * 4 B)]`。
    - 校验与装载流程：
      1. 检查魔数 `"S5P1"`（`0x31503553`）、`abi_major == 1`、4B 对齐、`entry_off` Thumb 有效位及 `reloc_count <= 1024`。
-     2. 在 `0x07208000..0x07266FFF` 按 32B 对齐分配内存并检查峰值空间（防 OOM）。
+     2. 在 3 段式插件竞技场（Arena 0 `0x07205000` 392K / Arena 1 `0x071E0000` 128K / Arena 2 `0x070DD000` 108K，合计 628 KiB）中按 Best-Fit + 32B 对齐分配内存并检查峰值空间（防 OOM）。
      3. 对 `[payload || relocs]` 计算 IEEE CRC32，校验不通过立即中止（`S5_PLG_ERR_CRC = 3`）。
      4. 逐项检查偏移 4B 对齐与边界并执行 `*(uint32_t *)(load_base + r_off) += load_base`（`R_ARM_ABS32` 重定位）。
      5. 清零 `.bss`（同时擦除临时重定位表），执行 4 核 `ICIALLUIS` 缓存同步。

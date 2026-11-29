@@ -50,6 +50,7 @@ DRAM_HIGH_ALIAS = 0x80000000
 
 # Live DRAM integrity anchors checked after full 287-task RTOS + GUI boot
 LIVE_DRAM_ANCHORS = (
+    ("plugin_arena2_clean_ff", 0x070DD000),
     ("safe_updater_v2_gate", 0x070F8000),
     ("stage1_bootstrapper", 0x070FA000),
     ("trigger_soft_key_bl", 0x064759C6),

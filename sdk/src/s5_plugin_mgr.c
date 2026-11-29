@@ -88,7 +88,36 @@ static uint32_t plg_fs_read_exact(uint32_t fd, uint8_t *dst, uint32_t len) {
     return off;
 }
 
-static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name, uint32_t *arena_cursor, S5PluginRecord *rec) {
+typedef struct {
+    uint32_t base;
+    uint32_t end;
+    uint32_t cursor;
+} S5ArenaSeg;
+
+/* Best-fit segment selection across all 3 safe 03_program tail RWX arenas (628 KB total).
+ * Keeps the largest contiguous Arena 0 (392 KB) unfragmented for heavyweight plugins
+ * (e.g. 33^3 lut17 + sfx) regardless of LIST.TXT line order! */
+static int plg_pick_arena_seg(S5ArenaSeg *segs, uint32_t count, uint32_t peak_bytes, uint32_t *out_load_base) {
+    int best_idx = -1;
+    uint32_t best_rem = 0xFFFFFFFFu;
+    uint32_t best_base = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        uint32_t cand = (segs[i].cursor + 31u) & ~31u;
+        if (cand >= segs[i].end) continue;
+        uint32_t rem = segs[i].end - cand;
+        if (rem >= peak_bytes && rem < best_rem) {
+            best_rem = rem;
+            best_idx = (int)i;
+            best_base = cand;
+        }
+    }
+    if (best_idx >= 0 && out_load_base)
+        *out_load_base = best_base;
+    return best_idx;
+}
+
+static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
+                        S5ArenaSeg *segs, uint32_t seg_count, S5PluginRecord *rec) {
     plg_strcpy_lim(rec->name, name, S5_PLUGIN_NAME_MAX);
     rec->status = S5_PLG_ERR_OPEN;
 
@@ -125,14 +154,14 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name, u
         return -1;
     }
 
-    uint32_t load_base = (*arena_cursor + 31u) & ~31u;
     uint32_t reloc_bytes = hdr.reloc_count * 4u;
     uint32_t image_bytes = hdr.payload_size + hdr.bss_size;
-    /* Need space for max(image_bytes, payload_size + reloc_bytes) inside plugin arena */
+    /* Need space for max(image_bytes, payload_size + reloc_bytes) inside chosen arena segment */
     uint32_t peak_bytes = (hdr.payload_size + reloc_bytes > image_bytes)
                             ? (hdr.payload_size + reloc_bytes) : image_bytes;
-    uint32_t arena_end = S5_PLUGIN_ARENA_ADDR + S5_PLUGIN_ARENA_SIZE;
-    if (peak_bytes > S5_PLUGIN_ARENA_SIZE || load_base + peak_bytes > arena_end) {
+    uint32_t load_base = 0u;
+    int seg_idx = plg_pick_arena_seg(segs, seg_count, peak_bytes, &load_base);
+    if (seg_idx < 0) {
         s5_fw_fs_close(fd, 0u);
         rec->status = S5_PLG_ERR_OOM;
         return -1;
@@ -189,7 +218,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name, u
     rec->crc32        = crc;
 
     /* Commit arena allocation BEFORE init so nested calls never overlap */
-    *arena_cursor = (load_base + image_bytes + 31u) & ~31u;
+    segs[seg_idx].cursor = (load_base + image_bytes + 31u) & ~31u;
 
     s5_ui_set_loading_owner((int32_t)slot_idx);
     s5_kv_set_loading_owner(name);
@@ -287,16 +316,23 @@ int s5_plugin_mgr_load_list(void) {
     (void)s5_kv_prune_disabled(enabled_ptrs, g_plugin_ledger.listed_count);
 
     /* Pass 2: Load, relocate, verify, and initialize each listed plugin in exact LIST.TXT order */
-    uint32_t arena_cursor = S5_PLUGIN_ARENA_ADDR;
+    S5ArenaSeg arenas[S5_PLUGIN_ARENA_SEG_COUNT] = {
+        { S5_PLUGIN_ARENA_ADDR,  S5_PLUGIN_ARENA_ADDR  + S5_PLUGIN_ARENA_SIZE,  S5_PLUGIN_ARENA_ADDR  },
+        { S5_PLUGIN_ARENA1_ADDR, S5_PLUGIN_ARENA1_ADDR + S5_PLUGIN_ARENA1_SIZE, S5_PLUGIN_ARENA1_ADDR },
+        { S5_PLUGIN_ARENA2_ADDR, S5_PLUGIN_ARENA2_ADDR + S5_PLUGIN_ARENA2_SIZE, S5_PLUGIN_ARENA2_ADDR },
+    };
     for (uint8_t idx = 0u; idx < g_plugin_ledger.listed_count; ++idx) {
         if (plg_load_one((uint8_t)found_drv, idx, g_plugin_ledger.records[idx].name,
-                         &arena_cursor, &g_plugin_ledger.records[idx]) == 0) {
+                         arenas, S5_PLUGIN_ARENA_SEG_COUNT, &g_plugin_ledger.records[idx]) == 0) {
             g_plugin_ledger.loaded_count++;
         } else {
             g_plugin_ledger.failed_count++;
         }
     }
 
-    g_plugin_ledger.arena_used_bytes = arena_cursor - S5_PLUGIN_ARENA_ADDR;
+    uint32_t total_used = 0u;
+    for (uint32_t s = 0u; s < S5_PLUGIN_ARENA_SEG_COUNT; ++s)
+        total_used += (arenas[s].cursor - arenas[s].base);
+    g_plugin_ledger.arena_used_bytes = total_used;
     return (int)g_plugin_ledger.loaded_count;
 }

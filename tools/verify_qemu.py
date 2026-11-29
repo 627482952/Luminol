@@ -894,13 +894,20 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
 
 
 def read_ledger(g: GDB, ledger_addr: int) -> dict:
-    raw = g.rmem(ledger_addr, 80 + 4 * 56)
+    raw = g.rmem(ledger_addr, 80 + 16 * 56)
     magic, list_found, list_drive, listed, loaded, failed, trace_len, _, _, arena_used, trace_raw = struct.unpack_from("<I8BI64s", raw, 0)
     trace = trace_raw[:trace_len].decode("ascii", errors="replace")
     recs = []
-    for i in range(min(listed, 4)):
+    for i in range(min(listed, 16)):
         r_name, load_base, pl_sz, bss_sz, crc, init_rc, status, _, _, _ = struct.unpack_from("<32s4Ii4B", raw, 80 + i * 56)
-        recs.append({"name": r_name.split(b"\x00", 1)[0].decode("ascii", errors="replace"), "status": status})
+        recs.append({
+            "name": r_name.split(b"\x00", 1)[0].decode("ascii", errors="replace"),
+            "load_base": load_base,
+            "payload_size": pl_sz,
+            "bss_size": bss_sz,
+            "init_rc": init_rc,
+            "status": status,
+        })
     return {
         "magic": magic, "list_found": list_found, "list_drive": list_drive,
         "listed_count": listed, "loaded_count": loaded, "failed_count": failed,

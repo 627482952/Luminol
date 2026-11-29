@@ -20,20 +20,22 @@
 | :--- | :--- | :--- | :--- |
 | **L1：防变砖底座** | 机身 NAND（仅改 `[3]program`，其余 47/48 分区原封不动） | `0x070F8000`（8 KB 锁定）：Safe-Updater v2 机内硬门禁（`5,144 B`）<br/>`0x070FA000`（8 KB）：Stage-1 极简纯 C 引导器（`984 B`，零业务 Hook，仅挂 `0x064759C6` / `0x06642F5C` 透传） | **仅刷一次**，永不因业务迭代重刷 NAND |
 | **L2：Stage-2 核心运行时** | SD 卡 `A:\S5_DK.BIN`（回退 `B:\`） | 加载至 `0x07100000`（1 MB 上限）：尾插双向链表 Hook 引擎、显式 `LIST.TXT` 插件加载器、全屏纯黑 OpenVG UI 框架 + 3,755+ 汉字库、统一 A/B KV 存储、关机热启清理 | 拷入 SD 卡即可升级，拔卡 100% 退回纯净原厂 |
-| **L3：独立可重定位插件** | SD 卡 `A:\MODS\*.s5p` + `LIST.TXT` | `"S5P1"` 零基址重定位二进制（`R_ARM_ABS32`），装入 `0x07208000..0x07266FFF`（~380 KB RWX，上限 16 个），经 `const S5CoreApi *api` 访问全部能力，**零外部链接依赖** | 单插件分钟级编译拷贝；调整 `LIST.TXT` 行序即可变更 Hook 与 UI 优先级 |
+| **L3：独立可重定位插件** | SD 卡 `A:\MODS\*.s5p` + `LIST.TXT` | `"S5P1"` 零基址重定位二进制（`R_ARM_ABS32`），由 Best-Fit 分配器装入 **3 段式 628 KiB 插件竞技场**（Arena 0 `0x07205000` 392K + Arena 1 `0x071E0000` 128K + Arena 2 `0x070DD000` 108K，上限 16 个），经 `const S5CoreApi *api` 访问全部能力，**零外部链接依赖** | 单插件分钟级编译拷贝；调整 `LIST.TXT` 行序即可变更 Hook 与 UI 优先级 |
 
 ### 1.2 权威地址规划（单一真源 `registry/s5_v29.json`）
 
 | 虚拟地址区间 | 大小 | 归属 | 关键约束 |
 | :--- | :---: | :--- | :--- |
-| `0x070F8000..0x070F9FFF` | 8 KB | **LOCKED** Safe-Updater v2 门禁 | 实占 `5,144 B`，尾余全 `0xFF`，严禁 Hook 或占用 |
+| `0x070DD000..0x070F7FFF` | 108 KB | **Plugin Arena 2**（`03_program` 门禁前尾洞） | 距 `.data` 终点 `0x070DC95C` 留 1.7 KB 护城河，活体 `pvc03v` 实测 100% `0xFF` |
+| `0x070F8000..0x070F9FFF` | 8 KB | **LOCKED** Safe-Updater v2.1 门禁 | 实占 `5,224 B`，尾余全 `0xFF`，严禁 Hook 或占用 |
 | `0x070FA000..0x070FBFFF` | 8 KB | Stage-1 极简引导器 | `bss=0`，`max_stack<=104 B`，严禁 Hook |
 | `0x070FC000..0x070FFFFF` | 16 KB | `S5BootstrapEnv` + 锁 + 4 KB DMA | 共享引导环境，32B 对齐 |
-| `0x07100000..0x071FFFFF` | 1 MB | Stage-2 核心 `S5_DK.BIN` | RWX，含 2-bit 中文字库（当前总占 ~1,041 KB） |
+| `0x07100000..0x071DFFFF` | 896 KB | Stage-2 核心 `S5_DK.BIN` | RWX，含 2-bit 中文字库 + `336×168` 72 槽缓存（当前实占 ~846 KB，余 ~50 KB） |
+| `0x071E0000..0x071FFFFF` | 128 KB | **Plugin Arena 1**（原 1 MB Core 尾洞回收） | 0 新官方地址，与 `S5_DK.BIN` 由链接脚本硬隔离 |
 | `0x07200000..0x07201FFF` | 8 KB | Core 运行时状态区 | `g_core_state` 等 |
 | `0x07202000..0x07203FFF` | 8 KB | **持久暂存区** (`S5BootGuard` + 4 KB 环形日志) | 替代旧文档错误的 `0x0F300000`！连续崩溃 2 次自动熔断入 `safe_mode` |
-| `0x07204000..0x07207FFF` | 16 KB | Low-VA 动态 Hook 蹦床池 | 512 槽 × 32 B，服务 `03_program` / `05_postboot1` |
-| `0x07208000..0x07266FFF` | ~380 KB | `.S5P` 插件运行竞技场 | 按 32 B 对齐分配，最多 16 个插件 |
+| `0x07204000..0x07204FFF` | 4 KB | Low-VA 动态 Hook 蹦床池 | 128 槽 × 32 B（`2 × S5_HOOK_MAX_NODES`），服务 `03_program` / `05_postboot1` |
+| `0x07205000..0x07266FFF` | 392 KB | **Plugin Arena 0** 主竞技场（3 段合计 **628 KB**） | Best-Fit 自动装入，32 B 对齐，最多 16 个插件，零重刷 NAND |
 | `0x879F7900..0x879FB8FF` | 16 KB | High-VA 动态 Hook 蹦床池 | 借用 `07_postboot3` 尾部空洞（NAND 0 字节改动） |
 | **`0x0F000000..0x0FA00000`** | 10 MB | **高危禁区**（`20_osdover.bin` 映射） | **`0x0F300000` 为英文字符串指针表！严禁写入或放可执行代码** |
 
@@ -106,7 +108,7 @@
    - **`VG_COLOR_TRANSFORM (0x1170)`**、`VG_CLEAR_COLOR (0x1121)`、`VG_BLEND_MODE (0x1104)`、`VG_IMAGE_MODE (0x1105)`、`VG_FILL_RULE (0x1101)`、`VG_STROKE_LINE_WIDTH (0x1110)`；
    - 原厂 Fill / Stroke 两个 `VGPaint` 句柄。
 3. **思源黑体 2-bit 字库与文本防越界**：
-   - 生成字体 (`tools/gen_font_pack.py`) 使用可变字体 `NotoSansSC-VF.ttf` 时**必须显式设置字重 `wght=400/450`**（默认 `100 Thin` 实机发虚）；当前主文字 `27px` / 辅文字 `21px`，内置 3,755 GB2312 一级汉字 + ASCII + 常用标点，2-bit 压缩 `.rodata ≈ 536 KB`，运行时解码到 128B 对齐 `448×224`（128 槽 × `28×28`）零拷贝缓存。
+   - 生成字体 (`tools/gen_font_pack.py`) 使用可变字体 `NotoSansSC-VF.ttf` 时**必须显式设置字重 `wght=400/450`**（默认 `100 Thin` 实机发虚）；当前主文字 `27px` / 辅文字 `21px`，内置 3,755 GB2312 一级汉字 + ASCII + 常用标点，2-bit 压缩 `.rodata ≈ 536 KB`，运行时解码到 128B 对齐 `336×168`（`12×6 = 72` 槽 × `28×28`，`225,792 B`，`vgFinish()` 安全 LRU 驱逐）零拷贝缓存。
    - 右对齐文字绘制必须使用带右字形边界 `xoff + gw` 计算的截断函数（保留左右最小间距 `16 px`，按 UTF-8 字符边界安全截断 `...`），且绝不越出 `vp_w = 960`。
 4. **实机物理按键真值表与四路防穿透**（`03_program @ 0x06F10054` + 真机日志验证）：
 
