@@ -37,11 +37,15 @@ S5L_MAGIC = 0x314C3553  # "S5L1"
 S5L_VERSION = 1
 S5L_FLAG_BEEF9 = 0x01
 S5L_FLAG_YCBCR17 = 0x02
+S5L_FLAG_YCBCR33 = 0x04
 S5L_HEADER_SIZE = 64
 S5L_BEEF9_SIZE = 2944
 S5L_YCBCR17_NODES = 17 * 17 * 17
 S5L_YCBCR17_SIZE = S5L_YCBCR17_NODES * 4
+S5L_YCBCR33_NODES = 33 * 33 * 33
+S5L_YCBCR33_SIZE = S5L_YCBCR33_NODES * 4
 S5L_TOTAL_SIZE = S5L_HEADER_SIZE + S5L_BEEF9_SIZE + S5L_YCBCR17_SIZE
+S5L33_TOTAL_SIZE = S5L_HEADER_SIZE + S5L_BEEF9_SIZE + S5L_YCBCR33_SIZE
 
 # Verified Panasonic DC-S5 V2.9 (MC801) 0x06E39EB4 9^3 octant slot map
 # Indexed by (b*81 + g*9 + r), yields octant slot index in 0..728.
@@ -301,8 +305,12 @@ PRESETS: dict[str, tuple[str, Callable[[float, float, float], tuple[float, float
 def bake_s5l_bytes(
     rgb_fn: Callable[[float, float, float], tuple[float, float, float]],
     title: str,
+    grid_size: int = 17,
 ) -> bytes:
-    """Bake both 0xBEEF 9^3 (ISP Live View) and Direct-YCbCr 17^3 (SOOC JPEG) into an S5L1 container."""
+    """Bake both 0xBEEF 9^3 (ISP Live View) and Direct-YCbCr 17^3 or 33^3 (SOOC JPEG) into an S5L1 container."""
+    if grid_size not in (17, 33):
+        raise ValueError(f"Unsupported S5L grid_size={grid_size} (must be 17 or 33)")
+
     # 1. Bake 0xBEEF 9^3 octant block (2,944 B)
     beef_words = [0] * (S5L_BEEF9_SIZE // 2)
     beef_words[0] = 0xBEEF
@@ -325,15 +333,17 @@ def bake_s5l_bytes(
     beef_block = struct.pack(f"<{len(beef_words)}H", *beef_words)
     assert len(beef_block) == S5L_BEEF9_SIZE
 
-    # 2. Bake Direct-YCbCr 17^3 table (19,652 B) in full float64 precision!
-    # BT.601 Full-Range (matches Panasonic JPEG NV16 pipeline)
+    # 2. Bake Direct-YCbCr N^3 table (17^3 = 19,652 B or 33^3 = 143,748 B) in full float64 precision!
+    # BT.601 Full-Range (matches Panasonic JPEG NV16 pipeline).
+    # Grid nodes sit at min(k * step, 255) where step = 16 (17^3) or 8 (33^3); neutral 128 lands on exact node!
+    step = 16 if grid_size == 17 else 8
     ycbcr_entries: list[int] = []
-    for cr_i in range(17):
-        cr = min(cr_i * 16, 255) - 128.0
-        for cb_i in range(17):
-            cb = min(cb_i * 16, 255) - 128.0
-            for y_i in range(17):
-                y = float(min(y_i * 16, 255))
+    for cr_i in range(grid_size):
+        cr = min(cr_i * step, 255) - 128.0
+        for cb_i in range(grid_size):
+            cb = min(cb_i * step, 255) - 128.0
+            for y_i in range(grid_size):
+                y = float(min(y_i * step, 255))
                 r = (y + 1.402 * cr) / 255.0
                 g = (y - 0.344136 * cb - 0.714136 * cr) / 255.0
                 b = (y + 1.772 * cb) / 255.0
@@ -343,25 +353,28 @@ def bake_s5l_bytes(
                 cbo = clamp_s8(-0.168736 * r255 - 0.331264 * g255 + 0.5 * b255) + 128
                 cro = clamp_s8(0.5 * r255 - 0.418688 * g255 - 0.081312 * b255) + 128
                 ycbcr_entries.append((yo & 0xFF) | ((cbo & 0xFF) << 8) | ((cro & 0xFF) << 16))
-    assert len(ycbcr_entries) == S5L_YCBCR17_NODES
-    ycbcr_block = struct.pack(f"<{S5L_YCBCR17_NODES}I", *ycbcr_entries)
+    expected_nodes = grid_size ** 3
+    assert len(ycbcr_entries) == expected_nodes
+    ycbcr_block = struct.pack(f"<{expected_nodes}I", *ycbcr_entries)
 
     body = beef_block + ycbcr_block
     crc = zlib.crc32(body) & 0xFFFFFFFF
     title_bytes = title.encode("utf-8")[:23]
     title_padded = title_bytes + b"\x00" * (24 - len(title_bytes))
+    ycbcr_flag = S5L_FLAG_YCBCR17 if grid_size == 17 else S5L_FLAG_YCBCR33
     hdr = struct.pack(
         "<4I24s24s",
         S5L_MAGIC,
         S5L_VERSION,
-        S5L_FLAG_BEEF9 | S5L_FLAG_YCBCR17,
+        S5L_FLAG_BEEF9 | ycbcr_flag,
         crc,
         title_padded,
         b"\x00" * 24,
     )
     assert len(hdr) == S5L_HEADER_SIZE
     data = hdr + body
-    assert len(data) == S5L_TOTAL_SIZE
+    expected_total = S5L_TOTAL_SIZE if grid_size == 17 else S5L33_TOTAL_SIZE
+    assert len(data) == expected_total
     return data
 
 
@@ -376,17 +389,21 @@ def verify_83_path(p: Path) -> None:
 
 def inspect_s5l(path: Path) -> None:
     raw = path.read_bytes()
-    if len(raw) != S5L_TOTAL_SIZE:
-        raise SystemExit(f"Invalid S5L size: {len(raw)} (expected {S5L_TOTAL_SIZE})")
+    if len(raw) not in (S5L_TOTAL_SIZE, S5L33_TOTAL_SIZE):
+        raise SystemExit(f"Invalid S5L size: {len(raw)} (expected {S5L_TOTAL_SIZE} or {S5L33_TOTAL_SIZE})")
     magic, ver, flags, crc, title_b, _ = struct.unpack_from("<4I24s24s", raw, 0)
+    grid_n = 33 if (flags & S5L_FLAG_YCBCR33) else 17
+    mid_i = grid_n // 2
     calc_crc = zlib.crc32(raw[S5L_HEADER_SIZE:]) & 0xFFFFFFFF
     beef_m, beef_v = struct.unpack_from("<HH", raw, S5L_HEADER_SIZE)
     y0, y_mid, y_max = (
-        struct.unpack_from("<I", raw, S5L_HEADER_SIZE + S5L_BEEF9_SIZE + (8 * 289 + 8 * 17 + k) * 4)[0]
-        for k in (0, 8, 16)
+        struct.unpack_from(
+            "<I", raw, S5L_HEADER_SIZE + S5L_BEEF9_SIZE + (mid_i * grid_n * grid_n + mid_i * grid_n + k) * 4
+        )[0]
+        for k in (0, mid_i, grid_n - 1)
     )
     title = title_b.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-    print(f"File     : {path} ({len(raw)} B)")
+    print(f"File     : {path} ({len(raw)} B, {grid_n}^3 Direct-YCbCr)")
     print(f"Header   : magic=0x{magic:08X} ({'OK' if magic == S5L_MAGIC else 'BAD'}) ver={ver} flags=0x{flags:X}")
     print(f"Title    : {title!r}")
     print(f"CRC32    : 0x{crc:08X} (calc=0x{calc_crc:08X} -> {'PASS' if crc == calc_crc else 'FAIL'})")
@@ -397,9 +414,10 @@ def inspect_s5l(path: Path) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Bake .CUBE/.VLT or presets into FAT32 8.3 high-precision .S5L files")
+    ap = argparse.ArgumentParser(description="Bake .CUBE/.VLT or presets into FAT32 8.3 high-precision 17^3/33^3 .S5L files")
     ap.add_argument("--input", type=Path, help="Input .CUBE or .VLT file")
     ap.add_argument("--preset", choices=sorted(PRESETS.keys()), help="Built-in preset name")
+    ap.add_argument("--size", type=int, choices=(17, 33), default=17, help="Direct-YCbCr LUT grid size: 17 (default, 22KB) or 33 (147KB)")
     ap.add_argument("--out", type=Path, help="Output .S5L file path (recommend 8.3 e.g. 001.S5L)")
     ap.add_argument("--title", type=str, default=None, help="Display title (<=23 UTF-8 bytes)")
     ap.add_argument("--gen-samples", type=Path, help="Generate 001.S5L..004.S5L sample test pack in directory")
@@ -420,17 +438,17 @@ def main() -> None:
             if p.is_file() and p.suffix.lower() in (".cube", ".vlt")
         )[:256]
         args.out_dir.mkdir(parents=True, exist_ok=True)
-        manifest_lines = ["# Lumix DC-S5 High-Precision 17^3 LUT Manifest (FAT32 8.3)\n"]
+        manifest_lines = [f"# Lumix DC-S5 High-Precision {args.size}^3 LUT Manifest (FAT32 8.3)\n"]
         for idx, src in enumerate(src_files, start=1):
             lut_n, triplets, parsed_title = load_cube_or_vlt(src)
             rgb_fn = make_rgb_sampler(lut_n, triplets)
             fname = f"{idx:03d}.S5L"
             out_p = args.out_dir / fname
-            out_p.write_bytes(bake_s5l_bytes(rgb_fn, parsed_title))
+            out_p.write_bytes(bake_s5l_bytes(rgb_fn, parsed_title, grid_size=args.size))
             manifest_lines.append(f"{fname}\n")
-            print(f"[BATCH {idx:03d}/{len(src_files):03d}] {src.name} ({lut_n}^3) -> {fname} ({parsed_title!r})")
+            print(f"[BATCH {idx:03d}/{len(src_files):03d}] {src.name} ({lut_n}^3 -> {args.size}^3) -> {fname} ({parsed_title!r})")
         (args.out_dir / "S5L.TXT").write_text("".join(manifest_lines), encoding="ascii")
-        print(f"[DONE] Baked {len(src_files)} LUTs + S5L.TXT -> {args.out_dir}")
+        print(f"[DONE] Baked {len(src_files)} {args.size}^3 LUTs + S5L.TXT -> {args.out_dir}")
         return
 
     if args.gen_samples:
@@ -444,8 +462,9 @@ def main() -> None:
         for fname, pname in pack:
             title, fn = PRESETS[pname]
             out_p = args.gen_samples / fname
-            out_p.write_bytes(bake_s5l_bytes(fn, title))
-            print(f"[BAKED] {out_p}  title={title!r}  size={S5L_TOTAL_SIZE} B")
+            blob = bake_s5l_bytes(fn, title, grid_size=args.size)
+            out_p.write_bytes(blob)
+            print(f"[BAKED] {out_p}  grid={args.size}^3  title={title!r}  size={len(blob)} B")
         return
 
     if not args.out:
@@ -464,8 +483,9 @@ def main() -> None:
 
     verify_83_path(args.out)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_bytes(bake_s5l_bytes(rgb_fn, title))
-    print(f"[BAKED] {args.out} ({S5L_TOTAL_SIZE} B, title={title!r})")
+    blob = bake_s5l_bytes(rgb_fn, title, grid_size=args.size)
+    args.out.write_bytes(blob)
+    print(f"[BAKED] {args.out} ({len(blob)} B, {args.size}^3, title={title!r})")
 
 
 if __name__ == "__main__":

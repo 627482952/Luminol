@@ -295,6 +295,8 @@ def main() -> None:
     s5l_nc = bake_s5l.bake_s5l_bytes(bake_s5l.preset_fuji_nc, "Classic Neg")
     s5l_bad = bytearray(s5l_nc); s5l_bad[100] ^= 0x01  # 1-bit corruption for CRC32 rejection test
     s5l_bw = bake_s5l.bake_s5l_bytes(bake_s5l.preset_bw_trix, "Tri-X B&W")
+    s5l33_id = bake_s5l.bake_s5l_bytes(bake_s5l.preset_identity, "ID 33", grid_size=33)
+    s5l33_to = bake_s5l.bake_s5l_bytes(bake_s5l.preset_teal_orange, "TealOrange33", grid_size=33)
 
     with tempfile.TemporaryDirectory(prefix="s5-lut17-qemu-") as td:
         td_path = Path(td)
@@ -324,6 +326,8 @@ def main() -> None:
             "A:\\LUT\\003.S5L": s5l_nc,
             "A:\\LUT\\004.S5L": bytes(s5l_bad),
             "B:\\LUT\\005.S5L": s5l_bw,
+            "A:\\LUT\\006.S5L": s5l33_id,
+            "A:\\LUT\\007.S5L": s5l33_to,
         }
 
         loads = [
@@ -475,8 +479,6 @@ def main() -> None:
             bad_y, bad_c = run_shot(qb, g, h, site=VA_CDU_A)
             assert bad_y == orig_y and bad_c == orig_c, "Corrupt CRC32 S5L should NOT modify pixels!"
             key(b1=0x02)  # mode 4 -> 5 (SD: 005.S5L only on B:\ -> Tri-X B&W!)
-            # Press DIAL_R x3 past last existing LUT (5): MUST stay clamped at 5 (missing 006..100 NEVER shown!)
-            key(b1=0x02); key(b1=0x02); key(b1=0x02)
             bw_y, bw_c = run_shot(qb, g, h, site=VA_CDU_A, fmt_48=0)  # NV12 4:2:0!
             # Check that all 8 saturated color bars (NV12 C row 310 = Y row 620) are desaturated (|Cb|,|Cr| <= 1)
             max_bw_chroma = 0
@@ -584,6 +586,39 @@ def main() -> None:
         st_sheet_path = DEVKIT_ROOT / "out" / "lut17_stamp_preview.png"
         st_sheet.resize((st_sheet.width * 2, st_sheet.height * 2), Image.Resampling.NEAREST).save(st_sheet_path)
 
+        # --- Scenario 6: True 33^3 Direct-YCbCr Identity (Bit-Exact!) + 33^3 TealOrange Accuracy vs 17^3 ---
+        qb, g, h, c, _, key = boot_lut17()
+        try:
+            key(b0=0)
+            key(b0=K_DOWN)                    # row 1 (LUT槽位, currently 1)
+            for _ in range(5): key(b1=0x02)   # mode 1 -> 6 (A:\LUT\006.S5L: 33^3 Identity!)
+            key(b0=K_DOWN); key(b0=K_DOWN)    # row 3 (Bayer防断层) -> toggle OFF for bit-exact identity
+            key(b0=K_SET)
+            id33_y, id33_c = run_shot(qb, g, h, site=VA_CDU_B)
+            max_y33, max_c33 = 0, 0
+            for lvl in range(256):
+                oy = id33_y[10 * W + lvl * 2]
+                ocb = id33_c[10 * W + lvl * 2]
+                ocr = id33_c[10 * W + lvl * 2 + 1]
+                max_y33 = max(max_y33, abs(oy - lvl))
+                max_c33 = max(max_c33, ocb if ocb < 128 else 256 - ocb, ocr if ocr < 128 else 256 - ocr)
+            assert max_y33 == 0 and max_c33 == 0, f"33^3 Identity NOT bit-exact! max_y={max_y33}, max_c={max_c33}"
+
+            # Re-enable Bayer, switch to mode 7 (A:\LUT\007.S5L: 33^3 TealOrange) + clamp check past 7!
+            key(b0=K_SET)
+            key(b0=0x04); key(b0=0x04)        # UP x2 -> row 1 (LUT槽位)
+            key(b1=0x02); key(b1=0x02); key(b1=0x02)  # 6 -> 7 (clamped at 7, missing 008..100 never shown!)
+            run_shot(qb, g, h, w=640, hgt=480, site=VA_CDU_B)  # reset Pass-2 dedup
+            to33_y, to33_c = run_shot(qb, g, h, site=VA_CDU_B)
+            rmse_y_33, rmse_c_33 = eval_ground_truth_rmse(orig_y, orig_c, to33_y, to33_c, bake_s5l.preset_teal_orange, 1.0)
+            assert rmse_y_33 < 0.85 and rmse_c_33 < 0.85, f"33^3 RMSE too high: Y={rmse_y_33:.3f}, C={rmse_c_33:.3f}"
+            print(
+                f"[PASS] QEMU Test 6 (True 33^3 Identity max_err=0 + 33^3 TealOrange): "
+                f"RMSE Y={rmse_y_33:.3f} (vs 17^3 {rmse_y_17:.3f}), RMSE C={rmse_c_33:.3f} (vs 17^3 {rmse_c_17:.3f})!"
+            )
+        finally:
+            qb.__exit__(None, None, None)
+
         # Save side-by-side comparison PNG (Original | 100% TealOrange 17^3+Bayer | 50% Strength)
         im_orig = nv16_to_pil(orig_y, orig_c, W, H, scale=2)
         im_100  = nv16_to_pil(to100_y, to100_c, W, H, scale=2)
@@ -594,7 +629,7 @@ def main() -> None:
         cmp.paste(im_50, (im_orig.width * 2 + 16, 0))
         cmp_path = DEVKIT_ROOT / "out" / "lut17_qemu_compare.png"
         cmp.save(cmp_path)
-        print(f"[DONE] All 5/5 lut17.s5p Cortex-A7 QEMU pixel tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
+        print(f"[DONE] All 6/6 lut17.s5p Cortex-A7 QEMU pixel tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
 
 
 if __name__ == "__main__":
