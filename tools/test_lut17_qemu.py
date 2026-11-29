@@ -32,11 +32,15 @@ sys.path.insert(0, str(TOOLS_DIR))
 import bake_s5l  # noqa: E402
 import verify_qemu as vq  # noqa: E402
 
-W, H = 1600, 720
-Y_ADDR = 0x90000000
-C_ADDR = 0x90200000
-DESC_ADDR = 0x8E000000
+W, H = 1664, 720  # 1664 = 13 * 128 (exact Panasonic CDU 128-byte HW stride alignment!)
+Y_ADDR = 0x10000000  # Bank 0 cached phys/VA (0x06000000..0x3FFFFFFF)
+C_ADDR = 0x10200000
+PARAM_ADDR = 0x0E000000
 RET_TRAP = 0x0A003F00
+VA_CDU_ENC = 0x068243C0
+VA_CDU_A = 0x0677A6E6
+VA_CDU_B = 0x06890D38
+VA_LV_STYLE_CALL = 0x066AE7C4
 
 
 def clamp_u8(v: float) -> int:
@@ -163,12 +167,22 @@ def nv16_to_pil(y_bytes: bytes, c_bytes: bytes, w: int, h: int, scale: int = 2) 
     return img
 
 
-def make_desc(y_addr: int, c_addr: int, w: int, h: int, fmt: int = 2) -> bytes:
-    desc = bytearray(0x38)
-    struct.pack_into("<IIH", desc, 0x00, y_addr, w * h, w)
-    struct.pack_into("<IIH", desc, 0x0C, c_addr, w * h, w)
-    struct.pack_into("<HHI", desc, 0x1C, w, h, fmt)
-    return bytes(desc)
+def make_cdu_param(y_addr: int, c_addr: int, w: int, h: int, fmt_48: int = 1, packed: int = 0) -> bytes:
+    """Build verified 0xD0-byte Panasonic CDU hardware JPEG encode param struct (0x068243C0)."""
+    p = bytearray(0xD0)
+    stride = (w + 127) & ~127
+    struct.pack_into("<I", p, 0x00, 0)       # ch = 0
+    struct.pack_into("<I", p, 0x04, y_addr)  # y_addr
+    struct.pack_into("<I", p, 0x08, c_addr)  # c_addr
+    struct.pack_into("<I", p, 0x20, w)       # width
+    struct.pack_into("<I", p, 0x24, h)       # height
+    struct.pack_into("<I", p, 0x28, stride)  # y_stride
+    struct.pack_into("<I", p, 0x2C, stride)  # c_stride
+    struct.pack_into("<I", p, 0x3C, packed)  # 0=semi-planar Y+CbCr
+    struct.pack_into("<I", p, 0x44, fmt_48)  # fmt_44
+    struct.pack_into("<I", p, 0x48, fmt_48)  # 1=4:2:2 (NV16), 0=4:2:0 (NV12)
+    struct.pack_into("<I", p, 0x4C, 0)       # dual_flag = 0
+    return bytes(p)
 
 
 def eval_ground_truth_rmse(
@@ -291,8 +305,9 @@ def main() -> None:
         prog_bin = unpack_dir / "03_program.bin"
         pb1_bin = unpack_dir / "05_postboot1.bin"
         pb3_bin = unpack_dir / "07_postboot3.bin"
-        stock_pb3 = pb3_bin.read_bytes()[0x077537A2 - 0x07707000:0x077537A2 - 0x07707000 + 4]
-        stock_style = prog_bin.read_bytes()[0x066A07F4 - 0x06280000:0x066A07F4 - 0x06280000 + 4]
+        stock_a = prog_bin.read_bytes()[VA_CDU_A - 0x06280000:VA_CDU_A - 0x06280000 + 4]
+        stock_b = prog_bin.read_bytes()[VA_CDU_B - 0x06280000:VA_CDU_B - 0x06280000 + 4]
+        stock_style = prog_bin.read_bytes()[VA_LV_STYLE_CALL - 0x06280000:VA_LV_STYLE_CALL - 0x06280000 + 4]
 
         y_in_path = td_path / "orig_y.bin"
         c_in_path = td_path / "orig_c.bin"
@@ -318,17 +333,20 @@ def main() -> None:
             (c_in_path, C_ADDR),
         ]
 
-        def run_shot(qb: vq.QemuBox, g: vq.GDB, h: dict, w: int = W, hgt: int = H, reload_src: bool = True) -> tuple[bytes, bytes]:
-            if reload_src:
-                pass
-            g.wmem(DESC_ADDR, make_desc(Y_ADDR, C_ADDR, w, hgt, 2))
-            g.bp(0x077537A6)
-            vq.run_thumb(g, 0x077537A2, 0x0A002FF0, {0x077537A6}, h, r0=1, r1=DESC_ADDR)
-            g.unbp(0x077537A6)
+        def run_shot(
+            qb: vq.QemuBox, g: vq.GDB, h: dict,
+            w: int = W, hgt: int = H, site: int = VA_CDU_A, fmt_48: int = 1
+        ) -> tuple[bytes, bytes]:
+            g.wmem(PARAM_ADDR, make_cdu_param(Y_ADDR, C_ADDR, w, hgt, fmt_48=fmt_48))
+            g.bp(site + 4)
+            _, rv = vq.run_thumb(g, site, 0x0A002FF0, {site + 4}, h, r0=PARAM_ADDR)
+            assert rv == 0x12C, f"CDU enc return {rv:#x} != 0x12C"
+            g.unbp(site + 4)
             yp = td_path / "out_y.bin"
             cp = td_path / "out_c.bin"
+            c_h = hgt if fmt_48 else (hgt // 2)
             qb.qmp.cmd("pmemsave", {"val": Y_ADDR, "size": w * hgt, "filename": str(yp)})
-            qb.qmp.cmd("pmemsave", {"val": C_ADDR, "size": w * hgt, "filename": str(cp)})
+            qb.qmp.cmd("pmemsave", {"val": C_ADDR, "size": w * c_h, "filename": str(cp)})
             return yp.read_bytes(), cp.read_bytes()
 
         # Helper to boot a fresh QemuBox with pristine NV16 already preloaded at Y_ADDR/C_ADDR!
@@ -342,7 +360,11 @@ def main() -> None:
             vq.enable_normal_mmu(g, trap=RET_TRAP)
             vg = vq.OpenVGCanvas(960, 640)
             h, c, canvas = vq.make_hle(sd, vg)
-            h[0x07864ACC] = h[0x87864ACC]  # Low-VA real hardware pb3_get_desc
+            # HLE stub for 0x068243C0 (cdu_jpeg_enc_start): simply returns 0x12C (CDU OK)
+            def cdu_enc_stub(gg: vq.GDB) -> None:
+                gg.wreg(0, 0x12C)
+                gg.wreg(15, gg.rreg(14) & ~1)
+            h[VA_CDU_ENC] = cdu_enc_stub
             for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
                 g.bp(a)
             # Trigger Stage-1 boot via soft key
@@ -368,16 +390,13 @@ def main() -> None:
         # pkt[5] (+0x14): 0x01=DIAL_L (-1), 0x02=DIAL_R (+1)
         K_DOWN, K_SET = 0x08, 0x10
 
-        # --- Scenario 1: Identity Bit-Exact Test (001.S5L, Dither OFF) + UI Render + Thumbnail Bypass ---
+        # --- Scenario 1: Identity Bit-Exact Test (001.S5L, Dither OFF) + UI Render ---
         qb, g, h, c, canvas, key = boot_lut17()
         try:
             vg_pre = canvas.snapshot_vg_state()
-            # Row 0: 启用=开启 | Release SET first (clears 200ms open_guard), then DOWN->Row 1 (预设), DIAL_R x3 -> mode 4 (SD: 001.S5L Identity)
+            # Default mode is already 1 (SD: 001.S5L Identity)! Release guard, DOWN x3 -> row 3 (Bayer防断层): toggle OFF
             key(b0=0)
-            key(b0=K_DOWN)
-            key(b1=0x02); key(b1=0x02); key(b1=0x02)  # -> mode 4 (SD: 001.S5L Identity)
-            # DOWN x2 -> row 3 (Bayer防断层): toggle OFF with SET
-            key(b0=K_DOWN); key(b0=K_DOWN); key(b0=K_SET)
+            key(b0=K_DOWN); key(b0=K_DOWN); key(b0=K_DOWN); key(b0=K_SET)
             # Render UI screenshot -> out/lut17_ui.png
             vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg_pre, "OpenVG state leak!"
@@ -402,14 +421,15 @@ def main() -> None:
         # --- Scenario 2: High-Precision 17^3 Cinema TealOrange (002.S5L, 100% + Bayer ON) ---
         qb, g, h, c, _, key = boot_lut17()
         try:
-            key(b0=K_DOWN)  # row 1 (mode)
-            for _ in range(4): key(b1=0x02)  # mode 1 -> 5 (SD: 002.S5L Cinema TealOrange)
+            key(b0=0)
+            key(b0=K_DOWN)  # row 1 (mode, default 1 = 001.S5L)
+            key(b1=0x02)    # mode 1 -> 2 (SD: 002.S5L Cinema TealOrange)
             # Verify thumbnail bypass (640x480) BEFORE full shot
-            thumb_y, thumb_c = run_shot(qb, g, h, w=640, hgt=480)
+            thumb_y, thumb_c = run_shot(qb, g, h, w=640, hgt=480, site=VA_CDU_B)
             assert thumb_y == orig_y[:640 * 480] and thumb_c == orig_c[:640 * 480], "Thumbnail was modified!"
-            # Now run full 1600x720 shot with 100% TealOrange + 2x2 Bayer dithering
+            # Now run full 1600x720 shot on Site B (0x06890D38) with 100% TealOrange + 2x2 Bayer dithering
             t_shot = time.perf_counter()
-            to100_y, to100_c = run_shot(qb, g, h)
+            to100_y, to100_c = run_shot(qb, g, h, site=VA_CDU_B)
             dt_shot = time.perf_counter() - t_shot
             rmse_y_17, rmse_c_17 = eval_ground_truth_rmse(orig_y, orig_c, to100_y, to100_c, bake_s5l.preset_teal_orange, 1.0)
             rmse_y_9, rmse_c_9 = eval_legacy_beef9_rmse(orig_y, orig_c, s5l_to, bake_s5l.preset_teal_orange)
@@ -418,49 +438,67 @@ def main() -> None:
                 f"17^3 ({rmse_y_17:.3f}/{rmse_c_17:.3f}) should beat legacy 9^3 6-bit ({rmse_y_9:.3f}/{rmse_c_9:.3f})!"
             )
             print(
-                f"[PASS] QEMU Test 2 (17^3 TealOrange 100% + 2x2 Bayer, 1600x720 in {dt_shot:.2f}s): "
+                f"[PASS] QEMU Test 2 (Site B 0x06890D38 17^3 TealOrange 100% + 2x2 Bayer, 1600x720 in {dt_shot:.2f}s): "
                 f"RMSE Y={rmse_y_17:.3f} (vs legacy 9^3 6-bit {rmse_y_9:.3f}, -{100*(1-rmse_y_17/rmse_y_9):.1f}% err), "
                 f"RMSE C={rmse_c_17:.3f} (vs legacy 9^3 6-bit {rmse_c_9:.3f}, -{100*(1-rmse_c_17/rmse_c_9):.1f}% err) | Thumbnail bypass=OK!"
             )
         finally:
             qb.__exit__(None, None, None)
 
-        # --- Scenario 3: Strength 50% Blend Verification (002.S5L @ 50%) ---
+        # --- Scenario 3: Pass-2 Rate-Control Dedup + Strength 50% Blend (002.S5L @ 50%) ---
         qb, g, h, c, _, key = boot_lut17()
         try:
+            key(b0=0)
             key(b0=K_DOWN)  # row 1 (mode)
-            for _ in range(4): key(b1=0x02)  # mode 5 (SD: 002.S5L)
+            key(b1=0x02)    # mode 1 -> 2 (SD: 002.S5L)
             key(b0=K_DOWN)  # row 2 (LUT强度, default 100%, step 5%)
             for _ in range(10): key(b1=0x01)  # DIAL_L x10 -> 50%
-            to50_y, to50_c = run_shot(qb, g, h)
+            to50_y, to50_c = run_shot(qb, g, h, site=VA_CDU_B)
+            # Simulate Panasonic Pass-2 rate-control retry on the EXACT same Y/C buffer!
+            to50_y2, to50_c2 = run_shot(qb, g, h, site=VA_CDU_B)
+            assert to50_y2 == to50_y and to50_c2 == to50_c, "Pass-2 retry double-baked the LUT!"
             rmse_y_50, rmse_c_50 = eval_ground_truth_rmse(orig_y, orig_c, to50_y, to50_c, bake_s5l.preset_teal_orange, 0.5)
             assert rmse_y_50 < 1.0 and rmse_c_50 < 1.0, f"50% blend RMSE too high: Y={rmse_y_50:.3f}, C={rmse_c_50:.3f}"
-            print(f"[PASS] QEMU Test 3 (Zero-Overhead 50% Strength Blend): RMSE Y={rmse_y_50:.3f}, C={rmse_c_50:.3f} vs 50% float64 truth!")
+            print(f"[PASS] QEMU Test 3 (Site B Pass-2 Dedup=BIT-EXACT + 50% Strength Blend): RMSE Y={rmse_y_50:.3f}, C={rmse_c_50:.3f}!")
         finally:
             qb.__exit__(None, None, None)
 
-        # --- Scenario 4: Corrupt CRC32 Rejection (004.S5L), Card Slot B Fallback (B:\LUT\005.S5L B&W), Atomic Shutdown ---
+        # --- Scenario 4: Corrupt CRC32 Reject + B:\ Fallback B&W (NV12 4:2:0!) + Manual LUT17.LOG + Atomic Shutdown ---
         qb, g, h, c, _, key = boot_lut17()
         try:
+            key(b0=0)
             key(b0=K_DOWN)  # row 1 (mode)
-            for _ in range(6): key(b1=0x02)  # mode 1 -> 7 (SD: 004.S5L corrupt CRC32)
-            bad_y, bad_c = run_shot(qb, g, h)
+            for _ in range(3): key(b1=0x02)  # mode 1 -> 4 (SD: 004.S5L corrupt CRC32)
+            bad_y, bad_c = run_shot(qb, g, h, site=VA_CDU_A)
             assert bad_y == orig_y and bad_c == orig_c, "Corrupt CRC32 S5L should NOT modify pixels!"
-            key(b1=0x02)  # mode 7 -> 8 (SD: 005.S5L only on B:\ -> Tri-X B&W!)
-            bw_y, bw_c = run_shot(qb, g, h)
-            # Check that all 8 saturated color bars (row 620) are desaturated to pure neutral B&W (|Cb|,|Cr| <= 1)
+            key(b1=0x02)  # mode 4 -> 5 (SD: 005.S5L only on B:\ -> Tri-X B&W!)
+            # Press DIAL_R x3 past last existing LUT (5): MUST stay clamped at 5 (missing 006..100 NEVER shown!)
+            key(b1=0x02); key(b1=0x02); key(b1=0x02)
+            bw_y, bw_c = run_shot(qb, g, h, site=VA_CDU_A, fmt_48=0)  # NV12 4:2:0!
+            # Check that all 8 saturated color bars (NV12 C row 310 = Y row 620) are desaturated (|Cb|,|Cr| <= 1)
             max_bw_chroma = 0
             for x in range(0, W, 2):
-                cb = bw_c[620 * W + x]; cb = cb - 256 if cb >= 128 else cb
-                cr = bw_c[620 * W + x + 1]; cr = cr - 256 if cr >= 128 else cr
+                cb = bw_c[310 * W + x]; cb = cb - 256 if cb >= 128 else cb
+                cr = bw_c[310 * W + x + 1]; cr = cr - 256 if cr >= 128 else cr
                 max_bw_chroma = max(max_bw_chroma, abs(cb), abs(cr))
-            assert max_bw_chroma <= 1, f"B:\\LUT\\005.S5L B&W failed: max chroma={max_bw_chroma}"
+            assert max_bw_chroma <= 1, f"B:\\LUT\\005.S5L NV12 B&W failed: max chroma={max_bw_chroma}"
 
-            # Atomic core_shutdown() restores both 0x877537A2 and 0x066A07F4 to exact stock bytes!
+            # Verify eglSwapBuffers/format_status does ZERO SD I/O (no auto-flush during GPU render!)
+            vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert "A:\\LUT17.LOG" not in sd, "LUT17.LOG must NOT be written inside eglSwapBuffers!"
+            # Navigate DOWN x6 (from row 1 -> row 7: 导出诊断日志) and press SET -> writes A:\LUT17.LOG cleanly!
+            for _ in range(6): key(b0=K_DOWN)
+            key(b0=K_SET)
+            assert "A:\\LUT17.LOG" in sd, f"Manual export LUT17.LOG failed! files={list(sd.keys())}"
+            log_txt = sd["A:\\LUT17.LOG"].decode("utf-8", errors="replace")
+            assert "baked=1" in log_txt and f"{W}x{H}" in log_txt, f"Unexpected LUT17.LOG:\n{log_txt}"
+
+            # Atomic core_shutdown() restores ALL 3 hooks (CDU A/B + LV style gate BL) to exact stock bytes!
             _, rem = vq.run_thumb(g, core_shutdown_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert rem == 0
-            assert g.rmem(0x077537A2, 4) == stock_pb3 and g.rmem(0x066A07F4, 4) == stock_style
-            print(f"[PASS] QEMU Test 4 (CRC32 Reject + B:\\ Fallback B&W max_chroma={max_bw_chroma} + Atomic Restore): 100% PASS!")
+            assert g.rmem(VA_CDU_A, 4) == stock_a and g.rmem(VA_CDU_B, 4) == stock_b
+            assert g.rmem(VA_LV_STYLE_CALL, 4) == stock_style
+            print(f"[PASS] QEMU Test 4 (CRC32 Reject + B:\\ NV12 B&W max_chroma={max_bw_chroma} + Manual LUT17.LOG + Atomic Restore A/B/LV): 100% PASS!")
         finally:
             qb.__exit__(None, None, None)
 

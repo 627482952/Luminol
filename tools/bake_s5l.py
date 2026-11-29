@@ -403,11 +403,34 @@ def main() -> None:
     ap.add_argument("--out", type=Path, help="Output .S5L file path (recommend 8.3 e.g. 001.S5L)")
     ap.add_argument("--title", type=str, default=None, help="Display title (<=23 UTF-8 bytes)")
     ap.add_argument("--gen-samples", type=Path, help="Generate 001.S5L..004.S5L sample test pack in directory")
+    ap.add_argument("--batch", type=Path, help="Batch-convert all .cube/.vlt files in a folder -> 001..256.S5L + S5L.TXT")
+    ap.add_argument("--out-dir", type=Path, help="Output directory for --batch (e.g. D:\\LUT)")
     ap.add_argument("--info", type=Path, help="Inspect & verify an existing .S5L file")
     args = ap.parse_args()
 
     if args.info:
         inspect_s5l(args.info)
+        return
+
+    if args.batch:
+        if not args.out_dir:
+            ap.error("--batch requires --out-dir <dir>")
+        src_files = sorted(
+            p for p in args.batch.iterdir()
+            if p.is_file() and p.suffix.lower() in (".cube", ".vlt")
+        )[:256]
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        manifest_lines = ["# Lumix DC-S5 High-Precision 17^3 LUT Manifest (FAT32 8.3)\n"]
+        for idx, src in enumerate(src_files, start=1):
+            lut_n, triplets, parsed_title = load_cube_or_vlt(src)
+            rgb_fn = make_rgb_sampler(lut_n, triplets)
+            fname = f"{idx:03d}.S5L"
+            out_p = args.out_dir / fname
+            out_p.write_bytes(bake_s5l_bytes(rgb_fn, parsed_title))
+            manifest_lines.append(f"{fname}\n")
+            print(f"[BATCH {idx:03d}/{len(src_files):03d}] {src.name} ({lut_n}^3) -> {fname} ({parsed_title!r})")
+        (args.out_dir / "S5L.TXT").write_text("".join(manifest_lines), encoding="ascii")
+        print(f"[DONE] Baked {len(src_files)} LUTs + S5L.TXT -> {args.out_dir}")
         return
 
     if args.gen_samples:
