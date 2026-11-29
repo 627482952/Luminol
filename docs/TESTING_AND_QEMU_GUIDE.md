@@ -18,7 +18,7 @@
 flowchart TB
     L0["L0 极速预检 (< 1s)<br/>tools/doctor.py + tools/check_docs.py<br/>工具链 / QEMU 能力 / TTC 字体风险 / MOD_CODE 余量 / 8.3 / 文档防漂移"]
     L1["L1 Host 原生单测 (< 1s)<br/>tests/host_mock_test.c (Gate 2)<br/>19/19 链式 Hook / UI / KV A-B 逻辑回归"]
-    L2["L2 快速 Cortex-A7 HLE (~40s)<br/>-M none -cpu cortex-a7<br/>core (14 场景) + neon (15 项) + vpatch (6 项) + lut17 (5 项)"]
+    L2["L2 快速 Cortex-A7 HLE (~45s)<br/>-M none -cpu cortex-a7<br/>core (14 场景) + neon (15 项) + vpatch (6 项) + lut17 (5 项) + sfx (5 项)"]
     L3["L3 全启动链硬件级仿真 (~15s cached)<br/>-M pvc03v -smp 4<br/>loader1->loader2->loader3->program->287 RTOS 任务<br/>+ DMP 960x640 原厂 GUI + 活体 DRAM 锚点 + NAND PROGRAM=0"]
     L0 --> L1 --> L2 --> L3
 ```
@@ -33,7 +33,7 @@ flowchart TB
 | **查看全部套件与当前 QEMU 层级支持** | `python3 tools/run_qemu_suite.py --list` | `< 1s` |
 | **日常迭代单个 `.s5p` 插件** | `python3 tools/build_devkit.py --mod-only` | `~25s` |
 | **只复跑某 1～2 个 QEMU 套件** | `python3 tools/run_qemu_suite.py --only lut17,vpatch` | `~20s` |
-| **只跑 L2 快速 HLE 全套（4 套件 / 40 项）** | `python3 tools/run_qemu_suite.py --tier l2` | `~40s` |
+| **只跑 L2 快速 HLE 全套（5 套件 / 45 项）** | `python3 tools/run_qemu_suite.py --tier l2` | `~45s` |
 | **只跑 L3 `pvc03v` 全启动链冒烟** | `python3 tools/run_qemu_suite.py --tier l3 --require-pvc03v` | `~15s`（命中缓存） |
 | **构建 + 顺带跑全部 L2 插件套件** | `python3 tools/build_devkit.py --mod-only --with-plugin-tests` | `~50s` |
 | **发版 / 提 PR 前四层全量闭环** | `python3 tools/build_devkit.py --all-tests` 或 `python3 tools/run_qemu_suite.py --require-pvc03v` | `~55s` |

@@ -566,7 +566,7 @@ def main() -> None:
 
     extra_suites: list[str] = []
     if args.with_plugin_tests or args.all_tests:
-        extra_suites.extend(["neon", "vpatch", "lut17"])
+        extra_suites.extend(["neon", "vpatch", "lut17", "sfx"])
     if args.with_pvc03v or args.all_tests:
         extra_suites.append("pvc03v")
     if extra_suites:

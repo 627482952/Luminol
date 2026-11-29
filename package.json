@@ -16,7 +16,7 @@
     "verify:qemu": "python tools/verify_qemu.py",
     "verify:l2": "python tools/run_qemu_suite.py --tier l2",
     "verify:l3": "python tools/run_qemu_suite.py --tier l3",
-    "verify:plugins": "python tools/run_qemu_suite.py --only neon,vpatch,lut17",
+    "verify:plugins": "python tools/run_qemu_suite.py --only neon,vpatch,lut17,sfx",
     "verify:pvc03v": "python tools/test_pvc03v_fullchain.py",
     "verify:all": "python tools/run_qemu_suite.py",
     "verify:flash": "node safe-updater/tools/verify_s5_v29_flash_safety.mjs out/S5___V29_DEVKIT_BASE.bin --strict",

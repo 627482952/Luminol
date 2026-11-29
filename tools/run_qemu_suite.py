@@ -50,12 +50,13 @@ SUITE_META = (
     ("neon",   "L2", " ~3s", "15 NEON/VFPv4-D32 tests (UI + postboot3 + single-step)"),
     ("vpatch", "L2", " ~3s", "6 video spec/bitrate/6K-guard/0x066B777E sanitizer tests"),
     ("lut17",  "L2", "~16s", "5 pixel-exact 17^3 LUT + Pass-2 dedup + date-stamp tests"),
+    ("sfx",    "L2", " ~5s", "5 28-slot custom WAV SFX + DMA-safe focus mute + 3-plugin warm-reboot tests"),
     ("pvc03v", "L3", "~15s", "Full loader1->program->287-task RTOS->960x640 GUI + live DRAM/NAND audit"),
 )
 ALL_SUITES = tuple(s[0] for s in SUITE_META)
 TIER_MAP = {
     "all": ALL_SUITES,
-    "l2": ("core", "neon", "vpatch", "lut17"),
+    "l2": ("core", "neon", "vpatch", "lut17", "sfx"),
     "l3": ("pvc03v",),
 }
 
@@ -118,6 +119,7 @@ def _save_failure_bundle(
             "S5_DK.BIN": _sha256_if_exists(out_dir / "S5_DK.BIN"),
             "lut17.s5p": _sha256_if_exists(out_dir / "mods" / "lut17.s5p"),
             "v_patch.s5p": _sha256_if_exists(out_dir / "mods" / "v_patch.s5p"),
+            "sfx.s5p": _sha256_if_exists(out_dir / "mods" / "sfx.s5p"),
             "neontst.s5p": _sha256_if_exists(out_dir / "mods" / "neontst.s5p"),
         },
     }
@@ -141,6 +143,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_vpatch_qemu.py"), *common]
     if suite == "lut17":
         return [sys.executable, str(TOOLS_DIR / "test_lut17_qemu.py"), *common]
+    if suite == "sfx":
+        return [sys.executable, str(TOOLS_DIR / "test_sfx_qemu.py"), *common]
     if suite == "pvc03v":
         cmd = [
             sys.executable, str(TOOLS_DIR / "test_pvc03v_fullchain.py"),
