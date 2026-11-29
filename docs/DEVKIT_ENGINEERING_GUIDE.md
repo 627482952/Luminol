@@ -5,6 +5,7 @@
 > - **新手入门与构建流水线**：[PLUGIN_LIFECYCLE_GUIDE.md](PLUGIN_LIFECYCLE_GUIDE.md)（环境安装、插件模板、5 门禁构建命令与 SD 卡部署）  
 > - **核心工程与专项实战（本文）**：[DEVKIT_ENGINEERING_GUIDE.md](DEVKIT_ENGINEERING_GUIDE.md)  
 > - **硬件特性与原生固件架构**：[S5_HARDWARE_AND_FIRMWARE_ARCH.md](S5_HARDWARE_AND_FIRMWARE_ARCH.md)（SoC、MMU、外设 MMIO、UPD-v2 48 分区、启动链与原生子系统）  
+> - **测试工作流与双层 QEMU 仿真**：[TESTING_AND_QEMU_GUIDE.md](TESTING_AND_QEMU_GUIDE.md)（L0～L3 自动化验证、双层 QEMU 互补分工与失败取证）  
 > - **安全刷机规范**：[safe-updater/docs/SPEC.md](../safe-updater/docs/SPEC.md)  
 >
 > **证据标注约定**：`[实机]` = DC-S5 V2.9 真机实测/日志确认；`[反汇编]` = 官方解密固件 ARMv7 反汇编实证；`[QEMU]` = QEMU Cortex-A7 仿真验证。

@@ -18,7 +18,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import re
 import shutil
@@ -34,7 +33,11 @@ sys.path.insert(0, str(TOOLS_DIR))
 
 import check_docs  # noqa: E402
 import gen_font_pack  # noqa: E402
-import verify_qemu as vq  # noqa: E402
+from qemu_common import (  # noqa: E402
+    find_default_qemu,
+    qemu_capabilities,
+    sha256_file,
+)
 
 EXPECTED_UPD_SIZE = 90_238_464
 S5_DK_MAGIC = 0x4B443553   # "S5DK"
@@ -45,14 +48,6 @@ MOD_LOAD_VA = 0x07100000
 MOD_CODE_LIMIT = 0x00100000
 MOD_CODE_WARN_FREE = 16384
 FAT32_83_STEM_RE = re.compile(r"^[A-Za-z0-9_-]{1,8}$")
-
-
-def _sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def _cmd_line(cmd: list[str]) -> str | None:
@@ -113,18 +108,13 @@ def _check_env(qemu_override: Path | None) -> list[dict]:
         add("env.python_deps", "FAIL", f"missing Python module(s): {', '.join(missing)}")
 
     # 5. QEMU & pvc03v capability
-    qemu_bin = qemu_override if qemu_override is not None else vq.find_default_qemu()
+    qemu_bin = qemu_override if qemu_override is not None else find_default_qemu()
     if qemu_bin is None or not qemu_bin.is_file():
         add("env.qemu", "FAIL", "qemu-system-arm not found (set S5_QEMU, install QEMU, or run ./qemu/build_qemu.sh)")
     else:
-        ver = _cmd_line([str(qemu_bin), "-version"]) or str(qemu_bin)
-        try:
-            mhelp = subprocess.run([str(qemu_bin), "-M", "help"], capture_output=True, text=True, timeout=5)
-            has_pvc03v = "pvc03v" in mhelp.stdout
-        except (OSError, subprocess.SubprocessError):
-            has_pvc03v = False
-        tier_str = "L2(-M none) + L3(-M pvc03v)" if has_pvc03v else "L2(-M none) only; run ./qemu/build_qemu.sh for L3 pvc03v"
-        add("env.qemu", "PASS", f"{qemu_bin} ({ver}) [{tier_str}]")
+        caps = qemu_capabilities(qemu_bin)
+        tier_str = caps["tiers"] if caps["has_pvc03v"] else f"{caps['tiers']}; run ./qemu/build_qemu.sh for L3 pvc03v"
+        add("env.qemu", "PASS", f"{qemu_bin} ({caps['version'] or 'ok'}) [{tier_str}]")
 
     # 6. Font detection & TTC 1 MiB budget warning
     font_path = next((p for p in gen_font_pack.candidate_font_paths() if p and p.exists()), None)
@@ -234,7 +224,7 @@ def _check_artifacts() -> list[dict]:
         add("artifacts.manifest_sync", "SKIP", "build/mod_manifest.json or out/S5_DK.BIN absent")
     else:
         man = json.loads(man_path.read_text(encoding="utf-8"))
-        actual_sha = _sha256(mod_path)
+        actual_sha = sha256_file(mod_path)
         if man.get("sha256") != actual_sha:
             add("artifacts.manifest_sync", "FAIL", "build/mod_manifest.json sha256 does not match out/S5_DK.BIN (rebuild required)")
         else:
@@ -273,6 +263,20 @@ def main() -> int:
             f"Summary: {counts['PASS']} PASS, {counts['WARN']} WARN, "
             f"{counts['SKIP']} SKIP, {counts['FAIL']} FAIL"
         )
+        hints: list[str] = []
+        for r in results:
+            if r["name"] == "env.font" and r["status"] == "WARN":
+                hints.append("Pass a variable font to avoid 1 MiB overflow: python3 tools/build_devkit.py --font <NotoSansSC-VF.ttf>")
+            elif r["name"] == "env.qemu" and "L3(-M pvc03v)" not in r["detail"]:
+                hints.append("Enable L3 full-chain pvc03v testing: ./qemu/build_qemu.sh")
+            elif r["name"] == "docs.integrity" and r["status"] == "FAIL":
+                hints.append("Inspect doc/link drift: python3 tools/check_docs.py")
+            elif r["name"] == "artifacts.manifest_sync" and r["status"] == "FAIL":
+                hints.append("Rebuild artifacts in sync: python3 tools/build_devkit.py --mod-only")
+        if hints:
+            print("Suggested next steps:")
+            for h in hints:
+                print(f"  -> {h}")
     return 1 if counts["FAIL"] > 0 else 0
 
 

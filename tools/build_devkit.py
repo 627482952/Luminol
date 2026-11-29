@@ -32,6 +32,11 @@ from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
 DEVKIT_ROOT = Path(__file__).resolve().parent.parent
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+from qemu_common import find_default_qemu  # noqa: E402
+
 SAFE_UPDATER_DIR = DEVKIT_ROOT / "safe-updater"
 SAFE_UPDATER_BUILD = SAFE_UPDATER_DIR / "tools" / "build_s5_v29_safe_updater.mjs"
 SAFE_UPDATER_VERIFY = SAFE_UPDATER_DIR / "tools" / "verify_s5_v29_flash_safety.mjs"
@@ -81,30 +86,6 @@ def resolve_arm_tool(arm_bin: Path | None, tool: str) -> str:
         f"ARM toolchain binary not found: {tool}\n"
         f"Add arm-none-eabi-gcc to PATH, set S5_ARM_BIN, or pass --arm-bin <dir>."
     )
-
-
-def find_default_qemu() -> Path | None:
-    for env_key in ("S5_QEMU", "QEMU_ARM"):
-        v = os.environ.get(env_key)
-        if v and Path(v).is_file():
-            return Path(v)
-    local_built = DEVKIT_ROOT / "qemu" / "build" / _exe("qemu-system-arm")
-    if local_built.is_file():
-        return local_built
-    found = shutil.which("qemu-system-arm")
-    if found:
-        return Path(found).resolve()
-    candidates = [
-        Path.home() / "Tools" / "qemu" / _exe("qemu-system-arm"),
-    ]
-    if os.name == "nt":
-        for prog_dir in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
-            if prog_dir:
-                candidates.append(Path(prog_dir) / "qemu" / "qemu-system-arm.exe")
-    for c in candidates:
-        if c.is_file():
-            return c
-    return None
 
 
 DEFAULT_ARM_BIN = find_default_arm_bin()
@@ -338,7 +319,17 @@ def main() -> None:
     ap.add_argument(
         "--with-plugin-tests",
         action="store_true",
-        help="Also run standalone plugin QEMU E2E suites (neon, v_patch, lut17) after Gate 5",
+        help="Also run standalone L2 plugin QEMU E2E suites (neon, v_patch, lut17) via run_qemu_suite.py",
+    )
+    ap.add_argument(
+        "--with-pvc03v",
+        action="store_true",
+        help="Also run L3 full-chain pvc03v QEMU boot smoke test after Gate 5",
+    )
+    ap.add_argument(
+        "--all-tests",
+        action="store_true",
+        help="Run all L2 plugin suites AND L3 pvc03v full-chain smoke test after Gate 5",
     )
     args = ap.parse_args()
 
@@ -572,17 +563,23 @@ def main() -> None:
         "--qemu", str(args.qemu),
     ], check=True)
 
-    if args.with_plugin_tests:
-        print("\n--- [Gate 5+] Standalone Plugin Cortex-A7 QEMU E2E Suites (neon + v_patch + lut17) ---")
-        for script_name in ("test_neon_qemu.py", "test_vpatch_qemu.py", "test_lut17_qemu.py"):
-            subprocess.run([
-                sys.executable, str(DEVKIT_ROOT / "tools" / script_name),
-                "--firmware", str(out_fw),
-                "--mod-bin", str(out_mod),
-                "--mods-dir", str(mods_out_dir),
-                "--mod-manifest", str(build_dir / "mod_manifest.json"),
-                "--qemu", str(args.qemu),
-            ], check=True)
+    extra_suites: list[str] = []
+    if args.with_plugin_tests or args.all_tests:
+        extra_suites.extend(["neon", "vpatch", "lut17"])
+    if args.with_pvc03v or args.all_tests:
+        extra_suites.append("pvc03v")
+    if extra_suites:
+        print(f"\n--- [Gate 5+] Extended Multi-Tier QEMU Suites ({', '.join(extra_suites)}) ---")
+        subprocess.run([
+            sys.executable, str(DEVKIT_ROOT / "tools" / "run_qemu_suite.py"),
+            "--only", ",".join(extra_suites),
+            "--skip-doctor",
+            "--firmware", str(out_fw),
+            "--mod-bin", str(out_mod),
+            "--mods-dir", str(mods_out_dir),
+            "--mod-manifest", str(build_dir / "mod_manifest.json"),
+            "--qemu", str(args.qemu),
+        ], check=True)
 
     dt = round(time.perf_counter() - t0, 2)
     print("\n========================================================================")

@@ -6,6 +6,7 @@
 > - **新手入门与构建流水线（本文）**：[PLUGIN_LIFECYCLE_GUIDE.md](PLUGIN_LIFECYCLE_GUIDE.md)  
 > - **核心工程与专项实战**：[DEVKIT_ENGINEERING_GUIDE.md](DEVKIT_ENGINEERING_GUIDE.md)（15 条实机铁律、休眠/关机生命周期、视频/Open Gate/LUT/直出 JPEG/NEON 实战与 16 条历史踩坑总录）  
 > - **硬件特性与原生固件架构**：[S5_HARDWARE_AND_FIRMWARE_ARCH.md](S5_HARDWARE_AND_FIRMWARE_ARCH.md)（SoC、MMU、外设 MMIO、UPD-v2 48 分区、启动链与原生子系统）  
+> - **测试工作流与双层 QEMU 仿真**：[TESTING_AND_QEMU_GUIDE.md](TESTING_AND_QEMU_GUIDE.md)（L0 `doctor` / `check_docs`、L2 HLE vs L3 `pvc03v` 与失败取证排障）  
 > - **安全刷机规范**：[safe-updater/docs/SPEC.md](../safe-updater/docs/SPEC.md)
 
 ---

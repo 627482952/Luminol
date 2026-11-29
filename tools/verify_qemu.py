@@ -33,6 +33,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -40,70 +41,21 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-DEVKIT_ROOT = Path(__file__).resolve().parent.parent
+TOOLS_DIR = Path(__file__).resolve().parent
+DEVKIT_ROOT = TOOLS_DIR.parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
 
-
-def find_default_qemu() -> Path | None:
-    for env_key in ("S5_QEMU", "QEMU_ARM"):
-        v = os.environ.get(env_key)
-        if v and Path(v).is_file():
-            return Path(v)
-    exe = "qemu-system-arm.exe" if os.name == "nt" else "qemu-system-arm"
-    local_built = DEVKIT_ROOT / "qemu" / "build" / exe
-    if local_built.is_file():
-        return local_built
-    found = shutil.which("qemu-system-arm")
-    if found:
-        return Path(found).resolve()
-    candidates = [Path.home() / "Tools" / "qemu" / exe]
-    if os.name == "nt":
-        for prog_dir in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
-            if prog_dir:
-                candidates.append(Path(prog_dir) / "qemu" / "qemu-system-arm.exe")
-    for c in candidates:
-        if c.is_file():
-            return c
-    return None
-
-
-def resolve_qemu_bin(override: Path | None = None) -> Path:
-    """Resolve qemu-system-arm from CLI override, S5_QEMU/QEMU_ARM, local pvc03v build, or PATH."""
-    cand = override if override is not None else find_default_qemu()
-    if cand is None or not cand.is_file():
-        raise SystemExit(
-            f"qemu-system-arm binary not found: {cand}\n"
-            f"Install QEMU ARM and add it to PATH, build ./qemu/build_qemu.sh, "
-            f"set S5_QEMU, or pass --qemu <path>."
-        )
-    return cand
-
-
-def add_common_qemu_args(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
-    ap.add_argument("--firmware", type=Path, default=DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_BASE.bin")
-    ap.add_argument("--mod-bin", type=Path, default=DEVKIT_ROOT / "out" / "S5_DK.BIN")
-    ap.add_argument("--mods-dir", type=Path, default=DEVKIT_ROOT / "out" / "mods")
-    ap.add_argument("--mod-manifest", type=Path, default=DEVKIT_ROOT / "build" / "mod_manifest.json")
-    ap.add_argument("--qemu", type=Path, default=None, help="Path to qemu-system-arm binary (default: auto-detect S5_QEMU/PATH)")
-    return ap
-
+from qemu_common import (  # noqa: E402, F401
+    add_common_qemu_args,
+    find_default_qemu,
+    pick_port,
+    pick_port_pair,
+    resolve_qemu_bin,
+)
 
 DEFAULT_QEMU = find_default_qemu()
 IDENTITY = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
-
-
-def pick_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def pick_port_pair() -> tuple[int, int]:
-    """Bind two distinct ephemeral TCP ports simultaneously to eliminate qp == gp races."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, \
-         socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
-        s1.bind(("127.0.0.1", 0))
-        s2.bind(("127.0.0.1", 0))
-        return s1.getsockname()[1], s2.getsockname()[1]
 
 
 def connect_tcp(port: int, proc: subprocess.Popen, timeout: float = 15.0) -> socket.socket:

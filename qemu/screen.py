@@ -1,102 +1,68 @@
 #!/usr/bin/env python3
-"""Grab the pvc03v screen over QMP and save it as PNG.
-
-The machine's OSD scanout is exposed as a normal QEMU console, so this
-works with `-display none` as well.  QEMU writes a PPM; Pillow (if
-available) converts it to PNG.
+"""Grab the pvc03v screen over QMP and save it as PNG or PPM.
 
 Usage:
     ./qemu/screen.py /tmp/s5.png
     ./qemu/screen.py /tmp/s5.png --qmp /tmp/pvc03v.qmp
 """
+
+from __future__ import annotations
+
 import argparse
-import json
 import os
-import socket
 import sys
 import tempfile
-import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+from qemu_common import QmpUnixClient  # noqa: E402
 
 
-def qmp_connect(path):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(5)
-    s.connect(path)
-    f = s.makefile("rwb", buffering=0)
-
-    def read():
-        while True:
-            line = f.readline()
-            if not line:
-                raise RuntimeError("QMP closed")
-            try:
-                obj = json.loads(line.decode(errors="replace"))
-            except json.JSONDecodeError:
-                continue
-            if "event" in obj:
-                continue
-            return obj
-
-    read()
-    f.write(json.dumps({"execute": "qmp_capabilities"}).encode() + b"\n")
-    read()
-
-    def command(obj):
-        f.write(json.dumps(obj).encode() + b"\n")
-        return read()
-
-    return s, f, command
-
-
-def main():
+def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("out", nargs="?", default="screen.png",
-                    help="output file (.png or .ppm)")
-    ap.add_argument("--qmp", default="/tmp/pvc03v.qmp",
-                    help="QMP socket (default: %(default)s)")
-    ap.add_argument("--keep-ppm", action="store_true",
-                    help="keep the intermediate PPM next to the PNG")
+    ap.add_argument("out", nargs="?", default="screen.png", help="output file (.png or .ppm)")
+    ap.add_argument("--qmp", default="/tmp/pvc03v.qmp", help="QMP socket (default: %(default)s)")
+    ap.add_argument("--keep-ppm", action="store_true", help="keep the intermediate PPM next to the PNG")
     args = ap.parse_args()
 
     if not os.path.exists(args.qmp):
-        sys.exit(f"QMP socket not found: {args.qmp}\n"
-                 "Start QEMU with -qmp unix:<path>,server,nowait "
-                 "(run_full.sh honours PVC03V_QMP).")
+        sys.exit(
+            f"QMP socket not found: {args.qmp}\n"
+            "Start QEMU with -qmp unix:<path>,server,nowait (run_full.sh honours PVC03V_QMP)."
+        )
 
-    s, f, command = qmp_connect(args.qmp)
-    if args.out.lower().endswith(".ppm"):
-        ppm = args.out
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.suffix.lower() == ".ppm":
+        ppm_path = out_path
+    elif args.keep_ppm:
+        ppm_path = Path(f"{out_path}.ppm")
     else:
-        ppm = args.out + ".ppm" if args.keep_ppm else \
-            tempfile.mktemp(suffix=".ppm")
+        fd, tmp_name = tempfile.mkstemp(suffix=".ppm")
+        os.close(fd)
+        ppm_path = Path(tmp_name)
 
-    r = command({"execute": "screendump",
-                 "arguments": {"filename": ppm, "format": "ppm"}})
-    if "error" in r:
-        sys.exit(f"screendump failed: {r['error']}")
-    # QEMU renders asynchronously; give the refresh timer a moment.
-    time.sleep(0.15)
-    if not os.path.exists(ppm):
-        sys.exit(f"{ppm} was not created")
+    with QmpUnixClient(args.qmp, connect_timeout=5.0) as qmp:
+        qmp.screendump_ppm(ppm_path)
 
-    if args.out.lower().endswith(".ppm"):
-        print(f"saved {args.out}")
+    if out_path.suffix.lower() == ".ppm":
+        print(f"saved {out_path}")
         return
 
     try:
         from PIL import Image
     except ImportError:
-        fallback = os.path.splitext(args.out)[0] + ".ppm"
-        os.replace(ppm, fallback)
+        fallback = out_path.with_suffix(".ppm")
+        os.replace(ppm_path, fallback)
         print(f"Pillow not available; saved {fallback}")
         return
 
-    Image.open(ppm).save(args.out)
-    if not args.keep_ppm:
-        os.unlink(ppm)
-    print(f"saved {args.out}")
-
-    s.close()
+    with Image.open(ppm_path) as img:
+        img.save(out_path)
+    if not args.keep_ppm and ppm_path.exists():
+        ppm_path.unlink()
+    print(f"saved {out_path}")
 
 
 if __name__ == "__main__":

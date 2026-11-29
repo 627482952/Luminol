@@ -25,6 +25,8 @@ fi
 
 if [ ! -f "$FLASH" ] || [ ! -f "$LOADER1" ] || [ ! -f "$PROGRAM" ]; then
     python3 "$here/mk_flash_from_upd.py" --in "$UPD" -o "$FLASH" --export-dir "$WORK_DIR"
+elif [ -f "$UPD" ]; then
+    python3 -c "import sys; from pathlib import Path; sys.path.insert(0, '$root/tools'); from qemu_common import ensure_pvc03v_flash; ensure_pvc03v_flash(Path('$UPD'), Path('$WORK_DIR'))"
 fi
 
 if [ $# -ge 1 ]; then

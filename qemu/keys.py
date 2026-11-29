@@ -3,8 +3,9 @@
 
 Mapping:
     up/down/left/right -> arrow keys
-    enter/ret          -> CENTER
+    enter/ret          -> CENTER (MENU/SET)
     esc                -> Q_MENU
+    back/backspace     -> DELETE/BACK
     space/spc          -> SHUTTER_FULL
     tab                -> MOVIE
     a                  -> SHUTTER_HALF
@@ -15,15 +16,20 @@ Mapping:
 Examples:
     ./qemu/keys.py right
     ./qemu/keys.py right --hold 800
-    ./qemu/keys.py enter --hold 100
+    ./qemu/keys.py enter --hold 500
     ./qemu/keys.py up up down down
 """
+
+from __future__ import annotations
+
 import argparse
-import json
 import os
-import socket
 import sys
-import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+from qemu_common import QmpUnixClient  # noqa: E402
 
 ALIASES = {
     "up": "up", "down": "down", "left": "left", "right": "right",
@@ -48,53 +54,11 @@ ALIASES = {
 }
 
 
-def qmp_connect(path):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(5)
-    s.connect(path)
-    f = s.makefile("rwb", buffering=0)
-
-    def read():
-        while True:
-            line = f.readline()
-            if not line:
-                raise RuntimeError("QMP closed")
-            try:
-                obj = json.loads(line.decode(errors="replace"))
-            except json.JSONDecodeError:
-                continue
-            if "event" in obj:
-                continue
-            return obj
-
-    read()
-    f.write(json.dumps({"execute": "qmp_capabilities"}).encode() + b"\n")
-    read()
-
-    def command(obj):
-        f.write(json.dumps(obj).encode() + b"\n")
-        return read()
-
-    return s, command
-
-
-def key_event(qcode, down):
-    return {
-        "type": "key",
-        "data": {
-            "down": down,
-            "key": {"type": "qcode", "data": qcode},
-        },
-    }
-
-
-def main():
+def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("keys", nargs="+", help="key names (see mapping above)")
-    ap.add_argument("--hold", type=int, default=1500,
-                    help="hold time in ms (default: %(default)s)")
-    ap.add_argument("--qmp", default="/tmp/pvc03v.qmp",
-                    help="QMP socket (default: %(default)s)")
+    ap.add_argument("--hold", type=int, default=1500, help="hold time in ms (default: %(default)s)")
+    ap.add_argument("--qmp", default="/tmp/pvc03v.qmp", help="QMP socket (default: %(default)s)")
     args = ap.parse_args()
 
     qcodes = []
@@ -107,18 +71,9 @@ def main():
     if not os.path.exists(args.qmp):
         sys.exit(f"QMP socket not found: {args.qmp}")
 
-    s, command = qmp_connect(args.qmp)
-    events = [key_event(q, True) for q in qcodes]
-    r = command({"execute": "input-send-event", "arguments": {"events": events}})
-    if "error" in r:
-        sys.exit(f"key down failed: {r['error']}")
-    time.sleep(max(args.hold, 1) / 1000.0)
-    events = [key_event(q, False) for q in qcodes]
-    r = command({"execute": "input-send-event", "arguments": {"events": events}})
-    if "error" in r:
-        sys.exit(f"key up failed: {r['error']}")
+    with QmpUnixClient(args.qmp, connect_timeout=5.0) as qmp:
+        qmp.send_keys(qcodes, hold_s=max(args.hold, 1) / 1000.0)
     print("sent: " + " ".join(args.keys))
-    s.close()
 
 
 if __name__ == "__main__":

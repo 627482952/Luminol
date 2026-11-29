@@ -3,12 +3,12 @@
 
 Suites:
   L2 Fast HLE (-M none -cpu cortex-a7):
-    - core   : tools/verify_qemu.py       (14 core/UI/KV/EGL/warm-reboot scenarios)
-    - neon   : tools/test_neon_qemu.py    (15 NEON/VFPv4-D32 tests)
-    - vpatch : tools/test_vpatch_qemu.py  (6 video spec/bitrate/sanitizer tests)
-    - lut17  : tools/test_lut17_qemu.py   (5 pixel-exact 17^3 LUT + date-stamp tests)
+    - core   : tools/verify_qemu.py           (14 core/UI/KV/EGL/warm-reboot scenarios)
+    - neon   : tools/test_neon_qemu.py        (15 NEON/VFPv4-D32 tests)
+    - vpatch : tools/test_vpatch_qemu.py      (6 video spec/bitrate/sanitizer tests)
+    - lut17  : tools/test_lut17_qemu.py       (5 pixel-exact 17^3 LUT + date-stamp tests)
   L3 Full-Chain Hardware (-M pvc03v -smp 4):
-    - pvc03v : tools/test_pvc03v_fullchain.py (full loader1->program->RTOS->DMP GUI + NAND audit)
+    - pvc03v : tools/test_pvc03v_fullchain.py (loader1->program->RTOS->960x640 GUI + DRAM/NAND audit)
 
 On any failure, automatically saves a self-contained forensics bundle under
 `build/qemu_failures/<timestamp>_<suite>/` containing stdout/stderr, git state,
@@ -25,9 +25,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import hashlib
 import json
-import os
 import shlex
 import shutil
 import subprocess
@@ -40,19 +38,30 @@ DEVKIT_ROOT = TOOLS_DIR.parent
 sys.path.insert(0, str(TOOLS_DIR))
 
 import doctor  # noqa: E402
-import verify_qemu as vq  # noqa: E402
+from qemu_common import (  # noqa: E402
+    add_common_qemu_args,
+    qemu_capabilities,
+    resolve_qemu_bin,
+    sha256_file,
+)
 
-ALL_SUITES = ("core", "neon", "vpatch", "lut17", "pvc03v")
+SUITE_META = (
+    ("core",   "L2", "~18s", "14 core/UI/KV/EGL/Safe-Gate/warm-reboot scenarios"),
+    ("neon",   "L2", " ~3s", "15 NEON/VFPv4-D32 tests (UI + postboot3 + single-step)"),
+    ("vpatch", "L2", " ~3s", "6 video spec/bitrate/6K-guard/0x066B777E sanitizer tests"),
+    ("lut17",  "L2", "~16s", "5 pixel-exact 17^3 LUT + Pass-2 dedup + date-stamp tests"),
+    ("pvc03v", "L3", "~15s", "Full loader1->program->287-task RTOS->960x640 GUI + live DRAM/NAND audit"),
+)
+ALL_SUITES = tuple(s[0] for s in SUITE_META)
+TIER_MAP = {
+    "all": ALL_SUITES,
+    "l2": ("core", "neon", "vpatch", "lut17"),
+    "l3": ("pvc03v",),
+}
 
 
 def _sha256_if_exists(path: Path) -> str | None:
-    if not path.is_file():
-        return None
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    return sha256_file(path) if path.is_file() else None
 
 
 def _git_info() -> dict:
@@ -77,7 +86,7 @@ def _save_failure_bundle(
     duration_s: float,
     stdout: str,
     stderr: str,
-) -> Path:
+) -> tuple[Path, str]:
     ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     bundle = base_dir / f"{ts}_{suite}"
     bundle.mkdir(parents=True, exist_ok=True)
@@ -113,7 +122,7 @@ def _save_failure_bundle(
         },
     }
     (bundle / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    return bundle
+    return bundle, repro_cmd
 
 
 def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> list[str]:
@@ -145,12 +154,16 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
 
 
 def main() -> int:
-    ap = vq.add_common_qemu_args(argparse.ArgumentParser(description="Unified multi-tier QEMU suite runner"))
+    ap = add_common_qemu_args(argparse.ArgumentParser(description="Unified multi-tier QEMU suite runner"))
     ap.add_argument(
-        "--only",
-        default=",".join(ALL_SUITES),
-        help=f"Comma-separated subset of suites to run (choices: {', '.join(ALL_SUITES)})",
+        "--tier", choices=("all", "l2", "l3"), default="all",
+        help="Select test tier (all = L2+L3, l2 = fast HLE only, l3 = pvc03v full-chain only)",
     )
+    ap.add_argument(
+        "--only", default=None,
+        help=f"Comma-separated subset of suites (overrides --tier; valid: {', '.join(ALL_SUITES)})",
+    )
+    ap.add_argument("--list", action="store_true", help="List available suites and QEMU tier support, then exit")
     ap.add_argument("--require-pvc03v", action="store_true", help="Fail instead of SKIP if QEMU lacks -M pvc03v")
     ap.add_argument("--skip-doctor", action="store_true", help="Skip preflight doctor check")
     ap.add_argument("--continue-on-error", action="store_true", help="Run remaining suites even after a failure")
@@ -158,12 +171,24 @@ def main() -> int:
     ap.add_argument("--failure-dir", type=Path, default=DEVKIT_ROOT / "build" / "qemu_failures")
     args = ap.parse_args()
 
-    selected = [s.strip() for s in args.only.split(",") if s.strip()]
-    unknown = [s for s in selected if s not in ALL_SUITES]
-    if unknown:
-        raise SystemExit(f"Unknown suite(s): {', '.join(unknown)} (valid: {', '.join(ALL_SUITES)})")
+    qemu_bin = resolve_qemu_bin(args.qemu)
+    caps = qemu_capabilities(qemu_bin)
 
-    qemu_bin = vq.resolve_qemu_bin(args.qemu)
+    if args.list:
+        print(f"QEMU: {caps['path']} ({caps['version']}) [{caps['tiers']}]")
+        print("Suites:")
+        for name, tier, est, desc in SUITE_META:
+            avail = "ready" if (tier == "L2" or caps["has_pvc03v"]) else "SKIP (build ./qemu/build_qemu.sh)"
+            print(f"  {name:8s} [{tier}] {est}  ({avail}) — {desc}")
+        return 0
+
+    if args.only is not None:
+        selected = [s.strip() for s in args.only.split(",") if s.strip()]
+        unknown = [s for s in selected if s not in ALL_SUITES]
+        if unknown:
+            raise SystemExit(f"Unknown suite(s): {', '.join(unknown)} (valid: {', '.join(ALL_SUITES)})")
+    else:
+        selected = list(TIER_MAP[args.tier])
 
     if not args.skip_doctor:
         doc_checks = doctor.run_all(qemu_bin)
@@ -181,7 +206,8 @@ def main() -> int:
     any_failed = False
 
     print("========================================================================")
-    print(f" Running QEMU Suites ({', '.join(selected)}) via {qemu_bin}")
+    print(f" Running QEMU Suites ({', '.join(selected)})")
+    print(f" QEMU: {caps['path']} [{caps['tiers']}]")
     print("========================================================================")
 
     for suite in selected:
@@ -201,11 +227,14 @@ def main() -> int:
 
         if proc.returncode != 0:
             any_failed = True
-            bundle = _save_failure_bundle(
+            bundle, repro_cmd = _save_failure_bundle(
                 args.failure_dir, suite, cmd, proc.returncode, dt_s, proc.stdout, proc.stderr,
             )
             rec["failure_bundle"] = str(bundle)
-            print(f"[FAIL] Suite '{suite}' failed (rc={proc.returncode}, {dt_s:.2f}s). Forensics bundle -> {bundle}")
+            rec["repro_cmd"] = repro_cmd
+            print(f"[FAIL] Suite '{suite}' failed (rc={proc.returncode}, {dt_s:.2f}s)")
+            print(f"       Forensics bundle : {bundle}")
+            print(f"       Repro command    : {repro_cmd}")
             records.append(rec)
             if not args.continue_on_error:
                 break
@@ -215,7 +244,7 @@ def main() -> int:
 
     total_s = round(time.perf_counter() - t_all, 2)
     report = {
-        "qemu": str(qemu_bin),
+        "qemu": caps,
         "total_duration_s": total_s,
         "all_passed": not any_failed,
         "suites": records,
