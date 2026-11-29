@@ -11,13 +11,13 @@
       "postboot1": { "low_va": "0x07267000", "high_va": "0x87267000", "size": "0x00480000", "component": "05_postboot1.bin" },
       "postboot3": { "low_va": "0x07707000", "high_va": "0x87707000", "size": "0x007E0000", "component": "07_postboot3.bin" },
       "dram_bss":  { "low_va": "0x08000000", "high_va": "0x88000000", "size": "0x05000000", "component": null },
-      "scratch":   { "low_va": "0x0F000000", "high_va": "0x8F000000", "size": "0x00800000", "component": null }
+      "osdover":   { "low_va": "0x0F000000", "high_va": "0x8F000000", "size": "0x00A00000", "component": null, "note": "20_osdover.bin (10 MiB FDL Font + EN string table @ 0x0F300000; DO NOT use as scratch RAM)" }
     },
     "memory_map": {
       "safe_updater_gate": { "addr": "0x070F8000", "size": "0x00002000", "owner": "lumix-s5-safe-updater", "desc": "LOCKED 8KB reserved for in-camera Safe-To-Flash gate v2 (5,144B)" },
       "loader_code":       { "addr": "0x070FA000", "size": "0x00002000", "owner": "lumix-s5-devkit",       "desc": "Stage-1 minimal bootstrapper (8KB RWX, zero hardcoded feature hooks)" },
       "abi_region":        { "addr": "0x070FC000", "size": "0x00004000", "owner": "shared",                "desc": "S5BootstrapEnv (+0x0000), lock (+0x0100), 4KB DMA (+0x0400)" },
-      "mod_code":          { "addr": "0x07100000", "size": "0x00100000", "owner": "sd_module",             "desc": "Hot-pluggable SD module S5_DEVKIT.BIN (1MB RWX)" },
+      "mod_code":          { "addr": "0x07100000", "size": "0x00100000", "owner": "sd_module",             "desc": "Hot-pluggable SD module S5_DK.BIN (1MB RWX)" },
       "app_state":         { "addr": "0x07200000", "size": "0x00002000", "owner": "sd_module",             "desc": "Core/UI shared runtime state (8KB)" },
       "persist_scratch":   { "addr": "0x07202000", "size": "0x00002000", "owner": "shared",                "desc": "Boot-loop breaker (+0x00) & 4KB ring log (+0x40) safely inside 03_program cave (avoids 20_osdover @ 0x0F000000!)" },
       "low_tramp_pool":    { "addr": "0x07204000", "size": "0x00004000", "owner": "sd_module",             "desc": "Low-VA Dynamic Hook Trampoline Pool (512 x 32B RWX)" },
@@ -81,6 +81,7 @@
     { "name": "s5_fw_fs_read",            "domain": "program",   "addr": "0x06432F00", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "uint32_t fd, void *buf, uint32_t flags, uint32_t len, uint32_t z, uint32_t *out_stat", "group": "fs" },
     { "name": "s5_fw_fs_write",           "domain": "program",   "addr": "0x067302D4", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "uint32_t fd, const void *buf, uint32_t flags, uint32_t len, uint32_t z, uint32_t *out_stat", "group": "fs" },
     { "name": "s5_fw_fs_close",           "domain": "program",   "addr": "0x067DA160", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "uint32_t fd, uint32_t flags", "group": "fs" },
+    { "name": "s5_fw_fs_mkdir",           "domain": "program",   "addr": "0x065C6CFC", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "const char *path", "group": "fs" },
 
     { "name": "s5_fw_egl_get_error",        "domain": "program",   "addr": "0x064C0D74", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "void", "group": "gfx" },
     { "name": "s5_fw_egl_terminate",        "domain": "program",   "addr": "0x064C111C", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "uint32_t dpy", "group": "gfx" },
@@ -127,6 +128,7 @@
     { "name": "s5_fw_lv_style_gate",      "domain": "program",   "addr": "0x066A07F4", "isa": "thumb", "kind": "func", "ret": "int",      "args": "uint32_t photo_style", "group": "isp" },
     { "name": "s5_fw_rtos_dly_tsk",       "domain": "program",   "addr": "0x066C23E8", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint32_t ms", "group": "rtos" },
     { "name": "s5_fw_audio_play",         "domain": "program",   "addr": "0x06479B38", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint32_t sound_id", "group": "audio" },
+    { "name": "s5_fw_audio_play_ex",      "domain": "program",   "addr": "0x0647994C", "isa": "thumb", "kind": "func", "ret": "void",     "args": "uint32_t sound_id, uint32_t arg", "group": "audio" },
     { "name": "s5_fw_adc_read",           "domain": "program",   "addr": "0x0659ED98", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint32_t ch, uint32_t count, uint16_t *dst", "group": "hw" },
     { "name": "s5_fw_power_off_dram_sleep","domain": "program",  "addr": "0x0644F9BE", "isa": "thumb", "kind": "func", "ret": "void",     "args": "void", "group": "hw" },
     { "name": "s5_fw_memcmp",             "domain": "program",   "addr": "0x0672D660", "isa": "thumb", "kind": "func", "ret": "int",      "args": "const void *a, const void *b, uint32_t n", "group": "libc" },
@@ -144,6 +146,7 @@
     { "name": "s5_var_va_hdmi_en",        "domain": "dram_bss",  "addr": "0x08CC576C", "isa": "data",  "kind": "var",  "c_type": "volatile uint8_t",  "group": "isp" },
     { "name": "s5_var_lut_slot_ptrs",     "domain": "dram_bss",  "addr": "0x08A9D47C", "isa": "data",  "kind": "arr",  "c_type": "volatile uint32_t", "count": 8, "group": "isp" },
     { "name": "s5_var_drive_dial_adc",    "domain": "dram_bss",  "addr": "0x08E21132", "isa": "data",  "kind": "var",  "c_type": "volatile uint16_t", "group": "hw" },
+    { "name": "s5_var_sound_table",       "domain": "program",   "addr": "0x06E35100", "isa": "data",  "kind": "arr",  "c_type": "volatile uint32_t", "count": 224, "group": "audio" },
     { "name": "s5_var_focus_beep_len",    "domain": "program",   "addr": "0x06E35134", "isa": "data",  "kind": "var",  "c_type": "volatile uint32_t", "group": "audio" }
   ],
   "hooks": [

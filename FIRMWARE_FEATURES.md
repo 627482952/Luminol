@@ -142,7 +142,7 @@
 ## 5. 固件符号真源与工程化构建验证能力（`registry/` & `tools/`）
 
 ### 5.1 单一真源符号注册表（`registry/s5_v29.json` + `tools/sdkgen.py`）
-- 维护 **58 个已核验原厂 Thumb-2 函数符号**（文件系统 6 个、EGL/OpenVG/DMP/UI 34 个、OSD 3 个、输入/按键 6 个、ISP/RTOS/音频/休眠/加密 9 个）、**7 个关键 RAM 状态变量**（Photo Style、LUT 槽位与指针表、LCD/HDMI 开关、驱动拨盘 ADC、对焦提示音长度）以及 **17 个目标 Hook 字节指纹**（完整扩展符号见 [docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md](docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md)）。
+- 维护 **60 个已核验原厂 Thumb-2 函数符号**（文件系统 7 个、EGL/OpenVG/DMP/UI 34 个、OSD 3 个、输入/按键 6 个、ISP/RTOS/音频/休眠/加密 10 个）、**8 个关键 RAM 状态变量**（Photo Style、LUT 槽位与指针表、LCD/HDMI 开关、驱动拨盘 ADC、28 槽提示音表与对焦提示音长度）以及 **17 个目标 Hook 字节指纹**（完整扩展符号见 [docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md](docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md)）。
 - 自动生成：`s5_fw_api.h`、`s5_redlines.h`（49 区间防火墙）、`s5_fw_syms.S`（带 `STT_FUNC` 类型声明，防止 GNU `ld` 错误生成 ARM 模式 `BLX`）、三套链接脚本（`s5_loader.ld` / `s5_mod.ld` / `s5_plugin.ld`）以及 `s5_ida9_sync.py`（IDA Pro 9.3 符号与原型同步脚本）。
 
 ### 5.2 强制 5 门禁构建与自动化验证管线（`tools/build_devkit.py`）

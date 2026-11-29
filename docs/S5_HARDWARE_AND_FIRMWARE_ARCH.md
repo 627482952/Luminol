@@ -203,7 +203,7 @@ flowchart TB
 - **AF 主体识别（CDNN on CEVA-XM4）**：输入 `256×384` → 下采样至 `8×12` + 上采样 `16×24`（ceil-mode 3×3/s2 池化，特征融合 544ch / RPN 448ch，9600 anchors，Proposal 算子 24，NMS `0.3`，pre/post top-N `3000/30`）。
 
 ### 6.5 音频引擎、RTC 与跨模块系统调用桩 `[反汇编][实机]`
-- **提示音引擎**：28 项内置提示音表在 `0x06E35100`（32B/项，44100 Hz 单声道 16-bit signed LE PCM；`19_music` 仅含 8-bit 背景音乐）。入口 `AUDIO_PlaySound (0x06479B38)`；播 ID 1/2/3 时环形 DMA 长度设为 `2 × size` 靠 Timer #3 异步停止，若尾部无静音缓冲会越界读出爆音。
+- **提示音引擎**：28 项内置提示音表位于 `0x06E35100`（32B/项：`+0x00 id`, `+0x04 addr`, `+0x08 addr2`, `+0x0C/+0x10` 副缓冲, `+0x14 size`, `+0x18 cfg_ptr`, `+0x1C flags`；44,100 Hz 单声道 16-bit signed LE PCM；`19_music` 仅含 8-bit 背景音乐）。播放入口 `AUDIO_PlaySound (0x06479B38)` 与高层带检包装 `0x0647994C(id, arg)`；播 ID 1/2/3 时环形 DMA 长度设为 `2 × size` 靠 Timer #3 异步停止，若尾部无 `>= 2 KiB` 全零静音垫会越界读出爆音。**真机静音铁律**：严禁将 `size` 置 `0`（零长度 DMA 不触发完成定时器导致 UI 冻死）或将 `addr` 置 `0`（直写物理地址 0 触发总线异常）；必须将 `addr`/`addr2` 指向 32B 对齐的全零静态静音缓冲并保留原厂 `size`，修改声表后仅做数据缓存清洗 `dcache_clean()`（切忌在 UI 线程发 `ICIALLUIS`）。
 - **RTC 实时时钟**：后台 `0x067950C0` 维护常驻结构体 **`0x08AA047A`**（`u16 year, u8 mon, day, hour, min, sec`），官方读接口 `0x06795EBE`。
 - **跨模块调用桩与日志**：`0x868E5948..0x868E59C8`（33 项 `b.w` 跳转桩）供 `postboot1/3/5` 调用 `program`（含 `0x868E59A0 -> 0x864D4414` 消息 ID 日志分发）；`postboot1` 另在 `0x87311B00` 维护 100+ 项导入表。
 
@@ -217,13 +217,13 @@ flowchart TB
 
 | 分类 | 符号 / 功能 | 域 | 地址 |
 | :--- | :--- | :---: | :---: |
-| **文件系统** | `fs_parse_path` / `fs_open` / `fs_seek` / `fs_read` / `fs_write` / `fs_close` | prog | `0x06426DA6` / `0x067DC0D4` / `0x067ADAC8` / `0x06432F00` / `0x067302D4` / `0x067DA160` |
+| **文件系统** | `fs_parse_path` / `fs_open` / `fs_seek` / `fs_read` / `fs_write` / `fs_close` / `fs_mkdir` | prog | `0x06426DA6` / `0x067DC0D4` / `0x067ADAC8` / `0x06432F00` / `0x067302D4` / `0x067DA160` / `0x065C6CFC` |
 | **EGL 1.4** | `GetError` / `Terminate` / `QuerySurface` / `QueryAPI` / `DestroyContext` / `GetCurrentCtx` / `GetCurrentSurf` / `SwapBuffers` | prog | `0x064C0D74` / `111C` / `2180` / `2386` / `33EE` / `38F6` / `3952` / `3CDA` |
 | **OpenVG / DMP** | `vgGetError` / `Flush` / `Finish` / `LoadIdentity` / `LoadMatrix` / `GetMatrix` / `Translate` / `Setf/i/fv` / `Getf/i/fv` / `Clear` / `CreatePaint` / `SetPaint` / `GetPaint` / `DestroyPaint` / `DestroyImage` / `DrawSubImageDMP` / `DrawPathDataDMP` / `CreateImageStandardDataDMP` | prog | `0x065D9280` / `92A2` / `92CA` / `92F2` / `9306` / `931E` / `934E` / `93BA,D6,F2` / `9432,50,8C` / `9B0C` / `9DA4` / `9DE8` / `9E04` / `9DBE` / `9EA0` / `A76E` / `A884` / `A992` |
 | **UI 与 OSD** | `commit_ui` / `online_manual_open` / `osd_get_lang` / `osd_get_char` / `osd_get_str` | prog / pb1 | `0x0683291C` / `0x068A35A6` / `0x073636A6` / `0x073636AC` / `0x073636F2` |
 | **输入与按键** | `key_dispatch` / `phys_key_gate` / `phys_dispatch_{main,rep,alt,dial}` | prog | `0x06643680` / `0x066BFD22` / `0x0663EB5A, E87E, FE34, E3A6` |
-| **ISP / 系统** | `lv_lut_apply` / `lv_style_gate` / `rtos_dly_tsk` / `audio_play` / `adc_read` / `power_off_dram_sleep` / `memcmp` / `sha256` | prog | `0x066AE6BC` / `0x066A07F4` / `0x066C23E8` / `0x06479B38` / `0x0659ED98` / `0x0644F9BE` / `0x0672D660` / `0x068C3384` |
-| **RAM 状态变量** | `photo_style` / `lut_slot` / `va_lcd_en` / `va_hdmi_en` / `lut_slot_ptrs[8]` / `drive_dial_adc` / `focus_beep_len` | bss / prog | `0x08CC1864` / `0x08CC576A` / `576B` / `576C` / `0x08A9D47C` / `0x08E21132` / `0x06E35134` |
+| **ISP / 系统** | `lv_lut_apply` / `lv_style_gate` / `rtos_dly_tsk` / `audio_play` / `audio_play_ex` / `adc_read` / `power_off_dram_sleep` / `memcmp` / `sha256` | prog | `0x066AE6BC` / `0x066A07F4` / `0x066C23E8` / `0x06479B38` / `0x0647994C` / `0x0659ED98` / `0x0644F9BE` / `0x0672D660` / `0x068C3384` |
+| **RAM 状态变量** | `photo_style` / `lut_slot` / `va_lcd_en` / `va_hdmi_en` / `lut_slot_ptrs[8]` / `drive_dial_adc` / `sound_table[224]` / `focus_beep_len` | bss / prog | `0x08CC1864` / `0x08CC576A` / `576B` / `576C` / `0x08A9D47C` / `0x08E21132` / `0x06E35100` / `0x06E35134` |
 
 ### 表 B：各会话实证扩展子系统关键地址
 
