@@ -263,7 +263,7 @@ function main() {
     const indices = idxStr.split(',').map((s) => parseInt(s.trim(), 10));
     cmdUnpack(get('--in'), get('--out-dir'), indices);
   } else if (args.includes('--pack')) {
-    const ver = parseInt(get('--version-bcd', '0x0300'), 0);
+    const ver = parseInt(get('--version-bcd', '0x0200'), 0);
     cmdPack(get('--base'), get('--program'), get('--postboot3'), get('--osdover'), get('--out'), ver, get('--verifier', DEFAULT_VERIFIER));
   } else {
     console.error('Usage: --unpack --in <fw.bin> --out-dir <dir> [--indices 3,7,20]  |  --pack --base <safe.bin> --program <03.bin> [--postboot3 <07.bin>] [--osdover <20.bin>] --out <out.bin>');
