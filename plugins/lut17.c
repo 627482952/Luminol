@@ -1479,6 +1479,451 @@ static void apply_lut17_nv12(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t 
     }
 }
 
+/* ============================================================================
+ * Retro 35mm Film Camera Quartz Red Date/Time Stamp (Pure Integer SDF + Glow)
+ * ============================================================================ */
+
+typedef struct {
+    uint16_t year;
+    uint8_t  month;
+    uint8_t  day;
+    uint8_t  hour;
+    uint8_t  min;
+    uint8_t  sec;
+} S5ClockTime;
+
+/* Read verified DC-S5 V2.9 live camera clock RAM struct (0x08AA047A, 2B-aligned).
+ * Uses byte-wise double-read consistency loop (alignment-safe under -mno-unaligned-access). */
+static void read_camera_clock(S5ClockTime *out) {
+    const volatile uint8_t *p = (const volatile uint8_t *)(uintptr_t)ADDR_LIVE_CLOCK;
+    uint8_t a[7], b[7];
+    for (uint32_t tries = 0u; tries < 4u; ++tries) {
+        for (uint32_t i = 0u; i < 7u; ++i) a[i] = p[i];
+        __asm__ volatile("dmb sy" ::: "memory");
+        for (uint32_t i = 0u; i < 7u; ++i) b[i] = p[i];
+        int same = 1;
+        for (uint32_t i = 0u; i < 7u; ++i) {
+            if (a[i] != b[i]) { same = 0; break; }
+        }
+        if (same) break;
+    }
+    uint16_t yr = (uint16_t)((uint16_t)a[0] | ((uint16_t)a[1] << 8));
+    if (yr >= 2000u && yr <= 2099u &&
+        a[2] >= 1u && a[2] <= 12u &&
+        a[3] >= 1u && a[3] <= 31u &&
+        a[4] <= 23u && a[5] <= 59u && a[6] <= 59u) {
+        out->year  = yr;
+        out->month = a[2];
+        out->day   = a[3];
+        out->hour  = a[4];
+        out->min   = a[5];
+        out->sec   = a[6];
+    } else {
+        out->year  = 2026u;
+        out->month = 1u;
+        out->day   = 19u;
+        out->hour  = 21u;
+        out->min   = 34u;
+        out->sec   = 0u;
+    }
+}
+
+static void stamp_put_ch(char *out, uint32_t *pos, uint32_t cap, char c) {
+    if (*pos + 1u < cap) {
+        out[*pos] = c;
+        (*pos)++;
+        out[*pos] = '\0';
+    }
+}
+
+static void stamp_put2(char *out, uint32_t *pos, uint32_t cap, uint32_t v, char pad) {
+    uint32_t tens = (v / 10u) % 10u;
+    uint32_t ones = v % 10u;
+    if (tens == 0u && pad != '0') {
+        if (pad != '\0')
+            stamp_put_ch(out, pos, cap, pad);
+    } else {
+        stamp_put_ch(out, pos, cap, (char)('0' + tens));
+    }
+    stamp_put_ch(out, pos, cap, (char)('0' + ones));
+}
+
+static uint32_t format_stamp_text(int32_t fmt, const S5ClockTime *t, char *out, uint32_t cap) {
+    uint32_t pos = 0u;
+    if (cap == 0u) return 0u;
+    out[0] = '\0';
+    uint32_t yy = (uint32_t)(t->year % 100u);
+    switch (fmt) {
+    case 1: /* '26  1 19  (Classic 35mm Contax/Ricoh quartz date back) */
+        stamp_put_ch(out, &pos, cap, '\'');
+        stamp_put2(out, &pos, cap, yy, '0');
+        stamp_put_ch(out, &pos, cap, ' ');
+        stamp_put2(out, &pos, cap, t->month, ' ');
+        stamp_put_ch(out, &pos, cap, ' ');
+        stamp_put2(out, &pos, cap, t->day, ' ');
+        break;
+    case 2: /* 1 19 '26  (US M D 'YY) */
+        stamp_put2(out, &pos, cap, t->month, '\0');
+        stamp_put_ch(out, &pos, cap, ' ');
+        stamp_put2(out, &pos, cap, t->day, ' ');
+        stamp_put_ch(out, &pos, cap, ' ');
+        stamp_put_ch(out, &pos, cap, '\'');
+        stamp_put2(out, &pos, cap, yy, '0');
+        break;
+    case 3: /* 19 21:34  (Day + 24h Time) */
+        stamp_put2(out, &pos, cap, t->day, ' ');
+        stamp_put_ch(out, &pos, cap, ' ');
+        stamp_put2(out, &pos, cap, t->hour, '0');
+        stamp_put_ch(out, &pos, cap, ':');
+        stamp_put2(out, &pos, cap, t->min, '0');
+        break;
+    case 4: /* '26 01 19  (Zero-padded 'YY MM DD) */
+        stamp_put_ch(out, &pos, cap, '\'');
+        stamp_put2(out, &pos, cap, yy, '0');
+        stamp_put_ch(out, &pos, cap, ' ');
+        stamp_put2(out, &pos, cap, t->month, '0');
+        stamp_put_ch(out, &pos, cap, ' ');
+        stamp_put2(out, &pos, cap, t->day, '0');
+        break;
+    case 5: /* 2026.01.19 */
+        stamp_put2(out, &pos, cap, (uint32_t)(t->year / 100u), '0');
+        stamp_put2(out, &pos, cap, yy, '0');
+        stamp_put_ch(out, &pos, cap, '.');
+        stamp_put2(out, &pos, cap, t->month, '0');
+        stamp_put_ch(out, &pos, cap, '.');
+        stamp_put2(out, &pos, cap, t->day, '0');
+        break;
+    case 6: /* '26 1 19 21:34 */
+        stamp_put_ch(out, &pos, cap, '\'');
+        stamp_put2(out, &pos, cap, yy, '0');
+        stamp_put_ch(out, &pos, cap, ' ');
+        stamp_put2(out, &pos, cap, t->month, '\0');
+        stamp_put_ch(out, &pos, cap, ' ');
+        stamp_put2(out, &pos, cap, t->day, '\0');
+        stamp_put_ch(out, &pos, cap, ' ');
+        stamp_put2(out, &pos, cap, t->hour, '0');
+        stamp_put_ch(out, &pos, cap, ':');
+        stamp_put2(out, &pos, cap, t->min, '0');
+        break;
+    default:
+        break;
+    }
+    return pos;
+}
+
+static inline uint32_t dist2_hseg(int32_t x, int32_t y, int32_t x0, int32_t x1, int32_t y0) {
+    int32_t dx = (x < x0) ? (x0 - x) : ((x > x1) ? (x - x1) : 0);
+    int32_t dy = y - y0;
+    return (uint32_t)(dx * dx + dy * dy);
+}
+
+static inline uint32_t dist2_vseg(int32_t x, int32_t y, int32_t x0, int32_t y0, int32_t y1) {
+    int32_t dx = x - x0;
+    int32_t dy = (y < y0) ? (y0 - y) : ((y > y1) ? (y - y1) : 0);
+    return (uint32_t)(dx * dx + dy * dy);
+}
+
+static inline uint32_t dist2_pt(int32_t x, int32_t y, int32_t x0, int32_t y0) {
+    int32_t dx = x - x0;
+    int32_t dy = y - y0;
+    return (uint32_t)(dx * dx + dy * dy);
+}
+
+/* Classic 7-segment LED bitmasks: bit0=a(top), 1=b(tr), 2=c(br), 3=d(bot), 4=e(bl), 5=f(tl), 6=g(mid) */
+static const uint8_t SEG7_MASK[10] = {
+    0x3Fu, /* 0 */
+    0x06u, /* 1 (b+c right-aligned, authentic quartz LCD/LED spacing) */
+    0x5Bu, /* 2 */
+    0x4Fu, /* 3 */
+    0x66u, /* 4 */
+    0x6Du, /* 5 */
+    0x7Du, /* 6 */
+    0x07u, /* 7 */
+    0x7Fu, /* 8 */
+    0x6Fu  /* 9 */
+};
+
+static uint32_t glyph_advance_256(char ch) {
+    if (ch >= '0' && ch <= '9') return 196u;
+    if (ch == '\'')             return 82u;
+    if (ch == ':')              return 96u;
+    if (ch == '.')              return 90u;
+    if (ch == ' ')              return 112u;
+    return 120u;
+}
+
+/* Compute minimum squared distance in 0..256 normalized glyph space to any active LED segment */
+static uint32_t glyph_min_d2(char ch, int32_t gx, int32_t gy) {
+    /* Subtle 3.6-degree right-leaning vintage quartz italic shear */
+    gx -= (256 - gy) >> 4;
+    uint32_t best = 0x7FFFFFFFu;
+
+    if (ch >= '0' && ch <= '9') {
+        uint8_t m = SEG7_MASK[ch - '0'];
+        uint32_t d;
+        if (m & 0x01u) { d = dist2_hseg(gx, gy, 46, 106,  22); if (d < best) best = d; } /* a */
+        if (m & 0x02u) { d = dist2_vseg(gx, gy, 132, 48, 102); if (d < best) best = d; } /* b */
+        if (m & 0x04u) { d = dist2_vseg(gx, gy, 132, 154, 208); if (d < best) best = d; } /* c */
+        if (m & 0x08u) { d = dist2_hseg(gx, gy, 46, 106, 234); if (d < best) best = d; } /* d */
+        if (m & 0x10u) { d = dist2_vseg(gx, gy,  20, 154, 208); if (d < best) best = d; } /* e */
+        if (m & 0x20u) { d = dist2_vseg(gx, gy,  20, 48, 102); if (d < best) best = d; } /* f */
+        if (m & 0x40u) { d = dist2_hseg(gx, gy, 46, 106, 128); if (d < best) best = d; } /* g */
+        return best;
+    }
+    if (ch == '\'') {
+        return dist2_vseg(gx, gy, 44, 16, 56);
+    }
+    if (ch == ':') {
+        uint32_t d0 = dist2_pt(gx, gy, 46, 84);
+        uint32_t d1 = dist2_pt(gx, gy, 46, 172);
+        return (d0 < d1) ? d0 : d1;
+    }
+    if (ch == '.') {
+        return dist2_pt(gx, gy, 46, 226);
+    }
+    return best;
+}
+
+static inline void quartz_blend_ycbcr(uint8_t y_in, int8_t cb_in, int8_t cr_in,
+                                      uint32_t d2, uint32_t r_core2, uint32_t r_aa2,
+                                      uint32_t r_halo2, uint8_t *y_out,
+                                      int32_t *cb_out, int32_t *cr_out) {
+    int32_t y  = (int32_t)y_in;
+    int32_t cb = (int32_t)cb_in;
+    int32_t cr = (int32_t)cr_in;
+
+    int32_t r = y + ((359 * cr + 128) >> 8);
+    int32_t g = y - ((88 * cb + 183 * cr + 128) >> 8);
+    int32_t b = y + ((454 * cb + 128) >> 8);
+    if (r < 0) r = 0; else if (r > 255) r = 255;
+    if (g < 0) g = 0; else if (g > 255) g = 255;
+    if (b < 0) b = 0; else if (b > 255) b = 255;
+
+    if (d2 < r_halo2) {
+        /* 1. Red emulsion halation bloom (quadratic radial falloff) */
+        uint32_t t    = ((r_halo2 - d2) * 255u) / r_halo2;
+        uint32_t halo = (t * t) >> 8;
+        int32_t  wr   = (int32_t)((halo * 208u) >> 8);
+        int32_t  wg   = (int32_t)((halo * 96u)  >> 8);
+        int32_t  wb   = (int32_t)((halo * 112u) >> 8);
+        r = r + (((255 - r) * wr) >> 8);
+        g = g + (((34  - g) * wg) >> 8);
+        b = b + (((6   - b) * wb) >> 8);
+
+        /* 2. Luminous quartz orange-red LED core with warm filament spine */
+        if (d2 < r_aa2) {
+            uint32_t core;
+            int32_t  lr = 255, lg = 58, lb = 12;
+            if (d2 <= r_core2) {
+                core = 242u;
+                uint32_t hot = ((r_core2 - d2) * 48u) / (r_core2 ? r_core2 : 1u);
+                lg += (int32_t)hot;        /* 58 -> 106 warm fiery orange-red center */
+                lb += (int32_t)(hot >> 1); /* 12 -> 36 */
+            } else {
+                core = ((r_aa2 - d2) * 242u) / (r_aa2 - r_core2);
+            }
+            r = r + (((lr - r) * (int32_t)core) >> 8);
+            g = g + (((lg - g) * (int32_t)core) >> 8);
+            b = b + (((lb - b) * (int32_t)core) >> 8);
+        }
+        if (r < 0) r = 0; else if (r > 255) r = 255;
+        if (g < 0) g = 0; else if (g > 255) g = 255;
+        if (b < 0) b = 0; else if (b > 255) b = 255;
+    }
+
+    int32_t yo  = (77 * r + 150 * g + 29 * b + 128) >> 8;
+    int32_t cbo = (-43 * r - 85 * g + 128 * b + 128) >> 8;
+    int32_t cro = (128 * r - 107 * g - 21 * b + 128) >> 8;
+    if (yo < 0) yo = 0; else if (yo > 255) yo = 255;
+    if (cbo < -128) cbo = -128; else if (cbo > 127) cbo = 127;
+    if (cro < -128) cro = -128; else if (cro > 127) cro = 127;
+    *y_out  = (uint8_t)yo;
+    *cb_out = cbo;
+    *cr_out = cro;
+}
+
+static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
+                                    uint32_t w, uint32_t h,
+                                    uint32_t ys, uint32_t cs,
+                                    uint32_t fmt_48, int y_cached, int c_cached,
+                                    int need_inv) {
+    S5ClockTime clk;
+    read_camera_clock(&clk);
+    char text[20];
+    uint32_t len = format_stamp_text(s_stamp_fmt, &clk, text, (uint32_t)sizeof(text));
+    if (len == 0u || len > 18u)
+        return;
+
+    /* Proportional retro quartz digit height: Small=2.6%, Medium=3.4%, Large=4.4% of frame height */
+    static const uint32_t SIZE_PM[3] = { 26u, 34u, 44u };
+    uint32_t sz_idx = (s_stamp_size >= 0 && s_stamp_size <= 2) ? (uint32_t)s_stamp_size : 1u;
+    uint32_t dh = (h * SIZE_PM[sz_idx]) / 1000u;
+    if (dh < 20u)  dh = 20u;
+    if (dh > 320u) dh = 320u;
+
+    uint32_t total_adv256 = 0u;
+    uint16_t gx_off256[20];
+    uint16_t gx_adv256[20];
+    for (uint32_t i = 0u; i < len; ++i) {
+        uint32_t a = glyph_advance_256(text[i]);
+        gx_off256[i] = (uint16_t)total_adv256;
+        gx_adv256[i] = (uint16_t)a;
+        total_adv256 += a;
+    }
+    /* Trim trailing inter-digit kerning on the rightmost character */
+    if (total_adv256 > 44u) total_adv256 -= 44u;
+
+    uint32_t text_w = (total_adv256 * dh + 128u) >> 8;
+    uint32_t pad_px = ((44u * dh) >> 8) + 2u;
+    uint32_t margin_r = (w * 55u) / 1000u;
+    uint32_t margin_b = (h * 58u) / 1000u;
+    if (text_w + margin_r + pad_px * 2u + 8u >= w) return;
+    if (dh + margin_b + pad_px * 2u + 8u >= h)     return;
+
+    uint32_t ox = w - margin_r - text_w;
+    uint32_t oy = h - margin_b - dh;
+
+    uint32_t bx0 = (ox > pad_px) ? (ox - pad_px) : 0u;
+    uint32_t bx1 = ox + text_w + pad_px + 2u;
+    uint32_t by0 = (oy > pad_px) ? (oy - pad_px) : 0u;
+    uint32_t by1 = oy + dh + pad_px + 2u;
+    bx0 &= ~1u;
+    bx1 = (bx1 + 1u) & ~1u;
+    if (bx1 > w) bx1 = w & ~1u;
+    by0 &= ~1u;
+    by1 = (by1 + 1u) & ~1u;
+    if (by1 > h) by1 = h & ~1u;
+    if (bx0 >= bx1 || by0 >= by1) return;
+
+    /* Precompute per-glyph pixel x ranges for O(1) active-glyph lookup */
+    uint16_t c_px0[20], c_px1[20];
+    for (uint32_t i = 0u; i < len; ++i) {
+        uint32_t cx = ox + (((uint32_t)gx_off256[i] * dh) >> 8);
+        uint32_t cw = ((uint32_t)gx_adv256[i] * dh + 255u) >> 8;
+        c_px0[i] = (uint16_t)((cx > pad_px) ? (cx - pad_px) : 0u);
+        c_px1[i] = (uint16_t)(cx + cw + pad_px);
+    }
+
+    /* Scale-adaptive AA & optical halation radii in 0..256 normalized glyph units */
+    uint32_t aa_pad  = (256u * 3u) / (dh * 4u);
+    if (aa_pad < 3u) aa_pad = 3u;
+    uint32_t r_core  = (dh < 32u) ? 11u : 12u;
+    uint32_t r_aa    = r_core + aa_pad;
+    uint32_t r_halo  = 42u;
+    uint32_t r_core2 = r_core * r_core;
+    uint32_t r_aa2   = r_aa * r_aa;
+    uint32_t r_halo2 = r_halo * r_halo;
+
+    /* Cache-line aligned horizontal span for zero-overhead per-row D-Cache sync */
+    uint32_t ca_off  = bx0 & ~31u;
+    uint32_t ca_end  = (bx1 + 31u) & ~31u;
+    uint32_t ca_span = ca_end - ca_off;
+
+    if (fmt_48 != 0u) {
+        /* NV16 4:2:2: process each row in aligned pixel pairs (x, x+1) sharing (cb, cr) */
+        for (uint32_t y = by0; y < by1; ++y) {
+            uint32_t y_row_va = y_va + y * ys;
+            uint32_t c_row_va = c_va + y * cs;
+            if (need_inv) {
+                if (y_cached) s_api->dcache_clean_inv(y_row_va + ca_off, ca_span);
+                if (c_cached) s_api->dcache_clean_inv(c_row_va + ca_off, ca_span);
+                if (y_cached || c_cached) __asm__ volatile("dsb sy" ::: "memory");
+            }
+            uint8_t *y_row = (uint8_t *)(uintptr_t)y_row_va;
+            int8_t  *c_row = (int8_t  *)(uintptr_t)c_row_va;
+            int32_t  gy    = (int32_t)(((int32_t)y - (int32_t)oy) * 256 / (int32_t)dh);
+
+            for (uint32_t x = bx0; x < bx1; x += 2u) {
+                uint32_t d2_0 = 0x7FFFFFFFu, d2_1 = 0x7FFFFFFFu;
+                for (uint32_t i = 0u; i < len; ++i) {
+                    if (text[i] == ' ') continue;
+                    if (x + 1u < c_px0[i] || x > c_px1[i]) continue;
+                    int32_t gx0 = (int32_t)(((int32_t)x - (int32_t)ox) * 256 / (int32_t)dh) - (int32_t)gx_off256[i];
+                    int32_t gx1 = (int32_t)(((int32_t)(x + 1u) - (int32_t)ox) * 256 / (int32_t)dh) - (int32_t)gx_off256[i];
+                    uint32_t da = glyph_min_d2(text[i], gx0, gy);
+                    uint32_t db = glyph_min_d2(text[i], gx1, gy);
+                    if (da < d2_0) d2_0 = da;
+                    if (db < d2_1) d2_1 = db;
+                }
+                if (d2_0 >= r_halo2 && d2_1 >= r_halo2) continue;
+
+                int8_t  cb_in = c_row[x];
+                int8_t  cr_in = c_row[x + 1u];
+                uint8_t yo0, yo1;
+                int32_t cb0, cr0, cb1, cr1;
+                quartz_blend_ycbcr(y_row[x],      cb_in, cr_in, d2_0, r_core2, r_aa2, r_halo2, &yo0, &cb0, &cr0);
+                quartz_blend_ycbcr(y_row[x + 1u], cb_in, cr_in, d2_1, r_core2, r_aa2, r_halo2, &yo1, &cb1, &cr1);
+                y_row[x]      = yo0;
+                y_row[x + 1u] = yo1;
+                c_row[x]      = (int8_t)((cb0 + cb1) >> 1);
+                c_row[x + 1u] = (int8_t)((cr0 + cr1) >> 1);
+            }
+            if (y_cached) s_api->dcache_clean(y_row_va + ca_off, ca_span);
+            if (c_cached) s_api->dcache_clean(c_row_va + ca_off, ca_span);
+        }
+    } else {
+        /* NV12 4:2:0: process 2x2 pixel blocks sharing one (cb, cr) pair */
+        for (uint32_t y = by0; y < by1; y += 2u) {
+            uint32_t y0_va = y_va + y * ys;
+            uint32_t y1_va = y0_va + ys;
+            uint32_t cr_va = c_va + (y >> 1) * cs;
+            if (need_inv) {
+                if (y_cached) {
+                    s_api->dcache_clean_inv(y0_va + ca_off, ca_span);
+                    s_api->dcache_clean_inv(y1_va + ca_off, ca_span);
+                }
+                if (c_cached) s_api->dcache_clean_inv(cr_va + ca_off, ca_span);
+                if (y_cached || c_cached) __asm__ volatile("dsb sy" ::: "memory");
+            }
+            uint8_t *y0_row = (uint8_t *)(uintptr_t)y0_va;
+            uint8_t *y1_row = (uint8_t *)(uintptr_t)y1_va;
+            int8_t  *c_row  = (int8_t  *)(uintptr_t)cr_va;
+            int32_t  gy0    = (int32_t)(((int32_t)y - (int32_t)oy) * 256 / (int32_t)dh);
+            int32_t  gy1    = (int32_t)(((int32_t)(y + 1u) - (int32_t)oy) * 256 / (int32_t)dh);
+
+            for (uint32_t x = bx0; x < bx1; x += 2u) {
+                uint32_t d00 = 0x7FFFFFFFu, d01 = 0x7FFFFFFFu;
+                uint32_t d10 = 0x7FFFFFFFu, d11 = 0x7FFFFFFFu;
+                for (uint32_t i = 0u; i < len; ++i) {
+                    if (text[i] == ' ') continue;
+                    if (x + 1u < c_px0[i] || x > c_px1[i]) continue;
+                    int32_t gx0 = (int32_t)(((int32_t)x - (int32_t)ox) * 256 / (int32_t)dh) - (int32_t)gx_off256[i];
+                    int32_t gx1 = (int32_t)(((int32_t)(x + 1u) - (int32_t)ox) * 256 / (int32_t)dh) - (int32_t)gx_off256[i];
+                    uint32_t a0 = glyph_min_d2(text[i], gx0, gy0);
+                    uint32_t a1 = glyph_min_d2(text[i], gx1, gy0);
+                    uint32_t b0 = glyph_min_d2(text[i], gx0, gy1);
+                    uint32_t b1 = glyph_min_d2(text[i], gx1, gy1);
+                    if (a0 < d00) d00 = a0;
+                    if (a1 < d01) d01 = a1;
+                    if (b0 < d10) d10 = b0;
+                    if (b1 < d11) d11 = b1;
+                }
+                if (d00 >= r_halo2 && d01 >= r_halo2 && d10 >= r_halo2 && d11 >= r_halo2) continue;
+
+                int8_t  cb_in = c_row[x];
+                int8_t  cr_in = c_row[x + 1u];
+                uint8_t yo00, yo01, yo10, yo11;
+                int32_t cb0, cr0, cb1, cr1, cb2, cr2, cb3, cr3;
+                quartz_blend_ycbcr(y0_row[x],      cb_in, cr_in, d00, r_core2, r_aa2, r_halo2, &yo00, &cb0, &cr0);
+                quartz_blend_ycbcr(y0_row[x + 1u], cb_in, cr_in, d01, r_core2, r_aa2, r_halo2, &yo01, &cb1, &cr1);
+                quartz_blend_ycbcr(y1_row[x],      cb_in, cr_in, d10, r_core2, r_aa2, r_halo2, &yo10, &cb2, &cr2);
+                quartz_blend_ycbcr(y1_row[x + 1u], cb_in, cr_in, d11, r_core2, r_aa2, r_halo2, &yo11, &cb3, &cr3);
+                y0_row[x]      = yo00;
+                y0_row[x + 1u] = yo01;
+                y1_row[x]      = yo10;
+                y1_row[x + 1u] = yo11;
+                c_row[x]      = (int8_t)((cb0 + cb1 + cb2 + cb3 + 2) >> 2);
+                c_row[x + 1u] = (int8_t)((cr0 + cr1 + cr2 + cr3 + 2) >> 2);
+            }
+            if (y_cached) {
+                s_api->dcache_clean(y0_va + ca_off, ca_span);
+                s_api->dcache_clean(y1_va + ca_off, ca_span);
+            }
+            if (c_cached) s_api->dcache_clean(cr_va + ca_off, ca_span);
+        }
+    }
+}
+
 static void lut17_cdu_process(uint8_t site, void *param) {
     if (!param)
         return;
@@ -1517,21 +1962,20 @@ static void lut17_cdu_process(uint8_t site, void *param) {
     rec->c_sample = 0u;
     rec->dt_ms    = 0u;
 
-    if (!s_enabled || !s_lut_ready || s_strength <= 0) {
-        s_prev_y_va = 0u;
-        rec->status = 1u;
-        s_last_skip = 1u;
-        s_diag_wr++;
-        return;
-    }
+    int do_stamp = (s_stamp_fmt > 0);
+    int do_lut   = (s_enabled && s_lut_ready && s_strength > 0);
 
     uint8_t photo_style = *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE;
     int style_ok = s_all_styles || (photo_style == 0x0Au) || (photo_style == 0x0Bu) ||
                    (photo_style >= 0x1Eu && photo_style <= 0x27u);
-    if (!style_ok) {
+    if (!style_ok)
+        do_lut = 0;
+
+    if (!do_lut && !do_stamp) {
         s_prev_y_va = 0u;
-        rec->status = 2u;
-        s_last_skip = 2u;
+        uint8_t st = (!s_enabled || !s_lut_ready || s_strength <= 0) ? 1u : 2u;
+        rec->status = st;
+        s_last_skip = (uint32_t)st;
         s_diag_wr++;
         return;
     }
@@ -1605,12 +2049,20 @@ static void lut17_cdu_process(uint8_t site, void *param) {
     cur_prof.cached_flags = (uint8_t)((y_cached ? 1u : 0u) | (c_cached ? 2u : 0u));
 
     /* Apply NEON SIMD 17^3 Direct-YCbCr tetrahedral LUT (+ optional 3-core SMP & 2x2 Bayer) */
-    int use_dith = (s_dither != 0);
-    if (fmt_48 != 0u) {
-        apply_lut17_nv16(y_va, c_va, w, h, y_stride, c_stride, y_cached, c_cached, use_dith, &cur_prof);
-    } else {
-        apply_lut17_nv12(y_va, c_va, w, h, y_stride, c_stride, y_cached, c_cached, use_dith);
-        cur_prof.cyc_pix = (uint64_t)(uint32_t)(pmu_read_cyc() - cyc0);
+    if (do_lut) {
+        int use_dith = (s_dither != 0);
+        if (fmt_48 != 0u) {
+            apply_lut17_nv16(y_va, c_va, w, h, y_stride, c_stride, y_cached, c_cached, use_dith, &cur_prof);
+        } else {
+            apply_lut17_nv12(y_va, c_va, w, h, y_stride, c_stride, y_cached, c_cached, use_dith);
+            cur_prof.cyc_pix = (uint64_t)(uint32_t)(pmu_read_cyc() - cyc0);
+        }
+    }
+
+    /* Apply Retro 35mm Film Camera Quartz Red Date Stamp AFTER LUT (keeps red glow on B&W too!) */
+    if (do_stamp) {
+        apply_quartz_date_stamp(y_va, c_va, w, h, y_stride, c_stride,
+                                fmt_48, y_cached, c_cached, !do_lut);
     }
     __asm__ volatile("dsb sy" ::: "memory");
 
@@ -1823,6 +2275,12 @@ static const char *const STYLE_LABELS[2] = {
     "全部照片格调",
 };
 
+static const char *const STAMP_SIZE_LABELS[3] = {
+    "小",
+    "中",
+    "大",
+};
+
 static int32_t get_i32(void *ctx) { return *(int32_t *)ctx; }
 
 static void set_enabled(void *ctx, int32_t v) {
@@ -1901,6 +2359,31 @@ static void set_lv_sync(void *ctx, int32_t v) {
     sync_liveview_isp();
 }
 
+static void set_stamp_fmt(void *ctx, int32_t v) {
+    (void)ctx;
+    if (v < 0) v = 0;
+    if (v > 6) v = 6;
+    s_stamp_fmt = v;
+}
+
+static void format_stamp_fmt(void *ctx, char *buf, uint32_t max_len) {
+    (void)ctx;
+    if (s_stamp_fmt <= 0) {
+        str_copy(buf, "关闭", max_len);
+        return;
+    }
+    S5ClockTime clk;
+    read_camera_clock(&clk);
+    format_stamp_text(s_stamp_fmt, &clk, buf, max_len);
+}
+
+static void set_stamp_size(void *ctx, int32_t v) {
+    (void)ctx;
+    if (v < 0) v = 0;
+    if (v > 2) v = 2;
+    s_stamp_size = v;
+}
+
 static void set_smp_en(void *ctx, int32_t v) {
     (void)ctx;
     s_smp_en = v ? 1 : 0;
@@ -1922,7 +2405,7 @@ static void format_status(void *ctx, char *buf, uint32_t max_len) {
     uint32_t tot = s_calls_a + s_calls_b;
     if (s_id_cdu_a == S5_HOOK_INVALID_ID && s_id_cdu_b == S5_HOOK_INVALID_ID) {
         str_append(buf, &pos, max_len, "CDU挂钩失败");
-    } else if (!s_enabled || !s_lut_ready) {
+    } else if ((!s_enabled || !s_lut_ready) && s_stamp_fmt == 0) {
         str_append(buf, &pos, max_len, "CDU待机");
     } else if (s_jpg_hits > 0u) {
         str_append(buf, &pos, max_len, "已烘:");
@@ -1980,8 +2463,8 @@ int s5_plugin_init(const S5CoreApi *api) {
     (void)api->hook_bl(VA_CDU_ENC_CALL_B, (void *)lut17_cdu_hook_b,
                        &s_id_cdu_b, (void **)&s_next_cdu_b);
 
-    /* Register clean L1-only menu tab ("高精度LUT") — hides L2 rail for wide readable layout */
-    S5UiHandle l1 = api->ui_add_l1_tab("高精度LUT", FOURCC_LUT17);
+    /* Register clean L1-only menu tab ("LUT") — hides L2 rail for wide readable layout */
+    S5UiHandle l1 = api->ui_add_l1_tab("LUT", FOURCC_LUT17);
     if (l1 < 0)
         return -3;
 
@@ -2026,6 +2509,22 @@ int s5_plugin_init(const S5CoreApi *api) {
         .label = "取景ISP同步",
         .ctx = &s_lv_sync, .get_val = get_i32, .set_val = set_lv_sync,
     };
+    static const S5UiItemSpec it_stamp = {
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 10u, .kind = S5_UI_INT,
+        .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
+        .refresh_ms = 1000u,
+        .label = "时间水印",
+        .int_min = 0, .int_max = 6, .int_step = 1, .int_fast_step = 1,
+        .ctx = &s_stamp_fmt, .get_val = get_i32, .set_val = set_stamp_fmt,
+        .format_val = format_stamp_fmt,
+    };
+    static const S5UiItemSpec it_stsz = {
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 11u, .kind = S5_UI_ENUM,
+        .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+        .label = "水印大小",
+        .enum_labels = STAMP_SIZE_LABELS, .enum_count = 3u,
+        .ctx = &s_stamp_size, .get_val = get_i32, .set_val = set_stamp_size,
+    };
     static const S5UiItemSpec it_stat = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 7u, .kind = S5_UI_INFO,
         .flags = S5_UI_FLAG_LIVE, .refresh_ms = 250u,
@@ -2045,15 +2544,17 @@ int s5_plugin_init(const S5CoreApi *api) {
         .ctx = &s_smp_en, .get_val = get_i32, .set_val = set_smp_en,
     };
 
-    if (api->ui_register_item(l1, &it_en)   < 0) return -10;
-    if (api->ui_register_item(l1, &it_mode) < 0) return -11;
-    if (api->ui_register_item(l1, &it_str)  < 0) return -12;
-    if (api->ui_register_item(l1, &it_dith) < 0) return -13;
-    if (api->ui_register_item(l1, &it_sty)  < 0) return -14;
-    if (api->ui_register_item(l1, &it_lv)   < 0) return -15;
-    if (api->ui_register_item(l1, &it_stat) < 0) return -16;
-    if (api->ui_register_item(l1, &it_log)  < 0) return -17;
-    if (api->ui_register_item(l1, &it_smp)  < 0) return -18;
+    if (api->ui_register_item(l1, &it_en)    < 0) return -10;
+    if (api->ui_register_item(l1, &it_mode)  < 0) return -11;
+    if (api->ui_register_item(l1, &it_str)   < 0) return -12;
+    if (api->ui_register_item(l1, &it_dith)  < 0) return -13;
+    if (api->ui_register_item(l1, &it_sty)   < 0) return -14;
+    if (api->ui_register_item(l1, &it_lv)    < 0) return -15;
+    if (api->ui_register_item(l1, &it_stamp) < 0) return -19;
+    if (api->ui_register_item(l1, &it_stsz)  < 0) return -20;
+    if (api->ui_register_item(l1, &it_stat)  < 0) return -16;
+    if (api->ui_register_item(l1, &it_log)   < 0) return -17;
+    if (api->ui_register_item(l1, &it_smp)   < 0) return -18;
 
     api->log_str("[lut17] initialized (CDU A/B + NEON + 3-Core SMP + PMU Profiler)\n");
     return 0;

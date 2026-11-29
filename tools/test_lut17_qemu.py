@@ -41,6 +41,7 @@ VA_CDU_ENC = 0x068243C0
 VA_CDU_A = 0x0677A6E6
 VA_CDU_B = 0x06890D38
 VA_LV_STYLE_CALL = 0x066AE7C4
+ADDR_LIVE_CLOCK = 0x08AA047A  # Verified 0x06795EBE: u16 year, u8 mon,day,hr,min,sec
 
 
 def clamp_u8(v: float) -> int:
@@ -367,6 +368,8 @@ def main() -> None:
             h[VA_CDU_ENC] = cdu_enc_stub
             for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
                 g.bp(a)
+            # Seed verified DC-S5 live camera clock RAM struct (2026-01-19 21:34:00)
+            g.wmem(ADDR_LIVE_CLOCK, struct.pack("<HBBBBB", 2026, 1, 19, 21, 34, 0))
             # Trigger Stage-1 boot via soft key
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
@@ -486,8 +489,8 @@ def main() -> None:
             # Verify eglSwapBuffers/format_status does ZERO SD I/O (no auto-flush during GPU render!)
             vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert "A:\\LUT17.LOG" not in sd, "LUT17.LOG must NOT be written inside eglSwapBuffers!"
-            # Navigate DOWN x6 (from row 1 -> row 7: 导出诊断日志) and press SET -> writes A:\LUT17.LOG cleanly!
-            for _ in range(6): key(b0=K_DOWN)
+            # Navigate DOWN x8 (from row 1 -> row 9: 导出诊断日志) and press SET -> writes A:\LUT17.LOG cleanly!
+            for _ in range(8): key(b0=K_DOWN)
             key(b0=K_SET)
             assert "A:\\LUT17.LOG" in sd, f"Manual export LUT17.LOG failed! files={list(sd.keys())}"
             log_txt = sd["A:\\LUT17.LOG"].decode("utf-8", errors="replace")
@@ -502,6 +505,90 @@ def main() -> None:
         finally:
             qb.__exit__(None, None, None)
 
+        # --- Scenario 5: Retro Quartz Red Date Stamp (Tri-X B&W + Red Stamp & Standalone LUT OFF Stamp) ---
+        stamp_crops = []
+        qb, g, h, c, canvas, key = boot_lut17()
+        try:
+            key(b0=0)
+            key(b0=K_DOWN)                    # row 1 (LUT槽位)
+            for _ in range(4): key(b1=0x02)   # mode 1 -> 5 (B:\LUT\005.S5L Tri-X B&W)
+            for _ in range(5): key(b0=K_DOWN) # row 6 (时间水印, default 0=关闭)
+            key(b1=0x02)                      # fmt 0 -> 1 ('26  1 19)
+            key(b0=K_DOWN)                    # row 7 (水印大小, default 1=中)
+            key(b1=0x02)                      # size 1 -> 2 (大, crisp detail at 1664x720)
+            # Re-render UI showing live "'26  1 19" preview under renamed "LUT" tab!
+            vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            canvas.save_png(DEVKIT_ROOT / "out" / "lut17_ui.png")
+
+            st_y, st_c = run_shot(qb, g, h, site=VA_CDU_B)
+            # Verify top-left remains B&W (|Cb|,|Cr| <= 1) while bottom-right has vivid glowing red LED!
+            max_tl_c = 0
+            for x in range(0, 400, 2):
+                cb = st_c[620 * W + x]; cb = cb - 256 if cb >= 128 else cb
+                cr = st_c[620 * W + x + 1]; cr = cr - 256 if cr >= 128 else cr
+                max_tl_c = max(max_tl_c, abs(cb), abs(cr))
+            max_br_cr, min_br_cb, red_px = -128, 127, 0
+            for row in range(H - 120, H):
+                off = row * W
+                for x in range(W - 420, W, 2):
+                    cb = st_c[off + x]; cb = cb - 256 if cb >= 128 else cb
+                    cr = st_c[off + x + 1]; cr = cr - 256 if cr >= 128 else cr
+                    if cr > max_br_cr: max_br_cr = cr
+                    if cb < min_br_cb: min_br_cb = cb
+                    if cr >= 50 and cb <= -20: red_px += 1
+            assert max_tl_c <= 1, f"Tri-X B&W outside stamp not neutral: {max_tl_c}"
+            assert max_br_cr >= 65 and min_br_cb <= -30 and red_px >= 200, (
+                f"Red quartz stamp missing! max_cr={max_br_cr}, min_cb={min_br_cb}, red_px={red_px}"
+            )
+            im_st1 = nv16_to_pil(st_y, st_c, W, H, scale=1).crop((W - 420, H - 120, W, H))
+            stamp_crops.append(im_st1)
+
+            # Now test Standalone Mode (LUT OFF!) on pure-black film frame with Formats 1, 2, 3
+            dark_y_p = td_path / "dark_y.bin"
+            dark_c_p = td_path / "dark_c.bin"
+            dark_y_p.write_bytes(bytes(W * H))
+            dark_c_p.write_bytes(bytes(W * H))
+            for _ in range(7): key(b0=0x04)   # UP x7 -> row 0 (启用直出LUT)
+            key(b0=K_SET)                     # toggle LUT OFF!
+            for _ in range(6): key(b0=K_DOWN) # row 6 (时间水印, currently 1)
+
+            for fmt_idx in (1, 2, 3):
+                # Reload pristine black frame (reset Y/C + change addr slightly or reset buffer)
+                # Use slightly offset height (H-2 on odd pass) or reload fresh Y/C: simpler, write dark buf
+                qb.qmp.cmd("memsave" if False else "human-monitor-command", {
+                    "command-line": f"stop"
+                }) if False else None
+                g.wmem(Y_ADDR + (H - 130) * W, bytes(130 * W))
+                g.wmem(C_ADDR + (H - 130) * W, bytes(130 * W))
+                # Pass a tiny 640x480 dummy shot first to clear Pass-2 dedup cleanly!
+                run_shot(qb, g, h, w=640, hgt=480, site=VA_CDU_B)
+                dy, dc = run_shot(qb, g, h, site=VA_CDU_B)
+                # Verify standalone stamp ran even with LUT OFF!
+                d_red = 0
+                for row in range(H - 120, H):
+                    off = row * W
+                    for x in range(W - 420, W, 2):
+                        cr = dc[off + x + 1]; cr = cr - 256 if cr >= 128 else cr
+                        if cr >= 50: d_red += 1
+                assert d_red >= 200, f"Standalone LUT-OFF stamp fmt={fmt_idx} failed: red_px={d_red}"
+                stamp_crops.append(nv16_to_pil(dy, dc, W, H, scale=1).crop((W - 420, H - 120, W, H)))
+                if fmt_idx < 3:
+                    key(b1=0x02)  # advance format 1->2->3
+
+            print(
+                f"[PASS] QEMU Test 5 (Retro Quartz Red Date Stamp: Tri-X B&W+Red Cr={max_br_cr}, Cb={min_br_cb}, "
+                f"red_px={red_px} + Standalone LUT-OFF Fmt 1/2/3): 100% PASS!"
+            )
+        finally:
+            qb.__exit__(None, None, None)
+
+        # Save zoomed visual proof of all 4 quartz stamp renders -> out/lut17_stamp_preview.png
+        st_sheet = Image.new("RGB", (420 * 2 + 12, 120 * 2 + 12), (24, 24, 24))
+        for idx, crop in enumerate(stamp_crops):
+            st_sheet.paste(crop, ((idx % 2) * 432, (idx // 2) * 132))
+        st_sheet_path = DEVKIT_ROOT / "out" / "lut17_stamp_preview.png"
+        st_sheet.resize((st_sheet.width * 2, st_sheet.height * 2), Image.Resampling.NEAREST).save(st_sheet_path)
+
         # Save side-by-side comparison PNG (Original | 100% TealOrange 17^3+Bayer | 50% Strength)
         im_orig = nv16_to_pil(orig_y, orig_c, W, H, scale=2)
         im_100  = nv16_to_pil(to100_y, to100_c, W, H, scale=2)
@@ -512,7 +599,7 @@ def main() -> None:
         cmp.paste(im_50, (im_orig.width * 2 + 16, 0))
         cmp_path = DEVKIT_ROOT / "out" / "lut17_qemu_compare.png"
         cmp.save(cmp_path)
-        print(f"[DONE] All 4/4 lut17.s5p Cortex-A7 QEMU pixel tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path}")
+        print(f"[DONE] All 5/5 lut17.s5p Cortex-A7 QEMU pixel tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
 
 
 if __name__ == "__main__":
