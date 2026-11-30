@@ -26,7 +26,13 @@ void s5_dcache_clean_inv(uint32_t addr, uint32_t bytes);
 void s5_icache_sync_smp(uint32_t addr, uint32_t bytes);
 void s5_yield_ms(uint32_t ms);
 
+void s5_file_mkdir_parents(const char *path);
+int s5_file_stream_open(const char *path, int create_dirs, uint32_t *out_fd);
+int s5_file_stream_write(uint32_t fd, const void *data, uint32_t len);
+void s5_file_stream_close(uint32_t fd);
 int s5_file_write_all(const char *path, const void *data, uint32_t len);
+int s5_file_read_chunk(const char *path, uint32_t offset, void *dst, uint32_t max_len,
+                       uint32_t *out_read, uint32_t *out_eof);
 int s5_file_read_all(const char *path, void *dst, uint32_t max_len, uint32_t *out_read);
 
 void s5_gfx_rect_rgba8(int32_t x, int32_t y, int32_t w, int32_t h,

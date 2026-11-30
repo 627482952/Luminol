@@ -11,6 +11,7 @@
 | [docs/DEVKIT_ENGINEERING_GUIDE.md](docs/DEVKIT_ENGINEERING_GUIDE.md) | **核心工程开发手册**：15 条实机铁律、休眠/关机生命周期、视频/Open Gate、ISP LUT/CDU 直出 JPEG、NEON Opt-in 与 16 条历史踩坑总录 |
 | [docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md](docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md) | **DC-S5 硬件特性与原生固件架构参考**：SoC/多核/协处理器、MMU、外设 MMIO、UPD-v2 48 分区、启动链与原生子系统实现 |
 | [docs/TESTING_AND_QEMU_GUIDE.md](docs/TESTING_AND_QEMU_GUIDE.md) | **测试工作流与双层 QEMU 仿真指南（L0～L3）**：`doctor` / `check_docs`、L2 HLE vs L3 `pvc03v` 互补分工、命令速查与失败取证排障 |
+| [docs/DEVLINK_USB_PTP.md](docs/DEVLINK_USB_PTP.md) | **USB-C PTP 零拔卡热加载与实时调试手册（DevLink）**：`PC (Tether)` 联机配置、Linux udev 免 `sudo` 规则、`s5_dev.py` 命令速查与 `0x9D01..0x9D0B` 协议规范 |
 | [FIRMWARE_FEATURES.md](FIRMWARE_FEATURES.md) | DevKit 分层内存映射、Hook/插件/KV 基础设施功能定义 |
 | [qemu/README.md](qemu/README.md) | **L3 全启动链硬件级 QEMU (`pvc03v`)**：QEMU 8.2.2 编译补丁、零私有 dump 镜像构建与 VNC/QMP 交互手册 |
 | [safe-updater/docs/SPEC.md](safe-updater/docs/SPEC.md) | Safe-Updater v2 防变砖校验、23 硬锁分区与 47 保护区规范 |
@@ -36,7 +37,7 @@
 
 3. **独立可重定位插件 (`A:\MODS\*.s5p`, `"S5P1"` 格式)**
    - 链接基址 `0x00000000`，通过 `-mword-relocations -Wl,--emit-relocs` 编译并自动审计全量重定位表（仅允许 PC 相对重定位和 `R_ARM_ABS32` / `R_ARM_TARGET1`）。
-   - 加载器将其载入 **3 段合计 `1,268 KB`（`1.24 MiB`）RWX 插件竞技场**（`0x07205000` 392K + `0x07140000` 768K + `0x070DD000` 108K，Best-Fit 自动排布），逐项完成 IEEE CRC32 校验、基址重定位、`bss` 清零、4 核 I-Cache 同步（`ICIALLUIS`），并按 `LIST.TXT` 顺序调用 `s5_plugin_init(const S5CoreApi *api)`。
+   - 加载器将其载入 **3 段合计 `1,012 KB` RWX 插件竞技场**（`0x07205000` 392K + `0x07140000` 512K + `0x070DD000` 108K，Best-Fit 自动排布；另保留 `0x071C0000` 256K 作为 DevLink USB-C PTP 暂存区），逐项完成 IEEE CRC32 校验、基址重定位、`bss` 清零、4 核 I-Cache 同步（`ICIALLUIS`），并按 `LIST.TXT` 顺序调用 `s5_plugin_init(const S5CoreApi *api)`。
 
 ## SD 卡部署结构（⚠️ 强制 FAT32 严格 8.3 文件名规范）
 

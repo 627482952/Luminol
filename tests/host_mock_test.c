@@ -40,12 +40,16 @@ static int      v_open_slot = -1;
 static uint32_t v_open_pos  = 0u;
 static int      v_sd_present = 1;
 static uint32_t v_commit_calls = 0u;
+static uint32_t v_mkdir_calls  = 0u;
+static char     v_last_mkdir[64];
 
 static void vsd_reset(void) {
     memset(v_files, 0, sizeof(v_files));
     v_open_slot = -1;
     v_open_pos = 0u;
     v_sd_present = 1;
+    v_mkdir_calls = 0u;
+    v_last_mkdir[0] = '\0';
 }
 
 static int vsd_find(const char *path) {
@@ -115,6 +119,19 @@ uint32_t s5_fw_fs_read(uint32_t fd, void *b, uint32_t fl, uint32_t l, uint32_t z
     v_open_pos += n;
     st[0] = 0u; st[1] = n;
     return 0u;
+}
+uint32_t s5_fw_fs_seek(uint32_t fd, uint32_t offset, uint32_t whence) {
+    int idx = (int)fd - 1;
+    assert(idx >= 0 && idx < (int)VSD_MAX_FILES && v_files[idx].used);
+    if (whence == 0u)
+        v_open_pos = offset;
+    return 0u;
+}
+int32_t s5_fw_fs_mkdir(const char *path) {
+    v_mkdir_calls++;
+    strncpy(v_last_mkdir, path ? path : "", sizeof(v_last_mkdir) - 1u);
+    v_last_mkdir[sizeof(v_last_mkdir) - 1u] = '\0';
+    return 0;
 }
 uint32_t s5_fw_fs_close(uint32_t fd, uint32_t fl) { (void)fd; (void)fl; v_open_slot = -1; return 0u; }
 uint32_t s5_fw_egl_query_surface(uint32_t d, uint32_t s, uint32_t a, int32_t *v) { (void)d; (void)s; *v = (a == 0x3057u) ? 960 : 640; return 1u; }
@@ -779,8 +796,84 @@ static void test_devlink_and_ownership(void) {
     dl_send_cmd(S5_PTP_OP_FILE_READ, 8u, 0u, 64u, 0u);
     assert(v_ptp_tx_len == 12u + 5u && memcmp(v_ptp_tx_buf + 12u, "WORLD", 5u) == 0);
     dl_complete_data_in();
-    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK && v_ptp_resp.param[0] == 5u);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK &&
+           v_ptp_resp.param[0] == 5u && v_ptp_resp.param[1] == 1u);
     dl_complete_resp();
+
+    /* Multi-chunk streaming FILE_WRITE (> 4 KiB stage cap!) + auto-mkdir + chunked FILE_READ */
+    assert(S5_OSD_FB_STRIDE == 1024u && S5_OSD_FB_BYTES == 1024u * 640u * 4u);
+    static uint8_t big_src[6000];
+    static uint8_t big_dst[6000];
+    for (uint32_t i = 0u; i < sizeof(big_src); ++i) big_src[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+
+    static uint8_t sw_pkt[12 + 64 + 3000];
+    /* Chunk 1: OPEN | MKDIR, path + first 2500 B */
+    memset(sw_pkt, 0, sizeof(sw_pkt));
+    clen = 12u + 64u + 2500u; cop = S5_PTP_OP_FILE_WRITE; ctid = 9u;
+    memcpy(sw_pkt + 0, &clen, 4u); memcpy(sw_pkt + 4, &ctype, 2u);
+    memcpy(sw_pkt + 6, &cop, 2u);  memcpy(sw_pkt + 8, &ctid, 4u);
+    memcpy(sw_pkt + 12, "A:\\SUB\\BIG.BIN", 14u);
+    memcpy(sw_pkt + 12 + 64, big_src, 2500u);
+    v_mkdir_calls = 0u; v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_FILE_WRITE, 9u, 64u + 2500u, S5_DEVLINK_FWR_OPEN | S5_DEVLINK_FWR_MKDIR, 0u);
+    S5PtpRxInfo rx_s1 = { 1u, {0, 0, 0}, (uintptr_t)sw_pkt, clen };
+    S5PtpMsg ms1 = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_s1, 4u };
+    s5_devlink_handle_msg(&ms1);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK && v_ptp_resp.param[1] == 2500u);
+    assert(v_mkdir_calls == 1u && strcmp(v_last_mkdir, "A:\\SUB") == 0);
+    dl_complete_resp();
+
+    /* Chunk 2: CONT, next 2000 B */
+    clen = 12u + 2000u; ctid = 10u;
+    memcpy(sw_pkt + 0, &clen, 4u); memcpy(sw_pkt + 8, &ctid, 4u);
+    memcpy(sw_pkt + 12, big_src + 2500u, 2000u);
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_FILE_WRITE, 10u, 2000u, S5_DEVLINK_FWR_CONT, 0u);
+    S5PtpRxInfo rx_s2 = { 1u, {0, 0, 0}, (uintptr_t)sw_pkt, clen };
+    S5PtpMsg ms2 = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_s2, 4u };
+    s5_devlink_handle_msg(&ms2);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK && v_ptp_resp.param[1] == 2000u);
+    dl_complete_resp();
+
+    /* Chunk 3: CONT | CLOSE, final 1500 B */
+    clen = 12u + 1500u; ctid = 11u;
+    memcpy(sw_pkt + 0, &clen, 4u); memcpy(sw_pkt + 8, &ctid, 4u);
+    memcpy(sw_pkt + 12, big_src + 4500u, 1500u);
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_FILE_WRITE, 11u, 1500u, S5_DEVLINK_FWR_CONT | S5_DEVLINK_FWR_CLOSE, 0u);
+    S5PtpRxInfo rx_s3 = { 1u, {0, 0, 0}, (uintptr_t)sw_pkt, clen };
+    S5PtpMsg ms3 = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_s3, 4u };
+    s5_devlink_handle_msg(&ms3);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK && v_ptp_resp.param[1] == 1500u);
+    dl_complete_resp();
+
+    /* Read back 6,000 B across 2 chunks (3000 + 3000) via SET_PATH + FILE_READ */
+    memset(sp_pkt + 12, 0, 64u);
+    clen = sizeof(sp_pkt); cop = S5_PTP_OP_SET_PATH; ctid = 12u;
+    memcpy(sp_pkt + 0, &clen, 4u); memcpy(sp_pkt + 6, &cop, 2u); memcpy(sp_pkt + 8, &ctid, 4u);
+    memcpy(sp_pkt + 12, "A:\\SUB\\BIG.BIN", 14u);
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_SET_PATH, 12u, 0u, 0u, 0u);
+    S5PtpRxInfo rx_sp2 = { 1u, {0, 0, 0}, (uintptr_t)sp_pkt, (uint32_t)sizeof(sp_pkt) };
+    S5PtpMsg msp2 = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_sp2, 4u };
+    s5_devlink_handle_msg(&msp2);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK);
+    dl_complete_resp();
+
+    uint32_t got_tot = 0u;
+    for (uint32_t step = 0u; step < 3u; ++step) {
+        v_ptp_tx_len = 0u; v_ptp_resp_cnt = 0u;
+        dl_send_cmd(S5_PTP_OP_FILE_READ, 13u + step, got_tot, 2500u, 0u);
+        uint32_t chunk_n = (v_ptp_tx_len >= 12u) ? (v_ptp_tx_len - 12u) : 0u;
+        assert(got_tot + chunk_n <= sizeof(big_dst));
+        if (chunk_n > 0u) memcpy(big_dst + got_tot, v_ptp_tx_buf + 12u, chunk_n);
+        got_tot += chunk_n;
+        dl_complete_data_in();
+        assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK && v_ptp_resp.param[0] == chunk_n);
+        dl_complete_resp();
+        if (v_ptp_resp.param[1] == 1u) break;
+    }
+    assert(got_tot == sizeof(big_src) && memcmp(big_src, big_dst, sizeof(big_src)) == 0);
 
     s5_devlink_set_transport(0);
 }

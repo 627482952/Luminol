@@ -243,8 +243,8 @@ def main() -> None:
             vq.enable_normal_mmu(g, trap=RET_TRAP)
 
             vg = vq.OpenVGCanvas(960, 640)
-            h, _counts, _canvas = vq.make_hle(sd, vg)
-            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
+            h, counts, _canvas = vq.make_hle(sd, vg)
+            for a in list(h) + [0x064759CA, 0x06475E66, 0x06642F60, 0x0685942E]:
                 g.bp(a)
 
             # Boot S5_DK.BIN cleanly via Stage-1 soft-key trigger
@@ -367,12 +367,21 @@ def main() -> None:
             assert info4["arena_used_bytes"] == 0, f"Expected tail arena reclaimed to 0, got {info4['arena_used_bytes']}"
             print("[PASS] DevLink Test 6 (Hot-Unload v_patch.s5p): all 7 sites 100% restored to stock, arena reclaimed!")
 
-            # --- Test 7: KEY_INJECT + FILE_WRITE (MC801E.UPD blocked) + SET_PATH/FILE_READ + LOG_READ ---
+            # --- Test 7: Thread-safe KEY_INJECT via 0x06475E62 uiTSK heartbeat + FILE_WRITE/READ + LOG_READ ---
+            hb_before = counts["orig_ui_heartbeat"]
             rc, _, _ = drv.transact(s5_dev.OP_KEY_INJECT, (0x100,))
             assert rc == s5_dev.PTP_RC_OK
-            vq.run_thumb(g, int(exp["s5_ui_drain_injected_key"], 16), 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            # Execute the REAL hooked uiTSK heartbeat BL @ 0x06475E62 (BL ui_hook_heartbeat -> stock 0x06832C1C)!
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            assert counts["orig_ui_heartbeat"] == hb_before + 1, "ui_hook_heartbeat did not chain to 0x06832C1C!"
             _, _, ping5 = drv.transact(s5_dev.OP_PING)
             assert s5_dev.parse_devlink_info(ping5)["ui_visible"] == 1
+
+            rc, _, _ = drv.transact(s5_dev.OP_KEY_INJECT, (0x101,))
+            assert rc == s5_dev.PTP_RC_OK
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            _, _, ping6 = drv.transact(s5_dev.OP_PING)
+            assert s5_dev.parse_devlink_info(ping6)["ui_visible"] == 0
 
             bad_fw = b"A:\\MC801E.UPD".ljust(64, b"\x00") + b"BAD"
             rc, _, _ = drv.transact(s5_dev.OP_FILE_WRITE, (len(bad_fw),), data_out=bad_fw)
@@ -384,18 +393,70 @@ def main() -> None:
             rc, _, _ = drv.transact(s5_dev.OP_SET_PATH, (), data_out=b"A:\\DLTEST.TXT".ljust(64, b"\x00"))
             assert rc == s5_dev.PTP_RC_OK
             rc, rpars, rdata = drv.transact(s5_dev.OP_FILE_READ, (0, 64))
-            assert rc == s5_dev.PTP_RC_OK and rpars[0] == 16 and rdata == b"DEVLINK_OK_12345"
+            assert rc == s5_dev.PTP_RC_OK and rpars == (16, 1) and rdata == b"DEVLINK_OK_12345"
 
             rc, _, log_bytes = drv.transact(s5_dev.OP_LOG_READ, (0,))
             assert rc == s5_dev.PTP_RC_OK and b"[devlink] hot_load OK" in log_bytes
+            print("[PASS] DevLink Test 7 (uiTSK Heartbeat KEY_INJECT + UPD Block + Legacy FILE_WRITE/READ + LOG_READ): PASS!")
+
+            # --- Test 8: Unlimited-size (>256 KiB) streaming FILE_WRITE + auto-mkdir + FILE_READ + 1024-stride SCREEN_GRAB ---
+            big_size = 300 * 1024  # 307,200 B (> 256 KiB staging buffer!)
+            big_src = bytes(((i * 73 + 19) & 0xFF) for i in range(big_size))
+            split_at = 180 * 1024
+            mkdir_before = counts["fs_mkdir"]
+            c1_payload = b"A:\\BG\\BIG.S5B".ljust(64, b"\x00") + big_src[:split_at]
+            rc, pars, _ = drv.transact(
+                s5_dev.OP_FILE_WRITE,
+                (len(c1_payload), s5_dev.FWR_OPEN | s5_dev.FWR_MKDIR),
+                data_out=c1_payload,
+                out_chunk_size=12288,
+            )
+            assert rc == s5_dev.PTP_RC_OK and pars == (0, split_at), f"Stream chunk 1 failed: rc=0x{rc:X} pars={pars}"
+            assert counts["fs_mkdir"] == mkdir_before + 1, "Auto-mkdir did not create parent A:\\BG!"
+
+            c2_payload = big_src[split_at:]
+            rc, pars, _ = drv.transact(
+                s5_dev.OP_FILE_WRITE,
+                (len(c2_payload), s5_dev.FWR_CONT | s5_dev.FWR_CLOSE),
+                data_out=c2_payload,
+                out_chunk_size=12288,
+            )
+            assert rc == s5_dev.PTP_RC_OK and pars == (0, len(c2_payload)), f"Stream chunk 2 failed: rc=0x{rc:X} pars={pars}"
+            assert sd.get("A:\\BG\\BIG.S5B") == big_src, "Streamed 300 KiB file content mismatch on SD!"
+
+            # Unlimited-size FILE_READ back in 48 KiB chunks (fits 64 KiB MOCK_TX_BUF)
+            rc, _, _ = drv.transact(s5_dev.OP_SET_PATH, (), data_out=b"A:\\BG\\BIG.S5B".ljust(64, b"\x00"))
+            assert rc == s5_dev.PTP_RC_OK
+            got_buf = bytearray()
+            off = 0
+            while True:
+                rc, rpars, rchunk = drv.transact(s5_dev.OP_FILE_READ, (off, 49152))
+                assert rc == s5_dev.PTP_RC_OK and rpars[0] == len(rchunk)
+                got_buf.extend(rchunk)
+                off += len(rchunk)
+                if not rchunk or rpars[1] == 1:
+                    break
+            assert bytes(got_buf) == big_src, f"Streamed FILE_READ mismatch ({len(got_buf)} != {big_size})"
+
+            # Full 1024-stride SCREEN_GRAB tail check + Pillow ABGR pixel decode verification
+            tail_off = s5_dev.OSD_FB_BYTES - 16
+            amber_px = bytes([0xFF, 0x14, 0xAD, 0xF0]) * 4  # [A,B,G,R] -> RGBA(240,173,20,255)
+            g.wmem(0x0DA0A800 + tail_off, amber_px)
+            rc, spars, sdata = drv.transact(s5_dev.OP_SCREEN_GRAB, (tail_off, 16, 0))
+            assert rc == s5_dev.PTP_RC_OK and spars == (tail_off, 16) and sdata == amber_px
+            from PIL import Image
+            px_rgba = Image.frombytes("RGBA", (4, 1), sdata, "raw", "ABGR").getpixel((0, 0))
+            assert px_rgba == (240, 173, 20, 255), f"ABGR decode mismatch: {px_rgba}"
 
             # core_shutdown() MUST restore 0x07F6943E byte-for-byte to stock!
             vq.run_thumb(g, int(exp["core_shutdown"], 16), 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert g.rmem(VA_PTP_CALLSITE, 4) == STOCK_PTP_BL, "0x07F6943E not restored by core_shutdown!"
-            print("[PASS] DevLink Test 7 (KEY_INJECT + FILE_WRITE/READ + LOG_READ + core_shutdown restore): 100% PASS!")
+            print(
+                "[PASS] DevLink Test 8 (300 KiB Streaming Put/Get + Auto-mkdir + 1024-Stride ABGR Screen + core_shutdown): PASS!"
+            )
 
     dt = time.perf_counter() - t0
-    print(f"\n[PASS] ALL 7/7 LUMINOL DEVLINK CORTEX-A7 QEMU E2E TESTS PASSED in {dt:.2f}s!")
+    print(f"\n[PASS] ALL 8/8 LUMINOL DEVLINK CORTEX-A7 QEMU E2E TESTS PASSED in {dt:.2f}s!")
 
 
 if __name__ == "__main__":

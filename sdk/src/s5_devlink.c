@@ -43,6 +43,8 @@ static uint32_t   s_rx_expected  = 0u;
 static uint32_t   s_rx_chunks    = 0u;
 static S5PtpHdr   s_cmd_snap;
 static char       s_staged_path[64];
+static uint32_t   s_wr_fd        = 0u;
+static uint8_t    s_wr_open      = 0u;
 
 static uint16_t   s_pending_rc     = S5_PTP_RC_OK;
 static uint32_t   s_pending_npar   = 0u;
@@ -336,6 +338,14 @@ static void dl_exec_screen_grab(uint32_t byte_off, uint32_t len, uint32_t fb_idx
     dl_begin_data_in((const void *)(uintptr_t)(fb_base + byte_off), n, S5_PTP_RC_OK, pars, 2u);
 }
 
+static void dl_close_wr_stream(void) {
+    if (s_wr_open) {
+        s5_file_stream_close(s_wr_fd);
+        s_wr_open = 0u;
+        s_wr_fd   = 0u;
+    }
+}
+
 static void dl_exec_file_read(uint32_t off, uint32_t req_len) {
     if (!dl_validate_sd_path(s_staged_path, 0)) {
         dl_reply_now(S5_PTP_RC_INVALID_PARAM, 0, 0u);
@@ -347,31 +357,30 @@ static void dl_exec_file_read(uint32_t off, uint32_t req_len) {
         dl_reply_now(S5_PTP_RC_GENERAL_ERROR, 0, 0u);
         return;
     }
-    uint32_t total = 0u;
-    if (s5_file_read_all(s_staged_path, buf, cap, &total) != S5_OK) {
+    uint32_t n = (req_len == 0u || req_len > cap) ? cap : req_len;
+    if (n > S5_DEVLINK_MAX_TX_CHUNK) n = S5_DEVLINK_MAX_TX_CHUNK;
+    uint32_t got = 0u;
+    uint32_t eof = 0u;
+    if (s5_file_read_chunk(s_staged_path, off, buf, n, &got, &eof) != S5_OK) {
         dl_reply_now(S5_PTP_RC_OBJ_NOT_FOUND, 0, 0u);
         return;
     }
-    if (off >= total) {
-        uint32_t pars[2] = { total, 0u };
-        dl_begin_data_in(buf, 0u, S5_PTP_RC_OK, pars, 2u);
-        return;
-    }
-    uint32_t rem = total - off;
-    uint32_t n = (req_len == 0u || req_len > rem) ? rem : req_len;
-    if (n > S5_DEVLINK_MAX_TX_CHUNK) n = S5_DEVLINK_MAX_TX_CHUNK;
-    uint32_t pars[2] = { total, n };
-    dl_begin_data_in(buf + off, n, S5_PTP_RC_OK, pars, 2u);
+    uint32_t pars[2] = { got, eof };
+    dl_begin_data_in(buf, got, S5_PTP_RC_OK, pars, 2u);
 }
 
 static void dl_finish_data_out(void) {
     if (s_rx_overflow) {
+        if (s_active_op == S5_PTP_OP_FILE_WRITE)
+            dl_close_wr_stream();
         dl_reply_now(S5_PTP_RC_STORE_FULL, 0, 0u);
         return;
     }
     uint32_t cap = 0u;
     uint8_t *buf = tr_stage_buf(&cap);
     if (!buf) {
+        if (s_active_op == S5_PTP_OP_FILE_WRITE)
+            dl_close_wr_stream();
         dl_reply_now(S5_PTP_RC_GENERAL_ERROR, 0, 0u);
         return;
     }
@@ -398,9 +407,10 @@ static void dl_finish_data_out(void) {
             sd_path[1] = ':'; sd_path[2] = '\\';
             sd_path[3] = 'M'; sd_path[4] = 'O'; sd_path[5] = 'D'; sd_path[6] = 'S'; sd_path[7] = '\\';
             dl_copy_zstr(sd_path + 8u, (uint32_t)sizeof(sd_path) - 8u, (const uint8_t *)name, 32u);
-            if (dl_validate_sd_path(sd_path, 1) &&
-                s5_file_write_all(sd_path, s5p, s5p_len) == S5_OK) {
-                persisted = 1u;
+            if (dl_validate_sd_path(sd_path, 1)) {
+                s5_file_mkdir_parents(sd_path);
+                if (s5_file_write_all(sd_path, s5p, s5p_len) == S5_OK)
+                    persisted = 1u;
             }
         }
 
@@ -436,20 +446,52 @@ static void dl_finish_data_out(void) {
     }
 
     if (s_active_op == S5_PTP_OP_FILE_WRITE) {
-        if (s_rx_off < 64u) {
-            dl_reply_now(S5_PTP_RC_INVALID_PARAM, 0, 0u);
-            return;
+        uint32_t flags = s_cmd_snap.param[1];
+        if (flags == 0u) {
+            /* Legacy single-shot mode: [path[64] | data] with auto-mkdir + close */
+            flags = S5_DEVLINK_FWR_OPEN | S5_DEVLINK_FWR_CLOSE | S5_DEVLINK_FWR_MKDIR;
         }
-        char path[64];
-        dl_copy_zstr(path, sizeof(path), buf, 64u);
-        if (!dl_validate_sd_path(path, 1)) {
-            dl_reply_now(S5_PTP_RC_INVALID_PARAM, 0, 0u);
-            return;
+
+        const uint8_t *data = buf;
+        uint32_t dlen = s_rx_off;
+
+        if (flags & S5_DEVLINK_FWR_OPEN) {
+            dl_close_wr_stream();
+            if (s_rx_off < 64u) {
+                dl_reply_now(S5_PTP_RC_INVALID_PARAM, 0, 0u);
+                return;
+            }
+            char path[64];
+            dl_copy_zstr(path, sizeof(path), buf, 64u);
+            if (!dl_validate_sd_path(path, 1)) {
+                dl_reply_now(S5_PTP_RC_INVALID_PARAM, 0, 0u);
+                return;
+            }
+            uint32_t fd = 0u;
+            int orc = s5_file_stream_open(path, (flags & S5_DEVLINK_FWR_MKDIR) ? 1 : 0, &fd);
+            if (orc != S5_OK) {
+                uint32_t pars[2] = { 1u, 0u };
+                dl_reply_now(S5_PTP_RC_GENERAL_ERROR, pars, 2u);
+                return;
+            }
+            s_wr_fd   = fd;
+            s_wr_open = 1u;
+            data      = buf + 64u;
+            dlen      = s_rx_off - 64u;
+        } else {
+            if (!(flags & (S5_DEVLINK_FWR_CONT | S5_DEVLINK_FWR_CLOSE)) || !s_wr_open) {
+                dl_reply_now(S5_PTP_RC_INVALID_PARAM, 0, 0u);
+                return;
+            }
         }
-        const uint8_t *data = buf + 64u;
-        uint32_t dlen = s_rx_off - 64u;
-        int wrc = s5_file_write_all(path, data, dlen);
-        uint32_t pars[2] = { (uint32_t)((wrc == S5_OK) ? 0u : 1u), dlen };
+
+        int wrc = S5_OK;
+        if (dlen > 0u)
+            wrc = s5_file_stream_write(s_wr_fd, data, dlen);
+        if (wrc != S5_OK || (flags & S5_DEVLINK_FWR_CLOSE))
+            dl_close_wr_stream();
+
+        uint32_t pars[2] = { (uint32_t)((wrc == S5_OK) ? 0u : 1u), (wrc == S5_OK) ? dlen : 0u };
         dl_reply_now((wrc == S5_OK) ? S5_PTP_RC_OK : S5_PTP_RC_GENERAL_ERROR, pars, 2u);
         return;
     }
@@ -647,10 +689,13 @@ void s5_devlink_init(void) {
     s_rx_chunks    = 0u;
     s_rx_overflow  = 0u;
     s_staged_path[0] = '\0';
+    s_wr_fd        = 0u;
+    s_wr_open      = 0u;
     s5_devlink_poll_heal();
 }
 
 void s5_devlink_shutdown(void) {
+    dl_close_wr_stream();
     if (s_hk_ptp != S5_HOOK_INVALID_ID) {
         (void)s5_hook_remove(s_hk_ptp);
         s_hk_ptp = S5_HOOK_INVALID_ID;
