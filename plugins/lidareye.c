@@ -1,5 +1,9 @@
 /* LidarEye Plugin: lidareye.s5p (strict FAT32 8.3)
  *
+ * [UNSTABLE / EXPERIMENTAL TEST BUILD — 不稳定测试版]
+ * Verified in Cortex-A7 QEMU against stock MC801 V2.90 binaries, but NOT yet
+ * validated on real camera hardware with a physical DJI LiDAR Range Finder.
+ *
  * Unlocks Panasonic Lumix DC-S5D's DJI LiDAR Range Finder USB-C PTP focus control
  * on hardware-identical DC-S5 (MC801 V2.90) bodies with ZERO NAND/EEPROM writes:
  *
@@ -357,6 +361,14 @@ static void eye_fmt_last_params(void *ctx, char *buf, uint32_t cap) {
     }
 }
 
+static void eye_fmt_version(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    uint32_t pos = 0u;
+    if (!buf || cap < 8u) return;
+    buf[0] = '\0';
+    s5_str_append(buf, &pos, cap, "不稳定测试版(待实机验证)");
+}
+
 static void eye_act_reset_recheck(void *ctx) {
     (void)ctx;
     s_cmd31_hits  = 0u;
@@ -402,7 +414,7 @@ int s5_plugin_init(const S5CoreApi *api) {
     S5UiHandle l1 = api->ui_add_l1_tab("LidarEye", FOURCC_LEYE);
     if (l1 < 0) return -10;
 
-    static const S5UiItemSpec items[6] = {
+    static const S5UiItemSpec items[7] = {
         {
             .plugin_fourcc = FOURCC_LEYE, .item_id = 1u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
@@ -441,14 +453,20 @@ int s5_plugin_init(const S5CoreApi *api) {
             .label = "清零遥测并重检",
             .on_action = eye_act_reset_recheck,
         },
+        {
+            .plugin_fourcc = FOURCC_LEYE, .item_id = 7u, .kind = S5_UI_INFO,
+            .flags = S5_UI_FLAG_DISABLED,
+            .label = "版本与状态",
+            .format_val = eye_fmt_version,
+        },
     };
 
-    for (uint32_t i = 0u; i < 6u; ++i) {
+    for (uint32_t i = 0u; i < 7u; ++i) {
         if (api->ui_register_item(l1, &items[i]) < 0)
             return -11;
     }
 
     api->trace_push('E');
-    api->log_str("[lidareye] LidarEye ready (0x03010031/32 + EEPROM-safe DC-S5D spoof)\n");
+    api->log_str("[lidareye] LidarEye [UNSTABLE/TEST] ready (0x03010031/32 + EEPROM-safe DC-S5D spoof)\n");
     return 0;
 }

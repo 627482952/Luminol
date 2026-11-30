@@ -12,7 +12,7 @@
 - **3-Layer Architecture**:
   1. **Base ROM (`S5___V29_DEVKIT_BASE.bin`)**: Flashed once (UPD shell `0x0300` Ver 3.0 → `S5___V30.BIN`; flashed body `0x0200` Ver 2.0 @ `0x063B0000/02`). Contains Safe-Updater v2.1 (`5,224 B` @ `0x070F8000`) + Stage-1 Loader (`0x070FA000`). **47/48 partitions 0-byte diff vs official V2.90.**
   2. **Hot-Pluggable Core (`A:\S5_DK.BIN`, ~39 KB payload / ~127 KB total)**: Loaded from SD at boot into `0x07100000` (`256 KiB` slot). Runs Chained Hook Engine, Native FDL Vector-Font UI (`Luminol` menu), KV Store, **Core Managed `16 MiB` DRAM Heap (`s5_heap` via official `0x067E2E80` + `4.92 MiB` PB3 fallback)**, USB-C PTP DevLink (`0x07F6943E`), and `S5P1` Coalescing Plugin Loader. **Zero NAND reflash for Core/UI/Plugin updates.**
-  3. **Relocatable Plugins (`A:\MODS\*.s5p`, `S5P1` ABI v2)**: Explicitly listed in `A:\MODS\LIST.TXT` (line order = init = hook chain = UI order). Built-in: `lut17.s5p`, `v_patch.s5p`, `sfx.s5p` (optional), `menu_bg.s5p` (optional), `lidareye.s5p` (optional), `neontst.s5p` (self-test).
+  3. **Relocatable Plugins (`A:\MODS\*.s5p`, `S5P1` ABI v2)**: Explicitly listed in `A:\MODS\LIST.TXT` (line order = init = hook chain = UI order). Built-in: `lut17.s5p`, `v_patch.s5p`, `sfx.s5p` (optional), `menu_bg.s5p` (optional), `lidareye.s5p` (optional, unstable/test), `neontst.s5p` (self-test).
 
 ```text
 Luminol/

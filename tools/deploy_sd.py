@@ -311,6 +311,8 @@ def build_list_txt(available_plugins: list[str], enable_sfx: bool, enable_neon: 
     for p in sorted(available_plugins):
         low = p.lower()
         if low not in emitted:
+            if low == "lidareye.s5p":
+                lines.append("# Unstable test build (not yet real-hardware verified):")
             lines.append(f"# {p}")
             emitted.add(low)
 
