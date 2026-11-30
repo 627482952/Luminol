@@ -31,6 +31,11 @@
 #define S5_DEVLINK_STAGE_SIZE      0x00040000u
 #define S5_PLUGIN_ARENA2_ADDR      0x070DD000u  /* Arena 2 pre-gate cave: 108 KB RWX (0x070DD000..0x070F7FFF) */
 #define S5_PLUGIN_ARENA2_SIZE      0x0001B000u
+/* Real-HW verified 07_postboot3 tail cave (0x079FC000..0x07EE6FFF, 4.92 MiB RW, 0B NAND patch) */
+#define S5_CAVE_SFX_POOL_ADDR      0x079FC000u  /* 3.50 MiB (3,670,016 B): 28-slot native 48 kHz SFX pool */
+#define S5_CAVE_SFX_POOL_SIZE      0x00380000u
+#define S5_CAVE_MENUBG_POOL_ADDR   0x07D7C000u  /* 1.42 MiB (1,486,848 B): Luminol menu wallpaper pixel pool */
+#define S5_CAVE_MENUBG_POOL_SIZE   0x0016B000u
 #define S5_PLUGIN_ARENA_SEG_COUNT  3u
 #define S5_PLUGIN_ARENA_TOTAL_SIZE (S5_PLUGIN_ARENA_SIZE + S5_PLUGIN_ARENA1_SIZE + S5_PLUGIN_ARENA2_SIZE) /* 1,012 KB */
 #define S5_PLUGIN_MAX_COUNT        16u
@@ -122,7 +127,7 @@ typedef struct {
     int         (*kv_del)(S5KvHandle h, const char *key);
     int         (*kv_clear_self)(S5KvHandle h);
     int         (*kv_flush)(void);
-    /* Hot-Reload lifecycle extension (check struct_size before calling in older ABI v2 plugins) */
+    /* Hot-Reload lifecycle extension (check struct_size in older ABI v2 plugins) */
     int         (*register_deinit)(void (*deinit_fn)(void));
 } S5CoreApi;
 

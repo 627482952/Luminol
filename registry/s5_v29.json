@@ -24,8 +24,10 @@
       "app_state":         { "addr": "0x07200000", "size": "0x00002000", "owner": "sd_module",             "desc": "Core/UI shared runtime state (8KB)" },
       "persist_scratch":   { "addr": "0x07202000", "size": "0x00002000", "owner": "shared",                "desc": "Boot-loop breaker (+0x00) & 4KB ring log (+0x40) safely inside 03_program cave (avoids 20_osdover @ 0x0F000000!)" },
       "low_tramp_pool":    { "addr": "0x07204000", "size": "0x00001000", "owner": "sd_module",             "desc": "Low-VA Dynamic Hook Trampoline Pool (128 x 32B RWX = 2x S5_HOOK_MAX_NODES)" },
-      "plugin_arena":      { "addr": "0x07205000", "size": "0x00062000", "owner": "sd_module",             "desc": "Plugin Arena 0 primary (392KB RWX; total 3-segment arena = 1,012KB)" },
-      "high_tramp_pool":   { "addr": "0x879F7900", "size": "0x00004000", "owner": "sd_module",             "desc": "High-VA Dynamic Hook Trampoline Pool in 07_postboot3 RWX RAM (0B NAND patch!)" }
+      "plugin_arena":      { "addr": "0x07205000", "size": "0x00062000", "owner": "sd_module",             "desc": "Plugin Arena 0 primary (392KB RWX; total 3-segment arena = 1,012KB + 256KB DevLink stage)" },
+      "high_tramp_pool":   { "addr": "0x879F7900", "size": "0x00004000", "owner": "sd_module",             "desc": "High-VA Dynamic Hook Trampoline Pool in 07_postboot3 RWX RAM (0B NAND patch!)" },
+      "cave_sfx_pool":     { "addr": "0x079FC000", "size": "0x00380000", "owner": "plugin_sfx",            "desc": "Real-HW verified 07_postboot3 tail cave (3.50 MiB RW): 28-slot native 48 kHz custom SFX PCM pool" },
+      "cave_menubg_pool":  { "addr": "0x07D7C000", "size": "0x0016B000", "owner": "plugin_menubg",         "desc": "Real-HW verified 07_postboot3 tail cave (1.42 MiB RW): 960x640 RGB565 official menu wallpaper pool" }
     }
   },
   "protected_regions": [
@@ -173,6 +175,8 @@
     { "id": "egl_destroy_ctx_prologue",   "domain": "program",   "addr": "0x064C33EE", "kind": "inline_prologue", "expected_hex": "2de9f047" },
     { "id": "egl_swap_prologue",          "domain": "program",   "addr": "0x064C3CDA", "kind": "inline_prologue", "expected_hex": "2de9f041" },
     { "id": "power_off_dram_sleep_prologue","domain": "program", "addr": "0x0644F9BE", "kind": "inline_prologue", "expected_hex": "2de9f047" },
+    { "id": "pb1_page_compose_0",         "domain": "postboot1", "addr": "0x072895F8", "kind": "bl_callsite",     "expected_target": "0x072890D8" },
+    { "id": "pb1_page_compose_1",         "domain": "postboot1", "addr": "0x0728962E", "kind": "bl_callsite",     "expected_target": "0x072890D8" },
     { "id": "osd_get_char_prologue",      "domain": "postboot1", "addr": "0x073636AC", "kind": "inline_prologue", "expected_hex": "70b50446" },
     { "id": "osd_get_str_prologue",       "domain": "postboot1", "addr": "0x073636F2", "kind": "inline_prologue", "expected_hex": "70b50446" },
     { "id": "pb3_jpeg_desc_call",         "domain": "postboot3", "addr": "0x877537A2", "kind": "bl_callsite",     "expected_target": "0x87864ACC" }

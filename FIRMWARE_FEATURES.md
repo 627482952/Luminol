@@ -9,13 +9,13 @@
 
 | 组件 | 关键量化指标（已实机 + QEMU 验证） |
 | :--- | :--- |
-| **SSOT 注册表** (`registry/s5_v29.json`) | `65` Thumb-2 函数符号 + `8` RAM 变量/数组 + `18` Hook 指纹（含 `ui_heartbeat_call` `0x06475E62`）+ `47` 固件保护区间 |
+| **SSOT 注册表** (`registry/s5_v29.json`) | `65` Thumb-2 函数符号 + `8` RAM 变量/数组 + `20` Hook 指纹（含 `ui_heartbeat_call` 与 `pb1_page_compose_0/1`）+ `47` 固件保护区间 |
 | **底座固件** (`S5___V29_DEVKIT_BASE.bin`) | `90,238,464 B`；UPD 外壳 `0x0300` (Ver 3.0 → `S5___V30.BIN`) / 机身显示 `0x0200` (Ver 2.0 @ `0x063B0000/02`)；外层 CRC32 `0x6FCC4855`；47/48 分区与官方 0 字节差异 |
 | **机内硬门禁** (Safe-Updater v2.1) | `0x070F8000` (`5,224 B`，SHA-256 `592421bf...`)；**48 个核心保护区（`1,965,678 B`）** + 23 不可解锁硬锁分区；通道 4 与附件 UPD v2 自动直通 |
 | **核心运行时** (`A:\S5_DK.BIN`) | `payload ≈ 36,672 B` + `bss ≈ 92,416 B` = `129,088 / 262,144 B`（含 USB-C PTP DevLink 运行时，余量 `~130 KiB`）；官方原生 FDL 矢量字库（0 TTF 依赖）；`Zero-FPU` / `Zero-ARM-BLX` / `max_stack <= 1,024 B` |
-| **插件竞技场与 DevLink 暂存** | 3 段 Best-Fit 插件竞技场总容量 **`1,012 KiB`** = Arena 0 `0x07205000` (`392K`) + Arena 1 `0x07140000` (`512K`) + Arena 2 `0x070DD000` (`108K`)；另独立划出 **`256 KiB` DevLink 暂存区**（`0x071C0000`，详见 [`docs/DEVLINK_USB_PTP.md`](docs/DEVLINK_USB_PTP.md)）；最多 `16` 个并发插件 |
+| **插件竞技场与扩展数据洞** | 3 段 Best-Fit 插件竞技场总容量 **`1,012 KiB`** = Arena 0 `0x07205000` (`392K`) + Arena 1 `0x07140000` (`512K`) + Arena 2 `0x070DD000` (`108K`)；独立 **`256 KiB` DevLink 暂存区**（`0x071C0000`，详见 [`docs/DEVLINK_USB_PTP.md`](docs/DEVLINK_USB_PTP.md)）；实机验证 **`4.92 MiB` `07_postboot3` 数据尾洞**（`cave_sfx_pool` `3.50 MiB` @ `0x079FC000` + `cave_menubg_pool` `1.42 MiB` @ `0x07D7C000`）；最多 `16` 个并发插件 |
 | **运行时防火墙** (`s5_redlines.h`) | **`49` 个不可 Hook 红线区间**（47 固件红线 + `0x070F8000` 门禁 + `0x070FA000` Loader）；动态 Hook 上限 `32` 站 / `64` 节点 |
-| **自动化验证矩阵** | `doctor.py` 12 项体检 + 8 大 QEMU 套件（L2: `core` 14 / `neon` 15 / `vpatch` 6 / `lut17` 6 / `sfx` 5 / `devlink` 8；L3: `pvc03v` 6 实机锚点 + `deploy`） |
+| **自动化验证矩阵** | `doctor.py` 12 项体检 + 9 大 QEMU 套件（L2: `core` 14 / `neon` 15 / `vpatch` 6 / `lut17` 6 / `sfx` 5 / `devlink` 8 / `menubg`；L3: `pvc03v` 6 实机锚点 + `deploy`） |
 
 ---
 
@@ -110,7 +110,8 @@ Offset  Size  Field          说明
 | :--- | :---: | :--- |
 | **`lut17.s5p`** | 是 | **17³ & 33³ Direct-YCbCr 3D LUT 直出机内 JPEG**（Opt-in NEON + 3 核 SMP + 2×2 Bayer 抖动）+ 9³ 硬件 ISP 监看同步 + 复古石英红日期水印；通过 PC 工具 [`tools/bake_s5l.py`](tools/bake_s5l.py) 将 `.cube` 烘焙为严格 8.3 的 `.S5L` (`"S5L1"`) 放入 `A:\LUT\`（支持 `S5L.TXT` 清单或 `001..100.S5L` 自动扫描，最多 256 组，带空卡快速跳过优化） |
 | **`v_patch.s5p`** | 是 | 视频规格与码率扩展：录制时长/欧版限制解除、51 个隐藏 MOV QID 识别、5.4K Open Gate / 5.9K / ALL-I 与 300M 码率解锁（7 处 `03_program` 红线外安全 Hook，零触碰保护区与 `07_postboot3`） |
-| **`sfx.s5p`** | 可选 (`--enable-sfx`) | **28 槽机身提示音管理与 DMA 安全对焦音静音**：内置纯整数 RIFF/WAV 解析与 16.16 定点重采样，从 `A:\SFX\00.WAV..27.WAV`（回退 `DEF.WAV` / `B:\`）加载自定义 16-bit WAV（自动附加 `>= 2 KiB` 静音尾防 2× 环形 DMA 爆音），支持单槽试听与一键还原 |
+| **`sfx.s5p`** | 可选 (`--enable-sfx`) | **28 槽原生 48 kHz 流式机身提示音管理与 DMA 安全对焦音静音**：内置纯整数 RIFF/WAV 解析与 4 KiB 流式 16.16 定点在线重采样（落入 `3.50 MiB` `cave_sfx_pool`，自身 `.bss` 仅 `8.8 KiB`），从 `A:\SFX\00.WAV..27.WAV`（回退 `DEF.WAV` / `B:\`）加载自定义 16-bit WAV（自动附加 `>= 2 KiB` 静音尾防 2× 环形 DMA 爆音），支持单槽试听与一键还原 |
+| **`menu_bg.s5p`** | 可选 | **官方松下菜单 `960×640` RGB565 NEON 动态背景**：挂接 `05_postboot1` 页面合成器（`0x072895F8`/`0x0728962E`），从 `A:\BG\01.S5B..08.S5B`（[`tools/make_bg.py`](tools/make_bg.py) 生成）加载壁纸至 `1.42 MiB` `cave_menubg_pool`，提供 NEON 8 像素缓存条带混合（`15~22 ms`）、半透明磨砂斑马纹（`0x111111`）、精确 `alpha=0xFE` 哨兵防重染与 4 角 LiveView 零功耗门控 + LVF/非 `960×640` 自动停用 |
 | **`neontst.s5p`** | 自测专用 | Cortex-A7 4 核 VFPv4-D32 + NEONv2 寄存器保存/恢复与 `~478 KiB` 多段竞技场压力测试，写入 `A:\NEON.LOG`（实机 `15/15 PASS`） |
 
 ---
@@ -118,7 +119,7 @@ Offset  Size  Field          说明
 ## 6. 5 道 PC 端静态防变砖红线门禁
 
 每次执行 `build_devkit.py` 自动串行通过以下 5 关，任一失败即中止构建：
-1. **Gate 1 — 注册表指纹核验**：18 处 Hook 位点原厂字节与官方 `S5___V29.bin` 100% 匹配。
+1. **Gate 1 — 注册表指纹核验**：20 处 Hook 位点原厂字节与官方 `S5___V29.bin` 100% 匹配。
 2. **Gate 2 — 保护区越界审计**：全部 ROM 补丁严格避开 48/49 个核心保护区（含通道 4、校准、RTOS 内核）。
 3. **Gate 3 — 二进制代码卫生审计**：强制校验 `Zero-FPU`（Core/Loader 零浮点指令）、`Zero-ARM-BLX`、`max_stack <= 1,024 B` 及槽位体积上限。
 4. **Gate 4 — Safe-Updater v2.1 全量审计**：调用 `safe-updater/tools/verify_s5_v29_flash_safety.mjs --strict` 校验全部 48 分区、23 硬锁分区、外层 CRC32 与 `0x070F8000` 门禁哈希。

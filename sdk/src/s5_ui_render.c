@@ -115,7 +115,7 @@ static uint32_t ui_u8_to_f32(uint8_t v) {
     if (v == 0u) return 0x00000000u;
     if (v == 255u) return 0x3F800000u;
     uint32_t m = (uint32_t)v;
-    int exp = 127 - 8;
+    int exp = 127 - 1;
     while ((m & 0x80u) == 0u) {
         m <<= 1;
         exp--;
