@@ -46,7 +46,7 @@ flowchart TB
 | :--- | :--- | :--- |
 | **QEMU 机型** | `-M none -cpu cortex-a7`（上游原版 QEMU 即可运行） | `-M pvc03v -smp 4`（由 `./qemu/build_qemu.sh` 编译，同时兼容 `-M none`） |
 | **固件加载方式** | 直接加载解密出的 `03_program`/`05_postboot1`/`07_postboot3` + Python HLE 桩 | 零私有 dump 合成 132 MiB 物理 NAND 镜像，真实运行 `loader1 → loader2 → loader3 → 03_program` |
-| **任务与外设模型** | 单核片段执行；Python 精确模拟 FAT32 8.3 (`0xA402`)、OpenVG 2D 画布 + FDL 矢量字库、CDU YCbCr、Safe-Gate v2.1、3 段 `1,268 KiB` 插件压测 | 4 核 SMP + GICv2 + SP804 + 真实 287 μITRON 任务 + 软件 DMP SMAPH-H GPU 光栅化 + ADC/GPIO 物理按键矩阵 + NAND 控制器 |
+| **任务与外设模型** | 单核片段执行；Python 精确模拟 FAT32 8.3 (`0xA402`)、OpenVG 2D 画布 + FDL 矢量字库、CDU YCbCr、Safe-Gate v2.1、3 段 `1,012 KiB` 可合并插件压测与官方 `16 MiB` DRAM 分配器桩 | 4 核 SMP + GICv2 + SP804 + 真实 287 μITRON 任务 + 软件 DMP SMAPH-H GPU 光栅化 + ADC/GPIO 物理按键矩阵 + NAND 控制器 |
 | **最擅长抓出的 Bug** | Hook 链顺序/摘除/还原、KV A/B 断电回滚、休眠 EGL 句柄崩溃、17³ LUT RMSE、6K/sanitizer 回归、NEON 15/15 | 底座 `S5___V29_DEVKIT_BASE.bin` 冷启动崩溃、`scatter-load`/`postboot` 覆写 Stage-1/门禁 DRAM、原厂 GUI 与物理按键管线异常、意外 NAND `PROGRAM` 写盘 |
 | **未装 `pvc03v` 时的行为** | 强制运行 | 自动输出 `[SKIP]` 并返回 `0`（不阻塞上游标准 QEMU 用户；传 `--require-pvc03v` 可设为强检） |
 
@@ -67,8 +67,8 @@ flowchart TB
 3. **活体 DRAM 完整性校验（L3，6 处锚点）**：
    - 完整 287 任务与 960×640 原厂界面启动稳定后，`test_pvc03v_fullchain.py` 通过 `QmpUnixClient.read_phys_u32()` 校验物理 DRAM 中的 **Safe-Updater v2.1 门禁 (`0x070F8000`)、Stage-1 引导器 (`0x070FA000`)、两处触发 BL (`0x064759C6` / `0x06642F5C`)、机身显示版本 (`0x063B0000`) 及 `plugin_arena_2` (`0x070DD000` 全 `0xFF`)** 与预期逐字一致，确认冷启动全过程零覆写。
 4. **256 KiB `MOD_CODE` 水位预警与原生 FDL 零字体依赖**：
-   - `S5_DK.BIN` 已全面切换至官方 `05_postboot1` FDL 矢量字库（0 TTF 构建依赖，载荷 ~31 KB，含 `.bss` 共 ~123 KB）；
-   - `tools/build_devkit.py` 与 `tools/doctor.py` 均显式汇报 `S5_DK.BIN` 距 `256 KiB` 槽位上限的精确剩余字节（当前余量 ~139 KB），并在 `< 16 KB` 时给出告警。
+   - `S5_DK.BIN` 已全面切换至官方 `05_postboot1` FDL 矢量字库（0 TTF 构建依赖，载荷 ~39 KB，含 `.bss` 共 ~127 KB）；
+   - `tools/build_devkit.py` 与 `tools/doctor.py` 均显式汇报 `S5_DK.BIN` 距 `256 KiB` 槽位上限的精确剩余字节（当前余量 ~134 KB），并在 `< 16 KB` 时给出告警，同时审计 `.s5p` 静态 `.bss > 64 KiB` 膨胀风险。
 
 ---
 

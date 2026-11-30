@@ -5,6 +5,7 @@
 #include "s5_hook.h"
 #include "s5_ui_abi.h"
 #include "s5_kv_abi.h"
+#include "s5_heap_abi.h"
 
 /* ============================================================================
  * Lumix DC-S5 Relocatable Plugin ABI ("S5P1" / Core API v2) — Strictly Explicit LIST.TXT Only
@@ -32,6 +33,8 @@
 #define S5_PLUGIN_ARENA2_ADDR      0x070DD000u  /* Arena 2 pre-gate cave: 108 KB RWX (0x070DD000..0x070F7FFF) */
 #define S5_PLUGIN_ARENA2_SIZE      0x0001B000u
 /* Real-HW verified 07_postboot3 tail cave (0x079FC000..0x07EE6FFF, 4.92 MiB RW, 0B NAND patch) */
+#define S5_PB3_BASE_ADDR           0x07707000u  /* 07_postboot3.bin cached Low-VA load base */
+#define S5_PB3_LOAD_MAGIC          0x44414F4Cu  /* "LOAD" header magic once TID 254 loads postboot3 */
 #define S5_CAVE_SFX_POOL_ADDR      0x079FC000u  /* 3.50 MiB (3,670,016 B): 28-slot native 48 kHz SFX pool */
 #define S5_CAVE_SFX_POOL_SIZE      0x00380000u
 #define S5_CAVE_MENUBG_POOL_ADDR   0x07D7C000u  /* 1.42 MiB (1,486,848 B): Luminol menu wallpaper pixel pool */
@@ -129,6 +132,10 @@ typedef struct {
     int         (*kv_flush)(void);
     /* Hot-Reload lifecycle extension (check struct_size in older ABI v2 plugins) */
     int         (*register_deinit)(void (*deinit_fn)(void));
+    /* Managed Dynamic DRAM Heap (16 MiB official Bank-0 Cached slab + PB3 fallback; auto-reclaimed per plugin) */
+    void       *(*heap_alloc)(uint32_t size, uint32_t align);
+    void        (*heap_free)(void *ptr);
+    void        (*heap_get_stats)(S5HeapStats *out_stats);
 } S5CoreApi;
 
 typedef int  (*s5_plugin_init_fn)(const S5CoreApi *api); /* return 0=ok */
@@ -167,6 +174,8 @@ int      s5_plugin_register_deinit(s5_plugin_deinit_fn deinit_fn);
 int      s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_len,
                             uint32_t *out_slot, uint32_t *out_load_base, int32_t *out_init_rc);
 int      s5_plugin_unload(const char *name);
+void     s5_plugin_deinit_all(void);
+int32_t  s5_plugin_find_owner_by_pc(uintptr_t pc);
 uint32_t s5_plugin_arena_free_bytes(void);
 void     s5_plugin_trace_push(char tag);
 void     s5_plugin_trace_clear(void);

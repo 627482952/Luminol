@@ -138,6 +138,10 @@
     { "name": "s5_fw_audio_play_ex",      "domain": "program",   "addr": "0x0647994C", "isa": "thumb", "kind": "func", "ret": "void",     "args": "uint32_t sound_id, uint32_t arg", "group": "audio" },
     { "name": "s5_fw_adc_read",           "domain": "program",   "addr": "0x0659ED98", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint32_t ch, uint32_t count, uint16_t *dst", "group": "hw" },
     { "name": "s5_fw_power_off_dram_sleep","domain": "program",  "addr": "0x0644F9BE", "isa": "thumb", "kind": "func", "ret": "void",     "args": "void", "group": "hw" },
+    { "name": "s5_fw_dram_alloc",         "domain": "program",   "addr": "0x067E2E80", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "uint32_t size, uint32_t tag, uint32_t flags", "group": "mem" },
+    { "name": "s5_fw_dram_free",          "domain": "program",   "addr": "0x067E2F40", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint32_t handle", "group": "mem" },
+    { "name": "s5_fw_dram_get_addr",      "domain": "program",   "addr": "0x067E30C8", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "uint32_t handle", "group": "mem" },
+    { "name": "s5_fw_dram_get_size",      "domain": "program",   "addr": "0x067E310C", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "uint32_t handle", "group": "mem" },
     { "name": "s5_fw_memcmp",             "domain": "program",   "addr": "0x0672D660", "isa": "thumb", "kind": "func", "ret": "int",      "args": "const void *a, const void *b, uint32_t n", "group": "libc" },
     { "name": "s5_fw_sha256",             "domain": "program",   "addr": "0x068C3384", "isa": "thumb", "kind": "func", "ret": "void",     "args": "const void *data, uint32_t len, uint8_t *out32", "group": "crypto" },
 

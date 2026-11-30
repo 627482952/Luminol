@@ -878,11 +878,59 @@ static void test_devlink_and_ownership(void) {
     s5_devlink_set_transport(0);
 }
 
+static void test_heap_service(void) {
+    s5_heap_init();
+    S5HeapStats st;
+    s5_heap_get_stats(&st);
+    /* Lazy init: 0 bytes consumed until first allocation */
+    assert(st.backend == S5_HEAP_BACKEND_NONE && st.pool_size == 0u && st.alloc_count == 0u);
+
+    /* Allocate 3 blocks across 2 owners with varied alignments (default 64B, 256B, 4096B) */
+    void *a = s5_heap_alloc_for_owner(1000u, 0u, 1);
+    void *b = s5_heap_alloc_for_owner(8192u, 256u, 2);
+    void *c = s5_heap_alloc_for_owner(4000u, 4096u, 1);
+    assert(a != 0 && b != 0 && c != 0);
+    assert((((uintptr_t)a) & 63u) == 0u);
+    assert((((uintptr_t)b) & 255u) == 0u);
+    assert((((uintptr_t)c) & 4095u) == 0u);
+
+    memset(a, 0xAA, 1000u);
+    memset(b, 0xBB, 8192u);
+    memset(c, 0xCC, 4000u);
+
+    s5_heap_get_stats(&st);
+    assert(st.backend == S5_HEAP_BACKEND_HOST_MOCK);
+    assert(st.alloc_count == 3u && st.used_bytes > 0u);
+    uint32_t total = st.pool_size;
+
+    /* Free middle block B and verify immediate coalescing / reuse */
+    s5_heap_free(b);
+    s5_heap_get_stats(&st);
+    assert(st.alloc_count == 2u);
+
+    /* Owner 1 auto-reclaim MUST free both A and C cleanly & coalesce 100% back to full pool */
+    uint32_t freed_o1 = s5_heap_free_owner(1);
+    assert(freed_o1 == 2u);
+    s5_heap_get_stats(&st);
+    assert(st.alloc_count == 0u && st.used_bytes == 0u &&
+           st.free_bytes == total && st.largest_free == total);
+
+    /* Oversized allocation must cleanly return NULL without corrupting pool */
+    assert(s5_heap_alloc_for_owner(total + 4096u, 64u, 0) == 0);
+    s5_heap_get_stats(&st);
+    assert(st.alloc_count == 0u && st.free_bytes == total);
+
+    s5_heap_shutdown();
+    s5_heap_get_stats(&st);
+    assert(st.backend == S5_HEAP_BACKEND_NONE && st.pool_size == 0u);
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
     test_kv_service();
     test_devlink_and_ownership();
-    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + DevLink PTP\n");
+    test_heap_service();
+    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + DevLink PTP + Managed DRAM Heap\n");
     return 0;
 }

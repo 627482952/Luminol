@@ -14,6 +14,7 @@
  *   5. Direct CDU Hardware JPEG Encoder hooks (03_program @ 0x06890D38 & 0x0677A6E6) with
  *      Pass-2 rate-control deduplication (zero double-baking, zero 07_postboot3 touches).
  */
+#include <stddef.h>
 #include "s5_plugin_abi.h"
 #include "s5_prof.h"
 #include <arm_neon.h>
@@ -58,6 +59,7 @@
 #define FN_WUP_TSK             0x0674E755u /* int32_t wup_tsk(int32_t tid) */
 #define FN_TSLP_TSK            0x066F2485u /* int32_t tslp_tsk(int32_t tmout_ms; -1=TMO_FEVR) */
 #define FN_GET_PRI             0x0675B789u /* int32_t get_pri(int32_t tid, uint32_t *p_pri) */
+#define FN_TER_TSK             0x0658E419u /* int32_t ter_tsk(int32_t tid) — fallback shutdown */
 
 #define FOURCC_LUT17           0x3731544Cu /* "LT17" */
 
@@ -100,6 +102,7 @@ typedef struct {
     S5LHeader hdr;
     uint16_t  beef9[S5L_BEEF9_WORDS];      /* +0x0040 (2,944 B, 32B aligned) */
     uint32_t  ycbcr[S5L_YCBCR33_NODES];    /* +0x0BC0 (143,748 B, holds 17^3 or 33^3 in-place!) */
+    uint8_t   tail_pad64[60];              /* Pad total size to 146,816 B (64B D-Cache line aligned) */
 } S5LLoadBuf;
 
 typedef uint32_t (*cdu_enc_fn)(void *param);
@@ -121,6 +124,7 @@ typedef int32_t (*rtos_sta_tsk_fn)(int32_t tid, uint32_t stacd);
 typedef int32_t (*rtos_wup_tsk_fn)(int32_t tid);
 typedef int32_t (*rtos_tslp_tsk_fn)(int32_t tmout_ms);
 typedef int32_t (*rtos_get_pri_fn)(int32_t tid, uint32_t *p_pri);
+typedef int32_t (*rtos_ter_tsk_fn)(int32_t tid);
 
 #define DIAG_RING_MAX 16u
 
@@ -166,6 +170,8 @@ typedef struct {
     int      use_dith;
     uint8_t  grid;                  /* 17 or 33 */
     volatile uint32_t running;      /* 1 while strips are open for workers */
+    volatile uint32_t shutdown;     /* 1 during hot-unload/deinit -> workers return to DORMANT */
+    volatile uint32_t alive_mask;   /* bit0=worker0, bit1=worker1 inside smp_worker_entry */
     volatile uint32_t next_row;     /* dynamic 16-row work-stealing cursor */
     volatile uint32_t active_mask;  /* bit0=worker0, bit1=worker1 active in strip */
     volatile uint32_t rows_done[3]; /* 0=main, 1=worker0, 2=worker1 */
@@ -183,15 +189,17 @@ static S5HookId         s_id_cdu_a    = S5_HOOK_INVALID_ID;
 static S5HookId         s_id_cdu_b    = S5_HOOK_INVALID_ID;
 static S5HookId         s_id_style    = S5_HOOK_INVALID_ID;
 
-/* Single-buffer DMA + active LUT (146.8 KB holds 17^3 or 33^3 in-place; ~182 KB total in 380 KB arena!) */
-static S5LLoadBuf       s_lut_buf     __attribute__((aligned(32)));
-static S5LHeader        s_scan_hdr    __attribute__((aligned(32)));
-static uint16_t         s_beef_act[S5L_BEEF9_WORDS]   __attribute__((aligned(32)));
-static uint8_t          s_lut17_y[S5L_YCBCR17_NODES]  __attribute__((aligned(32)));
-static uint32_t         s_w_stk[2][1024]              __attribute__((aligned(8)));
-static char             s_log_buf[4096] __attribute__((aligned(32)));
+/* Managed DRAM heap buffer for active 17^3 / 33^3 LUT (146.8 KB allocated lazily via api->heap_alloc
+ * so lut17.s5p shrinks from 204 KB -> ~57 KB in RWX Arena, and consumes 0 B when no .S5L is loaded!) */
+static S5LLoadBuf      *s_lut_buf     = 0;
+static S5LHeader        s_scan_hdr    __attribute__((aligned(64)));
+static uint16_t         s_beef_act[S5L_BEEF9_WORDS]   __attribute__((aligned(64)));
+static uint8_t          s_lut17_y[S5L_YCBCR17_NODES]  __attribute__((aligned(64)));
+static uint32_t         s_w_stk[2][1024]              __attribute__((aligned(64)));
+static char             s_log_buf[4096] __attribute__((aligned(64)));
 static S5LutEntry       s_catalog[MAX_SD_LUTS];
 static uint32_t         s_catalog_cnt = 0u;
+static volatile uint32_t s_cdu_busy   = 0u;
 
 /* User-configurable settings (auto-persisted via DevKit UI KV) */
 static int32_t          s_enabled     = 1;
@@ -229,7 +237,7 @@ static uint32_t         s_diag_wr     = 0u;
 static S5ProfSession    s_prof;
 
 /* 3-Core SMP dynamic 16-row work-stealing pool state */
-static S5LutJob         s_job         __attribute__((aligned(32)));
+static S5LutJob         s_job         __attribute__((aligned(64)));
 static uint8_t          s_smp_state   = 0u; /* 0=uninit, 1=ready(3-core), 2=disabled/unavailable */
 static uint8_t          s_smp_workers = 0u; /* count of active worker threads (0..2) */
 static int32_t          s_w_tid[2]    = { 0, 0 };
@@ -405,17 +413,17 @@ static const uint16_t BEEF9_SLOT_OFF[729] = {
 /* Pack active 9^3 0xBEEF ISP Live View table from s_lut_buf.beef9 (100% strength)
  * or dynamically re-baked from s_lut_buf.ycbcr (17^3 or 33^3 at <100% strength). */
 static void rebuild_beef9_active(void) {
-    if (!s_lut_ready) {
+    if (!s_lut_ready || !s_lut_buf) {
         s_beef_ready = 0u;
         return;
     }
 
     /* Fast path: SD .S5L with pre-baked float64 0xBEEF at 100% strength */
     if (s_mode >= 1 && s_strength == 100 &&
-        (s_lut_buf.hdr.flags & S5L_FLAG_BEEF9) != 0u &&
-        s_lut_buf.beef9[0] == 0xBEEFu && s_lut_buf.beef9[1] == 1u) {
+        (s_lut_buf->hdr.flags & S5L_FLAG_BEEF9) != 0u &&
+        s_lut_buf->beef9[0] == 0xBEEFu && s_lut_buf->beef9[1] == 1u) {
         for (uint32_t i = 0u; i < S5L_BEEF9_WORDS; ++i)
-            s_beef_act[i] = s_lut_buf.beef9[i];
+            s_beef_act[i] = s_lut_buf->beef9[i];
         s_beef_ready = 1u;
         return;
     }
@@ -446,7 +454,7 @@ static void rebuild_beef9_active(void) {
                 uint32_t cb_u = (uint32_t)clamp_u8(((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128);
                 uint32_t cr_u = (uint32_t)clamp_u8(((128 * r - 107 * g - 21 * b + 128) >> 8) + 128);
 
-                const uint32_t *p = s_lut_buf.ycbcr + (cr_u >> sh) * scr + (cb_u >> sh) * scb + (y_u >> sh);
+                const uint32_t *p = s_lut_buf->ycbcr + (cr_u >> sh) * scr + (cb_u >> sh) * scb + (y_u >> sh);
                 uint32_t yw  = (y_u  & msk) + (y_u  >= thr ? 1u : 0u);
                 uint32_t cbw = (cb_u & msk) + (cb_u >= thr ? 1u : 0u);
                 uint32_t crw = (cr_u & msk) + (cr_u >= thr ? 1u : 0u);
@@ -489,7 +497,7 @@ static void rebuild_beef9_active(void) {
 /* Blend s_lut_buf.ycbcr IN-PLACE with exact identity according to s_strength (0..100%).
  * Supports both 17^3 (also populates 4.8 KB L1-hot s_lut17_y) and 33^3! */
 static void rebuild_active_lut(void) {
-    if (!s_lut_ready) {
+    if (!s_lut_ready || !s_lut_buf) {
         s_beef_ready = 0u;
         return;
     }
@@ -504,7 +512,7 @@ static void rebuild_active_lut(void) {
     if (pct == 100) {
         if (grid == 17u) {
             for (uint32_t i = 0u; i < S5L_YCBCR17_NODES; ++i)
-                s_lut17_y[i] = (uint8_t)(s_lut_buf.ycbcr[i] & 0xFFu);
+                s_lut17_y[i] = (uint8_t)(s_lut_buf->ycbcr[i] & 0xFFu);
         }
         rebuild_beef9_active();
         return;
@@ -520,7 +528,7 @@ static void rebuild_active_lut(void) {
             uint32_t id_cb = (cb_i == grid - 1u) ? 255u : (cb_i << sh);
             for (uint32_t y_i = 0u; y_i < grid; ++y_i) {
                 uint32_t id_y = (y_i == grid - 1u) ? 255u : (y_i << sh);
-                uint32_t raw  = s_lut_buf.ycbcr[idx];
+                uint32_t raw  = s_lut_buf->ycbcr[idx];
                 uint32_t ry   = raw & 0xFFu;
                 uint32_t rcb  = (raw >> 8) & 0xFFu;
                 uint32_t rcr  = (raw >> 16) & 0xFFu;
@@ -530,7 +538,7 @@ static void rebuild_active_lut(void) {
                 uint32_t ocr  = (rcr * alpha + id_cr * inv + 128u) >> 8;
                 if (grid == 17u)
                     s_lut17_y[idx] = (uint8_t)oy;
-                s_lut_buf.ycbcr[idx++] = (oy & 0xFFu) | ((ocb & 0xFFu) << 8) | ((ocr & 0xFFu) << 16);
+                s_lut_buf->ycbcr[idx++] = (oy & 0xFFu) | ((ocb & 0xFFu) << 8) | ((ocr & 0xFFu) << 16);
             }
         }
     }
@@ -746,8 +754,24 @@ static void scan_sd_luts(void) {
     }
 }
 
+static int lut_ensure_buf(void) {
+    if (s_lut_buf)
+        return 1;
+    if (!s_api ||
+        s_api->struct_size < (uint32_t)(offsetof(S5CoreApi, heap_alloc) + sizeof(s_api->heap_alloc)) ||
+        !s_api->heap_alloc) {
+        return 0;
+    }
+    s_lut_buf = (S5LLoadBuf *)s_api->heap_alloc((uint32_t)sizeof(S5LLoadBuf), 64u);
+    return (s_lut_buf != 0) ? 1 : 0;
+}
+
 static int load_catalog_s5l(uint32_t idx_0based) {
     if (idx_0based >= s_catalog_cnt || !s_api) {
+        s_sd_err = 1u;
+        return 0;
+    }
+    if (!lut_ensure_buf()) {
         s_sd_err = 1u;
         return 0;
     }
@@ -756,15 +780,15 @@ static int load_catalog_s5l(uint32_t idx_0based) {
     uint32_t got = 0u;
     build_lut_path(path, e->drv, e->fname);
 
-    if (s_api->file_read_all(path, &s_lut_buf, (uint32_t)sizeof(s_lut_buf), &got) != 0 || got == 0u) {
+    if (s_api->file_read_all(path, s_lut_buf, (uint32_t)sizeof(S5LLoadBuf), &got) != 0 || got == 0u) {
         s_sd_err = 1u;
         return 0;
     }
     uint8_t grid = 0u;
-    if (s_lut_buf.hdr.magic == S5L_MAGIC && s_lut_buf.hdr.version == S5L_VERSION) {
-        if ((s_lut_buf.hdr.flags & S5L_FLAG_YCBCR33) != 0u && got == S5L33_TOTAL_SIZE)
+    if (s_lut_buf->hdr.magic == S5L_MAGIC && s_lut_buf->hdr.version == S5L_VERSION) {
+        if ((s_lut_buf->hdr.flags & S5L_FLAG_YCBCR33) != 0u && got == S5L33_TOTAL_SIZE)
             grid = 33u;
-        else if ((s_lut_buf.hdr.flags & S5L_FLAG_YCBCR17) != 0u && got == S5L17_TOTAL_SIZE)
+        else if ((s_lut_buf->hdr.flags & S5L_FLAG_YCBCR17) != 0u && got == S5L17_TOTAL_SIZE)
             grid = 17u;
     }
     if (grid == 0u) {
@@ -772,9 +796,9 @@ static int load_catalog_s5l(uint32_t idx_0based) {
         return 0;
     }
 
-    const uint8_t *body = ((const uint8_t *)&s_lut_buf) + S5L_HEADER_SIZE;
+    const uint8_t *body = ((const uint8_t *)s_lut_buf) + S5L_HEADER_SIZE;
     uint32_t crc = calc_crc32(body, got - S5L_HEADER_SIZE);
-    if (crc != s_lut_buf.hdr.crc32) {
+    if (crc != s_lut_buf->hdr.crc32) {
         s_sd_err = 3u;
         return 0;
     }
@@ -783,10 +807,10 @@ static int load_catalog_s5l(uint32_t idx_0based) {
     s_loaded_drv = e->drv;
     s_lut_grid = grid;
     s_lut_ready = 1u;
-    s_beef_ready = ((s_lut_buf.hdr.flags & S5L_FLAG_BEEF9) != 0u &&
-                    s_lut_buf.beef9[0] == 0xBEEFu && s_lut_buf.beef9[1] == 1u) ? 1u : 0u;
-    s_lut_buf.hdr.title[23] = '\0';
-    str_copy(s_active_title, s_lut_buf.hdr.title[0] ? s_lut_buf.hdr.title : e->fname, sizeof(s_active_title));
+    s_beef_ready = ((s_lut_buf->hdr.flags & S5L_FLAG_BEEF9) != 0u &&
+                    s_lut_buf->beef9[0] == 0xBEEFu && s_lut_buf->beef9[1] == 1u) ? 1u : 0u;
+    s_lut_buf->hdr.title[23] = '\0';
+    str_copy(s_active_title, s_lut_buf->hdr.title[0] ? s_lut_buf->hdr.title : e->fname, sizeof(s_active_title));
     return 1;
 }
 
@@ -1070,7 +1094,7 @@ static void apply_lut17_nv16_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
                                    uint32_t ys, uint32_t cs,
                                    int y_cached, int c_cached, int use_dith,
                                    Lut17StripProf *prof) {
-    const uint32_t *const lut4 = s_lut_buf.ycbcr;
+    const uint32_t *const lut4 = s_lut_buf->ycbcr;
     const uint8_t  *const luty = s_lut17_y;
     const uint32_t span = (w + 31u) & ~31u;
 
@@ -1271,7 +1295,7 @@ static void apply_lut33_nv16_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
                                    uint32_t ys, uint32_t cs,
                                    int y_cached, int c_cached, int use_dith,
                                    Lut17StripProf *prof) {
-    const uint32_t *const lut4 = s_lut_buf.ycbcr;
+    const uint32_t *const lut4 = s_lut_buf->ycbcr;
     const uint32_t span = (w + 31u) & ~31u;
 
     static const uint8_t BCAST_01[8] = { 0, 0, 0, 0, 1, 1, 1, 1 };
@@ -1408,18 +1432,26 @@ static void apply_lut33_nv16_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
     }
 }
 
-/* 3-Core SMP worker entry (pinned to Core 1 / Core 2; 0% CPU in tslp_tsk(-1) when idle) */
+/* 3-Core SMP worker entry (pinned to Core 1 / Core 2; 0% CPU in tslp_tsk(-1) when idle).
+ * Exits cleanly back to firmware task_wrapper @ 0x0640308A (DORMANT) when s_job.shutdown == 1,
+ * so hot-unload/reload never zeroes a live task's code or stack! */
 static void smp_worker_entry(uint32_t idx) {
     rtos_tslp_tsk_fn fn_tslp = (rtos_tslp_tsk_fn)(uintptr_t)FN_TSLP_TSK;
     if (idx > 1u) idx = 0u;
+    s5_atomic_or_u32(&s_job.alive_mask, 1u << idx);
+    __asm__ volatile("dmb sy" ::: "memory");
     for (;;) {
+        if (s_job.shutdown)
+            break;
         (void)fn_tslp(-1); /* TMO_FEVR: zero CPU usage between shots */
+        if (s_job.shutdown)
+            break;
         s5_prof_pmu_enable();
         s_job.w_core[idx] = s5_prof_core_id();
         /* Dekker barrier: announce active_mask BEFORE checking running! */
         s5_atomic_or_u32(&s_job.active_mask, 1u << idx);
         __asm__ volatile("dmb sy" ::: "memory");
-        if (s_job.running) {
+        if (s_job.running && !s_job.shutdown) {
             for (;;) {
                 uint32_t r0 = s5_atomic_fetch_add_u32(&s_job.next_row, 16u);
                 if (r0 >= s_job.h) break;
@@ -1442,6 +1474,9 @@ static void smp_worker_entry(uint32_t idx) {
         s5_atomic_and_not_u32(&s_job.active_mask, 1u << idx);
         __asm__ volatile("dsb sy" ::: "memory");
     }
+    s5_atomic_and_not_u32(&s_job.active_mask, 1u << idx);
+    s5_atomic_and_not_u32(&s_job.alive_mask, 1u << idx);
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 /* Lazy 3-Core SMP thread pool initialization (auto-bypasses cleanly in single-core QEMU!) */
@@ -1660,7 +1695,7 @@ static void apply_lut17_nv12(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t 
                 uint32_t cr_u = (uint32_t)((int32_t)cb.b[k + 1u] + 128);
                 int8_t ca[2], cb2[2];
                 if (is33) {
-                    const uint32_t *p_uv = s_lut_buf.ycbcr + (cr_u >> 3) * 1089u + (cb_u >> 3) * 33u;
+                    const uint32_t *p_uv = s_lut_buf->ycbcr + (cr_u >> 3) * 1089u + (cb_u >> 3) * 33u;
                     uint32_t cb_w = (cb_u & 7u) + (cb_u >= 252u ? 1u : 0u);
                     uint32_t cr_w = (cr_u & 7u) + (cr_u >= 252u ? 1u : 0u);
                     process_pair_ycbcr33(p_uv, ya.b[k], ya.b[k + 1u], cb_w, cr_w,
@@ -1668,7 +1703,7 @@ static void apply_lut17_nv12(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t 
                     process_pair_ycbcr33(p_uv, yb.b[k], yb.b[k + 1u], cb_w, cr_w,
                                          cb_w >= cr_w, d0b, d1b, yb.b + k, cb2);
                 } else {
-                    const uint32_t *p_uv = s_lut_buf.ycbcr + (cr_u >> 4) * 289u + (cb_u >> 4) * 17u;
+                    const uint32_t *p_uv = s_lut_buf->ycbcr + (cr_u >> 4) * 289u + (cb_u >> 4) * 17u;
                     uint32_t cb_w = (cb_u & 15u) + (cb_u >= 248u ? 1u : 0u);
                     uint32_t cr_w = (cr_u & 15u) + (cr_u >= 248u ? 1u : 0u);
                     process_pair_ycbcr17(p_uv, ya.b[k], ya.b[k + 1u], cb_w, cr_w,
@@ -1688,7 +1723,7 @@ static void apply_lut17_nv12(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t 
             uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
             int8_t ca[2], cb2[2];
             if (is33) {
-                const uint32_t *p_uv = s_lut_buf.ycbcr + (cr_u >> 3) * 1089u + (cb_u >> 3) * 33u;
+                const uint32_t *p_uv = s_lut_buf->ycbcr + (cr_u >> 3) * 1089u + (cb_u >> 3) * 33u;
                 uint32_t cb_w = (cb_u & 7u) + (cb_u >= 252u ? 1u : 0u);
                 uint32_t cr_w = (cr_u & 7u) + (cr_u >= 252u ? 1u : 0u);
                 process_pair_ycbcr33(p_uv, y0_row[x], y0_row[x + 1u], cb_w, cr_w,
@@ -1696,7 +1731,7 @@ static void apply_lut17_nv12(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t 
                 process_pair_ycbcr33(p_uv, y1_row[x], y1_row[x + 1u], cb_w, cr_w,
                                      cb_w >= cr_w, d0b, d1b, y1_row + x, cb2);
             } else {
-                const uint32_t *p_uv = s_lut_buf.ycbcr + (cr_u >> 4) * 289u + (cb_u >> 4) * 17u;
+                const uint32_t *p_uv = s_lut_buf->ycbcr + (cr_u >> 4) * 289u + (cb_u >> 4) * 17u;
                 uint32_t cb_w = (cb_u & 15u) + (cb_u >= 248u ? 1u : 0u);
                 uint32_t cr_w = (cr_u & 15u) + (cr_u >= 248u ? 1u : 0u);
                 process_pair_ycbcr17(p_uv, y0_row[x], y0_row[x + 1u], cb_w, cr_w,
@@ -2228,7 +2263,7 @@ static void lut17_cdu_process(uint8_t site, void *param) {
     rec->dt_ms    = 0u;
 
     int do_stamp = (s_stamp_fmt > 0);
-    int do_lut   = (s_enabled && s_lut_ready && s_strength > 0);
+    int do_lut   = (s_enabled && s_lut_ready && s_lut_buf != 0 && s_strength > 0);
     (void)dual_4c;
 
     uint8_t photo_style = *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE;
@@ -2294,7 +2329,7 @@ static void lut17_cdu_process(uint8_t site, void *param) {
     static const char *const PROF_NAMES[PROF_PH_CNT] = { "inv", "pix", "cln", "wait", "stmp" };
     S5ProfSession cur_prof;
     s5_prof_begin(&cur_prof, PROF_NAMES, (uint8_t)PROF_PH_CNT, w, h,
-                  y_va, (uint32_t)(uintptr_t)s_lut_buf.ycbcr);
+                  y_va, s_lut_buf ? (uint32_t)(uintptr_t)s_lut_buf->ycbcr : 0u);
     cur_prof.unit_phase_idx = PROF_PH_PIX;
     cur_prof.flags          = (uint8_t)((y_cached ? 1u : 0u) | (c_cached ? 2u : 0u));
 
@@ -2342,15 +2377,84 @@ static void lut17_cdu_process(uint8_t site, void *param) {
 }
 
 static uint32_t lut17_cdu_hook_a(void *param) {
+    s5_atomic_fetch_add_u32(&s_cdu_busy, 1u);
     s_calls_a++;
     lut17_cdu_process('A', param);
+    s5_atomic_fetch_add_u32(&s_cdu_busy, 0xFFFFFFFFu);
     return s_next_cdu_a ? s_next_cdu_a(param) : 0x12Cu;
 }
 
 static uint32_t lut17_cdu_hook_b(void *param) {
+    s5_atomic_fetch_add_u32(&s_cdu_busy, 1u);
     s_calls_b++;
     lut17_cdu_process('B', param);
+    s5_atomic_fetch_add_u32(&s_cdu_busy, 0xFFFFFFFFu);
     return s_next_cdu_b ? s_next_cdu_b(param) : 0x12Cu;
+}
+
+/* Hot-unload & warm-reboot cleanup:
+ *   1. Drain any in-flight CDU JPEG baking pass before arena memory is touched.
+ *   2. Gracefully exit SMP worker tasks to RTOS DORMANT (ter_tsk fallback if timed out)
+ *      so zero live tasks reference s_w_stk or smp_worker_entry after unload.
+ *   3. Restore Live View ISP LUT Slot 1 pointer if s_lv_sync swapped it to s_beef_act. */
+static void lut17_on_deinit(void) {
+    s_enabled = 0;
+    s_lv_sync = 0;
+    __asm__ volatile("dmb sy" ::: "memory");
+
+    /* 1. Wait up to 500 ms for any active CDU JPEG encode hook to exit */
+    for (uint32_t wait_ms = 0u; s_cdu_busy != 0u && wait_ms < 500u; wait_ms += 2u) {
+        if (s_api && s_api->yield_ms)
+            s_api->yield_ms(2u);
+    }
+
+    /* 2. Shut down SMP worker tasks cleanly before our code/stack memory is zeroed */
+    if (s_smp_workers > 0u) {
+        s_job.running  = 0u;
+        s_job.shutdown = 1u;
+        __asm__ volatile("dmb sy" ::: "memory");
+
+        rtos_wup_tsk_fn fn_wup = (rtos_wup_tsk_fn)(uintptr_t)FN_WUP_TSK;
+        for (uint32_t i = 0u; i < s_smp_workers; ++i) {
+            if (s_w_tid[i] > 0)
+                (void)fn_wup(s_w_tid[i]);
+        }
+
+        for (uint32_t wait_ms = 0u;
+             (s_job.alive_mask != 0u || s_job.active_mask != 0u) && wait_ms < 200u;
+             wait_ms += 2u) {
+            if (s_api && s_api->yield_ms)
+                s_api->yield_ms(2u);
+        }
+
+        if (s_job.alive_mask != 0u || s_job.active_mask != 0u) {
+            rtos_ter_tsk_fn fn_ter = (rtos_ter_tsk_fn)(uintptr_t)FN_TER_TSK;
+            for (uint32_t i = 0u; i < s_smp_workers; ++i) {
+                if (s_w_tid[i] > 0)
+                    (void)fn_ter(s_w_tid[i]);
+            }
+        } else if (s_api && s_api->yield_ms) {
+            /* Give returned workers 10 ms to finish firmware 0x0640308A -> DORMANT transition */
+            s_api->yield_ms(10u);
+        }
+
+        s_smp_workers = 0u;
+        s_smp_state   = 2u;
+        s_w_tid[0]    = 0;
+        s_w_tid[1]    = 0;
+    }
+
+    /* 3. Restore stock Live View ISP 0xBEEF pointer if previously redirected to s_beef_act */
+    sync_liveview_isp();
+
+    /* 4. Release managed DRAM LUT buffer cleanly */
+    if (s_lut_buf && s_api &&
+        s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, heap_free) + sizeof(s_api->heap_free)) &&
+        s_api->heap_free) {
+        s_api->heap_free(s_lut_buf);
+        s_lut_buf = 0;
+    }
+    s_lut_ready = 0u;
 }
 
 static int lut17_lv_style_gate(uint32_t style) {
@@ -2654,6 +2758,11 @@ int s5_plugin_init(const S5CoreApi *api) {
                        &s_id_cdu_a, (void **)&s_next_cdu_a);
     (void)api->hook_bl(VA_CDU_ENC_CALL_B, (void *)lut17_cdu_hook_b,
                        &s_id_cdu_b, (void **)&s_next_cdu_b);
+
+    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
+        api->register_deinit) {
+        (void)api->register_deinit(lut17_on_deinit);
+    }
 
     /* Register clean L1-only menu tab ("LUT") — hides L2 rail for wide readable layout */
     S5UiHandle l1 = api->ui_add_l1_tab("LUT", FOURCC_LUT17);

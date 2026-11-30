@@ -54,33 +54,41 @@ flowchart LR
 
 框架会在左侧一级条末尾自动追加内置 **`全局设置`**，含 **`插件列表`**（按 `LIST.TXT` 顺序展示 `已启用` / `失败:<原因>`，按 `SET` 看代码/BSS/基址）与 **`配置管理`**（立即保存 / 恢复默认二次确认 / 已启用数）。
 
-### 2. 核查目标地址与资源预算
+### 2. 核查目标地址与三层内存资源预算
 
-- 查阅唯一真相源 [`registry/s5_v29.json`](../registry/s5_v29.json)（`65` 函数符号 + `8` RAM 变量 + `17` Hook 指纹；完整子系统地址见 [`S5_HARDWARE_AND_FIRMWARE_ARCH.md`](S5_HARDWARE_AND_FIRMWARE_ARCH.md)）。
+- 查阅唯一真相源 [`registry/s5_v29.json`](../registry/s5_v29.json)（`69` 函数符号 + `8` RAM 变量 + `20` Hook 指纹；完整子系统地址见 [`S5_HARDWARE_AND_FIRMWARE_ARCH.md`](S5_HARDWARE_AND_FIRMWARE_ARCH.md)）。
 - **Hook 双硬红线**：不得落入 **49 个运行时保护区**（47 固件保护区 + `0x070F8000` Safe-Updater v2.1 `5,224 B` + `0x070FA000` Stage-1 Loader，命中返 `-2`）；`hook_inline()` 目标前 4B 序言不得含 PC 相对加载/分支/`IT` 块（命中返 `-5`，请改对其调用点用 `hook_bl()`）。
-- **关键预算**：单个 `.s5p` 链接上限 `256 KiB`；多插件共享 **`1,268 KiB` (`1.24 MiB`) 3 段 Best-Fit 竞技场**（`392K + 768K + 108K`，上限 `16` 插件）；单函数静态栈 `<= 1,024 B`（禁 VLA）；UI 全局上限 `24` 页 / `96` 条目 / `4` HUD；单插件 KV 配额 `4 KiB`（全局 `16 KiB` / `160` 条目）。
+- **三层内存资源预算（代码与大数据彻底分离）**：
+  - **Tier 0 — 3 段可合并插件竞技场（`1,012 KiB`，仅放代码与小型静态状态）**：`Arena 0 (392K @ 0x07205000)` + `Arena 1 (512K @ 0x07140000)` + `Arena 2 (108K @ 0x070DD000)`，采用 **Best-Fit + 卸载立即合并空闲段** 分配器（支持任意顺序热卸载且零中段空洞泄漏），上限 `16` 个并发插件；单 `.s5p` 链接上限 `384 KiB`（单包 DevLink 热推送上限 `256 KiB - 32 B`），推荐单插件 `.bss <= 64 KiB`（超出构建会发出优化警告）。
+  - **Tier 1 — Core 托管动态 DRAM 堆（`16 MiB` 实机 / `4.92 MiB` 兜底，大缓冲区专用）**：经 `api->heap_alloc(size, align)` / `api->heap_free(ptr)` / `api->heap_get_stats(&st)` 使用。实机按需从松下官方 1.75 GiB DRAM 分配器（`0x067E2E80`, `tag=1`）一次性批发 **1 块 `16 MiB` Bank-0 Cached RWX 内存**（仅占 1/1,000 官方句柄，绝不抢占连拍/高像素池；`0x07200000` `"S5HP"` 守卫防异常重启泄漏）；在单核 QEMU 或官方池未就绪时自动透明兜底到实机核验的 `4.92 MiB` `07_postboot3` 尾洞（`0x079FC000..0x07EE6FFF`）。元数据全外置 Core `.bss`，强制 `>= 64 B`（Cortex-A7 L1 D-Cache 行）对齐，并按调用者 PC 自动记账归属插件槽位，**热卸载或 `init` 失败时由 Core 自动兜底回收**。
+  - **Tier 2 — 栈 / UI / KV 预算**：单函数静态栈 `<= 1,024 B`（禁 VLA）；UI 全局上限 `24` 页 / `96` 条目 / `4` HUD；单插件 KV 配额 `4 KiB`（全局 `16 KiB` / `160` 条目）。
 
 ---
 
 ## 四、阶段 2：编写插件源码
 
-### 1. 必须遵守的 7 条编码约束
+### 1. 必须遵守的 8 条编码与生命周期约束
 
 1. **严格 FAT32 8.3 文件名**：`plugins/<stem>.c`、`<stem>.s5p` 及读写的所有 SD 路径段必须为 ASCII `[A-Za-z0-9_-]`，主名 `1..8`、扩展名 `0..3`（防止 `<= 32 GB` FAT32 卡返 `0xA402`）。
 2. **零外部链接符号**：仅 `#include "s5_plugin_abi.h"`，全部能力经 `const S5CoreApi *api` 调用；字符串/内存辅助函数请写 `static`。
 3. **默认 Zero-FPU（支持 Opt-in NEON）**：日常用整数或预编码 IEEE-754 位模式；重算力插件可在源文件前 1024 B 加 `/* S5_ALLOW_NEON */` 启用 `-mfpu=neon-vfpv4 -mfloat-abi=softfp`（严禁 `hard`）。
-4. **零堆分配**：状态全部声明为 `static` 全局变量进 `.bss`（加载器自动清零）。
-5. **零非对齐访问**：强制 `-mno-unaligned-access`，二进制反序列化逐字节拼装。
-6. **持久化 `next_fn_slot`**：传给 `hook_bl`/`hook_inline` 的 `&s_next_fn` 必须为 `static` 全局变量，**严禁传栈局部变量**。
-7. **安全 FS 与 Cache 同步**：SD 读写统一走 `api->file_read_all/write_all`；写共享 RAM / YUV 缓冲后必调 `api->dcache_clean(addr, len)`。
+4. **分层内存放置（小态进 `.bss`，大缓冲走 `api->heap_alloc`）**：小型控制状态与 `< 16 KiB` 缓冲放 `static` 全局变量（加载器自动清零）；**`>= 16 KiB` 大数据缓冲（LUT、壁纸、音频 PCM、帧缓存等）一律使用 `api->heap_alloc(size, align)` 按需分配并在不用时 `api->heap_free(ptr)`**，严禁手写 `07_postboot3` 硬编码地址或直接裸调官方 `0x067E2E80`！
+5. **DMA 缓冲 64B L1 缓存行对齐**：任何参与 SDMMC/音频/显示 DMA 的静态缓冲必须标注 `__attribute__((aligned(64)))`（Cortex-A7 L1 D-Cache 线宽 64 B，避免与相邻变量共享缓存行被 `dcache_clean_inv` 误伤）；使用 `api->heap_alloc` 时默认已满足 `>= 64 B` 对齐（DMP 位图/音频 DMA 请传 `align = 128u`）。
+6. **零非对齐访问**：强制 `-mno-unaligned-access`，二进制反序列化逐字节拼装。
+7. **持久化 `next_fn_slot` 与安全 FS**：传给 `hook_bl`/`hook_inline` 的 `&s_next_fn` 必须为 `static` 全局变量，**严禁传栈局部变量**；SD 读写统一走 `api->file_read_all/write_all`，写共享 RAM / YUV / 音频缓冲后必调 `api->dcache_clean(addr, len)`。
+8. **强制实现 `api->register_deinit(on_deinit)` 善后契约**：凡是创建了 RTOS 工作线程、修改了硬件/固件指针表（如 ISP LUT 槽、声效描述符表、原地 RAM 补丁）或持有 DMA 缓冲的插件，必须在 `s5_plugin_init()` 中调用 `api->register_deinit(on_deinit)`。Core 会在 **DevLink 热卸载**、**热重载** 以及 **电源开关热重启（`dram_sleep` 阶段 `s5_plugin_deinit_all()`）** 前统一回调 `on_deinit()`——标准拆卸顺序为：**① 置停标并排空在途回调/工作线程 → ② 还原固件指针表/原地补丁/移除 Hook → ③ `api->heap_free()` 释放动态缓冲**（严禁在 `on_deinit` 中执行阻塞 SD I/O，因为关机路径中文件系统已卸载）。
+
+> **Core 自动兜底回收机制**：即使插件因 `s5_plugin_init()` 返回非 0 失败或被 DevLink 强制热卸载，Core 也会在执行 `on_deinit()` 后自动依次执行：等待 OpenVG 帧渲染屏障（`s5_ui_is_rendering() == 0`）→ 按 `owner_slot` 移除全部该插件 Hook → 移除全部该插件 UI/HUD → `s5_heap_free_owner(slot)` 自动回收全部未释放堆块 → 合并回收插件 Arena 空闲段。
 
 ### 2. 完整实战模板（`plugins/my_mod.c`）
 
 ```c
+#include <stddef.h>
 #include "s5_plugin_abi.h"
 
 #define VA_LV_STYLE_CALLSITE 0x066AE7C4u /* Live View 专属调用点（勿 inline 0x066A07F4） */
 #define FOURCC_MYMOD         0x444F4D59u /* "YMOD" — 唯一 4 字节插件标识 */
+#define MY_WORK_BUF_BYTES    (64u * 1024u)
 
 typedef int (*lv_style_fn)(uint32_t style);
 
@@ -88,10 +96,22 @@ static const S5CoreApi *s_api        = 0;
 static S5KvHandle       s_kv         = S5_KV_INVALID_HANDLE;
 static lv_style_fn      s_next_style = 0;
 static S5HookId         s_id_style   = S5_HOOK_INVALID_ID;
+static uint8_t         *s_work_buf   = 0; /* >=16 KiB 大缓冲走 Core 动态 DRAM 堆，不占 Arena */
 
 static int32_t          s_enabled    = 0;
 static int32_t          s_strength   = 50;
 static uint32_t         s_hit_count  = 0u;
+
+/* 0. 生命周期善后回调：DevLink 热卸载 / 重载 / 关机热启前自动触发（禁阻塞 SD I/O！） */
+static void my_on_deinit(void) {
+    s_enabled = 0;
+    if (s_work_buf && s_api &&
+        s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, heap_free) + sizeof(s_api->heap_free)) &&
+        s_api->heap_free) {
+        s_api->heap_free(s_work_buf);
+        s_work_buf = 0;
+    }
+}
 
 /* 1. 链式 Hook：执行后传递给 s_next_style（LIST.TXT 下一插件或原厂） */
 static int my_lv_style_gate(uint32_t style) {
@@ -142,12 +162,24 @@ static void my_open_reset_dialog(void *ctx) {
     (void)s_api->ui_show_dialog(&dlg);
 }
 
-/* 4. 插件唯一入口：必须放 .text.s5_plugin_init 段；返回非 0 自动回滚已注册 UI */
+/* 4. 插件唯一入口：必须放 .text.s5_plugin_init 段；返回非 0 自动回滚已注册 Hook / UI / 堆内存 */
 __attribute__((section(".text.s5_plugin_init")))
 int s5_plugin_init(const S5CoreApi *api) {
     if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
         return -1;
     s_api = api;
+
+    /* 注册热卸载/关机善后回调 */
+    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
+        api->register_deinit) {
+        (void)api->register_deinit(my_on_deinit);
+    }
+
+    /* 按需从 Core 16 MiB 托管 DRAM 堆申请大缓冲区（64B/128B 对齐，卸载自动兜底回收） */
+    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, heap_alloc) + sizeof(api->heap_alloc)) &&
+        api->heap_alloc) {
+        s_work_buf = (uint8_t *)api->heap_alloc(MY_WORK_BUF_BYTES, 64u);
+    }
 
     s_kv = api->kv_open_self();
     if (s_kv != S5_KV_INVALID_HANDLE) {
@@ -227,14 +259,15 @@ python3 tools/build_devkit.py --mod-only --all-tests
 | :--- | :--- | :--- |
 | `FAT32 8.3 Gate FAILED` | 文件名超出 8.3 上限 | 将 `plugins/<stem>.c` 缩至 `<= 8` ASCII 字符，防止实机 FAT32 返 `0xA402` |
 | `Zero-FPU Gate FAILED` | 检测到 VFP/NEON 指令 | 误写 `float`/`double` 或浮点除法，改为整数运算（或显式加 `/* S5_ALLOW_NEON */`） |
-| `Stack Gate FAILED` | 单函数栈 `> 1024 B` 或 VLA | 大数组改为 `static` 全局变量，禁用 VLA |
+| `Stack Gate FAILED` | 单函数栈 `> 1024 B` 或 VLA | 禁用 VLA；小数组放 `static .bss`，大缓冲改走 `api->heap_alloc()` |
+| `WARN: large static .bss (> 64 KiB)` | 插件 `.bss` 过大挤占 Arena | 将 `>= 16 KiB` 数据缓冲迁至 `api->heap_alloc()` / `api->heap_free()` |
 | `Reloc Gate FAILED: undefined external symbol` | 引用未定义外部符号 | 误调 `memcpy`/`strlen`/`s5_fw_*`，改走 `api->*` 或写 `static` 实现 |
 | `Reloc Gate FAILED: unsupported ARM reloc` | 非白名单重定位（如 `MOVW/MOVT`） | 检查编译参数是否保留 `-mword-relocations` |
 | `S5_PLG_ERR_OPEN (1)` / `FS 0xA402` | 找不到文件或违反 8.3 命名 | 核对 `LIST.TXT` 与 `A:\MODS\` 拼写，确保所有目录与文件名符合 ASCII 8.3 |
 | `S5_PLG_ERR_HDR (2)` | 魔数或 ABI 版本不匹配 | 用匹配当前 `S5_PLUGIN_ABI_MAJOR (2)` 的 SDK 重编插件 |
 | `S5_PLG_ERR_CRC (3)` | SD 卡文件损坏 | 重新同步 `.s5p` 并安全弹出 SD 卡 |
-| `S5_PLG_ERR_OOM (4)` | 3 段竞技场（`1,268 KiB`）不足 | 缩减 `.bss` 静态数组或减少并发重型插件 |
-| `S5_PLG_ERR_INIT (6)` | `s5_plugin_init()` 返回非 0 | 在「全局设置 → 插件列表」按 `SET` 查 `init_rc`（UI 已自动回滚），查 Hook 错误码 |
+| `S5_PLG_ERR_OOM (4)` | 3 段竞技场（`1,012 KiB`）不足 | 将大静态缓冲迁移至 `api->heap_alloc()`（16 MiB 动态堆），或减少并发插件 |
+| `S5_PLG_ERR_INIT (6)` | `s5_plugin_init()` 返回非 0 | 在「全局设置 → 插件列表」按 `SET` 查 `init_rc`（Hook/UI/堆块已自动回滚），查 Hook 错误码 |
 | `S5_HOOK_ERR_PROTECTED (-2)` | 命中 49 区间运行时防火墙 | 严禁 Hook 保护区/门禁/Stage-1；改挂保护区外的上游/下游调用点 |
 | `S5_HOOK_ERR_UNSAFE_PROLOGUE (-5)` | 函数序言含 PC 相对指令 | 改用 `api->hook_bl()` 挂接其调用点 |
 | `S5_HOOK_ERR_CONFLICT (-7)` | 同址混用 BL/Inline 或字节重叠 | 统一挂接方式或调整 Hook 地址 |
@@ -247,15 +280,16 @@ python3 tools/build_devkit.py --mod-only --all-tests
 
 ```text
 SD 卡根目录 (A:\ 或 B:\)
-├── S5_DK.BIN              # Stage-2 核心运行时 (out/S5_DK.BIN，~31 KB)
+├── S5_DK.BIN              # Stage-2 核心运行时 (out/S5_DK.BIN，~39 KB 载荷 / ~127 KB 总占)
 ├── S5_UD_A.BIN            # 自动生成的统一 KV A/B 持久槽 A
 ├── S5_UD_B.BIN            # 自动生成的统一 KV A/B 持久槽 B
 ├── S5_DK.LOG              # 核心启动自检日志
 └── MODS\
     ├── LIST.TXT           # 严格显式启用清单（行序 = init 序 = Hook 链序 = UI 序）
-    ├── lut17.s5p          # 默认启用：17³ 直出 JPEG LUT + 实时监看同步 + 时间水印
-    ├── v_patch.s5p        # 默认启用：视频不限时 + 5.4K/5.9K/ALL-I/码率解锁
-    ├── sfx.s5p            # 可选（deploy_sd.py sync-mods --enable-sfx）：自定义开关机/菜单提示音
+    ├── lut17.s5p          # 默认启用：17³/33³ 直出 JPEG LUT + 实时监看同步 + 时间水印
+    ├── v_patch.s5p        # 默认启用：视频不限时 + 6K OG/5.9K/400M ALL-I 原地解锁
+    ├── sfx.s5p            # 可选（deploy_sd.py sync-mods --enable-sfx）：28 槽 48 kHz 提示音
+    ├── menu_bg.s5p        # 可选：官方松下深色菜单 960x640 NEON 自定义壁纸
     ├── neontst.s5p        # 可选自检（默认注释）：SMP + NEON 硬件自检
     └── my_mod.s5p         # 只有显式写入 LIST.TXT 且满足 8.3 才会加载！
 ```

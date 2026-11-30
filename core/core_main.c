@@ -86,6 +86,9 @@ static const S5CoreApi g_core_api = {
     .kv_clear_self        = s5_kv_clear_self,
     .kv_flush             = s5_kv_flush,
     .register_deinit      = s5_plugin_register_deinit,
+    .heap_alloc           = s5_heap_alloc,
+    .heap_free            = s5_heap_free,
+    .heap_get_stats       = s5_heap_get_stats,
 };
 
 static volatile S5BootstrapEnv *s_boot_env       = 0;
@@ -107,7 +110,9 @@ static void core_hook_power_off(void) {
         s5_log_str("[core] pwr_off -> unload for warm-boot reload\n");
         s5_devlink_shutdown();
         s5_ui_shutdown();
+        s5_plugin_deinit_all();
         s5_hook_remove_all();
+        s5_heap_shutdown();
         s_hk_power_off = S5_HOOK_INVALID_ID;
         s_next_power_off = 0;
 
@@ -131,7 +136,9 @@ static void core_hook_power_off(void) {
 int core_shutdown(void) {
     s5_devlink_shutdown();
     s5_ui_shutdown();
+    s5_plugin_deinit_all();
     s5_hook_remove_all();
+    s5_heap_shutdown();
     s_hk_power_off = S5_HOOK_INVALID_ID;
     s_next_power_off = 0;
     return (int)s5_hook_active_count();
@@ -189,6 +196,7 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     s5_hook_init();
     s5_ui_init();
     s5_kv_init(env->drive_idx);
+    s5_heap_init();
     s5_plugin_mgr_init(&g_core_api);
 
     g_core_state.magic = CORE_MAGIC;

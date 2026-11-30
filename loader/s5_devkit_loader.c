@@ -7,7 +7,7 @@
  *     and calls s5_devkit_main(env).
  *   - 100% of ALL feature hooks are installed dynamically at runtime by the SD module's
  *     clean-slate Dynamic Hook Engine (s5_hook.c), with zero NAND reflashing!
- *   - Includes warm-reboot boot-loop breaker (0x0F300000) & SD hot-insert retry.
+ *   - Includes warm-reboot boot-loop breaker (0x07202000) & SD hot-insert retry.
  */
 #include <stdint.h>
 #include "s5_devkit_abi.h"
@@ -102,7 +102,7 @@ static void ldr_try_bootstrap(void) {
         return;
     }
 
-    /* Warm-Reboot Boot-Loop Breaker @ 0x0F300000 */
+    /* Warm-Reboot Boot-Loop Breaker @ 0x07202000 (S5_BOOT_GUARD_ADDR) */
     volatile S5BootGuard *bg = (volatile S5BootGuard *)(uintptr_t)S5_BOOT_GUARD_ADDR;
     if (bg->magic == S5_BOOT_GUARD_MAGIC && bg->consecutive_fail >= S5_BOOT_GUARD_MAX_FAILS) {
         env->safe_mode = 1u;

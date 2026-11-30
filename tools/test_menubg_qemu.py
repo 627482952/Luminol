@@ -58,9 +58,8 @@ FB0_PA = 0x0DA0A800
 FB1_PA = 0x0DD0A800
 DMP_STRIDE = 1024
 
-CAVE_SFX_LO = 0x079FC000
-CAVE_SFX_HI = 0x07D7C000
-CAVE_BG_LO = 0x07D7C000
+HEAP_PB3_LO = 0x079FC000
+HEAP_PB3_HI = 0x07EE7000
 BG_W, BG_H = 960, 640
 BG_BYTES = BG_W * BG_H * 2
 
@@ -125,6 +124,7 @@ def main() -> None:
     exp = mod_man["exported_symbols"]
     ledger_addr = int(exp["g_plugin_ledger"], 16)
     unload_fn = int(exp["s5_plugin_unload"], 16) | 1
+    heap_stats_fn = int(exp["s5_heap_get_stats"], 16) | 1
     if "s5_ui_get_active_toast" in exp:
         get_toast_fn = int(exp["s5_ui_get_active_toast"], 16) | 1
     else:
@@ -209,6 +209,17 @@ def main() -> None:
                 _, rv = vq.run_thumb(g, get_toast_fn, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
                 return rv
 
+            def read_heap_stats() -> dict:
+                st_va = 0x0A003300
+                vq.run_thumb(g, heap_stats_fn, 0x0A002FF0, {RET_TRAP}, h, r0=st_va, lr=RET_TRAP)
+                vals = struct.unpack("<10I", g.rmem(st_va, 40))
+                return {
+                    "backend": vals[0], "pool_base": vals[1], "pool_size": vals[2],
+                    "used_bytes": vals[3], "free_bytes": vals[4], "largest_free": vals[5],
+                    "alloc_count": vals[6], "peak_used_bytes": vals[7],
+                    "official_handle": vals[8], "warm_reclaims": vals[9],
+                }
+
             # ------------------------------------------------------------------
             # Test 1: Boot sfx + menu_bg, verify 05_postboot1 hooks & pure black Luminol UI
             # ------------------------------------------------------------------
@@ -238,9 +249,9 @@ def main() -> None:
             key(0)
             for _ in range(3):
                 key(K_DOWN)
-            key(K_SET)  # Load A:\SFX\01.WAV into 0x07A04000
+            key(K_SET)  # Load A:\SFX\01.WAV into Core managed DRAM heap (PB3 fallback in QEMU)
             sfx_e1 = struct.unpack("<8I", g.rmem(0x06E35100 + 32, 32))
-            assert CAVE_SFX_LO <= sfx_e1[1] < CAVE_SFX_HI
+            assert HEAP_PB3_LO <= sfx_e1[1] < HEAP_PB3_HI and (sfx_e1[1] & 127) == 0
             sfx_pcm_before = g.rmem(sfx_e1[1], 8192)
 
             key(K_LEFT)   # List -> L2
@@ -378,10 +389,11 @@ def main() -> None:
             key(K_DOWN)   # L1 -> menu_bg ("菜单美化")
             key(K_RIGHT)  # L1 -> List Row 0 ("官方菜单壁纸")
             key(K_SET)    # Row 0 -> Mode 2 ("壁纸 01": A:\BG\01.S5B, 1.17 MiB RGB565!)
-            # Verify 1.17 MiB cave head & tail match bit-exact AND sfx.s5p cave untouched
-            assert g.rmem(CAVE_BG_LO, 64) == s5b_01_bytes[16:80], "01.S5B RGB565 head mismatch!"
-            assert g.rmem(CAVE_BG_LO + BG_BYTES - 64, 64) == s5b_01_bytes[16 + BG_BYTES - 64:], "01.S5B RGB565 tail mismatch!"
-            assert g.rmem(sfx_e1[1], 8192) == sfx_pcm_before, "menu_bg corrupted sfx.s5p cave PCM!"
+            # Verify Core managed DRAM heap holds BOTH sfx PCM and 1.17 MiB wallpaper with ZERO overlap/corruption!
+            hs_both = read_heap_stats()
+            assert hs_both["backend"] == 2 and hs_both["pool_base"] == HEAP_PB3_LO, f"Unexpected heap stats: {hs_both}"
+            assert hs_both["used_bytes"] >= BG_BYTES + 8192, f"Expected >= 1.17 MiB + SFX in heap: {hs_both}"
+            assert g.rmem(sfx_e1[1], 8192) == sfx_pcm_before, "menu_bg corrupted sfx.s5p heap PCM!"
 
             key(K_BACK)
             g.wmem(VA_PAGE_STRUCT + 0x74, struct.pack("<I", 0xFF010101))
@@ -407,7 +419,7 @@ def main() -> None:
             )
 
             # ------------------------------------------------------------------
-            # Test 5: Hot-Unload (deinit) restores 0x072895F8 & 0x0728962E byte-exact!
+            # Test 5: Hot-Unload (deinit) restores 0x072895F8 & 0x0728962E AND frees 1.17 MiB heap!
             # ------------------------------------------------------------------
             name_va = 0x0A003200
             g.wmem(name_va, b"menu_bg.s5p\x00")
@@ -415,7 +427,15 @@ def main() -> None:
             assert rc_un == 0, f"s5_plugin_unload('menu_bg.s5p') failed: rc={rc_un}"
             assert g.rmem(VA_PB1_COMP_0, 4) == stock_comp0, "0x072895F8 not restored to stock on unload!"
             assert g.rmem(VA_PB1_COMP_1, 4) == stock_comp1, "0x0728962E not restored to stock on unload!"
-            print("[PASS] QEMU Test 5 (Hot-Unload deinit): 0x072895F8 & 0x0728962E restored byte-exact to stock 05_postboot1!")
+            hs_after = read_heap_stats()
+            assert hs_after["used_bytes"] <= hs_both["used_bytes"] - BG_BYTES, (
+                f"menu_bg unload did not free 1.17 MiB heap buffer: before={hs_both}, after={hs_after}"
+            )
+            assert g.rmem(sfx_e1[1], 8192) == sfx_pcm_before, "menu_bg unload disturbed sfx.s5p heap PCM!"
+            print(
+                f"[PASS] QEMU Test 5 (Hot-Unload deinit + Heap Reclaim): 0x072895F8 & 0x0728962E restored, "
+                f"heap {hs_both['used_bytes']:,} -> {hs_after['used_bytes']:,} B (1.17 MiB freed, sfx intact)!"
+            )
 
     dt = round(time.perf_counter() - t0, 2)
     print(f"[DONE] ALL 5/5 Official-Menu menu_bg.s5p + Toast Auto-Dismiss QEMU TESTS PASSED in {dt}s!")

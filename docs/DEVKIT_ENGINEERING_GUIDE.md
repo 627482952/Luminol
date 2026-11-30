@@ -13,8 +13,8 @@
 | 层级 | 部署载体 | 核心组件与职责 | 刷写 / 迭代频率 |
 | :--- | :--- | :--- | :--- |
 | **L1：防变砖底座** | 机身 NAND（仅改 `[3]program`，其余 47/48 分区原封不动） | `0x070F8000`（8 KB 锁定）：Safe-Updater v2.1 机内硬门禁（`5,224 B`）<br/>`0x070FA000`（8 KB）：Stage-1 极简纯 C 引导器（`984 B`，零业务 Hook，仅挂 `0x064759C6` / `0x06642F5C` 透传） | **仅刷一次**，永不因业务迭代重刷 NAND |
-| **L2：Stage-2 核心运行时** | SD 卡 `A:\S5_DK.BIN`（回退 `B:\`） | 加载至 `0x07100000`（`256 KiB` 槽位，实占 ~123 KB）：尾插双向链表 Hook 引擎、显式 `LIST.TXT` 插件加载器、全屏纯黑 OpenVG UI 框架 + **原生官方 FDL 矢量字库**（0 TTF 依赖）、统一 A/B KV 存储、关机热启清理 | 拷入 SD 卡即可升级，拔卡 100% 退回纯净原厂 |
-| **L3：独立可重定位插件** | SD 卡 `A:\MODS\*.s5p` + `LIST.TXT` | `"S5P1"` 零基址重定位二进制（`R_ARM_ABS32`），由 Best-Fit 分配器装入 **3 段式 1,268 KiB（1.24 MiB）插件竞技场**（Arena 0 `0x07205000` 392K + Arena 1 `0x07140000` 768K + Arena 2 `0x070DD000` 108K，上限 16 个），经 `const S5CoreApi *api` 访问全部能力，**零外部链接依赖** | 单插件分钟级编译拷贝；调整 `LIST.TXT` 行序即可变更 Hook 与 UI 优先级 |
+| **L2：Stage-2 核心运行时** | SD 卡 `A:\S5_DK.BIN`（回退 `B:\`） | 加载至 `0x07100000`（`256 KiB` 槽位，实占 ~127 KB）：尾插双向链表 Hook 引擎、显式 `LIST.TXT` 插件加载器、**Core 托管 `16 MiB` 官方动态 DRAM 堆（`s5_heap`）**、USB-C PTP DevLink、全屏纯黑 OpenVG UI 框架 + **原生官方 FDL 矢量字库**（0 TTF 依赖）、统一 A/B KV 存储、关机热启清理 | 拷入 SD 卡或 DevLink 推送即可升级，拔卡 100% 退回纯净原厂 |
+| **L3：独立可重定位插件** | SD 卡 `A:\MODS\*.s5p` + `LIST.TXT` | `"S5P1"` 零基址重定位二进制（`R_ARM_ABS32`），由 **Best-Fit + 卸载立即合并空闲段** 分配器装入 **3 段式 `1,012 KiB` 插件竞技场**（Arena 0 `0x07205000` 392K + Arena 1 `0x07140000` 512K + Arena 2 `0x070DD000` 108K，上限 16 个），大缓冲区一律经 `api->heap_alloc()` 落入 `16 MiB` 官方 Bank-0 DRAM 堆，**零外部链接依赖** | 单插件秒级 DevLink 热推送或拷贝；调整 `LIST.TXT` 行序即可变更 Hook 与 UI 优先级 |
 
 ### 1.2 权威地址规划（单一真源 `registry/s5_v29.json`）
 
@@ -23,14 +23,17 @@
 | `0x070DD000..0x070F7FFF` | 108 KB | **Plugin Arena 2**（`03_program` 门禁前尾洞） | 距 `.data` 终点 `0x070DC95C` 留 1.7 KB 护城河，活体 `pvc03v` 实测 100% `0xFF` |
 | `0x070F8000..0x070F9FFF` | 8 KB | **LOCKED** Safe-Updater v2.1 门禁 | 实占 `5,224 B`，尾余全 `0xFF`，严禁 Hook 或占用 |
 | `0x070FA000..0x070FBFFF` | 8 KB | Stage-1 极简引导器 | `bss=0`，`max_stack<=104 B`，严禁 Hook |
-| `0x070FC000..0x070FFFFF` | 16 KB | `S5BootstrapEnv` + 锁 + 2 KB Stage-1 DMA | 共享引导环境（`+0x0000`）、自旋锁（`+0x0100`）、2 KB 引导 DMA 缓冲（`+0x0400`，32B 对齐） |
-| `0x07100000..0x0713FFFF` | 256 KB | Stage-2 核心 `S5_DK.BIN` | RWX，调用官方 `05_postboot1` FDL 矢量字库（载荷 ~31 KB，含 16 KB/8 KB DMA 缓冲与查表 CRC32 共 ~123 KB，余 ~139 KB） |
-| `0x07140000..0x071FFFFF` | 768 KB | **Plugin Arena 1**（原 1 MB Core 尾洞回收） | 0 新官方地址，与 `S5_DK.BIN` 由链接脚本硬隔离，支持大体积单插件 |
-| `0x07200000..0x07201FFF` | 8 KB | Core 运行时状态区 | `g_core_state` 等 |
+| `0x070FC000..0x070FFFFF` | 16 KB | `S5BootstrapEnv` + 锁 + 2 KB Stage-1 DMA | 共享引导环境（`+0x0000`）、自旋锁（`+0x0100`）、2 KB 引导 DMA 缓冲（`+0x0400`，64B 对齐） |
+| `0x07100000..0x0713FFFF` | 256 KB | Stage-2 核心 `S5_DK.BIN` | RWX，载荷 ~39 KB + BSS ~88 KB = ~127 KB（余 ~134 KB，含 `s5_heap` / DevLink / 16 KB 复用 DMA 缓冲） |
+| `0x07140000..0x071BFFFF` | 512 KB | **Plugin Arena 1**（Core 尾洞回收） | 0 新官方地址，与 `S5_DK.BIN` 硬隔离，支持大体积单插件 |
+| `0x071C0000..0x071FFFFF` | 256 KB | **DevLink 暂存区** (`devlink_stage`) | 专供 USB-C PTP 热加载 `.s5p` 与流式文件写入分块 |
+| `0x07200000..0x07201FFF` | 8 KB | Core 持久化状态区 (`S5_APP_STATE_ADDR`) | `+0x0000`: **`S5HeapPersistRec` (`"S5HP"` 官方 DRAM 句柄热重启防泄漏守卫)** |
 | `0x07202000..0x07203FFF` | 8 KB | **持久暂存区** (`S5BootGuard` + 4 KB 环形日志) | 替代旧文档错误的 `0x0F300000`！连续崩溃 2 次自动熔断入 `safe_mode` |
 | `0x07204000..0x07204FFF` | 4 KB | Low-VA 动态 Hook 蹦床池 | 128 槽 × 32 B（`2 × S5_HOOK_MAX_NODES`），服务 `03_program` / `05_postboot1` |
-| `0x07205000..0x07266FFF` | 392 KB | **Plugin Arena 0** 主竞技场（3 段合计 **1,268 KB / 1.24 MiB**） | Best-Fit 自动装入，32 B 对齐，最多 16 个插件，零重刷 NAND |
+| `0x07205000..0x07266FFF` | 392 KB | **Plugin Arena 0** 主竞技场（3 段合计 **`1,012 KB`**） | Best-Fit + 卸载立即合并，128 B 对齐，最多 16 个插件，零重刷 NAND |
 | `0x879F7900..0x879FB8FF` | 16 KB | High-VA 动态 Hook 蹦床池 | 借用 `07_postboot3` 尾部空洞（NAND 0 字节改动） |
+| `0x079FC000..0x07EE6FFF` | 4.92 MB | `s5_heap` **PB3 尾洞兜底池** | 仅在 QEMU `-M none` 或官方 1.75 GiB 池未就绪时由 `s5_heap` 自动接管（守卫 `0x07707000 == "LOAD"`） |
+| `0x0FC00000..0x3FFFFFFF` | 16 MB（按需批发） | **`s5_heap` 主动态 DRAM 堆（实机）** | 经官方 `0x067E2E80(16 MiB, tag=1, 0)` 一次性批发 1 块 Bank-0 Cached RWX 内存（仅占 1/1,000 官方句柄），实机已验证稳定分配如 `0x10E00180` |
 | **`0x0F000000..0x0FA00000`** | 10 MB | **高危禁区**（`20_osdover.bin` 映射） | **`0x0F300000` 为英文字符串指针表！严禁写入或放可执行代码** |
 
 ### 1.3 编译参数与强制 5 门禁流水线（`tools/build_devkit.py`）
@@ -49,11 +52,11 @@
     ```
   - **绝对禁止 `-mfloat-abi=hard`**（会破坏与 `S5CoreApi` 及原厂 Thumb-2 函数的浮点传参 ABI）。
 - **5 道强制自动化门禁**：
-  1. **Gate 1**：解包 Safe-Updater v2.1 基线，核验 SSOT 注册表 **`65` 函数符号 + `8` RAM 变量 + `17` Hook 指纹**与内存版图零重叠（原生官方 FDL 字库，0 TTF 构建步骤）。
-  2. **Gate 2**：Host 原生单元测试（Thumb-16/32 序言分类器、链式 Hook 增删/回滚、UI 框架、A/B KV 存储）。
-  3. **Gate 3**：ARMv7 交叉编译 + 5 项二进制审计——**FAT32 8.3 文件名**、**Zero-FPU（除非 Opt-in `S5_ALLOW_NEON`）**、**Zero-ARM-BLX**、**单函数静态栈 `<= 1024 B`（禁 VLA）**、**重定位白名单（仅 PC 相对 + 4B 对齐 `R_ARM_ABS32`/`R_ARM_TARGET1`，零未定义符号）**，以及 `.bss` 起始偏移零填充校验。
+  1. **Gate 1**：解包 Safe-Updater v2.1 基线，核验 SSOT 注册表 **`69` 函数符号 + `8` RAM 变量 + `20` Hook 指纹**与内存版图零重叠（原生官方 FDL 字库，0 TTF 构建步骤）。
+  2. **Gate 2**：Host 原生单元测试（Thumb-16/32 序言分类器、链式 Hook 增删/回滚、UI 框架、A/B KV 存储、DevLink PTP、托管动态 DRAM 堆 `s5_heap`）。
+  3. **Gate 3**：ARMv7 交叉编译 + 5 项二进制审计——**FAT32 8.3 文件名**、**Zero-FPU（除非 Opt-in `S5_ALLOW_NEON`）**、**Zero-ARM-BLX**、**单函数静态栈 `<= 1024 B`（禁 VLA）**、**重定位白名单（仅 PC 相对 + 4B 对齐 `R_ARM_ABS32`/`R_ARM_TARGET1`，零未定义符号）**，以及 `.bss` 起始偏移零填充与 `> 64 KiB` 静态 `.bss` 膨胀警告。
   4. **Gate 4**：零依赖 5 轮 AES-128-CBC 重打包 + `safe-updater v2.1 --strict`（`FAIL=0, WARN=0`）硬门禁。
-  5. **Gate 5**：真实 `qemu-system-arm` (Cortex-A7) 14 场景仿真 + 4 个插件专项套件（`neon`/`vpatch`/`lut17`/`sfx`）与 L3 `pvc03v` / `deploy`（合计 7 套件，详见 [`TESTING_AND_QEMU_GUIDE.md`](TESTING_AND_QEMU_GUIDE.md)）。
+  5. **Gate 5**：真实 `qemu-system-arm` (Cortex-A7) 14 场景仿真 + 6 个专项套件（`neon`/`vpatch`/`lut17`/`sfx`/`menubg`/`devlink` 含官方 1.75 GiB DRAM 后端验证）与 L3 `pvc03v` / `deploy`（详见 [`TESTING_AND_QEMU_GUIDE.md`](TESTING_AND_QEMU_GUIDE.md)）。
 
 ---
 
@@ -63,11 +66,11 @@
 | :-: | :--- | :--- | :--- |
 | **1** | **严格 FAT32 8.3 文件名** | 松下 FAT32 解析器 `0x067DBF38 -> 0x06678908` **不支持 VFAT LFN**（`cmp r4, #8` / `cmp r3, #4`），任意超长路径段在 `<= 32 GB` SDHC 卡必返 **`0xA402`**；exFAT (`>= 64 GB`) 走另一分支会掩盖该 Bug `[反汇编][实机]` | 所有经相机 FS 访问的目录名、文件名、插件名（`plugins/<stem>.c` -> `<stem>.s5p`）、LUT/日志/配置文件必须为 ASCII `[A-Za-z0-9_-]`，主名 `1..8`、扩展名 `0..3`（禁止 `.CUBE`、空格、中文） |
 | **2** | **只读 `FS_OPEN` 必传 `0x0001`** | FAT32 (`0x067DBE96`) 与 exFAT (`0x067DB204`) 均检查 `if ((mode & 1) && (mode & 0x0D00)) return 0xA403` `[反汇编][实机]` | 只读一律用 `mode = 0x0001`（绝不可用 `0x0401`）；插件统一调用 `api->file_read_all/write_all` |
-| **3** | **写前 `FS_SEEK` + 32B DMA + 锁** | SDMMC DMA 非缓存一致且写路径依赖文件指针初始化 `[实机][反汇编]` | 写文件前必调 `FS_SEEK(fd, 0, 1)`；DMA 缓冲必须静态 RAM **32 字节对齐**，读后 Invalidate / 写前 Clean D-Cache；共用 DMA 缓冲加原子自旋锁 |
+| **3** | **写前 `FS_SEEK` + 64B DMA + 锁** | SDMMC DMA 非缓存一致且写路径依赖文件指针初始化；Cortex-A7 L1 D-Cache 线宽为 **64 B**（仅 32B 对齐会导致 `dcache_clean_inv` 污染相邻全局状态） `[实机][反汇编]` | 写文件前必调 `FS_SEEK(fd, 0, 1)`；静态 DMA 缓冲必须 **`aligned(64)`**，读后 Invalidate / 写前 Clean D-Cache；共用 DMA 缓冲加原子自旋锁 |
 | **4** | **严禁在渲染/编码热路径写 SD** | `eglSwapBuffers` 与 CDU 编码期间调用阻塞 SD 写盘会与回放切卡线程形成文件系统死锁，导致实机回放卡死 `[实机]` | 渲染/拍照/中断热路径只写内存环形日志（如 `0x07202040`），仅由用户点击 UI 动作按钮或退出时在安全上下文落盘 |
 | **5** | **零非对齐访问 & 逐字节序列化** | ARMv7 部分场景/Device 内存触发 Data Abort `[QEMU][反汇编]` | 编译必带 `-mno-unaligned-access`；二进制容器/协议解析与读取奇/半字对齐 RAM 结构（如 RTC `0x08AA047A`）一律逐字节小端拼装 |
 | **6** | **ELF `STT_FUNC` 防错生 ARM `BLX`** | 链接脚本裸写 `PROVIDE(fn = 0x06426DA7)` 缺函数类型，GNU `ld` 会误生成切 ARM 态且 4B 取整的 `blx 0x06426DA4` 崩溃 `[QEMU]` | 固件外部符号统一由 `sdkgen.py` 生成带 `.type fn, %function` 的 `s5_fw_syms.S`，Gate 3 强检 Zero-ARM-BLX |
-| **7** | **单函数栈 `<= 1024 B`，零堆分配** | RTOS 大多数任务栈仅 ~4 KB，裸机无通用安全堆 `[反汇编][QEMU]` | 禁用 VLA 和大栈数组，缓冲全部声明为 `static` 进 `.bss`；Gate 3 解析 `.su` 强检 `<= 1024 B` |
+| **7** | **单函数栈 `<= 1024 B` + 托管动态堆** | RTOS 大多数任务栈仅 ~4 KB，裸机无标准 `malloc`，且官方 1.75 GiB 句柄表全局仅 1,000 槽 `[反汇编][QEMU][实机]` | 禁用 VLA 和大栈数组（Gate 3 强检 `.su <= 1024 B`）；小状态进 `static .bss`，**`>= 16 KiB` 大缓冲统一经 `api->heap_alloc/heap_free`** 从 Core 托管 `16 MiB` Bank-0 DRAM 堆按需申请，严禁直接裸调 `0x067E2E80` 或硬编码 `07_postboot3` 洞址 |
 | **8** | **静态 `next_fn_slot` + 4 核 I-Cache 同步** | 链式 Hook 增删节点会动态改写 `*next_fn_slot`；4 核 Cortex-A7 改写代码后必须全核广播同步 `[反汇编][QEMU]` | 传给 `hook_bl`/`hook_inline` 的 `&s_next` 必须为 `static` 全局变量；改写代码后必做 `DCCMVAC` + `DSB` + `ICIALLUIS` + `ISB` |
 | **9** | **严格区分 Cached Low-VA 与 Uncached High-VA** | `0x00000000..0x3FFFFFFF`（Bank 0）为 Cached 1:1 映射，`+0x80000000` 为 Uncached 别名；**Bank 1 (`0x40000000..0x7FFFFFFF`) 无低 VA 映射（`0x06FF11B0` 标 `0x0000DEAD`）** `[反汇编][实机]` | 向正在执行的 Cached 代码（如 `07_postboot3` 实跑在 `0x07707000`）写补丁必须写 Cached VA 并清缓存；访问物理 `>= 0x40000000` 图像缓冲必须经 `+0x80000000` (`0xC0000000+`) |
 | **10** | **绝不触碰 49 区间红线 & `0x0F300000`** | 47 个安全/校准/内核/通道 4 保护区 + 门禁 + Stage-1 为救砖与固件命脉；`0x0F300000` 是 `20_osdover` 英文指针表 `[反汇编][实机]` | Hook 必须避开全部 49 保护区（引擎返 `-2` 强拦）；持久数据一律放 `0x07202000` 或 SD KV |
@@ -137,7 +140,7 @@
      6. 遇 `VG_BAD_HANDLE_ERROR (0x1000)` 自动复位缓存并记事件环日志。
 2. **电源开关关机（LPDDR4 自刷新热启）清理** `[反汇编][实机][QEMU]`：
    - 拨动电源开关经 `0x0644F9BE` 进入 `dram_sleep(1)` 保持 LPDDR4 不断电；下次开机 `loader3` 读 SRAM `*(u8*)0x70029CF4 == 1` 直接跳过重载 `03_program`，导致旧运行时与旧 Hook 滞留。
-   - Core 在 `0x0644F9BE` 安装尾插清理钩子（插件若需关机善后也可挂接，将先于 Core 执行）：**严禁任何 SD 卡 I/O（此时 FS 已卸载）**，只做纯内存日志落黑匣子 → 关 UI → `s5_hook_remove_all()` 原子还原全代码并同步 4 核 I-Cache → 清 `env->loaded` 并 Clean D-Cache → 跳原厂。
+   - Core 在 `0x0644F9BE` 安装尾插清理钩子（插件若需关机善后推荐注册 `api->register_deinit()`，将由 `s5_plugin_deinit_all()` 统一先于 Core 拆卸执行）：**严禁任何 SD 卡 I/O（此时 FS 已卸载）**，只做纯内存日志落黑匣子 → 关 UI → `s5_plugin_deinit_all()`（排空 SMP/CDU、恢复 ISP/音频/视频表）→ `s5_hook_remove_all()` 原子还原全代码并同步 4 核 I-Cache → `s5_heap_shutdown()` 归还官方 `16 MiB` DRAM 句柄并清零 `0x07200000` → 清 `env->loaded` 并 Clean D-Cache → 跳原厂。
 
 ### 3.4 统一 A/B 乒乓 KV 用户数据持久化（`s5_kv`）
 
@@ -147,6 +150,16 @@
   - 支持 `i32 / u32 / i64 / str / blob`（单值上限 `1024 B`，单插件配额 `4 KB`，全局静态池 `16 KB`），同时自动托管勾选 `S5_UI_FLAG_PERSIST` 的 UI 控件（键名 `_ui.<item_id>`）。
   - 写入为**纯同步 `api->kv_flush()`**（切忌后台异步落盘），交替写入旧槽防断电损坏。
   - **策略 A 自动清理**：从 `LIST.TXT` 移除/注释的插件，下次开机 `s5_kv_prune_disabled()` 自动同步双刷 A/B 两槽实现磁盘 **0 字节残留**；列表内但临时 CRC 损坏的插件数据会被安全保留。
+
+### 3.5 Core 托管动态 DRAM 堆（`s5_heap`：官方 1.75 GiB 批发 + PB3 兜底） `[反汇编][QEMU][实机]`
+
+- **批发-零售协同架构（与官方固件 100% 和平共处）**：
+  - 官方固件在早启动由 `uiTSK001` (`0x063C8982 -> 0x067E2E5C -> 0x0646ADF0`) 一次性初始化覆盖 `0x0FC00000..0x7FFE0000`（`1,795.875 MiB` / 39 超级块）的全局线程安全 DRAM 分配器（就绪标志 `*(u32*)0x08AB0F98 == 1`，句柄表 `0x090504A8` 上限 `1,000` 槽，全部 API 在 49 保护区外）。
+  - Core 在首次收到 `api->heap_alloc()` 时按需调用 `s5_fw_dram_alloc(16 MiB, tag=1, flags=0)` (`0x067E2E80`) **仅批发 1 个官方句柄（占池 `< 0.9%`）**，强校验返回地址必须严格落在 **Bank 0 Cached RWX (`0x0FC00000..0x3FFFFFFF`)**——绝不接受无低 VA 映射的 Bank 1 (`>= 0x40000000`，命中立即调 `0x067E2F40` 退回）。若 `0x08AB0F98 != 1`（如 `-M none` QEMU）或官方池紧张，自动透明回退到已核验的 `4.92 MiB` `07_postboot3` 尾洞（`0x079FC000..0x07EE6FFF`，守卫 `0x07707000 == "LOAD"`）。
+- **实机零泄漏保障**：
+  - **外置元数据 + 64B 对齐 Best-Fit 合并**：所有分配表与空闲段表均在 Core `.bss` 内（防越界写踩头），最小 `64 B` 对齐（Cortex-A7 L1 缓存行），释放即左右合并。
+  - **调用者 PC 自动记账**：无论在 `s5_plugin_init()` 还是运行期 UI/Hook 回调中调用 `api->heap_alloc()`，Core 自动识别归属 `owner_slot`，热卸载或 `init` 失败时由 `s5_heap_free_owner(slot)` 100% 兜底回收。
+  - **异常热重启防泄漏守卫（`0x07200000` `"S5HP"`）**：正常关机由 `s5_heap_shutdown()` 调用 `s5_fw_dram_free (0x067E2F40)` 归还官方句柄并清空 `0x07200000`；若异常崩溃跳过了关机清理，下次开机 `s5_heap` 会校验 `0x07200000` CRC32 并复认原句柄，避免反复热重启耗尽官方 DRAM。
 
 ---
 

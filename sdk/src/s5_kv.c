@@ -36,8 +36,8 @@ S5KvRuntimeState g_kv_state;
 
 static S5KvModSlot       s_mods[S5_KV_MAX_MODS];
 static S5KvEntry         s_entries[S5_KV_MAX_ENTRIES];
-static uint8_t           s_pool[S5_KV_POOL_BYTES];
-static uint8_t           s_wire[S5_KV_WIRE_BUF_BYTES];
+static uint8_t           s_pool[S5_KV_POOL_BYTES] __attribute__((aligned(4)));
+static uint8_t           s_wire[S5_KV_WIRE_BUF_BYTES] __attribute__((aligned(4)));
 static char              s_loading_mod[S5_KV_NAME_MAX];
 static uint8_t           s_has_loading_mod = 0u;
 static volatile uint32_t s_kv_lock = 0u;

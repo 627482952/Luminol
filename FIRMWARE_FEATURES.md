@@ -9,13 +9,13 @@
 
 | 组件 | 关键量化指标（已实机 + QEMU 验证） |
 | :--- | :--- |
-| **SSOT 注册表** (`registry/s5_v29.json`) | `65` Thumb-2 函数符号 + `8` RAM 变量/数组 + `20` Hook 指纹（含 `ui_heartbeat_call` 与 `pb1_page_compose_0/1`）+ `47` 固件保护区间 |
-| **底座固件** (`S5___V29_DEVKIT_BASE.bin`) | `90,238,464 B`；UPD 外壳 `0x0300` (Ver 3.0 → `S5___V30.BIN`) / 机身显示 `0x0200` (Ver 2.0 @ `0x063B0000/02`)；外层 CRC32 `0x6FCC4855`；47/48 分区与官方 0 字节差异 |
+| **SSOT 注册表** (`registry/s5_v29.json`) | `69` Thumb-2 函数符号（含官方 1.75 GiB DRAM 分配器 4 API）+ `8` RAM 变量/数组 + `20` Hook 指纹（含 `ui_heartbeat_call` 与 `pb1_page_compose_0/1`）+ `47` 固件保护区间 |
+| **底座固件** (`S5___V29_DEVKIT_BASE.bin`) | `90,238,464 B`；UPD 外壳 `0x0300` (Ver 3.0 → `S5___V30.BIN`) / 机身显示 `0x0200` (Ver 2.0 @ `0x063B0000/02`)；47/48 分区与官方 0 字节差异 |
 | **机内硬门禁** (Safe-Updater v2.1) | `0x070F8000` (`5,224 B`，SHA-256 `592421bf...`)；**48 个核心保护区（`1,965,678 B`）** + 23 不可解锁硬锁分区；通道 4 与附件 UPD v2 自动直通 |
-| **核心运行时** (`A:\S5_DK.BIN`) | `payload ≈ 36,672 B` + `bss ≈ 92,416 B` = `129,088 / 262,144 B`（含 USB-C PTP DevLink 运行时，余量 `~130 KiB`）；官方原生 FDL 矢量字库（0 TTF 依赖）；`Zero-FPU` / `Zero-ARM-BLX` / `max_stack <= 1,024 B` |
-| **插件竞技场与扩展数据洞** | 3 段 Best-Fit 插件竞技场总容量 **`1,012 KiB`** = Arena 0 `0x07205000` (`392K`) + Arena 1 `0x07140000` (`512K`) + Arena 2 `0x070DD000` (`108K`)；独立 **`256 KiB` DevLink 暂存区**（`0x071C0000`，详见 [`docs/DEVLINK_USB_PTP.md`](docs/DEVLINK_USB_PTP.md)）；实机验证 **`4.92 MiB` `07_postboot3` 数据尾洞**（`cave_sfx_pool` `3.50 MiB` @ `0x079FC000` + `cave_menubg_pool` `1.42 MiB` @ `0x07D7C000`）；最多 `16` 个并发插件 |
+| **核心运行时** (`A:\S5_DK.BIN`) | `payload ≈ 39,104 B` + `bss ≈ 88,212 B` = `127,316 / 262,144 B`（含 `s5_heap` 与 USB-C PTP DevLink 运行时，余量 `~134 KiB`）；官方原生 FDL 矢量字库（0 TTF 依赖）；`Zero-FPU` / `Zero-ARM-BLX` / `max_stack <= 1,024 B` |
+| **插件竞技场与托管动态 DRAM 堆** | 3 段 Best-Fit **可合并**插件竞技场总容量 **`1,012 KiB`** = Arena 0 `0x07205000` (`392K`) + Arena 1 `0x07140000` (`512K`) + Arena 2 `0x070DD000` (`108K`)；独立 **`256 KiB` DevLink 暂存区**（`0x071C0000`，详见 [`docs/DEVLINK_USB_PTP.md`](docs/DEVLINK_USB_PTP.md)）；**Core 托管 `16 MiB` Bank-0 Cached 动态 DRAM 堆**（按需向官方 `0x067E2E80` 批发 1 句柄，带 `0x07200000` `"S5HP"` 热重启防泄漏守卫，QEMU/早启动自动回退 `4.92 MiB` `07_postboot3` 尾洞 `0x079FC000..0x07EE6FFF`）；最多 `16` 个并发插件 |
 | **运行时防火墙** (`s5_redlines.h`) | **`49` 个不可 Hook 红线区间**（47 固件红线 + `0x070F8000` 门禁 + `0x070FA000` Loader）；动态 Hook 上限 `32` 站 / `64` 节点 |
-| **自动化验证矩阵** | `doctor.py` 12 项体检 + 9 大 QEMU 套件（L2: `core` 14 / `neon` 15 / `vpatch` 6 / `lut17` 6 / `sfx` 5 / `devlink` 8 / `menubg`；L3: `pvc03v` 6 实机锚点 + `deploy`） |
+| **自动化验证矩阵** | `doctor.py` 12 项体检 + 9 大 QEMU 套件（L2: `core` 14 / `neon` 15 / `vpatch` 6 / `lut17` 6 / `sfx` 6 / `devlink` 10 / `menubg` 5；L3: `pvc03v` 6 实机锚点 + `deploy`） |
 
 ---
 
@@ -66,11 +66,12 @@ Offset  Size  Field          说明
 | **元数据** | `abi_major`, `struct_size` | 当前 `abi_major == 2`，用于前向版本校验 |
 | **动态 Hook** | `hook_bl`, `hook_inline`, `hook_remove`, `hook_active_count` | 尾插式多插件链（严格按 `LIST.TXT` 顺序）；自动跨 `07_postboot3` 高地址跳板池（`0x879F7900`）；受 49 区间防火墙保护 |
 | **Cache / RTOS** | `dcache_clean`, `dcache_clean_inv`, `icache_sync_smp`, `yield_ms` | 4 核 Cortex-A7 SMP 缓存一致性与让出时间片 |
-| **安全文件系统** | `file_read_all`, `file_write_all` | 内部封装 16 KiB（`s5_sdk_core`）/ 8 KiB（`s5_plugin_mgr`）32B 对齐 DMA 分片缓冲、查表 CRC32 与正确打开标志（只读 `0x0001`），严禁传非 8.3 路径 |
+| **安全文件系统** | `file_read_all`, `file_write_all` | 内部统一复用 Core 16 KiB `aligned(64)`（Cortex-A7 L1 缓存行对齐）DMA 分片缓冲、查表 CRC32 与正确打开标志（只读 `0x0001`），严禁传非 8.3 路径 |
 | **Zero-FPU 图形与原生 FDL 字库** | `gfx_rect_rgba8`, `gfx_fill_rrect`, `gfx_draw_text`, `gfx_measure_text`, `fw_egl_query_surface`, `fw_commit_ui` | 整数 OpenVG 封装；文本直调官方 `05_postboot1` FDL 矢量字库（`2,411` 基础/ASCII/标点 + `20,902` 简体汉字，100% 覆盖 GB2312 与 Unicode CJK） |
 | **声明式 UI 框架** | `ui_add_l1_tab`, `ui_add_l2_tab`, `ui_create_page`, `ui_register_item`, `ui_unregister_item`, `ui_register_hud`, `ui_set_hud_visible`, `ui_invalidate`, `ui_mark_cfg_dirty`, `ui_toast`, `ui_show_dialog`, `ui_close_dialog`, `ui_is_open`, `ui_open`, `ui_close` | 三层原生风格菜单（`Luminol`）、**6 种控件**（`TOGGLE`/`ENUM`/`INT`/`ACTION`/`SUBPAGE`/`INFO`）、3 级刷新策略（事件/轮询/每帧）、模态确认框与全屏 HUD |
 | **日志与追踪** | `log_str`, `trace_push` | 写入 `0x07202040` 4 KiB 环形崩溃日志与 `g_plugin_ledger.trace_buf`（上限 64 字符） |
 | **持久化 KV 服务** | `kv_open_self`, `kv_mod_name`, `kv_get/set_i32`, `kv_get/set_u32`, `kv_get/set_i64`, `kv_get/set_str`, `kv_get/set_blob`, `kv_exists`, `kv_del`, `kv_clear_self`, `kv_flush` | 按规范化插件名自动隔离命名空间；SD 卡 A/B 双槽 Ping-Pong + 校验和原子持久化，防断电丢配置 |
+| **生命周期与托管 DRAM 堆** | `register_deinit`, `heap_alloc`, `heap_free`, `heap_get_stats` | `register_deinit()` 注册热卸载/关机善后回调；`heap_*` 按需从 `16 MiB` 官方 Bank-0 DRAM 批发池（或 `4.92 MiB` PB3 兜底）分配 `>= 64 B` 对齐大缓冲，按调用者 PC 自动记账并在热卸载 / `init` 失败时 100% 自动回收 |
 
 ---
 
@@ -108,10 +109,10 @@ Offset  Size  Field          说明
 
 | 插件 | 默认启用 | 核心功能与挂载方式 |
 | :--- | :---: | :--- |
-| **`lut17.s5p`** | 是 | **17³ & 33³ Direct-YCbCr 3D LUT 直出机内 JPEG**（Opt-in NEON + 3 核 SMP + 2×2 Bayer 抖动）+ 9³ 硬件 ISP 监看同步 + 复古石英红日期水印；通过 PC 工具 [`tools/bake_s5l.py`](tools/bake_s5l.py) 将 `.cube` 烘焙为严格 8.3 的 `.S5L` (`"S5L1"`) 放入 `A:\LUT\`（支持 `S5L.TXT` 清单或 `001..100.S5L` 自动扫描，最多 256 组，带空卡快速跳过优化） |
+| **`lut17.s5p`** | 是 | **17³ & 33³ Direct-YCbCr 3D LUT 直出机内 JPEG**（Opt-in NEON + 3 核 SMP + 2×2 Bayer 抖动）+ 9³ 硬件 ISP 监看同步 + 复古石英红日期水印；`146.8 KiB` S5L 3D 表按需从 Core 动态 DRAM 堆分配（自身 `.bss` 仅 `32.1 KiB`，支持 `register_deinit` 排空 SMP 线程与 ISP 复原）；通过 [`tools/bake_s5l.py`](tools/bake_s5l.py) 烘焙严格 8.3 `.S5L` 放入 `A:\LUT\` |
 | **`v_patch.s5p`** | 是 | 原地内存视频解锁（0 视频函数 Hook，仅 1 处 `dram_sleep` 关机钩子 + `register_deinit` 热卸载还原，带 Luminol `视频解锁` 一级标签页供机内实时开关、锚点/写入状态查看与重新校验，开关持久化至统一 A/B KV）：校验 13 处 MC801 V2.9 固件锚点后原地写入 79 处（4 份等长联动表 + 录制不限时 `0x068261B6` + 6 处 `0x067E6DD8` MOV 格式跳转表），在 NTSC MOV 下开放 **6K Open Gate (`5952×3968 23.98p`) / 5.9K (`5888×3312 23.98p`) 200M HEVC** 与 **6 组 4K/C4K/4K-A 400M 4:2:2 10-bit ALL-I**（保留全部原厂 10-bit 模式，零触碰 47 保护区；详见 [`docs/VPATCH_OPENGATE_PITFALLS.md`](docs/VPATCH_OPENGATE_PITFALLS.md)） |
-| **`sfx.s5p`** | 可选 (`--enable-sfx`) | **28 槽原生 48 kHz 流式机身提示音管理与 DMA 安全对焦音静音**：内置纯整数 RIFF/WAV 解析与 4 KiB 流式 16.16 定点在线重采样（落入 `3.50 MiB` `cave_sfx_pool`，自身 `.bss` 仅 `8.8 KiB`），从 `A:\SFX\00.WAV..27.WAV`（回退 `DEF.WAV` / `B:\`）加载自定义 16-bit WAV（自动附加 `>= 2 KiB` 静音尾防 2× 环形 DMA 爆音），支持单槽试听与一键还原 |
-| **`menu_bg.s5p`** | 可选 | **官方松下菜单 `960×640` RGB565 NEON 动态背景**：挂接 `05_postboot1` 页面合成器（`0x072895F8`/`0x0728962E`），从 `A:\BG\01.S5B..08.S5B`（[`tools/make_bg.py`](tools/make_bg.py) 生成）加载壁纸至 `1.42 MiB` `cave_menubg_pool`，提供 NEON 8 像素缓存条带混合（`15~22 ms`）、半透明磨砂斑马纹（`0x111111`）、精确 `alpha=0xFE` 哨兵防重染与 4 角 LiveView 零功耗门控 + LVF/非 `960×640` 自动停用 |
+| **`sfx.s5p`** | 可选 (`--enable-sfx`) | **28 槽原生 48 kHz 流式机身提示音管理与 DMA 安全对焦音静音**：内置纯整数 RIFF/WAV 解析与 4 KiB 流式 16.16 定点在线重采样（静音缓冲与各槽 PCM 均按需经 `api->heap_alloc()` 落入 `16 MiB` 官方动态 DRAM 堆，自身 `.bss` 仅 `5.4 KiB`），从 `A:\SFX\00.WAV..27.WAV`（回退 `DEF.WAV` / `B:\`）加载自定义 16-bit WAV（自动附加 `>= 2 KiB` 静音尾防 2× 环形 DMA 爆音），支持单槽试听、KV 持久化与一键还原 |
+| **`menu_bg.s5p`** | 可选 | **官方松下菜单 `960×640` RGB565 NEON 动态背景**：挂接 `05_postboot1` 页面合成器（`0x072895F8`/`0x0728962E`），启用时按需经 `api->heap_alloc()` 申请 `1.17 MiB` 壁纸缓冲（关闭或热卸载立即归还堆内存），从 `A:\BG\01.S5B..08.S5B`（[`tools/make_bg.py`](tools/make_bg.py) 生成）加载壁纸，提供 NEON 8 像素缓存条带混合（`15~22 ms`）、半透明磨砂斑马纹（`0x111111`）、精确 `alpha=0xFE` 哨兵防重染与 4 角 LiveView 零功耗门控 + LVF/非 `960×640` 自动停用 |
 | **`neontst.s5p`** | 自测专用 | Cortex-A7 4 核 VFPv4-D32 + NEONv2 寄存器保存/恢复与 `~478 KiB` 多段竞技场压力测试，写入 `A:\NEON.LOG`（实机 `15/15 PASS`） |
 
 ---

@@ -108,6 +108,8 @@ def check_facts() -> list[str]:
         (r"1,965,682\s*B", "stale Safe-Updater v2.0 protected size 1,965,682 B (current v2.1 is 48 regions / 1,965,678 B)"),
         (r"gen_font_pack\.py|3,755\+", "stale 2-bit TTF font pack reference (Core now uses native official FDL vector font)"),
         (r"自定义控制面板", "stale UI menu entry name '自定义控制面板' (current entry name is 'Luminol')"),
+        (r"零堆分配", "stale '零堆分配' rule (Core now provides 16 MiB managed DRAM heap via api->heap_alloc/heap_free)"),
+        (r"1,268\s*KiB|1,268\s*KB", "stale 1,268 KiB plugin arena total (current 3-seg arena is 1,012 KiB = 392K + 512K + 108K after 256K devlink_stage)"),
     )
     for p in docs:
         txt = p.read_text(encoding="utf-8", errors="replace")

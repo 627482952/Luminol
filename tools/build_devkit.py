@@ -96,9 +96,9 @@ LOADER_VA = 0x070FA000
 BOOT_ENV_VA = 0x070FC000
 BOOT_ENV_CLEAR_SIZE = 0x4000
 APP_STATE_VA = 0x07200000
-APP_STATE_CLEAR_SIZE = 0x8000  # 16 KB app state + 16 KB Low-VA trampoline pool
+APP_STATE_CLEAR_SIZE = 0x5000  # 8 KB reserved state + 8 KB BootGuard/log + 4 KB Low-VA tramp pool (stops cleanly before Arena 0 @ 0x07205000)
 MOD_LOAD_VA = 0x07100000
-MOD_CODE_LIMIT = 0x00040000  # 256 KiB Stage-2 Core budget (0x07100000..0x0713FFFF; 0x07140000..0x071FFFFF = 768 KiB Plugin Arena 1)
+MOD_CODE_LIMIT = 0x00040000  # 256 KiB Stage-2 Core budget (0x07100000..0x0713FFFF; 0x07140000..0x071BFFFF = 512 KiB Arena 1; 0x071C0000..0x071FFFFF = 256 KiB DevLink RX)
 MOD_CODE_WARN_FREE = 16384
 S5_DK_HDR_MAGIC = 0x4B443553   # "S5DK"
 S5_DK_ABI_MAJOR = 3
@@ -293,6 +293,11 @@ def build_s5p_plugin(arm_bin: Path | None, src: Path, plugin_ld: Path, build_dir
         f"relocs={len(relocs)}, total={len(hdr) + len(payload) + len(reloc_bytes)} B, "
         f"{fpu_tag}, Zero-ARM-BLX=OK, max_stack={max_stk} B"
     )
+    if bss_sz > 64 * 1024:
+        print(
+            f"[WARN] [plugin:{name}.s5p] static .bss={bss_sz:,} B > 64 KiB — "
+            f"prefer api->heap_alloc() (16 MiB managed DRAM heap) for large data buffers >= 16 KiB!"
+        )
     return {
         "name": f"{name}.s5p",
         "path": str(out_s5p),
@@ -392,6 +397,7 @@ def main() -> None:
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_sdk_core.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_hook.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_kv.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_heap.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c"),
         str(DEVKIT_ROOT / "tests" / "host_mock_test.c"),
@@ -415,6 +421,7 @@ def main() -> None:
                 DEVKIT_ROOT / "sdk" / "src" / "s5_sdk_core.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_hook.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_kv.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_heap.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_render.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_plugin_mgr.c",
@@ -443,7 +450,7 @@ def main() -> None:
         )
         if mod_free < MOD_CODE_WARN_FREE:
             print(
-                f"[WARN] MOD_CODE headroom is tight: only {mod_free} B free in 1 MiB Core budget "
+                f"[WARN] MOD_CODE headroom is tight: only {mod_free} B free in 256 KiB Core budget "
                 f"(< {MOD_CODE_WARN_FREE} B threshold)."
             )
 
@@ -494,6 +501,7 @@ def main() -> None:
                     "core_shutdown", "s5_plugin_trace_clear", "s5_ui_on_poll_tick",
                     "s5_ui_drain_injected_key", "s5_devlink_poll_heal", "s5_devlink_set_transport",
                     "s5_devlink_handle_msg", "s5_plugin_hot_load", "s5_plugin_unload",
+                    "s5_heap_init", "s5_heap_alloc", "s5_heap_free", "s5_heap_get_stats", "s5_heap_shutdown",
                 )
                 if k in mod_syms
             },

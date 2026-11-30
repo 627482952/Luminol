@@ -2,11 +2,13 @@
 /* Official Panasonic Menu Wallpaper Plugin: menu_bg.s5p (strict FAT32 8.3)
  *
  * Beautifies ALL OFFICIAL Panasonic Lumix DC-S5 dark menus (NOT Luminol's own menu!)
- * using the real-HW verified 1.42 MiB 07_postboot3 tail cave:
- *   S5_CAVE_MENUBG_POOL_ADDR = 0x07D7C000, size = 1,486,848 B (1.42 MiB)
+ * using Core's managed DRAM heap (api->heap_alloc / api->heap_free: 16 MiB Bank-0
+ * official DRAM slab on real HW, automatic 4.92 MiB 07_postboot3 cave fallback):
+ *   - Lazy allocation: 0 B consumed when disabled; 1,228,800 B (1.17 MiB) allocated
+ *     on demand when enabled and freed immediately when switched off or hot-unloaded
  *
  * High-Speed Graphics Pipeline (Zero-Stutter Menu Switching):
- *   - Native 1:1 960x640 top-down RGB565 wallpaper (1,228,800 B = 1.17 MiB <= 1.42 MiB)
+ *   - Native 1:1 960x640 top-down RGB565 wallpaper (1,228,800 B = 1.17 MiB, 128B aligned)
  *   - Cached Low-VA framebuffer access (0x0DA0A800 / 0x0DD0A800) instead of uncached
  *     0x8DA0A800 single-word stalls, streamed in 4-row L1-resident strips (15 KiB << 32 KiB L1):
  *       DCIMVAC (invalidate stale lines) -> NEON 8-pixel SIMD -> conditional DCCMVAC (clean only dirty rows!)
@@ -53,9 +55,9 @@ typedef uint32_t (*fs_open_fn)(uint32_t drv, uint32_t *out_fd, const char *rel, 
 typedef uint32_t (*fs_read_fn)(uint32_t fd, void *buf, uint32_t flags, uint32_t len, uint32_t z, uint32_t *out_stat);
 typedef uint32_t (*fs_close_fn)(uint32_t fd, uint32_t flags);
 
-/* Compact relocatable state (~4.2 KiB .bss total — Zero-libc) */
+/* Compact relocatable state (~4.2 KiB .bss total — Zero-libc; 64B L1 D-Cache line aligned DMA) */
 static const S5CoreApi *s_api = 0;
-static uint8_t          s_io_buf[BG_IO_CHUNK_BYTES] __attribute__((aligned(32)));
+static uint8_t          s_io_buf[BG_IO_CHUNK_BYTES] __attribute__((aligned(64)));
 
 static S5HookId         s_hk_comp0   = S5_HOOK_INVALID_ID;
 static S5HookId         s_hk_comp1   = S5_HOOK_INVALID_ID;
@@ -66,6 +68,7 @@ static page_compose_fn  s_next_comp1 = 0;
 static int32_t          s_bg_mode     = 0; /* 0=Off, 1=Built-in, 2..9=SD 01..08 */
 static int32_t          s_opacity_idx = 1; /* 0=15%, 1=25%, 2=35%, 3=50% */
 static uint8_t          s_bg_ready    = 0u;
+static uint16_t        *s_bg_buf      = 0; /* 1.17 MiB RGB565 buffer from Core managed DRAM heap */
 
 /* Live frame-time & hit telemetry (observable in UI + DevLink MEM_READ) */
 static uint32_t         s_blend_hits      = 0u;
@@ -141,11 +144,37 @@ static inline void dcache_clean_row(uint32_t addr, uint32_t bytes) {
 }
 
 /* ============================================================================
- * 1.42 MiB PB3 Cave Wallpaper Storage (0x07D7C000: 960x640 RGB565 = 1.17 MiB)
+ * Core-Managed DRAM Wallpaper Storage (960x640 RGB565 = 1.17 MiB, lazy alloc)
  * ============================================================================ */
 
-static void bg_render_builtin(void) {
-    uint16_t *dst = (uint16_t *)(uintptr_t)S5_CAVE_MENUBG_POOL_ADDR;
+static int bg_has_heap(void) {
+    return (s_api &&
+            s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, heap_get_stats) + sizeof(s_api->heap_get_stats)) &&
+            s_api->heap_alloc && s_api->heap_free && s_api->heap_get_stats) ? 1 : 0;
+}
+
+static int bg_ensure_buf(void) {
+    if (s_bg_buf) return 1;
+    if (!bg_has_heap()) return 0;
+    s_bg_buf = (uint16_t *)s_api->heap_alloc(BG_BYTES, 128u);
+    return (s_bg_buf != 0) ? 1 : 0;
+}
+
+static void bg_release_buf(void) {
+    s_bg_ready = 0u;
+    __asm__ volatile("dmb sy" ::: "memory");
+    if (s_bg_buf && bg_has_heap()) {
+        s_api->heap_free(s_bg_buf);
+        s_bg_buf = 0;
+    }
+}
+
+static int bg_render_builtin(void) {
+    if (!bg_ensure_buf()) {
+        s_bg_ready = 0u;
+        return -11;
+    }
+    uint16_t *dst = s_bg_buf;
     uint32_t idx = 0u;
     for (uint32_t y = 0u; y < BG_H; ++y) {
         uint32_t gy = (y * 255u) / (BG_H - 1u);
@@ -160,8 +189,9 @@ static void bg_render_builtin(void) {
             dst[idx++] = pack_rgb565(r, g, b);
         }
     }
-    if (s_api) s_api->dcache_clean(S5_CAVE_MENUBG_POOL_ADDR, BG_BYTES);
+    if (s_api) s_api->dcache_clean((uint32_t)(uintptr_t)dst, BG_BYTES);
     s_bg_ready = 1u;
+    return 0;
 }
 
 static int bg_load_sd_slot(uint32_t slot_1_to_8) {
@@ -209,7 +239,13 @@ static int bg_load_sd_slot(uint32_t slot_1_to_8) {
         return -3;
     }
 
-    uint8_t *dst = (uint8_t *)(uintptr_t)S5_CAVE_MENUBG_POOL_ADDR;
+    if (!bg_ensure_buf()) {
+        f_close(fd, 0u);
+        s_bg_ready = 0u;
+        return -11;
+    }
+
+    uint8_t *dst = (uint8_t *)s_bg_buf;
     uint32_t first_px = stat[1] - 16u;
     if (first_px > BG_BYTES) first_px = BG_BYTES;
     for (uint32_t i = 0u; i < first_px; ++i)
@@ -233,7 +269,7 @@ static int bg_load_sd_slot(uint32_t slot_1_to_8) {
 
     if (copied < BG_BYTES) return -5;
 
-    if (s_api) s_api->dcache_clean(S5_CAVE_MENUBG_POOL_ADDR, BG_BYTES);
+    if (s_api) s_api->dcache_clean((uint32_t)(uintptr_t)dst, BG_BYTES);
     s_bg_ready = 1u;
     return 0;
 }
@@ -335,7 +371,8 @@ static uint32_t blend_row_neon(uint32_t *drow, const uint16_t *srow,
 __attribute__((optimize("O3")))
 static void blend_official_menu_fb(uint32_t fb_low_va) {
     uint32_t *fb_cached = (uint32_t *)(uintptr_t)fb_low_va;
-    const uint16_t *bg  = (const uint16_t *)(uintptr_t)S5_CAVE_MENUBG_POOL_ADDR;
+    const uint16_t *bg  = s_bg_buf;
+    if (!bg) return;
 
     int32_t op_i = s_opacity_idx;
     if (op_i < 0) op_i = 0;
@@ -385,7 +422,7 @@ static void handle_page_compose(uint32_t page, uint32_t a1, uint32_t a2, uint32_
     uint32_t fb_low = 0u;
     int eligible = 0;
 
-    if (s_bg_mode > 0 && s_bg_ready && page >= 0x06000000u && page < 0x40000000u &&
+    if (s_bg_mode > 0 && s_bg_ready && s_bg_buf != 0 && page >= 0x06000000u && page < 0x40000000u &&
         (page & 3u) == 0u && !(s_api && s_api->ui_is_open && s_api->ui_is_open())) {
         /* Auto-disable when LVF/EVF (disp_idx != 0) or non-960x640 viewport (EVF 1024x768, HDMI) is active */
         uint32_t disp_idx = *(const volatile uint32_t *)(uintptr_t)VA_DISP_ACTIVE_IDX;
@@ -453,22 +490,22 @@ static void ensure_pb1_hooks(void) {
 
 static int bg_apply_current(void) {
     if (s_bg_mode <= 0) {
-        s_bg_ready = 0u;
+        bg_release_buf();
         return 0;
     }
     ensure_pb1_hooks();
     if (s_bg_mode == 1) {
-        bg_render_builtin();
-        return 0;
+        return bg_render_builtin();
     }
     int rc = bg_load_sd_slot((uint32_t)(s_bg_mode - 1));
-    if (rc != 0) s_bg_ready = 0u;
+    if (rc != 0) bg_release_buf();
     return rc;
 }
 
 static void menubg_on_deinit(void) {
     s_bg_mode  = 0;
     s_bg_ready = 0u;
+    __asm__ volatile("dmb sy" ::: "memory");
     if (s_api) {
         if (s_hk_comp0 != S5_HOOK_INVALID_ID) {
             (void)s_api->hook_remove(s_hk_comp0);
@@ -479,6 +516,7 @@ static void menubg_on_deinit(void) {
             s_hk_comp1 = S5_HOOK_INVALID_ID;
         }
     }
+    bg_release_buf();
 }
 
 /* ============================================================================
@@ -525,9 +563,14 @@ static void bg_fmt_status(void *ctx, char *buf, uint32_t cap) {
     uint32_t pos = 0u;
     if (cap < 8u) return;
     buf[0] = '\0';
-    if (!s_bg_ready) {
+    if (!s_bg_ready || !s_bg_buf) {
         str_append(buf, &pos, cap, "未启用 (0KB)");
         return;
+    }
+    if (bg_has_heap()) {
+        S5HeapStats st;
+        s_api->heap_get_stats(&st);
+        str_append(buf, &pos, cap, st.backend == S5_HEAP_BACKEND_OFFICIAL ? "D" : "C");
     }
     str_append(buf, &pos, cap, "1.17M #");
     str_append_u32(buf, &pos, cap, s_blend_hits);
@@ -571,7 +614,7 @@ int s5_plugin_init(const S5CoreApi *api) {
             .plugin_fourcc = FOURCC_MNBG, .item_id = 5u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 500u,
-            .label = "1.42M空洞/耗时",
+            .label = "壁纸内存/耗时",
             .format_val = bg_fmt_status,
         },
         {
@@ -586,6 +629,6 @@ int s5_plugin_init(const S5CoreApi *api) {
     }
 
     api->trace_push('B');
-    api->log_str("[menu_bg] NEON cached official dark-menu wallpaper ready (1.42 MiB PB3 cave)\n");
+    api->log_str("[menu_bg] NEON cached official dark-menu wallpaper ready (Core managed DRAM heap)\n");
     return 0;
 }
