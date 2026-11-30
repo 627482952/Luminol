@@ -84,6 +84,11 @@ static const S5CoreApi g_core_api = {
     .kv_del               = s5_kv_del,
     .kv_clear_self        = s5_kv_clear_self,
     .kv_flush             = s5_kv_flush,
+    .file_validate_83     = s5_file_validate_83,
+    .file_open            = s5_file_open,
+    .file_read            = s5_file_read,
+    .file_write           = s5_file_write,
+    .file_close           = s5_file_close,
 };
 
 static volatile S5BootstrapEnv *s_boot_env       = 0;

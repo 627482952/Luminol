@@ -28,6 +28,8 @@
 #include "spktr_inc/spktr_math.h"
 #include "spktr_inc/spktr_engine.h"
 #include "spktr_inc/spktr_spatial.h"
+#include "spktr_inc/spktr_hsp10.h"
+#include "spktr_inc/spktr_recipe.h"
 
 /* Verified Panasonic DC-S5 (MC801 V2.9) Hook & Hardware Register Addresses */
 #define VA_CDU_ENC_CALL_A      0x0677A6E6u /* BL 0x068243C0 */
@@ -71,6 +73,9 @@
 #define SPK_YCBCR33_NODES      (33u * 33u * 33u)
 
 typedef uint32_t (*cdu_enc_fn)(void *param);
+typedef int      (*hsp_enc_fn)(void *this_obj, void *param);
+typedef int      (*hsp_conv_fn)(void *conv_cfg, void *buf_desc, void *out_desc);
+typedef int      (*hsp_send_fn)(void *param, void *res, void *cb);
 typedef int      (*lv_style_fn)(uint32_t style);
 typedef void     (*lv_lut_apply_fn)(uint32_t slot, uint32_t lcd_en, uint32_t hdmi_en);
 
@@ -131,8 +136,10 @@ typedef int32_t (*rtos_wup_tsk_fn)(int32_t tid);
 typedef int32_t (*rtos_tslp_tsk_fn)(int32_t tmout_ms);
 typedef int32_t (*rtos_get_pri_fn)(int32_t tid, uint32_t *p_pri);
 
-/* Persistent user configuration (stored in A/B KV blob "cfg", 80 B) */
-#define SPK_CFG_MAGIC 0x324B5053u /* "SPK2" (Auto Photo Style detection!) */
+/* Persistent user configuration (stored in A/B KV blob "cfg", 112 B; migrates SPK3 104B / SPK2 80B) */
+#define SPK_CFG_MAGIC_V2 0x324B5053u /* "SPK2" (legacy 80 B) */
+#define SPK_CFG_MAGIC_V3 0x334B5053u /* "SPK3" (legacy 104 B) */
+#define SPK_CFG_MAGIC    0x344B5053u /* "SPK4" (+ hsp_mode & hsp_lsb_msb) */
 
 typedef struct {
     uint32_t magic;
@@ -155,14 +162,23 @@ typedef struct {
     int32_t  grain_pct;        /* 0..100 % */
     int32_t  grain_cloud;      /* 0=Fine(1x), 1=DyeCloud(3x3) */
     int32_t  usm_pct;          /* 0..100 % */
+    /* SPK3 extensions */
+    int32_t  sel_recipe;                     /* Selected recipe index (0..SPK_MAX_RECIPES-1) */
+    char     active_recipe[SPK_RCP_NAME_MAX]; /* Active recipe name (written to EXIF!) */
+    /* SPK4 extensions (Auto JPG / 10-bit HEVC .HSP dual pipeline) */
+    int32_t  hsp_mode;         /* 0=Off, 1=Probe, 2=SDR-HLG, 3=HDR-Film */
+    int32_t  hsp_lsb_msb;      /* 0=LSB-first, 1=MSB-first (8+2 2-bit bit-order) */
 } SpkUserCfg;
 
 /* Unified 3-Core SMP Job Descriptor */
 enum {
-    SPK_JOB_BAKE_LUT    = 1u,
-    SPK_JOB_HAL_EXTRACT = 2u,
-    SPK_JOB_RENDER_17   = 3u,
-    SPK_JOB_RENDER_33   = 4u,
+    SPK_JOB_BAKE_LUT        = 1u,
+    SPK_JOB_HAL_EXTRACT     = 2u,
+    SPK_JOB_RENDER_17       = 3u,
+    SPK_JOB_RENDER_33       = 4u,
+    SPK_JOB_BAKE_LUT10      = 5u,
+    SPK_JOB_HAL_EXTRACT_HSP = 6u,
+    SPK_JOB_RENDER_HSP10    = 7u,
 };
 
 typedef struct {
@@ -173,7 +189,7 @@ typedef struct {
     /* Bake job fields */
     uint32_t          bake_grid;
     SpkBakeParams     bake_p;
-    /* Image job fields */
+    /* Image job fields (8-bit CDU) */
     uint32_t          y_va;
     uint32_t          c_va;
     uint32_t          w;
@@ -183,6 +199,15 @@ typedef struct {
     int               y_cached;
     int               c_cached;
     int               is_nv16;
+    /* 10-bit HSP 8+2 Split-Plane fields */
+    uint32_t          yl_va;
+    uint32_t          cl_va;
+    uint32_t          lsb_s;
+    int               yl_cached;
+    int               cl_cached;
+    int               hsp_c_signed;
+    int               hsp_msb_first;
+    /* Spatial FX fields */
     int               do_hal;
     uint16_t          hal_w_q8[3];
     int32_t           hal_thresh;
@@ -197,7 +222,7 @@ typedef struct {
  * ============================================================================ */
 
 static const S5CoreApi *s_api          = 0;
-static S5KvHandle       s_kv           = 0;
+static S5KvHandle       s_kv           = S5_KV_INVALID_HANDLE;
 static cdu_enc_fn       s_orig_cdu_a   = 0;
 static cdu_enc_fn       s_orig_cdu_b   = 0;
 static lv_style_fn      s_orig_lv_gate = 0;
@@ -206,7 +231,33 @@ static S5HookId         s_exif_hook_id = -1;
 static volatile uint32_t s_exif_lock   = 0u;
 static uint32_t         s_exif_hits    = 0u;
 static S5ExifTagDesc    s_ifd0_tbl[EXIF_JPEG_IFD0_CNT + 1u];
-static char             s_exif_desc[192];
+static char             s_exif_desc[224];
+
+/* 05_postboot1 + 07_postboot3 10-bit HLG Photo (.HSP / HEVC Main10) hooks & probe state */
+static hsp_enc_fn         s_orig_hsp_enc     = 0;
+static hsp_conv_fn        s_orig_hsp_conv    = 0;
+static hsp_send_fn        s_orig_hsp_send    = 0;
+static S5HookId           s_hsp_hook_id      = -1;
+static S5HookId           s_hsp_conv_hook_id = -1;
+static S5HookId           s_hsp_send_hook_id = -1;
+static volatile uint32_t  s_hsp_lock         = 0u;
+static uint32_t           s_hsp_hits         = 0u;
+static uint32_t           s_last_hsp_ms      = 0u;
+static uint32_t           s_prev_hsp_ym      = 0u;
+static uint32_t           s_prev_hsp_cm      = 0u;
+static uint32_t           s_prev_hsp_w       = 0u;
+static uint32_t           s_prev_hsp_h       = 0u;
+static SpkHspUncompPlanes s_hsp_uncomp;
+static SpkHspProbeSnap    s_hsp_snap         __attribute__((aligned(32)));
+
+/* SD JSON Recipe library & Scheme-1 inline rename state (~3.2 KB BSS; zero heap!) */
+static SpkRecipe        s_recipes[SPK_MAX_RECIPES];
+static SpkRecipe        s_imp_tmp[SPK_MAX_RECIPES];
+static uint32_t         s_rcp_count    = 0u;
+static int32_t          s_rcp_sel      = 0;
+static uint8_t          s_rcp_io_buf[SPK_RCP_IO_BUF_SZ] __attribute__((aligned(32)));
+static char             s_rename_buf[SPK_RCP_NAME_MAX];
+static int32_t          s_rename_pos   = 0;
 
 /* Active spectral assets (~51.4 KB) */
 static SpkCoreFile      s_core        __attribute__((aligned(32)));
@@ -234,6 +285,8 @@ static uint8_t          s_core_ok     = 0u;
 static uint8_t          s_ready       = 0u;
 static uint8_t          s_active_grid = 17u;
 static uint8_t          s_baked_cs    = 0xFFu; /* Effective engine CS (0=V-Log, 1=sRGB/709, 2=HLG) */
+static uint8_t          s_lut_fmt     = 0u;    /* 0=8-bit sRGB/JPG, 1=10-bit HLG-SDR, 2=10-bit HLG-HDR */
+static uint8_t          s_last_pipe   = 0u;    /* 0=None, 1=JPG(CDU), 2=HSP10(HEVC) */
 static uint8_t          s_loaded_drv  = 0u;
 static int32_t          s_loaded_film = -1;
 static int32_t          s_loaded_prnt = -1;
@@ -263,6 +316,13 @@ static void byte_copy(void *dst, const void *src, uint32_t n) {
 static inline uint32_t get32_le(const unsigned char *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline void put32_le(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)(v & 0xFFu);
+    p[1] = (unsigned char)((v >> 8) & 0xFFu);
+    p[2] = (unsigned char)((v >> 16) & 0xFFu);
+    p[3] = (unsigned char)((v >> 24) & 0xFFu);
 }
 
 static uint32_t calc_crc32(const uint8_t *data, uint32_t len) {
@@ -297,6 +357,7 @@ static void str_append_n(char *dst, uint32_t *pos, uint32_t cap, const char *s, 
 }
 
 static void maybe_ensure_exif_hook(void);
+static void maybe_ensure_hsp_hook(void);
 
 static void str_append_u32(char *dst, uint32_t *pos, uint32_t cap, uint32_t v) {
     char tmp[12];
@@ -486,6 +547,7 @@ static void sync_liveview_isp(void) {
 static int hook_lv_style_gate(uint32_t style) {
     /* Fast 2-cycle self-healing check in case 07_postboot3 loaded late or reloaded on mode switch */
     maybe_ensure_exif_hook();
+    maybe_ensure_hsp_hook();
     if (s_cfg.enabled && s_cfg.lv_sync && s_ready)
         return 1; /* Unlock 9^3 Live View ISP preview for ALL Photo Styles */
     return s_orig_lv_gate ? s_orig_lv_gate(style) : 0;
@@ -538,6 +600,49 @@ static void bake_ycbcr_slice(uint32_t cr_i, uint32_t grid, const SpkBakeParams *
             s_lut_ycbcr[idx] = yu | (cbu << 8) | (cru << 16);
             if (grid == 17u)
                 s_lut17_y[idx] = (uint8_t)yu;
+        }
+    }
+}
+
+/* Bake one Cr slice (0..32) of the 33^3 Packed 10:10:10 BT.2020 HLG LUT into s_lut_ycbcr.
+ * Zero extra BSS RAM: reuses s_lut_ycbcr[33^3] (uint32_t: y10 | cb10<<10 | cr10<<20)! */
+static void bake_ycbcr10_slice(uint32_t cr_i, const SpkBakeParams *bp) {
+    uint32_t cr_u = cr_i * 32u;
+    if (cr_u > 1023u) cr_u = 1023u;
+    float cr = ((float)((int32_t)cr_u - 512)) * (1.0f / 1023.0f);
+    uint32_t base_cr = cr_i * 1089u;
+
+    for (uint32_t cb_i = 0u; cb_i < 33u; ++cb_i) {
+        uint32_t cb_u = cb_i * 32u;
+        if (cb_u > 1023u) cb_u = 1023u;
+        float cb = ((float)((int32_t)cb_u - 512)) * (1.0f / 1023.0f);
+        uint32_t base_cb = base_cr + cb_i * 33u;
+
+        for (uint32_t y_i = 0u; y_i < 33u; ++y_i) {
+            uint32_t y_u = y_i * 32u;
+            if (y_u > 1023u) y_u = 1023u;
+            float y = (float)y_u * (1.0f / 1023.0f);
+
+            /* ITU-R BT.2020 NCL Full-Range YCbCr -> HLG RGB [0,1] */
+            float r = spk_clampf(y + 1.474600f * cr, 0.0f, 1.0f);
+            float g = spk_clampf(y - 0.164553f * cb - 0.571353f * cr, 0.0f, 1.0f);
+            float b = spk_clampf(y + 1.881400f * cb, 0.0f, 1.0f);
+
+            float out[3];
+            spk_eval_rgb(&s_ctx, &s_film, bp, r, g, b, out);
+
+            /* BT.2020 NCL HLG RGB [0,1] -> 10-bit YCbCr [0..1023] */
+            float r10 = out[0] * 1023.0f;
+            float g10 = out[1] * 1023.0f;
+            float b10 = out[2] * 1023.0f;
+            int32_t yo  = (int32_t)(0.262700f * r10 + 0.678000f * g10 + 0.059300f * b10 + 0.5f);
+            float   cbf = -0.139630f * r10 - 0.360370f * g10 + 0.500000f * b10 + 512.0f;
+            float   crf =  0.500000f * r10 - 0.459786f * g10 - 0.040214f * b10 + 512.0f;
+            uint32_t yu  = spk_clamp_u10_i32(yo);
+            uint32_t cbu = spk_clamp_u10_i32((int32_t)(cbf + 0.5f));
+            uint32_t cru = spk_clamp_u10_i32((int32_t)(crf + 0.5f));
+
+            s_lut_ycbcr[base_cb + y_i] = yu | (cbu << 10) | (cru << 20);
         }
     }
 }
@@ -969,6 +1074,48 @@ static void process_render_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot,
     }
 }
 
+/* Process a 16-row strip (8 row-pairs) of 10-bit 8+2 Split-Plane 4:2:0 (.HSP) on worker_slot */
+static void process_hsp_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot) {
+    uint32_t w = s_job.w;
+    uint32_t span_m = (w + 31u) & ~31u;
+    uint32_t span_l = ((w >> 2) + 31u) & ~31u;
+    int8_t  *prev_n = s_row_noise[worker_slot];
+    uint8_t *prev_y = s_row_usm[worker_slot];
+
+    for (uint32_t row = r0; row + 1u < r1; row += 2u) {
+        uint32_t crow = row >> 1;
+        uint32_t ym0_va = s_job.y_va  + row * s_job.ys;
+        uint32_t ym1_va = ym0_va + s_job.ys;
+        uint32_t cm_va  = s_job.c_va  + crow * s_job.cs;
+        uint32_t yl0_va = s_job.yl_va + row * s_job.lsb_s;
+        uint32_t yl1_va = yl0_va + s_job.lsb_s;
+        uint32_t cl_va  = s_job.cl_va + crow * s_job.lsb_s;
+
+        if (s_job.y_cached)  { dcache_clean_inv_span(ym0_va, span_m); dcache_clean_inv_span(ym1_va, span_m); }
+        if (s_job.c_cached)  { dcache_clean_inv_span(cm_va,  span_m); }
+        if (s_job.yl_cached) { dcache_clean_inv_span(yl0_va, span_l); dcache_clean_inv_span(yl1_va, span_l); }
+        if (s_job.cl_cached) { dcache_clean_inv_span(cl_va,  span_l); }
+        if (s_job.y_cached || s_job.c_cached || s_job.yl_cached || s_job.cl_cached)
+            __asm__ volatile("dsb sy" ::: "memory");
+
+        spk_hsp_process_rowpair(
+            (uint8_t *)(uintptr_t)ym0_va, (uint8_t *)(uintptr_t)ym1_va,
+            (uint8_t *)(uintptr_t)cm_va,
+            (uint8_t *)(uintptr_t)yl0_va, (uint8_t *)(uintptr_t)yl1_va,
+            (uint8_t *)(uintptr_t)cl_va,
+            w, row, s_job.h, s_lut_ycbcr,
+            s_job.hsp_c_signed, s_job.hsp_msb_first,
+            s_job.do_hal, s_hal_buf, s_job.hal_w_q8,
+            s_job.grain_amp, s_job.grain_3x3, s_job.usm_q8,
+            s_job.seed_base, prev_n, prev_y, (row > r0) ? 1 : 0);
+
+        if (s_job.y_cached)  { dcache_clean_span(ym0_va, span_m); dcache_clean_span(ym1_va, span_m); }
+        if (s_job.c_cached)  { dcache_clean_span(cm_va,  span_m); }
+        if (s_job.yl_cached) { dcache_clean_span(yl0_va, span_l); dcache_clean_span(yl1_va, span_l); }
+        if (s_job.cl_cached) { dcache_clean_span(cl_va,  span_l); }
+    }
+}
+
 /* ============================================================================
  * Unified 3-Core SMP Worker Pool (Auto-Bypasses Cleanly on Single-Core QEMU)
  * ============================================================================ */
@@ -982,6 +1129,12 @@ static void smp_run_work_loop(uint32_t worker_slot) {
             if (cr_i >= grid) break;
             bake_ycbcr_slice(cr_i, grid, &s_job.bake_p);
         }
+    } else if (kind == SPK_JOB_BAKE_LUT10) {
+        for (;;) {
+            uint32_t cr_i = s5_atomic_fetch_add_u32(&s_job.next_idx, 1u);
+            if (cr_i >= 33u) break;
+            bake_ycbcr10_slice(cr_i, &s_job.bake_p);
+        }
     } else if (kind == SPK_JOB_HAL_EXTRACT) {
         for (;;) {
             uint32_t by0 = s5_atomic_fetch_add_u32(&s_job.next_idx, 8u);
@@ -992,6 +1145,16 @@ static void smp_run_work_loop(uint32_t worker_slot) {
                                  s_job.w, s_job.h, s_job.ys, s_job.cs,
                                  s_job.is_nv16, by0, by1, s_job.hal_thresh);
         }
+    } else if (kind == SPK_JOB_HAL_EXTRACT_HSP) {
+        for (;;) {
+            uint32_t by0 = s5_atomic_fetch_add_u32(&s_job.next_idx, 8u);
+            if (by0 >= SPK_HAL_H) break;
+            uint32_t by1 = by0 + 8u;
+            if (by1 > SPK_HAL_H) by1 = SPK_HAL_H;
+            spk_hal_extract_rows_hsp(s_hal_buf, s_job.y_va, s_job.c_va,
+                                     s_job.w, s_job.h, s_job.ys,
+                                     s_job.hsp_c_signed, by0, by1, s_job.hal_thresh);
+        }
     } else if (kind == SPK_JOB_RENDER_17 || kind == SPK_JOB_RENDER_33) {
         int is_33 = (kind == SPK_JOB_RENDER_33);
         for (;;) {
@@ -1000,6 +1163,14 @@ static void smp_run_work_loop(uint32_t worker_slot) {
             uint32_t r1 = r0 + 16u;
             if (r1 > s_job.h) r1 = s_job.h;
             process_render_strip(r0, r1, worker_slot, is_33);
+        }
+    } else if (kind == SPK_JOB_RENDER_HSP10) {
+        for (;;) {
+            uint32_t r0 = s5_atomic_fetch_add_u32(&s_job.next_idx, 16u);
+            if (r0 >= s_job.h) break;
+            uint32_t r1 = r0 + 16u;
+            if (r1 > s_job.h) r1 = s_job.h;
+            process_hsp_strip(r0, r1, worker_slot);
         }
     }
 }
@@ -1169,9 +1340,9 @@ static uint8_t resolve_effective_input_cs(void) {
     if (s_cfg.input_cs == 2) return 1u; /* Manual sRGB/709 */
     if (s_cfg.input_cs == 3) return 2u; /* Manual HLG */
     uint8_t ps = *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE;
-    if (ps == 0x0Au || ps == 0x0Bu) return 0u; /* V-Log */
-    if (ps == 0x0Cu) return 2u;                /* HLG */
-    return 1u;                                 /* Standard / Natural / Flat / Like709 / Cinelike */
+    if (ps == 0x0Au || ps == 0x0Bu) return 0u;                 /* V-Log */
+    if (ps == 0x0Cu || (ps >= 0x11u && ps <= 0x1Bu)) return 2u;/* HLG (Like2100 + HLG Photo 0x11..0x1B) */
+    return 1u;                                                 /* Standard / Natural / Flat / Like709 / Cinelike */
 }
 
 static void cfg_to_bake_params(SpkBakeParams *bp, uint8_t eff_cs) {
@@ -1188,24 +1359,35 @@ static void cfg_to_bake_params(SpkBakeParams *bp, uint8_t eff_cs) {
     bp->dev_exhaust_pct  = (int16_t)s_cfg.dev_exhaust;
 }
 
-/* Re-bake LUTs from already-loaded RAM assets ONLY (zero SD I/O -> safe in CDU hot path!) */
-static void rebake_from_ram(uint8_t eff_cs) {
+/* Re-bake LUTs from already-loaded RAM assets ONLY (zero SD I/O -> safe in CDU/HSP hot paths!)
+ * out_mode: SPK_OUT_SRGB (8-bit JPG + 9^3 LiveView), SPK_OUT_HLG_SDR / SPK_OUT_HLG_HDR (10-bit 33^3 HSP) */
+static void rebake_from_ram(uint8_t eff_cs, uint8_t out_mode) {
     uint32_t t0 = s5_prof_tick_ms();
     SpkBakeParams bp;
     cfg_to_bake_params(&bp, eff_cs);
+    bp.out_mode = out_mode;
     spk_prepare_ctx(&s_ctx, &s_core, &s_film, &s_print, &bp);
 
-    /* 1. Bake 9^3 LiveView 0xBEEF hardware table */
-    bake_beef9_all(&bp);
+    if (out_mode == SPK_OUT_SRGB) {
+        /* 1. Bake 9^3 LiveView 0xBEEF hardware table */
+        bake_beef9_all(&bp);
 
-    /* 2. Bake 17^3 or 33^3 Direct-YCbCr table across 3 Cortex-A7 cores! */
-    uint32_t grid = s_cfg.grid_mode ? 33u : 17u;
-    s_job.bake_grid = grid;
-    byte_copy(&s_job.bake_p, &bp, (uint32_t)sizeof(bp));
-    smp_dispatch_job(SPK_JOB_BAKE_LUT);
+        /* 2. Bake 17^3 or 33^3 8-bit Direct-YCbCr table across 3 Cortex-A7 cores! */
+        uint32_t grid = s_cfg.grid_mode ? 33u : 17u;
+        s_job.bake_grid = grid;
+        byte_copy(&s_job.bake_p, &bp, (uint32_t)sizeof(bp));
+        smp_dispatch_job(SPK_JOB_BAKE_LUT);
+        s_active_grid = (uint8_t)grid;
+    } else {
+        /* 10-bit .HSP HEVC: bake full 33^3 Packed 10:10:10 BT.2020 HLG LUT across 3 cores! */
+        s_job.bake_grid = 33u;
+        byte_copy(&s_job.bake_p, &bp, (uint32_t)sizeof(bp));
+        smp_dispatch_job(SPK_JOB_BAKE_LUT10);
+        s_active_grid = 33u;
+    }
 
-    s_active_grid  = (uint8_t)grid;
     s_baked_cs     = eff_cs;
+    s_lut_fmt      = out_mode;
     s_ready        = 1u;
     s_last_bake_ms = s5_prof_tick_ms() - t0;
 }
@@ -1216,7 +1398,7 @@ static int rebuild_spectral_luts(void) {
         sync_liveview_isp();
         return 0;
     }
-    rebake_from_ram(resolve_effective_input_cs());
+    rebake_from_ram(resolve_effective_input_cs(), SPK_OUT_SRGB);
     sync_liveview_isp();
     return 1;
 }
@@ -1227,6 +1409,7 @@ static int rebuild_spectral_luts(void) {
 
 static void process_cdu_frame(void *param) {
     maybe_ensure_exif_hook();
+    maybe_ensure_hsp_hook();
     if (!s_cfg.enabled || !s_ready || !param) return;
 
     const unsigned char *p = (const unsigned char *)param;
@@ -1269,10 +1452,11 @@ static void process_cdu_frame(void *param) {
     s_job.c_cached = c_cached;
     s_job.is_nv16  = is_nv16;
 
-    /* Auto-track camera Photo Style changes (zero SD I/O -> rebakes in-RAM in ~25ms!) */
+    /* Auto-detect JPG pipeline & track camera Photo Style changes (zero SD I/O!) */
+    s_last_pipe = 1u;
     uint8_t eff_cs = resolve_effective_input_cs();
-    if (eff_cs != s_baked_cs) {
-        rebake_from_ram(eff_cs);
+    if (s_lut_fmt != SPK_OUT_SRGB || eff_cs != s_baked_cs) {
+        rebake_from_ram(eff_cs, SPK_OUT_SRGB);
     }
 
     /* Only run full spatial effects (halation/grain/USM) on real photos (w >= 640);
@@ -1354,6 +1538,11 @@ static uint32_t format_exif_desc(char *buf, uint32_t cap) {
     buf[0] = '\0';
 
     str_append(buf, &p, cap, "SpektraFilm | ");
+    if (s_cfg.active_recipe[0]) {
+        str_append(buf, &p, cap, "[");
+        str_append_n(buf, &p, cap, s_cfg.active_recipe, SPK_RCP_NAME_MAX);
+        str_append(buf, &p, cap, "] ");
+    }
     if (s_film.name[0])
         str_append_n(buf, &p, cap, s_film.name, 24u);
     else
@@ -1517,48 +1706,627 @@ static void maybe_ensure_exif_hook(void) {
 }
 
 /* ============================================================================
- * KV Persistence & LumixTools Declarative UI (3 Clean L2 Tabs, <= 7 rows/tab)
+ * 10-bit HLG Photo (.HSP / HEVC Main10) Hook (07_postboot3 @ 0x078D3DC8)
+ * Auto-detects HEVC pipeline vs CDU JPEG pipeline; zero FS calls in encoder thread!
+ * ============================================================================ */
+
+static void str_append_hex8(char *dst, uint32_t *pos, uint32_t cap, uint8_t v) {
+    static const char HEX[16] = "0123456789ABCDEF";
+    if (*pos + 2u < cap) {
+        dst[(*pos)++] = HEX[(v >> 4) & 0xFu];
+        dst[(*pos)++] = HEX[v & 0xFu];
+        dst[*pos] = '\0';
+    }
+}
+
+static void hsp_log_probe_line(uint32_t w, uint32_t h, uint32_t comp, uint32_t msb_s,
+                               uint32_t lsb_s, uint8_t csgn, uint8_t processed) {
+    if (!s_api) return;
+    char msg[128];
+    uint32_t p = 0u;
+    msg[0] = '\0';
+    str_append(msg, &p, sizeof(msg), "[spktr] HSP #");
+    str_append_u32(msg, &p, sizeof(msg), s_hsp_hits + 1u);
+    str_append(msg, &p, sizeof(msg), " ");
+    str_append_u32(msg, &p, sizeof(msg), w);
+    str_append(msg, &p, sizeof(msg), "x");
+    str_append_u32(msg, &p, sizeof(msg), h);
+    str_append(msg, &p, sizeof(msg), " comp=");
+    str_append_u32(msg, &p, sizeof(msg), comp);
+    str_append(msg, &p, sizeof(msg), " ms=");
+    str_append_u32(msg, &p, sizeof(msg), msb_s);
+    str_append(msg, &p, sizeof(msg), " ls=");
+    str_append_u32(msg, &p, sizeof(msg), lsb_s);
+    str_append(msg, &p, sizeof(msg), " csgn=");
+    str_append_u32(msg, &p, sizeof(msg), csgn);
+    str_append(msg, &p, sizeof(msg), " mid=");
+    str_append_hex8(msg, &p, sizeof(msg), s_hsp_snap.mid_y_msb[0]);
+    str_append(msg, &p, sizeof(msg), "/");
+    str_append_hex8(msg, &p, sizeof(msg), s_hsp_snap.mid_c_msb[0]);
+    str_append(msg, &p, sizeof(msg), "/");
+    str_append_hex8(msg, &p, sizeof(msg), s_hsp_snap.mid_y_lsb[0]);
+    str_append(msg, &p, sizeof(msg), processed ? " OK\n" : " SKIP\n");
+    s_api->log_str(msg);
+}
+
+static void process_hsp_frame(void *param) {
+    maybe_ensure_exif_hook();
+    if (!s_cfg.enabled || !s_ready || s_cfg.hsp_mode == SPK_HSP_OFF || !param) return;
+
+    const unsigned char *p = (const unsigned char *)param;
+    uint32_t comp   = get32_le(p + 0x1C);
+    uint32_t ym_pa  = get32_le(p + 0x20);
+    uint32_t cm_pa  = get32_le(p + 0x24);
+    uint32_t yl_pa  = get32_le(p + 0x28);
+    uint32_t cl_pa  = get32_le(p + 0x2C);
+    uint32_t msb_s  = get32_le(p + 0x30);
+    uint32_t lsb_s  = get32_le(p + 0x34);
+    uint32_t w      = get32_le(p + 0x40);
+    uint32_t h      = get32_le(p + 0x44);
+
+    /* Always snapshot param header into static RAM for Phase 0 diagnostics (zero FS I/O!) */
+    s_hsp_snap.magic    = SPK_HSP_SNAP_MAGIC;
+    s_hsp_snap.shot_num = s_hsp_hits + 1u;
+    s_hsp_snap.flags    = s_cfg.hsp_lsb_msb ? 4u : 0u;
+    for (uint32_t i = 0u; i < 24u; ++i)
+        s_hsp_snap.param_words[i] = get32_le(p + i * 4u);
+
+    if (w < 16u || h < 16u || w > 8192u || h > 6144u || (w & 3u) || (h & 1u)) {
+        hsp_log_probe_line(w, h, comp, msb_s, lsb_s, 0u, 0u);
+        return;
+    }
+
+    if (msb_s < w)        msb_s = (w + 127u) & ~127u;
+    if (lsb_s < (w >> 2)) lsb_s = ((w >> 2) + 127u) & ~127u;
+
+    /* Hardware-compressed mid_yc cannot be pixel-edited directly; log & skip cleanly! */
+    if (comp != 0u) {
+        s_hsp_snap.flags |= 2u;
+        hsp_log_probe_line(w, h, comp, msb_s, lsb_s, 0u, 0u);
+        s_hsp_hits++;
+        return;
+    }
+
+    uint32_t c_h = h >> 1;
+    int ym_c = 0, cm_c = 0, yl_c = 0, cl_c = 0;
+    uint32_t ym_va = cdu_addr_to_cpu_va(ym_pa, msb_s * h,   &ym_c);
+    uint32_t cm_va = cdu_addr_to_cpu_va(cm_pa, msb_s * c_h, &cm_c);
+    uint32_t yl_va = cdu_addr_to_cpu_va(yl_pa, lsb_s * h,   &yl_c);
+    uint32_t cl_va = cdu_addr_to_cpu_va(cl_pa, lsb_s * c_h, &cl_c);
+    if (ym_va == 0u || cm_va == 0u || yl_va == 0u || cl_va == 0u) {
+        hsp_log_probe_line(w, h, comp, msb_s, lsb_s, 0u, 0u);
+        return;
+    }
+
+    /* Deduplicate if encoder retries the exact same buffer */
+    if (ym_va == s_prev_hsp_ym && cm_va == s_prev_hsp_cm && w == s_prev_hsp_w && h == s_prev_hsp_h)
+        return;
+    s_prev_hsp_ym = ym_va;
+    s_prev_hsp_cm = cm_va;
+    s_prev_hsp_w  = w;
+    s_prev_hsp_h  = h;
+
+    /* Invalidate probe sample lines & detect C_MSB signedness (unsigned 0x80 vs Milbeaut signed 0x00) */
+    uint32_t mid_y  = (h >> 1) & ~1u;
+    uint32_t mid_cy = mid_y >> 1;
+    uint32_t mid_x  = (w >> 1) & ~3u;
+    uint32_t mid_lx = mid_x >> 2;
+    if (ym_c) { dcache_clean_inv_span(ym_va, 64u); dcache_clean_inv_span(ym_va + mid_y * msb_s + mid_x, 64u); }
+    if (cm_c) { dcache_clean_inv_span(cm_va, msb_s * c_h); }
+    if (yl_c) { dcache_clean_inv_span(yl_va, 64u); dcache_clean_inv_span(yl_va + mid_y * lsb_s + mid_lx, 64u); }
+    if (cl_c) { dcache_clean_inv_span(cl_va, 64u); dcache_clean_inv_span(cl_va + mid_cy * lsb_s + mid_lx, 64u); }
+    if (ym_c || cm_c || yl_c || cl_c)
+        __asm__ volatile("dsb sy" ::: "memory");
+
+    uint8_t c_signed = spk_hsp_detect_c_signed((const uint8_t *)(uintptr_t)cm_va, w, c_h, msb_s);
+    s_hsp_snap.c_is_signed = c_signed;
+    s_hsp_snap.y_cached    = (uint8_t)ym_c;
+    s_hsp_snap.c_cached    = (uint8_t)cm_c;
+    byte_copy(s_hsp_snap.top_y_msb, (const void *)(uintptr_t)ym_va, 32u);
+    byte_copy(s_hsp_snap.top_c_msb, (const void *)(uintptr_t)cm_va, 32u);
+    byte_copy(s_hsp_snap.top_y_lsb, (const void *)(uintptr_t)yl_va, 32u);
+    byte_copy(s_hsp_snap.top_c_lsb, (const void *)(uintptr_t)cl_va, 32u);
+    byte_copy(s_hsp_snap.mid_y_msb, (const void *)(uintptr_t)(ym_va + mid_y  * msb_s + mid_x),  32u);
+    byte_copy(s_hsp_snap.mid_c_msb, (const void *)(uintptr_t)(cm_va + mid_cy * msb_s + mid_x),  32u);
+    byte_copy(s_hsp_snap.mid_y_lsb, (const void *)(uintptr_t)(yl_va + mid_y  * lsb_s + mid_lx), 32u);
+    byte_copy(s_hsp_snap.mid_c_lsb, (const void *)(uintptr_t)(cl_va + mid_cy * lsb_s + mid_lx), 32u);
+
+    s_last_pipe = 2u; /* HEVC 10-bit .HSP pipeline auto-detected! */
+
+    /* Phase 0 Probe mode: pure read-only diagnostics, leave pixels 100% untouched! */
+    if (s_cfg.hsp_mode == SPK_HSP_PROBE) {
+        hsp_log_probe_line(w, h, comp, msb_s, lsb_s, c_signed, 0u);
+        s_hsp_hits++;
+        return;
+    }
+
+    uint32_t t0 = s5_prof_tick_ms();
+
+    /* Auto-switch shared 33^3 LUT buffer to 10-bit Packed 10:10:10 BT.2020 HLG (zero SD I/O!) */
+    uint8_t want_out = (s_cfg.hsp_mode == SPK_HSP_HDR_FILM) ? SPK_OUT_HLG_HDR : SPK_OUT_HLG_SDR;
+    if (s_lut_fmt != want_out || s_baked_cs != 2u) {
+        rebake_from_ram(2u, want_out);
+    }
+
+    s_job.y_va          = ym_va;
+    s_job.c_va          = cm_va;
+    s_job.yl_va         = yl_va;
+    s_job.cl_va         = cl_va;
+    s_job.w             = w;
+    s_job.h             = h;
+    s_job.ys            = msb_s;
+    s_job.cs            = msb_s;
+    s_job.lsb_s         = lsb_s;
+    s_job.y_cached      = ym_c;
+    s_job.c_cached      = cm_c;
+    s_job.yl_cached     = yl_c;
+    s_job.cl_cached     = cl_c;
+    s_job.is_nv16       = 0;
+    s_job.hsp_c_signed  = (int)c_signed;
+    s_job.hsp_msb_first = s_cfg.hsp_lsb_msb ? 1 : 0;
+
+    int is_main_photo = (w >= 640u);
+    s_job.do_hal = (is_main_photo && s_cfg.hal_pct > 0) ? 1 : 0;
+    if (s_job.do_hal) {
+        /* HLG specular-only threshold: 215/255 (~84% HLG, strictly above BT.2408 75% diffuse white!) */
+        s_job.hal_thresh = 215;
+        float scale = (float)s_cfg.hal_pct * 0.01f * 1.6f;
+        for (uint32_t c = 0u; c < 3u; ++c) {
+            float v = s_film.hal_rgb[c] * scale * 256.0f;
+            if (c == 0u && v < (float)s_cfg.hal_pct * 0.9f) v = (float)s_cfg.hal_pct * 0.9f;
+            if (v > 384.0f) v = 384.0f;
+            s_job.hal_w_q8[c] = (uint16_t)(v + 0.5f);
+        }
+        if (ym_c) s_api->dcache_clean_inv(ym_va, msb_s * h);
+        smp_dispatch_job(SPK_JOB_HAL_EXTRACT_HSP);
+        uint32_t sig_sc = (s_film.flags & SPK_FLAG_CINE) ? 1u : 2u;
+        spk_hal_blur_pyramid(s_hal_buf, sig_sc);
+    }
+
+    s_job.grain_amp = (is_main_photo && s_cfg.grain_pct > 0) ? ((s_cfg.grain_pct * 28) / 100) : 0;
+    s_job.grain_3x3 = s_cfg.grain_cloud ? 1 : 0;
+    s_job.usm_q8    = (is_main_photo && s_cfg.usm_pct > 0) ? ((s_cfg.usm_pct * 220) / 100) : 0;
+    s_job.seed_base = 0x48535031u ^ (s_hsp_hits * 1664525u) ^ ym_pa;
+
+    /* 3-Core SMP 16-row fused 10-bit Halation + 33^3 Packed 10:10:10 LUT + Grain + USM */
+    smp_dispatch_job(SPK_JOB_RENDER_HSP10);
+
+    __asm__ volatile("dsb sy" ::: "memory");
+    s_hsp_snap.flags |= 1u;
+    hsp_log_probe_line(w, h, comp, msb_s, lsb_s, c_signed, 1u);
+    s_hsp_hits++;
+    s_last_hsp_ms = s5_prof_tick_ms() - t0;
+}
+
+static int hook_hsp_conv(void *conv_cfg, void *buf_desc, void *out_desc) {
+    s_hsp_uncomp.valid = 0u;
+    if (!s_orig_hsp_conv) return 0;
+
+    if (s_cfg.enabled && s_ready && s_cfg.hsp_mode != SPK_HSP_OFF &&
+        conv_cfg && buf_desc && out_desc) {
+        unsigned char *cc = (unsigned char *)conv_cfg;
+        uint16_t bpp  = (uint16_t)((uint16_t)cc[0x34] | ((uint16_t)cc[0x35] << 8));
+        uint8_t  comp = cc[0x36];
+        if (bpp == 10u && comp == 1u) {
+            uint32_t out_w  = get32_le(cc + 0x2C);
+            uint32_t out_h  = get32_le(cc + 0x30);
+            uint32_t buf_sz = get32_le((const unsigned char *)buf_desc + 0x2C);
+            uint32_t msb_s  = (out_w + 127u) & ~127u;
+            uint32_t lsb_s  = (((out_w + 3u) >> 2) + 127u) & ~127u;
+            uint32_t h_al   = (out_h + 15u) & ~15u;
+            uint32_t need   = (msb_s + lsb_s) * (h_al + (h_al >> 1)) + 4096u;
+            s_hsp_snap.reserved[0] = buf_sz;
+            s_hsp_snap.reserved[1] = need;
+
+            /* Strictly pre-check capacity because 0x072E804C ignores 0x072E83BC's return code! */
+            if (out_w >= 16u && out_w <= 8192u && out_h >= 16u && out_h <= 6144u &&
+                buf_sz >= need) {
+                cc[0x36] = 0u; /* Request uncompressed 10-bit 8+2 Split-Plane (0x0A31) */
+                int rc = s_orig_hsp_conv(conv_cfg, buf_desc, out_desc);
+                if (rc == 0) {
+                    const unsigned char *od = (const unsigned char *)out_desc;
+                    uint32_t ow  = get32_le(od + 0x00);
+                    uint32_t oh  = get32_le(od + 0x04);
+                    uint32_t ym  = get32_le(od + 0x0C);
+                    uint32_t cm  = get32_le(od + 0x10);
+                    uint32_t yl  = get32_le(od + 0x14);
+                    uint32_t cl  = get32_le(od + 0x18);
+                    uint32_t ms  = get32_le(od + 0x1C);
+                    uint32_t cms = get32_le(od + 0x20);
+                    uint32_t ls  = get32_le(od + 0x24);
+                    uint32_t cls = get32_le(od + 0x28);
+                    uint8_t  oc  = od[0x2E];
+                    if (oc == 0u && ym != 0u && cm != 0u && yl != 0u && cl != 0u &&
+                        ow >= 16u && oh >= 16u && ms >= ow && ms == cms &&
+                        ls >= (ow >> 2) && ls == cls) {
+                        s_hsp_uncomp.w          = ow;
+                        s_hsp_uncomp.h          = oh;
+                        s_hsp_uncomp.y_msb      = ym;
+                        s_hsp_uncomp.c_msb      = cm;
+                        s_hsp_uncomp.y_lsb      = yl;
+                        s_hsp_uncomp.c_lsb      = cl;
+                        s_hsp_uncomp.msb_stride = ms;
+                        s_hsp_uncomp.lsb_stride = ls;
+                        __asm__ volatile("dmb sy" ::: "memory");
+                        s_hsp_uncomp.valid      = 1u;
+                        s_hsp_snap.reserved[2]  = 1u;
+                        return 0;
+                    }
+                }
+                /* Safe fallback: restore stock yc_compress=1 and retry so capture never fails */
+                cc[0x36] = 1u;
+                s_hsp_uncomp.valid = 0u;
+                s_hsp_snap.reserved[2] = 0xDEAD0002u | (((uint32_t)rc & 0xFFu) << 8);
+                return s_orig_hsp_conv(conv_cfg, buf_desc, out_desc);
+            }
+            s_hsp_snap.reserved[2] = 0xDEAD0001u; /* Pool smaller than uncompressed 4-plane need */
+        }
+    }
+    return s_orig_hsp_conv(conv_cfg, buf_desc, out_desc);
+}
+
+static int hook_hsp_send(void *param, void *res, void *cb) {
+    if (s_hsp_uncomp.valid && param) {
+        unsigned char *p = (unsigned char *)param;
+        uint32_t pw = get32_le(p + 0x40);
+        uint32_t ph = get32_le(p + 0x44);
+        if (pw == s_hsp_uncomp.w && ph == s_hsp_uncomp.h) {
+            put32_le(p + 0x1C, 0u);
+            put32_le(p + 0x20, s_hsp_uncomp.y_msb);
+            put32_le(p + 0x24, s_hsp_uncomp.c_msb);
+            put32_le(p + 0x28, s_hsp_uncomp.y_lsb);
+            put32_le(p + 0x2C, s_hsp_uncomp.c_lsb);
+            put32_le(p + 0x30, s_hsp_uncomp.msb_stride);
+            put32_le(p + 0x34, s_hsp_uncomp.lsb_stride);
+            __asm__ volatile("dmb sy" ::: "memory");
+        }
+        s_hsp_uncomp.valid = 0u;
+    }
+    return s_orig_hsp_send ? s_orig_hsp_send(param, res, cb) : 0;
+}
+
+static int hook_hsp_enc_start(void *this_obj, void *param) {
+    process_hsp_frame(param);
+    return s_orig_hsp_enc ? s_orig_hsp_enc(this_obj, param) : 0;
+}
+
+static void ensure_hsp_hook(void) {
+    if (!s_api) return;
+    if (__sync_lock_test_and_set(&s_hsp_lock, 1u) != 0u) return;
+
+    const volatile uint32_t *p = (const volatile uint32_t *)(uintptr_t)VA_HSP_ENC_START;
+    if (p[0] == HSP_ENC_SIG0 && p[1] == HSP_ENC_SIG1) {
+        if (s_hsp_hook_id >= 0) {
+            (void)s_api->hook_remove(s_hsp_hook_id);
+            s_hsp_hook_id = -1;
+        }
+        S5HookId id = -1;
+        if (s_api->hook_inline(VA_HSP_ENC_START, (void *)(uintptr_t)hook_hsp_enc_start,
+                               &id, (void **)&s_orig_hsp_enc) == S5_HOOK_OK) {
+            s_hsp_hook_id = id;
+        }
+    }
+
+    const volatile uint16_t *pc = (const volatile uint16_t *)(uintptr_t)VA_HSP_CONV_CALL;
+    if (pc[0] == HSP_CONV_HW0 && pc[1] == HSP_CONV_HW1 && pc[2] == HSP_CONV_HW2) {
+        if (s_hsp_conv_hook_id >= 0) {
+            (void)s_api->hook_remove(s_hsp_conv_hook_id);
+            s_hsp_conv_hook_id = -1;
+        }
+        S5HookId id = -1;
+        if (s_api->hook_bl(VA_HSP_CONV_CALL, (void *)(uintptr_t)hook_hsp_conv,
+                           &id, (void **)&s_orig_hsp_conv) == S5_HOOK_OK) {
+            s_hsp_conv_hook_id = id;
+        }
+    }
+
+    const volatile uint16_t *ps = (const volatile uint16_t *)(uintptr_t)VA_HSP_SEND_CALL;
+    if (ps[0] == HSP_SEND_HW0 && ps[1] == HSP_SEND_HW1 && ps[2] == HSP_SEND_HW2) {
+        if (s_hsp_send_hook_id >= 0) {
+            (void)s_api->hook_remove(s_hsp_send_hook_id);
+            s_hsp_send_hook_id = -1;
+        }
+        S5HookId id = -1;
+        if (s_api->hook_bl(VA_HSP_SEND_CALL, (void *)(uintptr_t)hook_hsp_send,
+                           &id, (void **)&s_orig_hsp_send) == S5_HOOK_OK) {
+            s_hsp_send_hook_id = id;
+        }
+    }
+
+    __sync_lock_release(&s_hsp_lock);
+}
+
+static void maybe_ensure_hsp_hook(void) {
+    if (*(const volatile uint32_t *)(uintptr_t)VA_HSP_ENC_START == HSP_ENC_SIG0 ||
+        *(const volatile uint16_t *)(uintptr_t)VA_HSP_CONV_CALL == HSP_CONV_HW0 ||
+        *(const volatile uint16_t *)(uintptr_t)VA_HSP_SEND_CALL == HSP_SEND_HW0)
+        ensure_hsp_hook();
+}
+
+/* ============================================================================
+ * DevKit A/B KV Persistence (Immediate Flush + SPK2->SPK3 Migration)
  * ============================================================================ */
 
 static void cfg_set_defaults(void) {
-    s_cfg.magic       = SPK_CFG_MAGIC;
-    s_cfg.enabled     = 1;
-    s_cfg.film_idx    = 0;   /* Portra 400 */
-    s_cfg.print_idx   = 0;   /* Portra Endura */
-    s_cfg.scan_film   = 0;   /* Neg -> Print */
-    s_cfg.input_cs    = 0;   /* Auto-detect from camera Photo Style (0x08CC1864)! */
-    s_cfg.lv_sync     = 1;   /* Live View 9^3 ON */
-    s_cfg.grid_mode   = 0;   /* 17^3 fast default (switchable to 33^3!) */
-    s_cfg.gc_mode     = 0;   /* Oklch */
-    s_cfg.ev_x10      = 0;
-    s_cfg.film_gamma  = 100;
-    s_cfg.y_shift     = 0;
-    s_cfg.m_shift     = 0;
+    s_cfg.magic        = SPK_CFG_MAGIC;
+    s_cfg.enabled      = 1;
+    s_cfg.film_idx     = 0;   /* Portra 400 */
+    s_cfg.print_idx    = 0;   /* Portra Endura */
+    s_cfg.scan_film    = 0;   /* Neg -> Print */
+    s_cfg.input_cs     = 0;   /* Auto-detect from camera Photo Style (0x08CC1864)! */
+    s_cfg.lv_sync      = 1;   /* Live View 9^3 ON */
+    s_cfg.grid_mode    = 0;   /* 17^3 fast default (switchable to 33^3!) */
+    s_cfg.gc_mode      = 0;   /* Oklch */
+    s_cfg.ev_x10       = 0;
+    s_cfg.film_gamma   = 100;
+    s_cfg.y_shift      = 0;
+    s_cfg.m_shift      = 0;
     s_cfg.preflash_pct = 0;
-    s_cfg.dev_exhaust = 0;
-    s_cfg.dir_pct     = 100;
-    s_cfg.hal_pct     = 20;
-    s_cfg.grain_pct   = 25;
-    s_cfg.grain_cloud = 1;   /* 3x3 dye cloud */
-    s_cfg.usm_pct     = 20;
+    s_cfg.dev_exhaust  = 0;
+    s_cfg.dir_pct      = 100;
+    s_cfg.hal_pct      = 20;
+    s_cfg.grain_pct    = 25;
+    s_cfg.grain_cloud  = 1;   /* 3x3 dye cloud */
+    s_cfg.usm_pct      = 20;
+    s_cfg.sel_recipe   = 0;
+    for (uint32_t i = 0u; i < SPK_RCP_NAME_MAX; ++i) s_cfg.active_recipe[i] = '\0';
+    s_cfg.hsp_mode     = SPK_HSP_SDR_HLG; /* Auto 10-bit HEVC .HSP SDR-in-HLG by default! */
+    s_cfg.hsp_lsb_msb  = 0;               /* LSB-first 8+2 packing */
+}
+
+static void cfg_sanitize(void) {
+    s_cfg.enabled      = s_cfg.enabled ? 1 : 0;
+    s_cfg.film_idx     = spk_rcp_clamp(s_cfg.film_idx, 0, 19);
+    s_cfg.print_idx    = spk_rcp_clamp(s_cfg.print_idx, 0, 7);
+    s_cfg.scan_film    = s_cfg.scan_film ? 1 : 0;
+    s_cfg.input_cs     = spk_rcp_clamp(s_cfg.input_cs, 0, 3);
+    s_cfg.lv_sync      = s_cfg.lv_sync ? 1 : 0;
+    s_cfg.grid_mode    = s_cfg.grid_mode ? 1 : 0;
+    s_cfg.gc_mode      = spk_rcp_clamp(s_cfg.gc_mode, 0, 2);
+    s_cfg.ev_x10       = spk_rcp_clamp(s_cfg.ev_x10, -20, 20);
+    s_cfg.film_gamma   = spk_rcp_clamp(s_cfg.film_gamma, 70, 150);
+    s_cfg.y_shift      = spk_rcp_clamp(s_cfg.y_shift, -40, 40);
+    s_cfg.m_shift      = spk_rcp_clamp(s_cfg.m_shift, -40, 40);
+    s_cfg.preflash_pct = spk_rcp_clamp(s_cfg.preflash_pct, 0, 100);
+    s_cfg.dev_exhaust  = spk_rcp_clamp(s_cfg.dev_exhaust, 0, 100);
+    s_cfg.dir_pct      = spk_rcp_clamp(s_cfg.dir_pct, 0, 150);
+    s_cfg.hal_pct      = spk_rcp_clamp(s_cfg.hal_pct, 0, 100);
+    s_cfg.grain_pct    = spk_rcp_clamp(s_cfg.grain_pct, 0, 100);
+    s_cfg.grain_cloud  = s_cfg.grain_cloud ? 1 : 0;
+    s_cfg.usm_pct      = spk_rcp_clamp(s_cfg.usm_pct, 0, 100);
+    s_cfg.sel_recipe   = spk_rcp_clamp(s_cfg.sel_recipe, 0, (int32_t)SPK_MAX_RECIPES - 1);
+    s_cfg.active_recipe[SPK_RCP_NAME_MAX - 1u] = '\0';
+    s_cfg.hsp_mode     = spk_rcp_clamp(s_cfg.hsp_mode, 0, 3);
+    s_cfg.hsp_lsb_msb  = s_cfg.hsp_lsb_msb ? 1 : 0;
 }
 
 static void save_cfg(void) {
-    if (!s_api || !s_kv) return;
+    if (!s_api || s_kv == S5_KV_INVALID_HANDLE) return;
     s_cfg.magic = SPK_CFG_MAGIC;
     (void)s_api->kv_set_blob(s_kv, "cfg", &s_cfg, (uint32_t)sizeof(s_cfg));
     s_api->ui_mark_cfg_dirty();
+    /* Synchronous A/B ping-pong flush so settings survive sudden power-off / sleep! */
+    (void)s_api->kv_flush();
 }
 
 static void load_cfg(void) {
     cfg_set_defaults();
-    if (!s_api || !s_kv) return;
+    if (!s_api || s_kv == S5_KV_INVALID_HANDLE) return;
     SpkUserCfg tmp;
     uint32_t got = 0u;
-    if (s_api->kv_get_blob(s_kv, "cfg", &tmp, (uint32_t)sizeof(tmp), &got) == 0 &&
-        got == (uint32_t)sizeof(tmp) && tmp.magic == SPK_CFG_MAGIC) {
-        byte_copy(&s_cfg, &tmp, (uint32_t)sizeof(s_cfg));
+    if (s_api->kv_get_blob(s_kv, "cfg", &tmp, (uint32_t)sizeof(tmp), &got) == 0) {
+        if (got == (uint32_t)sizeof(tmp) && tmp.magic == SPK_CFG_MAGIC) {
+            byte_copy(&s_cfg, &tmp, (uint32_t)sizeof(s_cfg));
+        } else if (got == 104u && tmp.magic == SPK_CFG_MAGIC_V3) {
+            byte_copy(&s_cfg, &tmp, 104u);
+            s_cfg.magic = SPK_CFG_MAGIC;
+        } else if (got == 80u && tmp.magic == SPK_CFG_MAGIC_V2) {
+            byte_copy(&s_cfg, &tmp, 80u);
+            s_cfg.magic = SPK_CFG_MAGIC;
+        }
+        cfg_sanitize();
     }
+}
+
+/* ============================================================================
+ * SD Card JSON Recipe Library (A:\SPK\RECIPES.JSN, IMPORT.JSN, R01..R24.JSN)
+ * ============================================================================ */
+
+typedef struct {
+    uint32_t fd;
+} SpkSdIoCtx;
+
+static int spk_sd_read_cb(void *ctx, void *dst, uint32_t len, uint32_t *out_read) {
+    SpkSdIoCtx *io = (SpkSdIoCtx *)ctx;
+    return s_api->file_read(io->fd, dst, len, out_read);
+}
+
+static int spk_sd_write_cb(void *ctx, const void *src, uint32_t len) {
+    SpkSdIoCtx *io = (SpkSdIoCtx *)ctx;
+    uint32_t written = 0u;
+    if (s_api->file_write(io->fd, src, len, &written) != 0 || written != len) return -1;
+    return 0;
+}
+
+static void rcp_from_cfg(SpkRecipe *r, const char *name) {
+    spk_rcp_set_defaults(r);
+    if (name && name[0]) spk_rcp_copy_str(r->name, sizeof(r->name), name);
+    r->film_idx     = (uint8_t)s_cfg.film_idx;
+    r->print_idx    = (uint8_t)s_cfg.print_idx;
+    r->scan_film    = (uint8_t)s_cfg.scan_film;
+    r->input_cs     = (uint8_t)s_cfg.input_cs;
+    r->gc_mode      = (uint8_t)s_cfg.gc_mode;
+    r->grid_mode    = (uint8_t)s_cfg.grid_mode;
+    r->grain_cloud  = (uint8_t)s_cfg.grain_cloud;
+    r->hal_pct      = (uint8_t)s_cfg.hal_pct;
+    r->grain_pct    = (uint8_t)s_cfg.grain_pct;
+    r->usm_pct      = (uint8_t)s_cfg.usm_pct;
+    r->preflash_pct = (uint8_t)s_cfg.preflash_pct;
+    r->dev_exhaust  = (uint8_t)s_cfg.dev_exhaust;
+    r->dir_pct      = (uint8_t)s_cfg.dir_pct;
+    r->ev_x10       = (int8_t)s_cfg.ev_x10;
+    r->y_shift      = (int8_t)s_cfg.y_shift;
+    r->m_shift      = (int8_t)s_cfg.m_shift;
+    r->film_gamma   = (uint8_t)s_cfg.film_gamma;
+    spk_rcp_sanitize(r);
+}
+
+static void cfg_from_rcp(const SpkRecipe *r) {
+    s_cfg.film_idx     = (int32_t)r->film_idx;
+    s_cfg.print_idx    = (int32_t)r->print_idx;
+    s_cfg.scan_film    = (int32_t)r->scan_film;
+    s_cfg.input_cs     = (int32_t)r->input_cs;
+    s_cfg.gc_mode      = (int32_t)r->gc_mode;
+    s_cfg.grid_mode    = (int32_t)r->grid_mode;
+    s_cfg.grain_cloud  = (int32_t)r->grain_cloud;
+    s_cfg.hal_pct      = (int32_t)r->hal_pct;
+    s_cfg.grain_pct    = (int32_t)r->grain_pct;
+    s_cfg.usm_pct      = (int32_t)r->usm_pct;
+    s_cfg.preflash_pct = (int32_t)r->preflash_pct;
+    s_cfg.dev_exhaust  = (int32_t)r->dev_exhaust;
+    s_cfg.dir_pct      = (int32_t)r->dir_pct;
+    s_cfg.ev_x10       = (int32_t)r->ev_x10;
+    s_cfg.y_shift      = (int32_t)r->y_shift;
+    s_cfg.m_shift      = (int32_t)r->m_shift;
+    s_cfg.film_gamma   = (int32_t)r->film_gamma;
+    spk_rcp_copy_str(s_cfg.active_recipe, sizeof(s_cfg.active_recipe), r->name);
+    cfg_sanitize();
+}
+
+static uint32_t rcp_strlen(const char *s) {
+    uint32_t n = 0u;
+    if (!s) return 0u;
+    while (s[n]) n++;
+    return n;
+}
+
+static void rcp_sync_rename_buf(void) {
+    if (s_rcp_count > 0u && s_rcp_sel >= 0 && (uint32_t)s_rcp_sel < s_rcp_count) {
+        spk_rcp_copy_str(s_rename_buf, sizeof(s_rename_buf), s_recipes[s_rcp_sel].name);
+    } else {
+        s_rename_buf[0] = '\0';
+    }
+    s_rename_pos = 0;
+}
+
+static int rcp_name_exists(const char *name) {
+    for (uint32_t i = 0u; i < s_rcp_count; ++i) {
+        if (spk_rcp_strieq(s_recipes[i].name, name)) return 1;
+    }
+    return 0;
+}
+
+static int rcp_same_recipe(const SpkRecipe *a, const SpkRecipe *b) {
+    return spk_rcp_strieq(a->name, b->name) &&
+           a->film_idx == b->film_idx && a->print_idx == b->print_idx &&
+           a->scan_film == b->scan_film && a->input_cs == b->input_cs &&
+           a->gc_mode == b->gc_mode && a->ev_x10 == b->ev_x10 &&
+           a->film_gamma == b->film_gamma && a->y_shift == b->y_shift &&
+           a->m_shift == b->m_shift && a->preflash_pct == b->preflash_pct &&
+           a->dev_exhaust == b->dev_exhaust && a->dir_pct == b->dir_pct &&
+           a->hal_pct == b->hal_pct && a->grain_pct == b->grain_pct &&
+           a->grain_cloud == b->grain_cloud && a->usm_pct == b->usm_pct;
+}
+
+static void rcp_make_unique_name(const char *base, char *out, uint32_t cap) {
+    char clean[SPK_RCP_NAME_MAX];
+    spk_rcp_copy_str(clean, sizeof(clean), (base && base[0]) ? base : "Recipe");
+    spk_rcp_trim_trailing(clean);
+    if (!clean[0]) spk_rcp_copy_str(clean, sizeof(clean), "Recipe");
+    if (!rcp_name_exists(clean)) {
+        spk_rcp_copy_str(out, cap, clean);
+        return;
+    }
+    for (uint32_t n = 2u; n <= 99u; ++n) {
+        char cand[SPK_RCP_NAME_MAX];
+        uint32_t suf_len = (n >= 10u) ? 3u : 2u; /* " 2" or " 10" */
+        uint32_t max_base = (cap > suf_len + 1u) ? (cap - suf_len - 1u) : 1u;
+        uint32_t p = 0u;
+        cand[0] = '\0';
+        str_append_n(cand, &p, sizeof(cand), clean, max_base);
+        spk_rcp_trim_trailing(cand);
+        p = rcp_strlen(cand);
+        str_append(cand, &p, sizeof(cand), " ");
+        str_append_u32(cand, &p, sizeof(cand), n);
+        if (!rcp_name_exists(cand)) {
+            spk_rcp_copy_str(out, cap, cand);
+            return;
+        }
+    }
+    spk_rcp_copy_str(out, cap, clean);
+}
+
+static uint32_t rcp_parse_file(const char *path, SpkRecipe *dst, uint32_t max_out) {
+    if (!s_api || !path) return 0u;
+    uint32_t fd = 0u;
+    if (s_api->file_open(path, 0u, &fd) != 0) return 0u;
+    SpkSdIoCtx io = { fd };
+    uint32_t cnt = spk_json_parse_recipes(spk_sd_read_cb, &io, s_rcp_io_buf,
+                                          (uint32_t)sizeof(s_rcp_io_buf), dst, max_out);
+    (void)s_api->file_close(fd);
+    return cnt;
+}
+
+static int rcp_save_library_sd(void) {
+    if (!s_api) return -1;
+    uint8_t drvs[2] = { s_loaded_drv, (uint8_t)(s_loaded_drv ^ 1u) };
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        char path[28];
+        uint32_t fd = 0u;
+        build_spk_path(path, drvs[i], "RECIPES.JSN");
+        if (s_api->file_open(path, 1u, &fd) == 0) {
+            SpkSdIoCtx io = { fd };
+            int rc = spk_json_write_library(spk_sd_write_cb, &io, (char *)s_rcp_io_buf,
+                                            (uint32_t)sizeof(s_rcp_io_buf), s_recipes, s_rcp_count);
+            (void)s_api->file_close(fd);
+            if (rc == 0) return 0;
+        }
+    }
+    return -1;
+}
+
+static int rcp_load_library_sd(int fallback_starters) {
+    uint8_t drvs[2] = { s_loaded_drv, (uint8_t)(s_loaded_drv ^ 1u) };
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        char path[28];
+        build_spk_path(path, drvs[i], "RECIPES.JSN");
+        uint32_t cnt = rcp_parse_file(path, s_recipes, SPK_MAX_RECIPES);
+        if (cnt > 0u) {
+            s_rcp_count = cnt;
+            s_rcp_sel = spk_rcp_clamp(s_cfg.sel_recipe, 0, (int32_t)cnt - 1);
+            rcp_sync_rename_buf();
+            return (int)cnt;
+        }
+    }
+    if (fallback_starters && s_rcp_count == 0u) {
+        spk_rcp_init_starters(s_recipes, &s_rcp_count);
+        s_rcp_sel = spk_rcp_clamp(s_cfg.sel_recipe, 0, (int32_t)s_rcp_count - 1);
+        rcp_sync_rename_buf();
+    }
+    return 0;
+}
+
+static uint32_t rcp_merge_imported(const SpkRecipe *src, uint32_t n) {
+    uint32_t added = 0u;
+    for (uint32_t i = 0u; i < n && s_rcp_count < SPK_MAX_RECIPES; ++i) {
+        int dup = 0;
+        for (uint32_t j = 0u; j < s_rcp_count; ++j) {
+            if (rcp_same_recipe(&s_recipes[j], &src[i])) { dup = 1; break; }
+        }
+        if (dup) continue;
+        byte_copy(&s_recipes[s_rcp_count], &src[i], (uint32_t)sizeof(SpkRecipe));
+        rcp_make_unique_name(src[i].name, s_recipes[s_rcp_count].name, sizeof(s_recipes[0].name));
+        s_rcp_count++;
+        added++;
+    }
+    return added;
+}
+
+static void build_rcp_slot_fname(char *out, uint32_t slot_1based) {
+    out[0] = 'R';
+    out[1] = (char)('0' + ((slot_1based / 10u) % 10u));
+    out[2] = (char)('0' + (slot_1based % 10u));
+    out[3] = '.'; out[4] = 'J'; out[5] = 'S'; out[6] = 'N'; out[7] = '\0';
 }
 
 /* Reusable enum labels (compact ASCII + existing CJK to respect 1 MB S5_DK.BIN font cap!) */
@@ -1567,6 +2335,8 @@ static const char *const LBL_CS[4]    = { "Auto", "V-Log", "sRGB/709", "HLG" };
 static const char *const LBL_GRID[2]  = { "17^3 Fast", "33^3 High" };
 static const char *const LBL_GC[3]    = { "Oklch", "ACES-RGC", "Off" };
 static const char *const LBL_CLOUD[2] = { "Fine 1x", "Cloud 3x3" };
+static const char *const LBL_HSP[4]   = { "Off", "Probe", "SDR-HLG", "HDR-Film" };
+static const char *const LBL_LSB[2]   = { "LSB-first", "MSB-first" };
 
 static const char *const LBL_FILMS[20] = {
     "Portra 400", "Portra 160", "Portra 800", "Portra800+1", "Portra800+2",
@@ -1597,6 +2367,7 @@ static void cb_set_film(void *ctx, int32_t val) {
         s_cfg.print_idx = (int32_t)s_core.films[val].def_print;
         s_cfg.scan_film = (s_core.films[val].flags & SPK_FLAG_POSITIVE) ? 1 : 0;
     }
+    s_cfg.active_recipe[0] = '\0'; /* Manual stock switch -> custom (clear recipe tag) */
     save_cfg();
     (void)rebuild_spectral_luts();
     s_api->ui_invalidate();
@@ -1680,12 +2451,65 @@ static void fmt_status(void *ctx, char *buf, uint32_t cap) {
     }
     str_append_u32(buf, &p, cap, s_active_grid);
     str_append(buf, &p, cap, "^3 ");
-    str_append(buf, &p, cap, (s_baked_cs == 0u) ? "VLG " : ((s_baked_cs == 2u) ? "HLG " : "709 "));
-    str_append_u32(buf, &p, cap, s_last_bake_ms);
-    str_append(buf, &p, cap, "ms H=");
+    if (s_last_pipe == 2u) {
+        str_append(buf, &p, cap, "HSP10 ");
+    } else {
+        str_append(buf, &p, cap, (s_baked_cs == 0u) ? "VLG " : ((s_baked_cs == 2u) ? "HLG " : "709 "));
+    }
+    str_append(buf, &p, cap, "J=");
     str_append_u32(buf, &p, cap, s_cdu_hits);
+    str_append(buf, &p, cap, " H=");
+    str_append_u32(buf, &p, cap, s_hsp_hits);
     str_append(buf, &p, cap, " E=");
     str_append_u32(buf, &p, cap, s_exif_hits);
+}
+
+static void fmt_hsp_info(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    uint32_t p = 0u; buf[0] = '\0';
+    if (s_hsp_snap.magic != SPK_HSP_SNAP_MAGIC) {
+        uint32_t nh = (s_hsp_hook_id >= 0 ? 1u : 0u) +
+                      (s_hsp_conv_hook_id >= 0 ? 1u : 0u) +
+                      (s_hsp_send_hook_id >= 0 ? 1u : 0u);
+        str_append(buf, &p, cap, "Hooks ");
+        str_append_u32(buf, &p, cap, nh);
+        str_append(buf, &p, cap, "/3 (No HSP)");
+        return;
+    }
+    str_append(buf, &p, cap, "N=");
+    str_append_u32(buf, &p, cap, s_hsp_hits);
+    str_append(buf, &p, cap, " C=");
+    str_append_u32(buf, &p, cap, s_hsp_snap.param_words[7]); /* offset 0x1C yc_compress */
+    if (s_hsp_snap.reserved[2] == 0xDEAD0001u) {
+        str_append(buf, &p, cap, " B=");
+        str_append_u32(buf, &p, cap, s_hsp_snap.reserved[0] >> 20);
+        str_append(buf, &p, cap, "M");
+    } else {
+        str_append(buf, &p, cap, " S=");
+        str_append_u32(buf, &p, cap, s_hsp_snap.c_is_signed);
+        str_append(buf, &p, cap, " ");
+        str_append_u32(buf, &p, cap, s_last_hsp_ms);
+        str_append(buf, &p, cap, "ms");
+    }
+}
+
+static void cb_hsp_dump_probe(void *ctx) {
+    (void)ctx;
+    if (s_hsp_snap.magic != SPK_HSP_SNAP_MAGIC) {
+        s_api->ui_toast("Shoot 1 HLG photo first", 1800u);
+        return;
+    }
+    char path[28];
+    build_spk_path(path, s_loaded_drv, "HSP_PRB.BIN");
+    uint32_t fd = 0u, wr = 0u;
+    int ok = 0;
+    if (s_api->file_open(path, 1u, &fd) == 0) {
+        if (s_api->file_write(fd, &s_hsp_snap, (uint32_t)sizeof(s_hsp_snap), &wr) == 0 &&
+            wr == (uint32_t)sizeof(s_hsp_snap))
+            ok = 1;
+        (void)s_api->file_close(fd);
+    }
+    s_api->ui_toast(ok ? "Saved SPK\\HSP_PRB.BIN" : "Probe dump failed", 1800u);
 }
 
 static void ui_init_item(S5UiItemSpec *it, uint16_t id, uint8_t kind, const char *label, void *ctx) {
@@ -1699,11 +2523,557 @@ static void ui_init_item(S5UiItemSpec *it, uint16_t id, uint8_t kind, const char
     it->get_val       = cb_get_i32;
 }
 
+/* ============================================================================
+ * Recipe UI Callbacks (Tab 1: Recipes + Rename Subpage + SD Manage Subpage)
+ * ============================================================================ */
+
+static const char RENAME_ALPHA[] =
+    " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_+";
+#define RENAME_ALPHA_LEN 66
+
+static int32_t rename_char_to_idx(char c) {
+    for (int32_t i = 0; i < RENAME_ALPHA_LEN; ++i) {
+        if (RENAME_ALPHA[i] == c) return i;
+    }
+    return 0;
+}
+
+static int32_t cb_get_rcp_sel(void *ctx) {
+    (void)ctx;
+    if (s_rcp_count == 0u) return 0;
+    if (s_rcp_sel < 0 || (uint32_t)s_rcp_sel >= s_rcp_count) s_rcp_sel = 0;
+    return s_rcp_sel;
+}
+
+static void cb_set_rcp_sel(void *ctx, int32_t val) {
+    (void)ctx;
+    if (s_rcp_count == 0u) { s_rcp_sel = 0; return; }
+    int32_t cnt = (int32_t)s_rcp_count;
+    if (val < 0) val = cnt - 1;
+    else if (val >= cnt) val = 0;
+    s_rcp_sel = val;
+    s_cfg.sel_recipe = val;
+    rcp_sync_rename_buf();
+    s_api->ui_invalidate();
+}
+
+static void fmt_rcp_sel(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    uint32_t p = 0u; buf[0] = '\0';
+    if (s_rcp_count == 0u) {
+        str_append(buf, &p, cap, "(Empty)");
+        return;
+    }
+    int32_t idx = cb_get_rcp_sel(0);
+    if (s_cfg.active_recipe[0] && spk_rcp_strieq(s_recipes[idx].name, s_cfg.active_recipe))
+        str_append(buf, &p, cap, "*");
+    str_append_u32(buf, &p, cap, (uint32_t)(idx + 1));
+    str_append(buf, &p, cap, "/");
+    str_append_u32(buf, &p, cap, s_rcp_count);
+    str_append(buf, &p, cap, " ");
+    str_append_n(buf, &p, cap, s_recipes[idx].name, SPK_RCP_NAME_MAX);
+}
+
+static void fmt_rcp_active(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    uint32_t p = 0u; buf[0] = '\0';
+    if (s_cfg.active_recipe[0])
+        str_append_n(buf, &p, cap, s_cfg.active_recipe, SPK_RCP_NAME_MAX);
+    else
+        str_append(buf, &p, cap, "(Custom)");
+}
+
+static void cb_rcp_apply(void *ctx) {
+    (void)ctx;
+    if (s_rcp_count == 0u) {
+        s_api->ui_toast("No recipe to apply", 1400u);
+        return;
+    }
+    int32_t idx = cb_get_rcp_sel(0);
+    cfg_from_rcp(&s_recipes[idx]);
+    s_cfg.sel_recipe = idx;
+    save_cfg();
+    (void)rebuild_spectral_luts();
+    char msg[48]; uint32_t p = 0u; msg[0] = '\0';
+    str_append(msg, &p, sizeof(msg), "Applied: ");
+    str_append_n(msg, &p, sizeof(msg), s_recipes[idx].name, SPK_RCP_NAME_MAX);
+    s_api->ui_toast(msg, 1600u);
+    s_api->ui_invalidate();
+}
+
+static void cb_rcp_save_overwrite(void *ctx) {
+    (void)ctx;
+    if (s_rcp_count == 0u) {
+        rcp_from_cfg(&s_recipes[0], SPK_FILM_SHORT[spk_rcp_clamp(s_cfg.film_idx, 0, 19)]);
+        s_rcp_count = 1u;
+        s_rcp_sel = 0;
+    } else {
+        int32_t idx = cb_get_rcp_sel(0);
+        char keep_name[SPK_RCP_NAME_MAX];
+        char keep_auth[SPK_RCP_AUTH_MAX];
+        spk_rcp_copy_str(keep_name, sizeof(keep_name), s_recipes[idx].name);
+        spk_rcp_copy_str(keep_auth, sizeof(keep_auth), s_recipes[idx].author);
+        rcp_from_cfg(&s_recipes[idx], keep_name);
+        spk_rcp_copy_str(s_recipes[idx].author, sizeof(s_recipes[idx].author), keep_auth);
+    }
+    int32_t idx = cb_get_rcp_sel(0);
+    spk_rcp_copy_str(s_cfg.active_recipe, sizeof(s_cfg.active_recipe), s_recipes[idx].name);
+    s_cfg.sel_recipe = idx;
+    save_cfg();
+    int rc = rcp_save_library_sd();
+    rcp_sync_rename_buf();
+    char msg[48]; uint32_t p = 0u; msg[0] = '\0';
+    str_append(msg, &p, sizeof(msg), (rc == 0) ? "Saved: " : "SD Err: ");
+    str_append_n(msg, &p, sizeof(msg), s_recipes[idx].name, SPK_RCP_NAME_MAX);
+    s_api->ui_toast(msg, 1600u);
+    s_api->ui_invalidate();
+}
+
+static void cb_rcp_save_new(void *ctx) {
+    (void)ctx;
+    if (s_rcp_count >= SPK_MAX_RECIPES) {
+        s_api->ui_toast("Recipe list full (24)", 1600u);
+        return;
+    }
+    char uname[SPK_RCP_NAME_MAX];
+    const char *base = SPK_FILM_SHORT[spk_rcp_clamp(s_cfg.film_idx, 0, 19)];
+    rcp_make_unique_name(base, uname, sizeof(uname));
+    rcp_from_cfg(&s_recipes[s_rcp_count], uname);
+    s_rcp_sel = (int32_t)s_rcp_count;
+    s_rcp_count++;
+    s_cfg.sel_recipe = s_rcp_sel;
+    spk_rcp_copy_str(s_cfg.active_recipe, sizeof(s_cfg.active_recipe), uname);
+    save_cfg();
+    int rc = rcp_save_library_sd();
+    rcp_sync_rename_buf();
+    char msg[48]; uint32_t p = 0u; msg[0] = '\0';
+    str_append(msg, &p, sizeof(msg), (rc == 0) ? "New: " : "SD Err: ");
+    str_append_n(msg, &p, sizeof(msg), uname, SPK_RCP_NAME_MAX);
+    s_api->ui_toast(msg, 1600u);
+    s_api->ui_invalidate();
+}
+
+static void cb_rcp_duplicate(void *ctx) {
+    (void)ctx;
+    if (s_rcp_count == 0u) {
+        s_api->ui_toast("No recipe to copy", 1400u);
+        return;
+    }
+    if (s_rcp_count >= SPK_MAX_RECIPES) {
+        s_api->ui_toast("Recipe list full (24)", 1600u);
+        return;
+    }
+    int32_t idx = cb_get_rcp_sel(0);
+    byte_copy(&s_recipes[s_rcp_count], &s_recipes[idx], (uint32_t)sizeof(SpkRecipe));
+    rcp_make_unique_name(s_recipes[idx].name, s_recipes[s_rcp_count].name, sizeof(s_recipes[0].name));
+    s_rcp_sel = (int32_t)s_rcp_count;
+    s_rcp_count++;
+    s_cfg.sel_recipe = s_rcp_sel;
+    save_cfg();
+    int rc = rcp_save_library_sd();
+    rcp_sync_rename_buf();
+    char msg[48]; uint32_t p = 0u; msg[0] = '\0';
+    str_append(msg, &p, sizeof(msg), (rc == 0) ? "Copied: " : "SD Err: ");
+    str_append_n(msg, &p, sizeof(msg), s_recipes[s_rcp_sel].name, SPK_RCP_NAME_MAX);
+    s_api->ui_toast(msg, 1600u);
+    s_api->ui_invalidate();
+}
+
+/* --- Scheme 1: Inline Dial/Button Character Rename Subpage --- */
+
+static void fmt_rename_preview(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    uint32_t len = rcp_strlen(s_rename_buf);
+    uint32_t pos = (uint32_t)spk_rcp_clamp(s_rename_pos, 0, (int32_t)len);
+    uint32_t p = 0u; buf[0] = '\0';
+    for (uint32_t i = 0u; i < len; ++i) {
+        if (i == pos) str_append(buf, &p, cap, "[");
+        if (p + 1u < cap) { buf[p++] = s_rename_buf[i]; buf[p] = '\0'; }
+        if (i == pos) str_append(buf, &p, cap, "]");
+    }
+    if (pos == len && len + 1u < SPK_RCP_NAME_MAX) {
+        str_append(buf, &p, cap, "[_]");
+    }
+}
+
+static int32_t cb_get_rename_pos(void *ctx) {
+    (void)ctx;
+    uint32_t len = rcp_strlen(s_rename_buf);
+    int32_t max_p = (len + 1u < SPK_RCP_NAME_MAX) ? (int32_t)len : (int32_t)(SPK_RCP_NAME_MAX - 2u);
+    s_rename_pos = spk_rcp_clamp(s_rename_pos, 0, max_p);
+    return s_rename_pos;
+}
+
+static void cb_set_rename_pos(void *ctx, int32_t val) {
+    (void)ctx;
+    uint32_t len = rcp_strlen(s_rename_buf);
+    int32_t max_p = (len + 1u < SPK_RCP_NAME_MAX) ? (int32_t)len : (int32_t)(SPK_RCP_NAME_MAX - 2u);
+    if (val < 0) val = max_p;
+    else if (val > max_p) val = 0;
+    s_rename_pos = val;
+    s_api->ui_invalidate();
+}
+
+static void fmt_rename_pos(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    int32_t pos = cb_get_rename_pos(0);
+    uint32_t len = rcp_strlen(s_rename_buf);
+    uint32_t p = 0u; buf[0] = '\0';
+    str_append_u32(buf, &p, cap, (uint32_t)(pos + 1));
+    str_append(buf, &p, cap, " / ");
+    str_append_u32(buf, &p, cap, len);
+    if ((uint32_t)pos == len) str_append(buf, &p, cap, " (Add)");
+}
+
+static int32_t cb_get_rename_char(void *ctx) {
+    (void)ctx;
+    uint32_t len = rcp_strlen(s_rename_buf);
+    int32_t pos = cb_get_rename_pos(0);
+    if ((uint32_t)pos >= len) return 0; /* Space / append */
+    return rename_char_to_idx(s_rename_buf[pos]);
+}
+
+static void cb_set_rename_char(void *ctx, int32_t val) {
+    (void)ctx;
+    while (val < 0) val += RENAME_ALPHA_LEN;
+    while (val >= RENAME_ALPHA_LEN) val -= RENAME_ALPHA_LEN;
+    uint32_t len = rcp_strlen(s_rename_buf);
+    int32_t pos = cb_get_rename_pos(0);
+    if ((uint32_t)pos >= SPK_RCP_NAME_MAX - 1u) return;
+    s_rename_buf[pos] = RENAME_ALPHA[val];
+    if ((uint32_t)pos == len) {
+        s_rename_buf[len + 1u] = '\0';
+    }
+    s_api->ui_invalidate();
+}
+
+static void fmt_rename_char(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    int32_t idx = cb_get_rename_char(0);
+    uint32_t p = 0u; buf[0] = '\0';
+    char c = RENAME_ALPHA[idx];
+    if (c == ' ') {
+        str_append(buf, &p, cap, "<Space>");
+    } else {
+        str_append(buf, &p, cap, "'");
+        if (p + 1u < cap) { buf[p++] = c; buf[p] = '\0'; }
+        str_append(buf, &p, cap, "'");
+    }
+}
+
+static void cb_rename_del_char(void *ctx) {
+    (void)ctx;
+    uint32_t len = rcp_strlen(s_rename_buf);
+    if (len == 0u) return;
+    uint32_t pos = (uint32_t)cb_get_rename_pos(0);
+    if (pos >= len) pos = len - 1u;
+    for (uint32_t i = pos; i < len; ++i)
+        s_rename_buf[i] = s_rename_buf[i + 1u];
+    if (s_rename_pos > 0 && (uint32_t)s_rename_pos >= len)
+        s_rename_pos = (int32_t)(len - 1u);
+    s_api->ui_invalidate();
+}
+
+static void cb_rename_clear(void *ctx) {
+    (void)ctx;
+    s_rename_buf[0] = '\0';
+    s_rename_pos = 0;
+    s_api->ui_invalidate();
+}
+
+static void cb_rename_save(void *ctx) {
+    (void)ctx;
+    if (s_rcp_count == 0u) {
+        s_api->ui_toast("No recipe selected", 1400u);
+        return;
+    }
+    char clean[SPK_RCP_NAME_MAX];
+    spk_rcp_copy_str(clean, sizeof(clean), s_rename_buf);
+    spk_rcp_trim_trailing(clean);
+    if (!clean[0]) {
+        s_api->ui_toast("Name cannot be empty", 1500u);
+        return;
+    }
+    int32_t idx = cb_get_rcp_sel(0);
+    int was_active = (s_cfg.active_recipe[0] &&
+                      spk_rcp_strieq(s_recipes[idx].name, s_cfg.active_recipe));
+    spk_rcp_copy_str(s_recipes[idx].name, sizeof(s_recipes[idx].name), clean);
+    if (was_active) {
+        spk_rcp_copy_str(s_cfg.active_recipe, sizeof(s_cfg.active_recipe), clean);
+        save_cfg();
+    }
+    int rc = rcp_save_library_sd();
+    rcp_sync_rename_buf();
+    char msg[48]; uint32_t p = 0u; msg[0] = '\0';
+    str_append(msg, &p, sizeof(msg), (rc == 0) ? "Renamed: " : "SD Err: ");
+    str_append_n(msg, &p, sizeof(msg), clean, SPK_RCP_NAME_MAX);
+    s_api->ui_toast(msg, 1600u);
+    s_api->ui_invalidate();
+}
+
+/* --- SD Import / Export / Reload / Delete / Reset Subpage --- */
+
+static void cb_rcp_import_sd(void *ctx) {
+    (void)ctx;
+    uint32_t total_added = 0u;
+    uint32_t first_new = s_rcp_count;
+    uint8_t drvs[2] = { s_loaded_drv, (uint8_t)(s_loaded_drv ^ 1u) };
+
+    /* 1. Try IMPORT.JSN (supports single {...}, library {"recipes":[...]}, or bare [...]) */
+    for (uint32_t d = 0u; d < 2u && s_rcp_count < SPK_MAX_RECIPES; ++d) {
+        char path[28];
+        build_spk_path(path, drvs[d], "IMPORT.JSN");
+        uint32_t n = rcp_parse_file(path, s_imp_tmp, SPK_MAX_RECIPES);
+        if (n > 0u) {
+            total_added += rcp_merge_imported(s_imp_tmp, n);
+            break;
+        }
+    }
+
+    /* 2. Scan standalone shared recipes R01.JSN .. R24.JSN on active drive */
+    for (uint32_t slot = 1u; slot <= SPK_MAX_RECIPES && s_rcp_count < SPK_MAX_RECIPES; ++slot) {
+        char fname[12], path[28];
+        build_rcp_slot_fname(fname, slot);
+        build_spk_path(path, s_loaded_drv, fname);
+        uint32_t n = rcp_parse_file(path, s_imp_tmp, SPK_MAX_RECIPES);
+        if (n > 0u)
+            total_added += rcp_merge_imported(s_imp_tmp, n);
+    }
+
+    if (total_added > 0u) {
+        s_rcp_sel = (int32_t)first_new;
+        s_cfg.sel_recipe = s_rcp_sel;
+        save_cfg();
+        (void)rcp_save_library_sd();
+        rcp_sync_rename_buf();
+        char msg[48]; uint32_t p = 0u; msg[0] = '\0';
+        str_append(msg, &p, sizeof(msg), "Imported ");
+        str_append_u32(msg, &p, sizeof(msg), total_added);
+        str_append(msg, &p, sizeof(msg), " recipe(s)");
+        s_api->ui_toast(msg, 1800u);
+    } else {
+        s_api->ui_toast("No new IMPORT/Rxx.JSN", 1800u);
+    }
+    s_api->ui_invalidate();
+}
+
+static void cb_rcp_export_sd(void *ctx) {
+    (void)ctx;
+    if (s_rcp_count == 0u) {
+        s_api->ui_toast("No recipe to export", 1400u);
+        return;
+    }
+    int32_t idx = cb_get_rcp_sel(0);
+    char fname[12], path[28];
+    build_rcp_slot_fname(fname, (uint32_t)(idx + 1));
+    build_spk_path(path, s_loaded_drv, fname);
+
+    uint32_t fd = 0u;
+    int rc = -1;
+    if (s_api->file_open(path, 1u, &fd) == 0) {
+        SpkSdIoCtx io = { fd };
+        rc = spk_json_write_single(spk_sd_write_cb, &io, (char *)s_rcp_io_buf,
+                                   (uint32_t)sizeof(s_rcp_io_buf), &s_recipes[idx]);
+        (void)s_api->file_close(fd);
+    }
+    char msg[48]; uint32_t p = 0u; msg[0] = '\0';
+    if (rc == 0) {
+        str_append(msg, &p, sizeof(msg), "Exported ");
+        str_append(msg, &p, sizeof(msg), fname);
+    } else {
+        str_append(msg, &p, sizeof(msg), "Export failed");
+    }
+    s_api->ui_toast(msg, 1800u);
+}
+
+static void cb_rcp_reload_sd(void *ctx) {
+    (void)ctx;
+    int cnt = rcp_load_library_sd(0);
+    char msg[48]; uint32_t p = 0u; msg[0] = '\0';
+    if (cnt > 0) {
+        str_append(msg, &p, sizeof(msg), "Loaded ");
+        str_append_u32(msg, &p, sizeof(msg), (uint32_t)cnt);
+        str_append(msg, &p, sizeof(msg), " recipe(s)");
+    } else {
+        str_append(msg, &p, sizeof(msg), "No RECIPES.JSN on SD");
+    }
+    s_api->ui_toast(msg, 1600u);
+    s_api->ui_invalidate();
+}
+
+static void cb_rcp_delete_dialog_res(void *ctx, int32_t btn_idx) {
+    (void)ctx;
+    if (btn_idx != 1 || s_rcp_count == 0u) return;
+    int32_t idx = cb_get_rcp_sel(0);
+    if (s_cfg.active_recipe[0] && spk_rcp_strieq(s_recipes[idx].name, s_cfg.active_recipe))
+        s_cfg.active_recipe[0] = '\0';
+    for (uint32_t i = (uint32_t)idx; i + 1u < s_rcp_count; ++i)
+        byte_copy(&s_recipes[i], &s_recipes[i + 1u], (uint32_t)sizeof(SpkRecipe));
+    s_rcp_count--;
+    if (s_rcp_sel >= (int32_t)s_rcp_count && s_rcp_count > 0u)
+        s_rcp_sel = (int32_t)(s_rcp_count - 1u);
+    if (s_rcp_count == 0u) s_rcp_sel = 0;
+    s_cfg.sel_recipe = s_rcp_sel;
+    save_cfg();
+    (void)rcp_save_library_sd();
+    rcp_sync_rename_buf();
+    s_api->ui_toast("Recipe deleted", 1400u);
+    s_api->ui_invalidate();
+}
+
+static void cb_rcp_delete(void *ctx) {
+    (void)ctx;
+    if (s_rcp_count == 0u) {
+        s_api->ui_toast("No recipe to delete", 1400u);
+        return;
+    }
+    static const S5UiDialogSpec dlg = {
+        .title       = "Delete Recipe",
+        .message     = "Delete selected recipe\nfrom RECIPES.JSN?",
+        .btn_left    = "Cancel",
+        .btn_right   = "Delete",
+        .default_btn = 0u,
+        .on_result   = cb_rcp_delete_dialog_res,
+    };
+    (void)s_api->ui_show_dialog(&dlg);
+}
+
+static void cb_reset_dialog_res(void *ctx, int32_t btn_idx) {
+    (void)ctx;
+    if (btn_idx != 1) return;
+    cfg_set_defaults();
+    s_cfg.sel_recipe = s_rcp_sel;
+    save_cfg();
+    (void)rebuild_spectral_luts();
+    s_api->ui_toast("SpektraFilm reset", 1500u);
+    s_api->ui_invalidate();
+}
+
+static void cb_rcp_reset_defaults(void *ctx) {
+    (void)ctx;
+    static const S5UiDialogSpec dlg = {
+        .title       = "Reset Defaults",
+        .message     = "Reset current SpektraFilm\nsettings to default?",
+        .btn_left    = "Cancel",
+        .btn_right   = "Reset",
+        .default_btn = 0u,
+        .on_result   = cb_reset_dialog_res,
+    };
+    (void)s_api->ui_show_dialog(&dlg);
+}
+
 static void register_ui(void) {
     S5UiHandle l1 = s_api->ui_add_l1_tab("SpektraFilm", FOURCC_SPKR);
     if (l1 == S5_UI_INVALID_HANDLE) return;
 
-    /* L2 Tab 1: Stock & Pipeline (7 items) */
+    /* Subpage A: Scheme-1 Inline Rename (6 items) */
+    S5UiHandle pg_ren = s_api->ui_create_page("Rename Recipe", FOURCC_SPKR);
+    if (pg_ren != S5_UI_INVALID_HANDLE) {
+        S5UiItemSpec it;
+
+        ui_init_item(&it, 41u, S5_UI_INFO, "Name", 0);
+        it.get_val = 0; it.format_val = fmt_rename_preview;
+        s_api->ui_register_item(pg_ren, &it);
+
+        ui_init_item(&it, 42u, S5_UI_INT, "Cursor Pos", 0);
+        it.int_min = -1; it.int_max = (int16_t)SPK_RCP_NAME_MAX;
+        it.int_step = 1; it.int_fast_step = 1;
+        it.get_val = cb_get_rename_pos; it.set_val = cb_set_rename_pos;
+        it.format_val = fmt_rename_pos;
+        s_api->ui_register_item(pg_ren, &it);
+
+        ui_init_item(&it, 43u, S5_UI_INT, "Character", 0);
+        it.int_min = -1; it.int_max = RENAME_ALPHA_LEN;
+        it.int_step = 1; it.int_fast_step = 5;
+        it.get_val = cb_get_rename_char; it.set_val = cb_set_rename_char;
+        it.format_val = fmt_rename_char;
+        s_api->ui_register_item(pg_ren, &it);
+
+        ui_init_item(&it, 44u, S5_UI_ACTION, "Delete Char", 0);
+        it.get_val = 0; it.on_action = cb_rename_del_char;
+        s_api->ui_register_item(pg_ren, &it);
+
+        ui_init_item(&it, 45u, S5_UI_ACTION, "Clear Name", 0);
+        it.get_val = 0; it.on_action = cb_rename_clear;
+        s_api->ui_register_item(pg_ren, &it);
+
+        ui_init_item(&it, 46u, S5_UI_ACTION, "Save Name", 0);
+        it.get_val = 0; it.on_action = cb_rename_save;
+        s_api->ui_register_item(pg_ren, &it);
+    }
+
+    /* Subpage B: Recipe SD Import / Export / Manage (6 items) */
+    S5UiHandle pg_sd = s_api->ui_create_page("Recipe SD", FOURCC_SPKR);
+    if (pg_sd != S5_UI_INVALID_HANDLE) {
+        S5UiItemSpec it;
+
+        ui_init_item(&it, 51u, S5_UI_INFO, "Active", 0);
+        it.get_val = 0; it.format_val = fmt_rcp_active;
+        s_api->ui_register_item(pg_sd, &it);
+
+        ui_init_item(&it, 52u, S5_UI_ACTION, "Import SD", 0);
+        it.get_val = 0; it.on_action = cb_rcp_import_sd;
+        s_api->ui_register_item(pg_sd, &it);
+
+        ui_init_item(&it, 53u, S5_UI_ACTION, "Export .JSN", 0);
+        it.get_val = 0; it.on_action = cb_rcp_export_sd;
+        s_api->ui_register_item(pg_sd, &it);
+
+        ui_init_item(&it, 54u, S5_UI_ACTION, "Reload SD", 0);
+        it.get_val = 0; it.on_action = cb_rcp_reload_sd;
+        s_api->ui_register_item(pg_sd, &it);
+
+        ui_init_item(&it, 55u, S5_UI_ACTION, "Delete Recipe", 0);
+        it.get_val = 0; it.on_action = cb_rcp_delete;
+        s_api->ui_register_item(pg_sd, &it);
+
+        ui_init_item(&it, 56u, S5_UI_ACTION, "Reset Default", 0);
+        it.get_val = 0; it.on_action = cb_rcp_reset_defaults;
+        s_api->ui_register_item(pg_sd, &it);
+    }
+
+    /* L2 Tab 1 (FIRST TAB): Recipes (7 items) */
+    S5UiHandle p0 = s_api->ui_add_l2_tab(l1, "Recipes");
+    if (p0 != S5_UI_INVALID_HANDLE) {
+        S5UiItemSpec it;
+
+        ui_init_item(&it, 31u, S5_UI_INT, "Recipe", 0);
+        it.int_min = -1; it.int_max = (int16_t)SPK_MAX_RECIPES;
+        it.int_step = 1; it.int_fast_step = 1;
+        it.get_val = cb_get_rcp_sel; it.set_val = cb_set_rcp_sel;
+        it.format_val = fmt_rcp_sel;
+        s_api->ui_register_item(p0, &it);
+
+        ui_init_item(&it, 32u, S5_UI_ACTION, "Apply Recipe", 0);
+        it.get_val = 0; it.on_action = cb_rcp_apply;
+        s_api->ui_register_item(p0, &it);
+
+        ui_init_item(&it, 33u, S5_UI_ACTION, "Save Overwrite", 0);
+        it.get_val = 0; it.on_action = cb_rcp_save_overwrite;
+        s_api->ui_register_item(p0, &it);
+
+        ui_init_item(&it, 34u, S5_UI_ACTION, "Save As New", 0);
+        it.get_val = 0; it.on_action = cb_rcp_save_new;
+        s_api->ui_register_item(p0, &it);
+
+        ui_init_item(&it, 35u, S5_UI_ACTION, "Duplicate", 0);
+        it.get_val = 0; it.on_action = cb_rcp_duplicate;
+        s_api->ui_register_item(p0, &it);
+
+        if (pg_ren != S5_UI_INVALID_HANDLE) {
+            ui_init_item(&it, 36u, S5_UI_SUBPAGE, "Rename", 0);
+            it.get_val = 0; it.target_page = pg_ren;
+            s_api->ui_register_item(p0, &it);
+        }
+
+        if (pg_sd != S5_UI_INVALID_HANDLE) {
+            ui_init_item(&it, 37u, S5_UI_SUBPAGE, "SD & Manage", 0);
+            it.get_val = 0; it.target_page = pg_sd;
+            s_api->ui_register_item(p0, &it);
+        }
+    }
+
+    /* L2 Tab 2: Stock & Pipeline (7 items) */
     S5UiHandle p1 = s_api->ui_add_l2_tab(l1, "Film Stock");
     if (p1 != S5_UI_INVALID_HANDLE) {
         S5UiItemSpec it;
@@ -1814,6 +3184,28 @@ static void register_ui(void) {
         it.get_val = 0; it.format_val = fmt_status;
         s_api->ui_register_item(p3, &it);
     }
+
+    /* L2 Tab 5: 10-bit HLG Photo (.HSP / HEVC Main10) Auto Pipeline */
+    S5UiHandle p4 = s_api->ui_add_l2_tab(l1, "HSP 10b");
+    if (p4 != S5_UI_INVALID_HANDLE) {
+        S5UiItemSpec it;
+
+        ui_init_item(&it, 61u, S5_UI_ENUM, "HSP 10-bit", &s_cfg.hsp_mode);
+        it.enum_labels = LBL_HSP; it.enum_count = 4u; it.set_val = cb_set_spatial;
+        s_api->ui_register_item(p4, &it);
+
+        ui_init_item(&it, 62u, S5_UI_ENUM, "LSB Order", &s_cfg.hsp_lsb_msb);
+        it.enum_labels = LBL_LSB; it.enum_count = 2u; it.set_val = cb_set_spatial;
+        s_api->ui_register_item(p4, &it);
+
+        ui_init_item(&it, 63u, S5_UI_ACTION, "Dump Probe", 0);
+        it.get_val = 0; it.on_action = cb_hsp_dump_probe;
+        s_api->ui_register_item(p4, &it);
+
+        ui_init_item(&it, 64u, S5_UI_INFO, "HSP Info", 0);
+        it.get_val = 0; it.format_val = fmt_hsp_info;
+        s_api->ui_register_item(p4, &it);
+    }
 }
 
 /* ============================================================================
@@ -1822,7 +3214,10 @@ static void register_ui(void) {
 
 __attribute__((section(".text.s5_plugin_init")))
 int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
+    /* Require streaming FS APIs (file_open/read/write/close); old 204B S5_DK.BIN lacks them! */
+    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR ||
+        api->struct_size < (uint32_t)sizeof(S5CoreApi) ||
+        !api->file_open || !api->file_read || !api->file_write || !api->file_close)
         return -1;
 
     s_api = api;
@@ -1837,10 +3232,12 @@ int s5_plugin_init(const S5CoreApi *api) {
     if (api->hook_bl(VA_LV_STYLE_GATE_CALL, (void *)(uintptr_t)hook_lv_style_gate, &id_lv, (void **)&s_orig_lv_gate) != S5_HOOK_OK)
         return -4;
 
-    /* Best-effort EXIF ImageDescription hook on 07_postboot3 (auto-heals if loaded late/reloaded) */
+    /* Best-effort EXIF ImageDescription + 10-bit HLG (.HSP) hooks on 07_postboot3 (auto-heal on reload) */
     maybe_ensure_exif_hook();
+    maybe_ensure_hsp_hook();
 
     (void)rebuild_spectral_luts();
+    (void)rcp_load_library_sd(1);
     register_ui();
 
     api->log_str("[spktr] SpektraFilm engine init ok\n");

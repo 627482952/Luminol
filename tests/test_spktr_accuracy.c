@@ -45,6 +45,8 @@ int main(int argc, char **argv) {
     if (argc > 8) bp.y_shift   = (int16_t)atoi(argv[8]);
     if (argc > 9) bp.m_shift   = (int16_t)atoi(argv[9]);
     if (argc > 10) bp.gc_mode  = (uint8_t)atoi(argv[10]);
+    if (argc > 11) bp.input_cs = (uint8_t)atoi(argv[11]);
+    if (argc > 12) bp.out_mode = (uint8_t)atoi(argv[12]);
 
     spk_prepare_ctx(&g_ctx, &g_core, &g_film, &g_print, &bp);
 

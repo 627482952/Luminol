@@ -201,6 +201,138 @@ int s5_file_read_all(const char *path, void *dst, uint32_t max_len, uint32_t *ou
     return S5_OK;
 }
 
+static int is_fat83_char(char c) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) return 1;
+    if (c == '_' || c == '-') return 1;
+    return 0;
+}
+
+int s5_file_validate_83(const char *path) {
+    if (!path) return S5_ERR_INVAL;
+    if (!((path[0] == 'A' || path[0] == 'B') && path[1] == ':' && path[2] == '\\'))
+        return S5_ERR_INVAL;
+    const char *p = path + 3;
+    if (*p == '\0') return S5_ERR_INVAL;
+    while (*p) {
+        uint32_t base_len = 0u, ext_len = 0u;
+        int in_ext = 0;
+        while (*p && *p != '\\') {
+            if (*p == '/') return S5_ERR_INVAL;
+            if (*p == '.') {
+                if (in_ext || base_len == 0u) return S5_ERR_INVAL;
+                in_ext = 1;
+            } else {
+                if (!is_fat83_char(*p)) return S5_ERR_INVAL;
+                if (!in_ext) {
+                    if (++base_len > 8u) return S5_ERR_INVAL;
+                } else {
+                    if (++ext_len > 3u) return S5_ERR_INVAL;
+                }
+            }
+            p++;
+        }
+        if (base_len == 0u) return S5_ERR_INVAL;
+        if (in_ext && ext_len == 0u) return S5_ERR_INVAL;
+        if (*p == '\\') {
+            if (in_ext) return S5_ERR_INVAL;
+            p++;
+            if (*p == '\0') return S5_ERR_INVAL;
+        }
+    }
+    return S5_OK;
+}
+
+int s5_file_open(const char *path, uint32_t write_mode, uint32_t *out_fd) {
+    if (!path || !out_fd) return S5_ERR_INVAL;
+    if (s5_file_validate_83(path) != S5_OK) return S5_ERR_INVAL;
+    uint32_t drv = 0u, fd = 0u;
+    const char *rel = 0;
+    uint16_t flag = 0u;
+    fs_io_lock();
+    if (s5_fw_fs_parse_path(path, &drv, &rel, &flag) != 0u) {
+        fs_io_unlock();
+        return S5_ERR_IO;
+    }
+    if (!write_mode) {
+        if (s5_fw_fs_open(drv, &fd, rel, S5_FS_MODE_READ) != 0u) {
+            fs_io_unlock();
+            return S5_ERR_IO;
+        }
+    } else {
+        if (s5_fw_fs_open(drv, &fd, rel, S5_FS_MODE_CREATE) != 0u) {
+            if (s5_fw_fs_open(drv, &fd, rel, S5_FS_MODE_TRUNC) != 0u) {
+                fs_io_unlock();
+                return S5_ERR_IO;
+            }
+        }
+#ifndef S5_HOST_TEST
+        (void)s5_fw_fs_seek(fd, 0u, 1u);
+#endif
+    }
+    fs_io_unlock();
+    *out_fd = fd;
+    return S5_OK;
+}
+
+int s5_file_read(uint32_t fd, void *dst, uint32_t len, uint32_t *out_read) {
+    if (out_read) *out_read = 0u;
+    if (!dst && len > 0u) return S5_ERR_INVAL;
+    uint8_t *out = (uint8_t *)dst;
+    uint32_t total = 0u;
+    fs_io_lock();
+    while (total < len) {
+        uint32_t chunk = (len - total > sizeof(s_dma_buf)) ? (uint32_t)sizeof(s_dma_buf) : (len - total);
+        s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, chunk);
+        uint32_t stat[2] = { 0u, 0u };
+        uint32_t rrc = s5_fw_fs_read(fd, s_dma_buf, 0u, chunk, 0u, stat);
+        if (rrc != 0u) {
+            fs_io_unlock();
+            if (out_read) *out_read = total;
+            return S5_ERR_IO;
+        }
+        uint32_t got = stat[1];
+        if (got == 0u) break;
+        if (got > chunk) got = chunk;
+        s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, got);
+        for (uint32_t i = 0u; i < got; ++i) out[total + i] = s_dma_buf[i];
+        total += got;
+        if (got < chunk) break;
+    }
+    fs_io_unlock();
+    if (out_read) *out_read = total;
+    return S5_OK;
+}
+
+int s5_file_write(uint32_t fd, const void *src, uint32_t len, uint32_t *out_written) {
+    if (out_written) *out_written = 0u;
+    if (!src && len > 0u) return S5_ERR_INVAL;
+    const uint8_t *in = (const uint8_t *)src;
+    uint32_t off = 0u;
+    fs_io_lock();
+    while (off < len) {
+        uint32_t chunk = (len - off > sizeof(s_dma_buf)) ? (uint32_t)sizeof(s_dma_buf) : (len - off);
+        for (uint32_t i = 0u; i < chunk; ++i) s_dma_buf[i] = in[off + i];
+        s5_dcache_clean((uint32_t)(uintptr_t)s_dma_buf, chunk);
+        uint32_t stat[2] = { 0u, 0u };
+        if (s5_fw_fs_write(fd, s_dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] != chunk) {
+            fs_io_unlock();
+            if (out_written) *out_written = off;
+            return S5_ERR_IO;
+        }
+        off += chunk;
+    }
+    fs_io_unlock();
+    if (out_written) *out_written = off;
+    return S5_OK;
+}
+
+int s5_file_close(uint32_t fd) {
+    fs_io_lock();
+    uint32_t rc = s5_fw_fs_close(fd, 0u);
+    fs_io_unlock();
+    return (rc == 0u) ? S5_OK : S5_ERR_IO;
+}
+
 /* Warm-reboot-persistent ring log @ 0x0F300040 (header 16B + ring body) */
 typedef struct {
     uint32_t magic;

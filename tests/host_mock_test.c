@@ -557,10 +557,29 @@ static void test_kv_service(void) {
     assert(s5_kv_get_str(hb, "secret", v_str, sizeof(v_str), 0) == S5_KV_ERR_NOT_FOUND);
 }
 
+static void test_stream_fs(void) {
+    vsd_reset();
+    assert(s5_file_validate_83("A:\\S5_DK.BIN") == S5_OK);
+    assert(s5_file_validate_83("A:\\SPK\\RECIPES.JSN") == S5_OK);
+    assert(s5_file_validate_83("A:\\TOO_LONG_NAME.BIN") == S5_ERR_INVAL);
+    assert(s5_file_validate_83("A:\\BAD.CUBE") == S5_ERR_INVAL);
+    assert(s5_file_validate_83("A:\\BAD.DIR\\FILE.TXT") == S5_ERR_INVAL);
+    uint32_t fd = 0u, wn = 0u, rn = 0u;
+    assert(s5_file_open("A:\\TEST83.BIN", 1u, &fd) == S5_OK);
+    assert(s5_file_write(fd, "HELLO_SPK", 9u, &wn) == S5_OK && wn == 9u);
+    assert(s5_file_close(fd) == S5_OK);
+    char rbuf[16] = { 0 };
+    assert(s5_file_open("A:\\TEST83.BIN", 0u, &fd) == S5_OK);
+    assert(s5_file_read(fd, rbuf, sizeof(rbuf), &rn) == S5_OK && rn == 9u);
+    assert(s5_file_close(fd) == S5_OK);
+    assert(memcmp(rbuf, "HELLO_SPK", 9u) == 0);
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
     test_kv_service();
-    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store & Prune\n");
+    test_stream_fs();
+    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + Stream 8.3 FS\n");
     return 0;
 }

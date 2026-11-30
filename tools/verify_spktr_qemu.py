@@ -77,7 +77,27 @@ def main() -> None:
             "A:\\MODS\\v_patch.s5p": vpatch_bytes,
             "A:\\SPK\\CORE.SPK": (spk_dir / "CORE.SPK").read_bytes(),
             "A:\\SPK\\F01.SPF": (spk_dir / "F01.SPF").read_bytes(),
+            "A:\\SPK\\F07.SPF": (spk_dir / "F07.SPF").read_bytes(),
             "A:\\SPK\\P01.SPP": (spk_dir / "P01.SPP").read_bytes(),
+            "A:\\SPK\\P05.SPP": (spk_dir / "P05.SPP").read_bytes(),
+            "A:\\SPK\\IMPORT.JSN": json.dumps({
+                "schema": "spktr-recipe-v1",
+                "name": "Sunny Gold",
+                "author": "Friend",
+                "meta": {"camera": "DC-S5", "tags": ["daylight", "warm"]},
+                "film": "kodak_gold_200",
+                "print": "kodak_ektacolor_edge",
+                "process": "print",
+                "input_cs": "auto",
+                "ev": 0.4,
+                "gamma": 1.05,
+                "y_shift": 10,
+                "m_shift": -5,
+                "hal_pct": 25,
+                "grain_pct": 30,
+                "grain_type": "cloud",
+                "usm_pct": 20,
+            }, indent=2).encode("utf-8"),
         }
 
         with QemuBox(qemu, "3G", loads, td_path / "run") as qb:
@@ -95,7 +115,14 @@ def main() -> None:
             for addr in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
                 g.bp(addr)
 
-            stock_sites = {va: g.rmem(va, 4) for va in (0x066AE7C4, 0x0677A6E6, 0x06890D38, 0x078B061E)}
+            stock_sites = {
+                va: g.rmem(va, 4)
+                for va in (
+                    0x066AE7C4, 0x0677A6E6, 0x06890D38,
+                    0x072E90C6, 0x072E838E,
+                    0x078B061E, 0x078D3DC8,
+                )
+            }
             # Initialize 07_postboot3 .data section (ROM 0x079EC6C4..0x079F78E8 -> RAM 0x0B3C9000)
             pb3_bytes = (unpacked / "07_postboot3.bin").read_bytes()
             pb3_data_off = 0x079EC6C4 - 0x07707000
@@ -265,24 +292,371 @@ def main() -> None:
             run_thumb(g, 0x078B061E, 0x0A002FF0, {RET_TRAP}, h, r0=state_va, r1=end_off_va, lr=RET_TRAP)
             assert struct.unpack_from("<H", g.rmem(tiff_va, 16), 8)[0] == 0, "RW2 table should NOT get ImageDescription!"
 
-            # Verify 07_postboot3 mode-switch reload self-healing: overwrite 0x078B061E back to stock,
-            # trigger LiveView gate -> hook must automatically self-heal without leaking slots!
+            # Verify 07_postboot3 & 05_postboot1 mode-switch reload self-healing:
             g.wmem(0x078B061E, stock_sites[0x078B061E])
+            g.wmem(0x078D3DC8, stock_sites[0x078D3DC8])
+            g.wmem(0x072E90C6, stock_sites[0x072E90C6])
+            g.wmem(0x072E838E, stock_sites[0x072E838E])
             g.bp(0x066AE7C8)
             run_thumb(g, 0x066AE7C4, 0x0A002FF0, {0x066AE7C8}, h, r0=0x01)
             g.unbp(0x066AE7C8)
             assert g.rmem(0x078B061E, 4) != stock_sites[0x078B061E], "07_postboot3 EXIF hook failed to self-heal!"
+            assert g.rmem(0x078D3DC8, 4) != stock_sites[0x078D3DC8], "07_postboot3 HSP hook failed to self-heal!"
+            assert g.rmem(0x072E90C6, 4) != stock_sites[0x072E90C6], "05_postboot1 HSP conv hook failed to self-heal!"
+            assert g.rmem(0x072E838E, 4) != stock_sites[0x072E838E], "05_postboot1 HSP send hook failed to self-heal!"
             g.wmem(0x0B3CC530, saved_ifd0_raw)
             print(
                 f"[PASS] 5. Native 07_postboot3 EXIF ImageDescription (0x010E): "
                 f"\"{img_desc_str}\" (Make={make_str}, RW2-isolated, reload self-heal=OK)"
             )
 
-            # 6. Atomic Shutdown Hook Restore
-            run_thumb(g, shutdown_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            # 5B. Live 07_postboot3 10-bit HLG (.HSP / HEVC Main10) 8+2 Split-Plane Render + Auto HEVC<->JPG Switch!
+            hw, hhh, msb_s, lsb_s = 640, 64, 640, 256
+            ym_va, cm_va, yl_va, cl_va, hp_va = 0x0E300000, 0x0E320000, 0x0E340000, 0x0E360000, 0x0E380000
+            ym_in = np.full((hhh, msb_s), 128, dtype=np.uint8)
+            ym_in[24:40, 300:340] = 245  # specular highlight > 215/255 (84% HLG)
+            cm_in = np.full((hhh // 2, msb_s), 128, dtype=np.uint8)  # unsigned 0x80-centered neutral
+            yl_in = np.full((hhh, lsb_s), 0x55, dtype=np.uint8)      # [1,1,1,1] -> exact Y10 = 513
+            cl_in = np.zeros((hhh // 2, lsb_s), dtype=np.uint8)      # [0,0,0,0] -> Cb10 = Cr10 = 512
+            g.wmem(ym_va, ym_in.tobytes())
+            g.wmem(cm_va, cm_in.tobytes())
+            g.wmem(yl_va, yl_in.tobytes())
+            g.wmem(cl_va, cl_in.tobytes())
+
+            hsp_p = bytearray(0x60)
+            struct.pack_into("<I", hsp_p, 0x1C, 0)      # yc_compress = 0 (uncompressed 8+2)
+            struct.pack_into("<I", hsp_p, 0x20, ym_va)
+            struct.pack_into("<I", hsp_p, 0x24, cm_va)
+            struct.pack_into("<I", hsp_p, 0x28, yl_va)
+            struct.pack_into("<I", hsp_p, 0x2C, cl_va)
+            struct.pack_into("<I", hsp_p, 0x30, msb_s)
+            struct.pack_into("<I", hsp_p, 0x34, lsb_s)
+            struct.pack_into("<I", hsp_p, 0x40, hw)
+            struct.pack_into("<I", hsp_p, 0x44, hhh)
+            g.wmem(hp_va, bytes(hsp_p))
+
+            # Intercept immediately after our 4-byte inline hook runs orig trampoline (at 0x078D3DD4: movw r0,#304)
+            # and return 0 cleanly from original ScoCmd_EncodeYcToHlg stub (pop {r3,r4,r5,pc})
+            hsp_orig_calls = [0]
+            def stub_hsp_body(gdb_inst: GDB):
+                hsp_orig_calls[0] += 1
+                sp = gdb_inst.rreg(13)
+                r3, r4, r5, pc = struct.unpack("<4I", gdb_inst.rmem(sp, 16))
+                gdb_inst.wreg(0, 0)
+                gdb_inst.wreg(3, r3)
+                gdb_inst.wreg(4, r4)
+                gdb_inst.wreg(5, r5)
+                gdb_inst.wreg(13, sp + 16)
+                gdb_inst.wreg(15, pc & ~1)
+            h[0x078D3DD4] = stub_hsp_body
+            g.bp(0x078D3DD4)
+
+            t_hsp0 = time.perf_counter()
+            run_thumb(g, 0x078D3DC8, 0x0A002FF0, {RET_TRAP}, h, r0=0x0E380100, r1=hp_va, lr=RET_TRAP)
+            t_hsp_ms = (time.perf_counter() - t_hsp0) * 1000.0
+            assert hsp_orig_calls[0] == 1, "Original 0x078D3DC8 body not invoked!"
+
+            ym_out = np.frombuffer(g.rmem(ym_va, hhh * msb_s), dtype=np.uint8).reshape(hhh, msb_s)
+            cm_out = np.frombuffer(g.rmem(cm_va, (hhh // 2) * msb_s), dtype=np.uint8).reshape(hhh // 2, msb_s)
+            yl_out = np.frombuffer(g.rmem(yl_va, hhh * lsb_s), dtype=np.uint8).reshape(hhh, lsb_s)
+            cl_out = np.frombuffer(g.rmem(cl_va, (hhh // 2) * lsb_s), dtype=np.uint8).reshape(hhh // 2, lsb_s)
+
+            # Reconstruct full 10-bit Y10 and Cr10 from 8+2 Split-Plane (LSB-first)
+            yl_bits = np.stack([(yl_out[:, :hw // 4] >> (2 * k)) & 3 for k in range(4)], axis=-1).reshape(hhh, hw)
+            y10_out = (ym_out[:, :hw].astype(np.int32) << 2) | yl_bits.astype(np.int32)
+            cl_bits = np.stack([(cl_out[:, :hw // 4] >> (2 * k)) & 3 for k in range(4)], axis=-1).reshape(hhh // 2, hw)
+            c10_out = (cm_out[:, :hw].astype(np.int32) << 2) | cl_bits.astype(np.int32)
+
+            bg_y10_mean = float(np.mean(y10_out[4:16, 16:128]))
+            bg_y10_std  = float(np.std(y10_out[4:16, 16:128]))
+            lsb_unique  = len(np.unique(yl_bits[4:16, 16:128]))
+            cr10_near   = float(np.mean(c10_out[14:18, 285:299:2]))
+            cr10_far    = float(np.mean(c10_out[14:18, 17:65:2]))
+            assert 490.0 <= bg_y10_mean <= 565.0, f"Unexpected 10-bit HLG Portra 400 midY10={bg_y10_mean:.1f}"
+            assert bg_y10_std > 2.0, f"Expected 10-bit grain std > 2.0, got {bg_y10_std:.2f}"
+            assert lsb_unique >= 3, f"Expected true 10-bit 2-bit LSB utilization, unique={lsb_unique}"
+            assert cr10_near > cr10_far + 1.0, f"Expected 10-bit red halation: near={cr10_near:.1f} vs far={cr10_far:.1f}"
+
+            # Verify yc_compress=1 safety skip (must leave pixels 100% untouched!)
+            ym_c1 = np.full((hhh, msb_s), 77, dtype=np.uint8)
+            g.wmem(ym_va, ym_c1.tobytes())
+            struct.pack_into("<I", hsp_p, 0x1C, 1)  # yc_compress = 1
+            g.wmem(hp_va, bytes(hsp_p))
+            run_thumb(g, 0x078D3DC8, 0x0A002FF0, {RET_TRAP}, h, r0=0x0E380100, r1=hp_va, lr=RET_TRAP)
+            assert hsp_orig_calls[0] == 2
+            assert np.array_equal(np.frombuffer(g.rmem(ym_va, hhh * msb_s), dtype=np.uint8).reshape(hhh, msb_s), ym_c1), (
+                "yc_compress=1 buffer was modified!"
+            )
+
+            # Verify Automatic HEVC (.HSP 10-bit) -> JPG (CDU 8-bit) switchback with ZERO manual toggle!
+            y_va3, c_va3 = 0x0E1A0000, 0x0E1C0000
+            g.wmem(y_va3, np.full((hh, ys), 128, dtype=np.uint8).tobytes())
+            g.wmem(c_va3, c_img.tobytes())
+            struct.pack_into("<I", cdu_p, 0x04, y_va3)
+            struct.pack_into("<I", cdu_p, 0x08, c_va3)
+            g.wmem(p_va, bytes(cdu_p))
+            g.bp(0x06890D3C)
+            run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
+            g.unbp(0x06890D3C)
+            y_jpg_back = np.frombuffer(g.rmem(y_va3, hh * ys), dtype=np.uint8).reshape(hh, ys)
+            jpg_back_mid = float(np.mean(y_jpg_back[4:16, 16:128]))
+            assert 115.0 <= jpg_back_mid <= 150.0, f"Auto HEVC->JPG switchback failed! midY={jpg_back_mid:.1f}"
+            g.unbp(0x078D3DD4)
+            del h[0x078D3DD4]
+            print(
+                f"[PASS] 5B. Auto 10-bit HEVC (.HSP @ 0x078D3DC8) & HEVC<->JPG Switch: "
+                f"midY10={bg_y10_mean:.1f}/1023 (grain std={bg_y10_std:.2f}, lsb_vals={lsb_unique}/4), "
+                f"hal dCr10=+{cr10_near - cr10_far:.1f}, comp=1 skip=OK, JPG back midY={jpg_back_mid:.1f} ({t_hsp_ms:.0f}ms)"
+            )
+
+            # 5C. 05_postboot1 yc_compress=0 2-Hook Unlock (0x072E90C6 + 0x072E838E) + Safety Guards + HLG Style 0x11!
+            cc_va, bd_va, od_va = 0x0E390000, 0x0E390100, 0x0E390200
+            send_p_va, send_res_va, send_cb_va = 0x0E390300, 0x0E390400, 0x0E390500
+            conv_seen = []
+            conv_fail_uncomp = [False]
+            def stub_hsp_conv_hw(gdb_inst: GDB):
+                r0_cc = gdb_inst.rreg(0)
+                r2_od = gdb_inst.rreg(2)
+                cc_raw = gdb_inst.rmem(r0_cc, 0x38)
+                ow, oh = struct.unpack_from("<II", cc_raw, 0x2C)
+                comp_in = cc_raw[0x36]
+                conv_seen.append(comp_in)
+                if comp_in == 0 and conv_fail_uncomp[0]:
+                    gdb_inst.wreg(0, 1)  # simulate HW converter failure -> must trigger fallback!
+                    gdb_inst.wreg(15, gdb_inst.rreg(14) & ~1)
+                    return
+                od_b = bytearray(0x30)
+                struct.pack_into("<II", od_b, 0x00, ow, oh)
+                if comp_in == 0:
+                    struct.pack_into("<IIII", od_b, 0x0C, ym_va, cm_va, yl_va, cl_va)
+                    struct.pack_into("<IIII", od_b, 0x1C, msb_s, msb_s, lsb_s, lsb_s)
+                else:
+                    struct.pack_into("<I", od_b, 0x0C, ym_va)
+                    struct.pack_into("<I", od_b, 0x1C, 0x2F80)
+                struct.pack_into("<HB", od_b, 0x2C, 10, comp_in)
+                gdb_inst.wmem(r2_od, bytes(od_b))
+                gdb_inst.wreg(0, 0)
+                gdb_inst.wreg(15, gdb_inst.rreg(14) & ~1)
+
+            send_seen = []
+            def stub_hsp_send_hw(gdb_inst: GDB):
+                p_raw = gdb_inst.rmem(gdb_inst.rreg(0), 0x48)
+                send_seen.append(struct.unpack_from("<IIIIIIII", p_raw, 0x1C))
+                gdb_inst.wreg(0, 0)
+                gdb_inst.wreg(15, gdb_inst.rreg(14) & ~1)
+
+            h[0x072E804C] = stub_hsp_conv_hw
+            h[0x065B627A] = stub_hsp_send_hw
+            g.bp(0x072E804C)
+            g.bp(0x065B627A)
+            g.bp(0x072E90CA)
+            g.bp(0x072E8392)
+
+            # Case A: Sufficient buffer -> forces comp=0 at 0x072E90C6 AND patches HlgEncParam at 0x072E838E!
+            cc_b = bytearray(0x40)
+            struct.pack_into("<IIHB", cc_b, 0x2C, hw, hhh, 10, 1)  # 640x64, 10-bit, stock comp=1
+            bd_b = bytearray(0x30)
+            struct.pack_into("<II", bd_b, 0x28, ym_va, 2 * 1024 * 1024)  # 2 MiB >= ~100 KiB need
+            g.wmem(cc_va, bytes(cc_b))
+            g.wmem(bd_va, bytes(bd_b))
+            g.wmem(od_va, b"\x00" * 0x30)
+            _, rv_conv = run_thumb(g, 0x072E90C6, 0x0A002FF0, {0x072E90CA}, h, r0=cc_va, r1=bd_va, r2=od_va)
+            assert rv_conv == 0 and conv_seen == [0], f"Expected comp=0 unlock, rv={rv_conv}, seen={conv_seen}"
+
+            sp_b = bytearray(0x60)
+            struct.pack_into("<I", sp_b, 0x1C, 1)        # stock 0x072E82B0 hardcoded comp=1
+            struct.pack_into("<I", sp_b, 0x20, 0x1CD93700)
+            struct.pack_into("<I", sp_b, 0x30, 0x2F80)
+            struct.pack_into("<II", sp_b, 0x40, hw, hhh)
+            g.wmem(send_p_va, bytes(sp_b))
+            _, rv_send = run_thumb(g, 0x072E838E, 0x0A002FF0, {0x072E8392}, h, r0=send_p_va, r1=send_res_va, r2=send_cb_va)
+            assert rv_send == 0 and len(send_seen) == 1
+            s_comp, s_ym, s_cm, s_yl, s_cl, s_ms, s_ls, _ = send_seen[0]
+            assert (s_comp, s_ym, s_cm, s_yl, s_cl, s_ms, s_ls) == (0, ym_va, cm_va, yl_va, cl_va, msb_s, lsb_s), (
+                f"hook_hsp_send patch mismatch: {send_seen[0]}"
+            )
+
+            # Case B: Buffer too small (pre-check guard!) -> MUST keep comp=1, never overflow!
+            conv_seen.clear()
+            struct.pack_into("<B", cc_b, 0x36, 1)
+            struct.pack_into("<I", bd_b, 0x2C, 4096)  # way too small for 640x64 4-plane
+            g.wmem(cc_va, bytes(cc_b))
+            g.wmem(bd_va, bytes(bd_b))
+            _, rv_small = run_thumb(g, 0x072E90C6, 0x0A002FF0, {0x072E90CA}, h, r0=cc_va, r1=bd_va, r2=od_va)
+            assert rv_small == 0 and conv_seen == [1], f"Small-buffer guard failed! rv={rv_small}, seen={conv_seen}"
+
+            # Case C: HW converter failure on comp=0 -> automatic retry fallback with comp=1!
+            conv_seen.clear()
+            conv_fail_uncomp[0] = True
+            struct.pack_into("<B", cc_b, 0x36, 1)
+            struct.pack_into("<I", bd_b, 0x2C, 2 * 1024 * 1024)
+            g.wmem(cc_va, bytes(cc_b))
+            g.wmem(bd_va, bytes(bd_b))
+            _, rv_fb = run_thumb(g, 0x072E90C6, 0x0A002FF0, {0x072E90CA}, h, r0=cc_va, r1=bd_va, r2=od_va)
+            assert rv_fb == 0 and conv_seen == [0, 1], f"Auto fallback failed! rv={rv_fb}, seen={conv_seen}"
+
+            g.unbp(0x072E804C); g.unbp(0x065B627A); g.unbp(0x072E90CA); g.unbp(0x072E8392)
+            del h[0x072E804C]; del h[0x065B627A]
+
+            # Case D: Companion JPG Photo Style 0x11 (Standard-HLG) -> auto-detect CS:HLG in CDU & EXIF!
+            g.wmem(0x08CC1864, b"\x11")  # Standard-HLG (0x11..0x1B)
+            y_va4, c_va4 = 0x0E1D0000, 0x0E1E8000
+            g.wmem(y_va4, np.full((hh, ys), 128, dtype=np.uint8).tobytes())
+            g.wmem(c_va4, c_img.tobytes())
+            struct.pack_into("<I", cdu_p, 0x04, y_va4)
+            struct.pack_into("<I", cdu_p, 0x08, c_va4)
+            g.wmem(p_va, bytes(cdu_p))
+            g.bp(0x06890D3C)
+            run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
+            g.unbp(0x06890D3C)
+            # Capture EXIF after Photo Style 0x11 CDU shot -> must report CS:HLG!
+            g.wmem(0x0B3CC530, bytes(stock_ifd0_raw))
+            g.wmem(tiff_va, b"II*\x00" + struct.pack("<I", 8) + b"\x00" * 4088)
+            g.wmem(tiff_ctx, struct.pack("<HHII", 0x002A, 0, tiff_va, 0))
+            g.wmem(ifd0_desc, struct.pack("<6I", meta_ctx, 0, 0x0B3CC530, 19, 8, 0))
+            g.wmem(state_va, struct.pack("<4I", tiff_ctx, ifd0_desc, 0, 0))
+            g.wmem(end_off_va, struct.pack("<I", 0))
+            run_thumb(g, 0x078B061E, 0x0A002FF0, {RET_TRAP}, h, r0=state_va, r1=end_off_va, lr=RET_TRAP)
+            g.wmem(0x0B3CC530, saved_ifd0_raw)
+            t_hlg = g.rmem(tiff_va, 1024)
+            hlg_desc = ""
+            for ii in range(struct.unpack_from("<H", t_hlg, 8)[0]):
+                tg, ty, ct, vl = struct.unpack_from("<HHII", t_hlg, 10 + ii * 12)
+                if tg == 0x010E and ty == 2 and ct > 4:
+                    hlg_desc = t_hlg[vl : vl + ct - 1].decode("ascii")
+            assert "| CS:HLG |" in hlg_desc, f"Photo Style 0x11 did not auto-detect HLG! EXIF={hlg_desc!r}"
+            g.wmem(0x08CC1864, b"\x01")  # restore Standard for Test 6
+            print(
+                f"[PASS] 5C. 05_postboot1 yc_compress=0 Unlock (0x072E90C6+0x072E838E) & HLG Style 0x11: "
+                f"uncomp=OK, small_buf_guard=OK, err_fallback=OK, EXIF 0x11->CS:HLG=OK"
+            )
+
+            # Helper to read current EXIF 0x010E ImageDescription via live 07_postboot3 hook
+            def capture_exif_desc() -> str:
+                g.wmem(0x0B3CC530, bytes(stock_ifd0_raw))
+                g.wmem(tiff_va, b"II*\x00" + struct.pack("<I", 8) + b"\x00" * 4088)
+                g.wmem(tiff_ctx, struct.pack("<HHII", 0x002A, 0, tiff_va, 0))
+                g.wmem(ifd0_desc, struct.pack("<6I", meta_ctx, 0, 0x0B3CC530, 19, 8, 0))
+                g.wmem(state_va, struct.pack("<4I", tiff_ctx, ifd0_desc, 0, 0))
+                g.wmem(end_off_va, struct.pack("<I", 0))
+                run_thumb(g, 0x078B061E, 0x0A002FF0, {RET_TRAP}, h, r0=state_va, r1=end_off_va, lr=RET_TRAP)
+                g.wmem(0x0B3CC530, saved_ifd0_raw)
+                t_out = g.rmem(tiff_va, 1024)
+                wcnt = struct.unpack_from("<H", t_out, 8)[0]
+                for ii in range(wcnt):
+                    tg, ty, ct, vl = struct.unpack_from("<HHII", t_out, 10 + ii * 12)
+                    if tg == 0x010E and ty == 2 and ct > 4:
+                        return t_out[vl : vl + ct - 1].decode("ascii")
+                return ""
+
+            # 6. Real DevKit UI Driving: Recipes (First L2 Tab) + Import / Apply / Duplicate / Rename / Export + EXIF!
+            def press_key(b0: int = 0, b1: int = 0):
+                pkt = bytearray(0x58)
+                struct.pack_into("<I", pkt, 4, b0)
+                struct.pack_into("<I", pkt, 20, b1)
+                g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
+                _, rv = run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+                assert rv == 1, f"Anti-penetration key gate failed for b0=0x{b0:X} b1=0x{b1:X}"
+
+            # Open Luminol UI -> L1="SpektraFilm", L2[0]="Recipes" focused!
+            run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            # Clear open-guard (phantom SET) + enter L2[0] ("Recipes") right list
+            for _ in range(12):
+                press_key(0x00)
+            press_key(0x02)  # RIGHT: L2("Recipes") -> LIST (cursor=0: "Recipe")
+
+            # Navigate to row 6 ("SD & Manage") -> enter -> row 1 ("Import SD") -> SET!
+            for _ in range(6):
+                press_key(0x08)  # DOWN -> row 6 ("SD & Manage")
+            press_key(0x10)      # CENTER: enter "Recipe SD" subpage (cursor=0: "Active")
+            press_key(0x08)      # DOWN -> row 1 ("Import SD")
+            press_key(0x10)      # CENTER: Import A:\SPK\IMPORT.JSN ("Sunny Gold")!
+            assert "A:\\SPK\\RECIPES.JSN" in sd, "Import SD did not write A:\\SPK\\RECIPES.JSN!"
+            lib_imp = json.loads(sd["A:\\SPK\\RECIPES.JSN"].decode("utf-8"))
+            assert lib_imp["schema"] == "spktr-recipes-v1"
+            assert len(lib_imp["recipes"]) == 4, f"Expected 4 recipes after import, got {len(lib_imp['recipes'])}"
+            assert lib_imp["recipes"][3]["name"] == "Sunny Gold"
+            assert lib_imp["recipes"][3]["film"] == "kodak_gold_200"
+            assert lib_imp["recipes"][3]["ev_x10"] == 4 and lib_imp["recipes"][3]["y_shift"] == 10
+
+            # Pop back to Recipes tab -> row 1 ("Apply Recipe") -> SET!
+            press_key(0x01)      # LEFT: pop subpage (back to Recipes cursor=6)
+            for _ in range(5):
+                press_key(0x04)  # UP x5 -> row 1 ("Apply Recipe")
+            press_key(0x10)      # CENTER: Apply "Sunny Gold"!
+
+            # Verify immediate DevKit KV flush (without even closing UI!) AND EXIF [Sunny Gold] tag!
+            assert ("A:\\S5_UD_A.BIN" in sd) or ("A:\\S5_UD_B.BIN" in sd), "Immediate DevKit KV flush missing!"
+            exif_applied = capture_exif_desc()
+            assert exif_applied.startswith("SpektraFilm | [Sunny Gold] Gold 200 -> Ektacolor Edge"), (
+                f"Expected active recipe in EXIF, got: {exif_applied!r}"
+            )
+
+            # Duplicate "Sunny Gold" (row 4: DOWN x3 from row 1) -> "Sunny Gold 2" (slot 5)
+            for _ in range(3):
+                press_key(0x08)  # DOWN -> row 4 ("Duplicate")
+            press_key(0x10)      # CENTER: Duplicate!
+            lib_dup = json.loads(sd["A:\\SPK\\RECIPES.JSN"].decode("utf-8"))
+            assert len(lib_dup["recipes"]) == 5 and lib_dup["recipes"][4]["name"] == "Sunny Gold 2", (
+                f"Duplicate failed: {[r['name'] for r in lib_dup['recipes']]}"
+            )
+
+            # Scheme-1 Rename on "Sunny Gold 2" (row 5: DOWN x1 -> enter -> Character +1 -> Save Name!)
+            press_key(0x08)      # DOWN -> row 5 ("Rename")
+            press_key(0x10)      # CENTER: enter "Rename Recipe" subpage (cursor=0: "Name")
+            press_key(0x08)      # DOWN -> row 1 ("Cursor Pos")
+            press_key(0x08)      # DOWN -> row 2 ("Character")
+            press_key(0x00, 0xAA)  # DIAL_R (+1 char: 'S' -> 'T', so "Sunny Gold 2" -> "Tunny Gold 2"!)
+            for _ in range(3):
+                press_key(0x08)  # DOWN x3 -> row 5 ("Save Name")
+            press_key(0x10)      # CENTER: Save Name!
+            lib_ren = json.loads(sd["A:\\SPK\\RECIPES.JSN"].decode("utf-8"))
+            assert lib_ren["recipes"][4]["name"] == "Tunny Gold 2", (
+                f"Scheme-1 Rename failed: {lib_ren['recipes'][4]['name']!r}"
+            )
+
+            # Export renamed recipe #5 -> A:\SPK\R05.JSN (pop Rename -> SD & Manage -> Export .JSN)
+            press_key(0x01)      # LEFT: pop Rename (back to Recipes cursor=5)
+            press_key(0x08)      # DOWN -> row 6 ("SD & Manage")
+            press_key(0x10)      # CENTER: enter "Recipe SD"
+            press_key(0x08)      # DOWN -> row 1 ("Import SD")
+            press_key(0x08)      # DOWN -> row 2 ("Export .JSN")
+            press_key(0x10)      # CENTER: Export A:\SPK\R05.JSN!
+            assert "A:\\SPK\\R05.JSN" in sd, "Export .JSN did not write A:\\SPK\\R05.JSN!"
+            exp_obj = json.loads(sd["A:\\SPK\\R05.JSN"].decode("utf-8"))
+            assert exp_obj["schema"] == "spktr-recipe-v1" and exp_obj["name"] == "Tunny Gold 2"
+            print(
+                f"[PASS] 6. Recipes Tab #1 + SD JSON Import/Apply/Duplicate/Rename/Export + EXIF: "
+                f"\"{exif_applied}\" (RECIPES.JSN=5, R05.JSN={exp_obj['name']!r})"
+            )
+
+            # 7. Real Power Switch OFF (0x0644F9BE) -> Warm Reboot DevKit KV Persistence Check!
+            # Flip power switch OFF while menu is still open -> must cleanly teardown all hooks!
+            run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert g.rmem(0x070FC000 + 12, 1) == b"\x00", "env->loaded not cleared on power-off!"
             for va, exp_b in stock_sites.items():
                 assert g.rmem(va, 4) == exp_b, f"Hook not restored @ 0x{va:08X}!"
-            print("[PASS] 6. Atomic core_shutdown(): all 4 spktr.s5p hooks restored byte-for-byte!")
+
+            # Power Switch ON (Boot #2) with SAME virtual SD (holding S5_UD_A.BIN + RECIPES.JSN)!
+            # Zero UI clicks -> must automatically restore "Sunny Gold" (Gold 200 + EV+0.4 + EXIF tag)!
+            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
+            run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            assert g.rmem(0x070FC000 + 12, 1) == b"\x01", "Warm-boot reload failed!"
+            exif_reboot = capture_exif_desc()
+            assert exif_reboot.startswith("SpektraFilm | [Sunny Gold] Gold 200 -> Ektacolor Edge"), (
+                f"KV persistence across reboot failed! Got EXIF: {exif_reboot!r}"
+            )
+            assert "EV+0.4" in exif_reboot and "Y+10" in exif_reboot, (
+                f"KV darkroom params not restored after reboot: {exif_reboot!r}"
+            )
+            # Clean final shutdown
+            run_thumb(g, shutdown_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            for va, exp_b in stock_sites.items():
+                assert g.rmem(va, 4) == exp_b, f"Final hook restore failed @ 0x{va:08X}!"
+            print(
+                f"[PASS] 7. Power-Off -> Warm Reboot DevKit KV Persistence & Hook Teardown: "
+                f"auto-restored \"{exif_reboot}\" (all 4 hooks cleanly restored!)"
+            )
 
     print(f"\n[PASS] ALL SPEKTRAFILM QEMU CORTEX-A7 LIVE TESTS PASSED in {time.perf_counter() - t0:.2f}s!")
 

@@ -113,6 +113,12 @@ typedef struct {
     int         (*kv_del)(S5KvHandle h, const char *key);
     int         (*kv_clear_self)(S5KvHandle h);
     int         (*kv_flush)(void);
+    /* Streaming FAT32-8.3-checked DMA-safe Filesystem */
+    int         (*file_validate_83)(const char *path);
+    int         (*file_open)(const char *path, uint32_t write_mode, uint32_t *out_fd);
+    int         (*file_read)(uint32_t fd, void *dst, uint32_t len, uint32_t *out_read);
+    int         (*file_write)(uint32_t fd, const void *src, uint32_t len, uint32_t *out_written);
+    int         (*file_close)(uint32_t fd);
 } S5CoreApi;
 
 typedef int (*s5_plugin_init_fn)(const S5CoreApi *api); /* return 0=ok */

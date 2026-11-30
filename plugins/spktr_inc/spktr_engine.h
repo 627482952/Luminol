@@ -23,8 +23,12 @@
 #define SPK_GC_ACES_RGC 1u
 #define SPK_GC_OFF      2u
 
+#define SPK_OUT_SRGB    0u /* 8-bit JPEG / LiveView: Linear sRGB + sRGB OETF */
+#define SPK_OUT_HLG_SDR 1u /* 10-bit .HSP HEVC: Linear BT.2020 + BT.2408 75% HLG OETF */
+#define SPK_OUT_HLG_HDR 2u /* 10-bit .HSP HEVC: Linear BT.2020 + HDR specular roll-in HLG */
+
 typedef struct {
-    uint8_t input_cs;          /* 0=V-Log(V-Gamut), 1=Natural(sRGB), 2=Flat(Rec709) */
+    uint8_t input_cs;          /* 0=V-Log(V-Gamut), 1=sRGB/709, 2=HLG(Rec2020) */
     uint8_t scan_film;         /* 0=Neg->Print->Scan, 1=Direct film/slide scan */
     uint8_t gc_mode;           /* 0=Oklch, 1=ACES-RGC, 2=Off */
     uint8_t strength_pct;      /* 0..100 overall LUT blend strength */
@@ -38,13 +42,16 @@ typedef struct {
     int16_t preflash_pct;      /* Print preflash exposure * 1000 (0..200 -> 0..0.20) */
     int16_t print_gamma_x100;  /* Print s023 morph gamma * 100 (50..200, default 100) */
     int16_t dev_exhaust_pct;   /* Print developer exhaustion % (0..100, default 0) */
-    int16_t sdr_stops_x10;     /* SDR highlight headroom stops*10 (used when input_cs!=0, def 20) */
+    int16_t sdr_stops_x10;     /* SDR highlight headroom stops*10 (used when input_cs==1, def 0) */
+    uint8_t out_mode;          /* 0=sRGB, 1=HLG_SDR(BT.2020), 2=HLG_HDR(BT.2020) */
+    uint8_t pad_p[3];
 } SpkBakeParams;
 
 /* Compact precomputed per-bake context (~11.5 KB static BSS, zero heap!) */
 typedef struct {
     float    in_mat[9];                      /* Input Linear RGB -> XYZ_ref */
     float    out_mat[9];                     /* XYZ_view -> Linear sRGB */
+    float    out_mat_2020[9];                /* XYZ_view -> Linear BT.2020 (D65) */
     float    ev_gain;                        /* 2^(ev_x10 / 10) */
     float    sdr_gain;                       /* 1.0 for V-Log, 0.18*2^stops for SDR */
     float    inv_film_gamma;                 /* 1.0 / film_gamma */
@@ -84,6 +91,8 @@ static inline void spk_default_params(SpkBakeParams *p) {
     p->print_gamma_x100 = 100;
     p->dev_exhaust_pct  = 0;
     p->sdr_stops_x10    = 0;     /* 0 = exact 1:1 linear (0.18 -> 0.18, no artificial boost!) */
+    p->out_mode         = SPK_OUT_SRGB;
+    p->pad_p[0] = p->pad_p[1] = p->pad_p[2] = 0u;
 }
 
 /* ============================================================================
@@ -124,6 +133,18 @@ static inline float spk_encode_srgb(float x) {
     if (x >= 1.0f) return 1.0f;
     if (x <= 0.0031308f) return x * 12.92f;
     return 1.055f * spk_powf(x, 1.0f / 2.4f) - 0.055f;
+}
+
+static inline float spk_encode_hlg(float lin_sdr) {
+    /* Exact inverse of spk_decode_hlg():
+     *   lin_sdr = 1.000 (SDR diffuse white) -> e = 0.2649 -> HLG = 0.750 (BT.2408!)
+     *   lin_sdr = 3.775 (HDR peak white)    -> e = 1.0000 -> HLG = 1.000 */
+    float e = lin_sdr * (1.0f / 3.775f);
+    if (e <= 0.0f) return 0.0f;
+    if (e >= 1.0f) return 1.0f;
+    if (e <= (1.0f / 12.0f))
+        return spk_sqrtf(3.0f * e);
+    return 0.17883277f * spk_logf(12.0f * e - 0.28466892f) + 0.55991073f;
 }
 
 /* ============================================================================
@@ -442,6 +463,22 @@ static void spk_prepare_ctx(SpkBakeCtx *ctx, const SpkCoreFile *core,
     for (uint32_t i = 0u; i < 9u; ++i)
         ctx->out_mat[i] = core->xyz_view_to_srgb[v_idx][i];
 
+    /* Exact ITU-R BT.2087-0 Linear sRGB(D65) -> Linear BT.2020(D65) composed with out_mat:
+     * mathematically identical to XYZ_view -> CAT16 -> BT.2020 with zero CORE.SPK format change! */
+    static const float M2020[9] = {
+        0.62740390f, 0.32928304f, 0.04331307f,
+        0.06909729f, 0.91954040f, 0.01136232f,
+        0.01639144f, 0.08801331f, 0.89559525f
+    };
+    for (uint32_t r = 0u; r < 3u; ++r) {
+        for (uint32_t c = 0u; c < 3u; ++c) {
+            ctx->out_mat_2020[r * 3u + c] =
+                M2020[r * 3u + 0u] * ctx->out_mat[0u * 3u + c] +
+                M2020[r * 3u + 1u] * ctx->out_mat[1u * 3u + c] +
+                M2020[r * 3u + 2u] * ctx->out_mat[2u * 3u + c];
+        }
+    }
+
     const float (*m_d)[3] = ctx->scan_film ? film->neg_ch_dens_log2 : pr->neg_ch_dens_log2;
     const float *m_bt     = ctx->scan_film ? film->base_trans       : pr->base_trans;
     uint32_t ns = 0u;
@@ -640,26 +677,80 @@ static void spk_eval_rgb(const SpkBakeCtx *ctx, const SpkFilmFile *film,
         Z += t * ctx->scn_w[k][2];
     }
 
-    /* 6. XYZ_view -> Linear sRGB (pre-multiplied CAT16 + XYZ->sRGB) */
-    float rgb[3];
-    rgb[0] = ctx->out_mat[0] * X + ctx->out_mat[1] * Y + ctx->out_mat[2] * Z;
-    rgb[1] = ctx->out_mat[3] * X + ctx->out_mat[4] * Y + ctx->out_mat[5] * Z;
-    rgb[2] = ctx->out_mat[6] * X + ctx->out_mat[7] * Y + ctx->out_mat[8] * Z;
+    /* 6. Output Colorimetry + Gamut Compression + Transfer OETF */
+    float ro, go, bo;
+    if (p->out_mode == SPK_OUT_SRGB) {
+        /* Standard 8-bit JPEG / LiveView: XYZ_view -> Linear sRGB -> GC -> sRGB OETF */
+        float rgb[3];
+        rgb[0] = ctx->out_mat[0] * X + ctx->out_mat[1] * Y + ctx->out_mat[2] * Z;
+        rgb[1] = ctx->out_mat[3] * X + ctx->out_mat[4] * Y + ctx->out_mat[5] * Z;
+        rgb[2] = ctx->out_mat[6] * X + ctx->out_mat[7] * Y + ctx->out_mat[8] * Z;
 
-    /* 7. Output Gamut Compression + sRGB OETF */
-    if (p->gc_mode == SPK_GC_OKLCH) {
-        spk_gamut_compress_oklch(rgb);
-    } else if (p->gc_mode == SPK_GC_ACES_RGC) {
-        spk_gamut_compress_aces_rgc(rgb);
+        if (p->gc_mode == SPK_GC_OKLCH) {
+            spk_gamut_compress_oklch(rgb);
+        } else if (p->gc_mode == SPK_GC_ACES_RGC) {
+            spk_gamut_compress_aces_rgc(rgb);
+        } else {
+            rgb[0] = spk_clampf(rgb[0], 0.0f, 1.0f);
+            rgb[1] = spk_clampf(rgb[1], 0.0f, 1.0f);
+            rgb[2] = spk_clampf(rgb[2], 0.0f, 1.0f);
+        }
+
+        ro = spk_encode_srgb(rgb[0]);
+        go = spk_encode_srgb(rgb[1]);
+        bo = spk_encode_srgb(rgb[2]);
     } else {
-        rgb[0] = spk_clampf(rgb[0], 0.0f, 1.0f);
-        rgb[1] = spk_clampf(rgb[1], 0.0f, 1.0f);
-        rgb[2] = spk_clampf(rgb[2], 0.0f, 1.0f);
-    }
+        /* 10-bit .HSP HEVC: XYZ_view -> Linear BT.2020 (preserves wide film dye gamut!) */
+        float rgb[3];
+        rgb[0] = ctx->out_mat_2020[0] * X + ctx->out_mat_2020[1] * Y + ctx->out_mat_2020[2] * Z;
+        rgb[1] = ctx->out_mat_2020[3] * X + ctx->out_mat_2020[4] * Y + ctx->out_mat_2020[5] * Z;
+        rgb[2] = ctx->out_mat_2020[6] * X + ctx->out_mat_2020[7] * Y + ctx->out_mat_2020[8] * Z;
 
-    float ro = spk_encode_srgb(rgb[0]);
-    float go = spk_encode_srgb(rgb[1]);
-    float bo = spk_encode_srgb(rgb[2]);
+        /* Hue-preserving negative-channel soft desaturation inside BT.2020 */
+        float y2020 = 0.262700f * rgb[0] + 0.678000f * rgb[1] + 0.059300f * rgb[2];
+        if (y2020 <= 0.0f) {
+            rgb[0] = 0.0f; rgb[1] = 0.0f; rgb[2] = 0.0f;
+        } else {
+            float mn = spk_minf(rgb[0], spk_minf(rgb[1], rgb[2]));
+            if (mn < 0.0f) {
+                float s = y2020 / (y2020 - mn);
+                rgb[0] = y2020 + (rgb[0] - y2020) * s;
+                rgb[1] = y2020 + (rgb[1] - y2020) * s;
+                rgb[2] = y2020 + (rgb[2] - y2020) * s;
+            }
+            if (p->out_mode == SPK_OUT_HLG_SDR) {
+                /* SDR-in-HLG: Reinhard soft highlight knee matching spektrafilm (0.7..1.0),
+                 * anchored at BT.2408 diffuse white (lin=1.0 -> 75% HLG)! */
+                float mx = spk_maxf(rgb[0], spk_maxf(rgb[1], rgb[2]));
+                if (mx > 0.7f && p->gc_mode != SPK_GC_OFF) {
+                    float mxc = spk_reinhard_knee(mx, 0.7f, 1.0f, 2.2f);
+                    float sc = mxc / mx;
+                    rgb[0] *= sc; rgb[1] *= sc; rgb[2] *= sc;
+                }
+                rgb[0] = spk_clampf(rgb[0], 0.0f, 1.0f);
+                rgb[1] = spk_clampf(rgb[1], 0.0f, 1.0f);
+                rgb[2] = spk_clampf(rgb[2], 0.0f, 1.0f);
+            } else {
+                /* HDR-Film: Keep skin/midtones (Y <= 0.55) strictly anchored at BT.2408 diffuse,
+                 * smoothly expand film speculars (> 0.55) into 75%..100% HLG HDR headroom! */
+                if (y2020 > 0.55f) {
+                    float ex = (y2020 - 0.55f) * (1.0f / 0.45f);
+                    if (ex > 1.5f) ex = 1.5f;
+                    float gain = 1.0f + 1.8f * ex * ex;
+                    rgb[0] *= gain; rgb[1] *= gain; rgb[2] *= gain;
+                }
+                float mx = spk_maxf(rgb[0], spk_maxf(rgb[1], rgb[2]));
+                if (mx > 3.775f) {
+                    float sc = 3.775f / mx;
+                    rgb[0] *= sc; rgb[1] *= sc; rgb[2] *= sc;
+                }
+            }
+        }
+
+        ro = spk_encode_hlg(rgb[0]);
+        go = spk_encode_hlg(rgb[1]);
+        bo = spk_encode_hlg(rgb[2]);
+    }
 
     /* 8. Optional strength blend (0..100%) */
     if (p->strength_pct < 100u) {

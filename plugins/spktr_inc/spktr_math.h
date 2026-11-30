@@ -103,6 +103,7 @@ static inline float spk_log2f(float x) {
 }
 
 static inline float spk_expf(float x)   { return spk_exp2f(x * 1.4426950409f); }
+static inline float spk_logf(float x)   { return spk_log2f(x) * 0.6931471806f; }
 static inline float spk_log10f(float x) { return spk_log2f(x) * 0.3010299957f; }
 static inline float spk_pow10f(float x) { return spk_exp2f(x * 3.3219280949f); }
 static inline float spk_powf(float a, float b) {
