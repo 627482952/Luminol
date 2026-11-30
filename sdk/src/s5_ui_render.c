@@ -399,6 +399,7 @@ static void ui_draw_text_fit(int32_t surf_h, uint32_t color_id, uint32_t style,
     if (ell_w > max_w) return;
 
     int32_t budget = max_w - ell_w;
+    char tmp[128];
     const uint8_t *p = (const uint8_t *)s;
     const char *cut = s;
     int32_t cx = 0;
@@ -406,7 +407,7 @@ static void ui_draw_text_fit(int32_t surf_h, uint32_t color_id, uint32_t style,
         const uint8_t *prev = p;
         uint32_t cp = ui_next_utf8(&p);
         int32_t adv = ui_char_width_px(style, cp);
-        if (cx + adv > budget) {
+        if (cx + adv > budget || (uint32_t)((const char *)p - s) > sizeof(tmp) - 4u) {
             cut = (const char *)prev;
             break;
         }
@@ -414,7 +415,6 @@ static void ui_draw_text_fit(int32_t surf_h, uint32_t color_id, uint32_t style,
         cut = (const char *)p;
     }
 
-    char tmp[128];
     uint32_t n = 0u;
     const char *sp = s;
     while (sp < cut && n + 4u < sizeof(tmp))

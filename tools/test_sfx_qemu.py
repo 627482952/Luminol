@@ -9,7 +9,7 @@ table (`0x06E35100`, 28 x 32 B) in `03_program.bin`:
      -> out/sfx_ui.png & out/sfx_ui_slots.png, asserting 0 OpenVG state leaks.
   2. DMA-Safe Focus Beep Mute (slots 1/2/3):
      - ON: addr & addr2 point to 32B-aligned all-zero buffer inside plugin arena
-       (0x07208000..0x07266FFF, ZERO touches to 0x0F000000 osdover!), stock size
+       (0x07205000..0x07266FFF, ZERO touches to 0x0F000000 osdover!), stock size
        (0x3880) strictly preserved (never 0), full 2*size + 2048 B zero-verified.
      - OFF: slots 1/2/3 restored byte-exact to stock.
   3. Built-in Pure-Integer RIFF/WAVE Loader & 16.16 Linear Resampler:
@@ -22,8 +22,9 @@ table (`0x06E35100`, 28 x 32 B) in `03_program.bin`:
      - "试听当前槽位" invokes s5_fw_audio_play_ex(0x0647994C) with exact (slot=1, arg=0).
      - "恢复当前槽原厂" restores slot 1 only while slots 20 & 4 stay custom.
      - "恢复全部原厂音" restores all 28 slots (896 B) byte-exact to stock.
-  5. 3-Plugin Coexistence ([lut17.s5p, v_patch.s5p, sfx.s5p]) + Warm-Reboot Teardown:
-     - Verifies all 3 production plugins fit inside the 380 KB plugin arena (trace='LVS').
+  5. 5-Plugin 3-Segment 1.24 MiB Arena Coexistence + Warm-Reboot Teardown:
+     - Verifies 5 plugins (~789 KB > 750 KB) pack across Arena 0 (392K) + Arena 1 (768K)
+       + Arena 2 (108K) with Safe-Updater v2.1 gate @ 0x070F8000 untouched.
      - Fires 0x0644F9BE (dram_sleep): asserts hook_sfx_power_off runs BEFORE Core
        teardown, restoring all 28 sound table entries (896 B) + 0x0644F9BE bytes to
        byte-exact stock and clearing env->loaded = 0.

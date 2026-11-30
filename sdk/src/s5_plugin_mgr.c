@@ -89,9 +89,9 @@ typedef struct {
     uint32_t cursor;
 } S5ArenaSeg;
 
-/* Best-fit segment selection across all 3 safe 03_program tail RWX arenas (628 KB total).
- * Keeps the largest contiguous Arena 0 (392 KB) unfragmented for heavyweight plugins
- * (e.g. 33^3 lut17 + sfx) regardless of LIST.TXT line order! */
+/* Best-fit segment selection across all 3 safe 03_program tail RWX arenas (1,268 KB total:
+ * Arena 0 392 KB + Arena 1 768 KB + Arena 2 108 KB).
+ * Keeps larger contiguous segments unfragmented for heavyweight plugins regardless of LIST.TXT order! */
 static int plg_pick_arena_seg(S5ArenaSeg *segs, uint32_t count, uint32_t peak_bytes, uint32_t *out_load_base) {
     int best_idx = -1;
     uint32_t best_rem = 0xFFFFFFFFu;
@@ -146,6 +146,13 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
         hdr.reloc_count > 1024u) {
         s5_fw_fs_close(fd, 0u);
         rec->status = S5_PLG_ERR_HDR;
+        return -1;
+    }
+
+    if (hdr.payload_size > S5_PLUGIN_ARENA_TOTAL_SIZE ||
+        hdr.bss_size > S5_PLUGIN_ARENA_TOTAL_SIZE - hdr.payload_size) {
+        s5_fw_fs_close(fd, 0u);
+        rec->status = S5_PLG_ERR_OOM;
         return -1;
     }
 

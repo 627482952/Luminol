@@ -372,7 +372,9 @@ def _stage_mods_tree(
             raise RuntimeError(f"LIST.TXT entry violates FAT32 8.3: {name}")
     fits, arena_used, fit_err = simulate_best_fit_arenas(enabled, plugin_infos)
     if not fits:
-        raise RuntimeError(f"Enabled plugins ({', '.join(enabled)}) exceed 628 KiB 3-segment arena: {fit_err}")
+        raise RuntimeError(
+            f"Enabled plugins ({', '.join(enabled)}) exceed {PLUGIN_ARENA_LIMIT // 1024} KiB 3-segment arena: {fit_err}"
+        )
 
     copied: list[dict[str, Any]] = []
     copied.append(copy_and_verify(mod_bin, target / "S5_DK.BIN", "S5_DK.BIN"))

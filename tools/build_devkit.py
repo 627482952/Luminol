@@ -312,7 +312,7 @@ def main() -> None:
     ap.add_argument("--safe-updater", type=Path, default=DEFAULT_SAFE_UPDATER)
     ap.add_argument("--arm-bin", type=Path, default=DEFAULT_ARM_BIN, help="Directory containing arm-none-eabi-gcc/objcopy (default: auto-detect PATH/S5_ARM_BIN)")
     ap.add_argument("--qemu", type=Path, default=DEFAULT_QEMU, help="Path to qemu-system-arm binary (default: auto-detect PATH/S5_QEMU)")
-    ap.add_argument("--font", type=Path, default=None, help="Path to Source Han Sans SC / Noto Sans SC font (default: auto-detect or S5_FONT_PATH)")
+    ap.add_argument("--font", type=Path, default=None, help="Deprecated no-op (UI now uses native DC-S5 V2.90 FDL vector font)")
     ap.add_argument("--version-bcd", default="0x0300", help="UPD container shell version BCD (default: 0x0300 = Ver 3.0 -> S5___V30.BIN)")
     ap.add_argument("--body-ver-bcd", default="0x0200", help="Flashed 03_program.bin body display version BCD @ 0x063B0000/02 (default: 0x0200 = Ver 2.0 so stock V2.90 passes version gate)")
     ap.add_argument("--mod-only", action="store_true")
