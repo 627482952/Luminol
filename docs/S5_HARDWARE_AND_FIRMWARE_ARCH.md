@@ -1,13 +1,8 @@
-# Panasonic Lumix DC-S5 (MC801 / V2.9) 硬件特性与原生固件实现全景参考
+# Panasonic Lumix DC-S5 (MC801 / V2.90) 硬件特性与原生固件实现全景参考
 
-> **适用机型**：Panasonic Lumix DC-S5（内部机型代号 `MC801`，与 `DC-S5D` 48 分区固件逐字节 0 差异），基准固件 `S5___V29.bin`（SHA-256 `b2ec4aeec209693b874df8dfdf11fc85b38fa4675b44ec554b7a167f430827e1`）。  
-> **配套文档体系**：  
-> - **新手入门与构建流水线**：[PLUGIN_LIFECYCLE_GUIDE.md](PLUGIN_LIFECYCLE_GUIDE.md)（环境安装、插件模板、5 门禁构建命令与 SD 卡部署）  
-> - **核心工程与专项实战**：[DEVKIT_ENGINEERING_GUIDE.md](DEVKIT_ENGINEERING_GUIDE.md)（15 条实机铁律、休眠/关机生命周期、视频/Open Gate/LUT/直出 JPEG/NEON 实战与排障）  
-> - **硬件特性与原生固件架构（本文）**：[S5_HARDWARE_AND_FIRMWARE_ARCH.md](S5_HARDWARE_AND_FIRMWARE_ARCH.md)  
-> - **安全刷机规范**：[safe-updater/docs/SPEC.md](../safe-updater/docs/SPEC.md)  
->
-> **信息来源与严谨性说明**：综合整理自 `s5-emulator`、`Lumix_Tool`、`lumix-s5-devkit`、`safe-updater` 及 13 个历史研发会话实证记录。所有地址、寄存器与机制均标明验证等级（`[实机]` / `[反汇编]` / `[QEMU]`），尚未被实机或硬件手册独立证实的边界均显式注明。
+> **定位（唯一权威来源）**：DC-S5 (`MC801`，与 `DC-S5D` 48 分区固件逐字节 0 差异) 硬件 SoC、MMU 页表、外设 MMIO、UPD-v2 48 分区、启动链与原生子系统/符号地址参考。基准固件：`S5___V29.bin`（SHA-256 `b2ec4aeec209693b874df8dfdf11fc85b38fa4675b44ec554b7a167f430827e1`）。  
+> **文档路由**：总览见 [`README.md`](../README.md)，AI Agent 速查见 [`AGENTS.md`](../AGENTS.md)，DevKit 工程铁律见 [`DEVKIT_ENGINEERING_GUIDE.md`](DEVKIT_ENGINEERING_GUIDE.md)。  
+> **证据标注**：`[实机]` / `[反汇编]` / `[QEMU]`；尚未被实机或硬件手册独立证实的边界均显式注明。
 
 ---
 
@@ -134,7 +129,7 @@ flowchart TB
   - `0x02C..0x02F = 3`（置 0 关外层 CRC32）、`0x034..0x037 = 3`（置 0 关解密，置 2 切 10 轮 AES）、`0x2E8 = 48`。
 - **机身显示版本号来源**：并非来自 UPD 容器头 `0x01C/0x01E`，而是硬编码于 `03_program @ 0x063B0000 / 0x063B0002`（`= 0x0290`）`[反汇编][实机]`。
 
-### 4.2 全部 48 分区分类与硬件安全矩阵（Safe-Updater v2）
+### 4.2 全部 48 分区分类与硬件安全矩阵（Safe-Updater v2.1）
 
 | 安全级别 | 数量 | 分区索引、名称、`flash_addr` 与大小 | 硬件 / 固件角色与风险说明 |
 | :--- | :-: | :--- | :--- |
@@ -142,7 +137,7 @@ flowchart TB
 | **硬锁：外部芯片** (`HW_MCU`) | 1 | **`[32] usbcharge`** (`0x04AA0000`, 128K) | 外部 STM32 Cortex-M0 充电 MCU 固件，Phase D 先于 NAND 烧录，损坏无法救砖 |
 | **硬锁：校准/休眠/DTB/空桩** (`HW_CAL`) | 12 | `[6,8] postboot2/4` (各 128K 空 `LOAD` 桩)、`[10] dram_sleep` (6K)、`[11..16] eep_ow_a/b, eep_adj, eep_fix, eep_act_a/b`、`[24] koutei_kao` (112K, `DYC0`)、`[27] zboot` (2K)、`[28] dtb` (4K) | `eep_*` 含每机唯一工厂校准与 Phase C 哨兵；`postboot2/4` 损毁死锁通道 4；`dtb` 划定 Linux 与 RTOS/DSP 物理边界 |
 | **硬锁：机身持久库** (`PERSIST_DB`) | 6 | `[17] history` (256K)、`[18] lens_hist` (384K)、`[22] fileinfo` (896K)、`[23] ninsho_db` (640K, 人脸注册)、`[25] wifi_info` (128K)、`[26] menu_save` (128K) | 全部为 `enc=2` 持久库，受 Phase C 保活逻辑和 `eep_fix[0x18018]` 掩码保护 |
-| **主程序** (`CORE`) | 1 | **`[3] program`** (`0x00080000`, 16,674,816 B) | 主 RTOS 固件；内含 **47 个不可触碰保护区**（合计 `1,965,682 B`，含内核/IRQ/驱动/校准栈/更新器/通道 4/TID 254/`.data`），尾部 `0x070DC95C+` 为纯净空洞 |
+| **主程序** (`CORE`) | 1 | **`[3] program`** (`0x00080000`, 16,674,816 B) | 主 RTOS 固件；Safe-Updater v2.1 锁定 **48 个不可触碰保护区**（合计 `1,965,678 B`，在 `0x063B0000/02` 精确豁免 4 B 机身显示版本并强检 `<= 0x0290`），尾部 `0x070DC95C+` 为纯净空洞 |
 | **受限区（含 9 项头强检）** (`RESTRICTED`) | 24 | 扩展程序：`[5,7,9] postboot1/3/5`（强检 28B `LOAD` 头）<br/>媒体/OSD：`[19] music`、`[20] osdover` (`FDL Font\0`)、`[21] osddata`<br/>Linux：`[29] zimage` (`0x016F2818`)、`[30,31] rootfs1/2` (`hsqs`)<br/>协核/AI：`[33..42]` (`ipu/rc/nr/hm_*`)、`[43,44] hm_d_nw*` (`CDNN`)、`[45..47] hr_*` | 协核/AI/OSD/Linux 分区不含机身校准微码，通道 4 可救；但破坏 `postboot1/3/5` `"LOAD"` 头仍会死锁通道 4 |
 
 ---
@@ -190,7 +185,7 @@ flowchart TB
 ### 6.3 显示、GUI 服务循环与按键输入系统 `[反汇编][实机][QEMU]`
 - **渲染架构**：`uiTSK018` (`0x0647E83E`) 绑定唯一主 EGL/OpenVG 上下文；原生窗口 `DWD\0` 物理帧缓冲 **`1024×768`**（stride `4096`，双 3 MiB 缓冲 `0x0DA0A800` / `0x0DD0A800`），而 `05_postboot1` 在运行期显示描述表 **`0x0B352DE8`** 中定义后屏 LCD 可见扫描区为左上角 **`960×640`**（EVF `1024×768`，HDMI `1280×720` / `1920×1080`）。
 - **服务循环与硬件同步**：动态消息队列指针表 `0x08E1B94C + (qid-1)*4`；GUI 经 `queue 0x76` 与 `task66` (`0x0675EF84`) 握手回发 `queue 0x115`；`mode 0x35` 依赖 **IRQ 192/193** → `queue 0x77` → `task67` (`0x06705544`)；LCD 画面提交由 **IRQ 196 / 230 / 232** 推进。静态菜单态由 `commit_ui (0x0683291C)` 置位脏标志驱动重绘。
-- **OSD 资源**：`20_osdover.bin`（`FDL Font` 矢量字库 + 13,622 项/语言 UTF-16LE 表，按语言 DMA `0x40000` B 到 `0x0D131800`）由 `05_postboot1 @ 0x073636AC/F2` 读取；`21_osddata.bin` 存菜单结构与图标。
+- **OSD 与原生 FDL 矢量字库**：`05_postboot1 @ 0x170BA4` 内置 `2,411` 个基础 FDL 矢量字形（含 `95/95` 可见 ASCII 与全部 CJK 全角标点）；`20_osdover.bin @ 0x12B4EC`（`FDL Font\0`）内置 `21,107` 个简体中文 FDL 矢量字形（含 `20,902/20,902` 完整 Unicode CJK `U+4E00..U+9FA5` 与 100% GB2312 一二级汉字），加 13,622 项/语言 UTF-16LE 字符串表（按语言 DMA `0x40000` B 到 `0x0D131800`）。原生字体渲染引擎位于 `05_postboot1 @ 0x072A09B6/09BE/09F0`（全局上下文指针 `*(void**)0x0B14BF4C`），字符串由 `0x073636AC/F2` 读取；`21_osddata.bin` 存菜单结构与图标。
 - **软硬双通道按键**：串口/脚本按键走 `queue 115` (`0x11F002`) → `task285` (`0x064759C6 -> 0x06643680`)；实机物理按键/摇杆/拨轮汇总为 `0x58`B 输入包经 **`0x06642F5C` (`0x066BFD22`)** 分发至 `0x0663EB5A/E87E/FE34/E3A6`（位掩码表 `0x06F10054`）。
 
 ### 6.4 影像直出、ISP 监看 LUT、10-bit HLG 照片（`.HSP`）、视频编码与 AF CDNN 管线 `[反汇编][实机]`
@@ -227,8 +222,8 @@ flowchart TB
 | :--- | :--- | :---: | :---: |
 | **文件系统** | `fs_parse_path` / `fs_open` / `fs_seek` / `fs_read` / `fs_write` / `fs_close` / `fs_mkdir` | prog | `0x06426DA6` / `0x067DC0D4` / `0x067ADAC8` / `0x06432F00` / `0x067302D4` / `0x067DA160` / `0x065C6CFC` |
 | **EGL 1.4** | `GetError` / `Terminate` / `QuerySurface` / `QueryAPI` / `DestroyContext` / `GetCurrentCtx` / `GetCurrentSurf` / `SwapBuffers` | prog | `0x064C0D74` / `111C` / `2180` / `2386` / `33EE` / `38F6` / `3952` / `3CDA` |
-| **OpenVG / DMP** | `vgGetError` / `Flush` / `Finish` / `LoadIdentity` / `LoadMatrix` / `GetMatrix` / `Translate` / `Setf/i/fv` / `Getf/i/fv` / `Clear` / `CreatePaint` / `SetPaint` / `GetPaint` / `DestroyPaint` / `DestroyImage` / `DrawSubImageDMP` / `DrawPathDataDMP` / `CreateImageStandardDataDMP` | prog | `0x065D9280` / `92A2` / `92CA` / `92F2` / `9306` / `931E` / `934E` / `93BA,D6,F2` / `9432,50,8C` / `9B0C` / `9DA4` / `9DE8` / `9E04` / `9DBE` / `9EA0` / `A76E` / `A884` / `A992` |
-| **UI 与 OSD** | `commit_ui` / `online_manual_open` / `osd_get_lang` / `osd_get_char` / `osd_get_str` | prog / pb1 | `0x0683291C` / `0x068A35A6` / `0x073636A6` / `0x073636AC` / `0x073636F2` |
+| **OpenVG / DMP** | `vgGetError` / `Flush` / `Finish` / `LoadIdentity` / `LoadMatrix` / `GetMatrix` / `Translate` / `Scale` / `Setf/i/fv` / `Getf/i/fv` / `Clear` / `DrawPath` / `CreatePaint` / `SetPaint` / `GetPaint` / `DestroyPaint` / `DestroyImage` / `DrawSubImageDMP` / `DrawPathDataDMP` / `CreateImageStandardDataDMP` | prog | `0x065D9280` / `92A2` / `92CA` / `92F2` / `9306` / `931E` / `934E` / `936A` / `93BA,D6,F2` / `9432,50,8C` / `9B0C` / `9D4E` / `9DA4` / `9DE8` / `9E04` / `9DBE` / `9EA0` / `A76E` / `A884` / `A992` |
+| **UI、FDL 字库与 OSD** | `commit_ui` / `online_manual_open` / `text_create_path` / `text_release_path` / `text_draw_path` / `osd_get_lang` / `osd_get_char` / `osd_get_str` | prog / pb1 | `0x0683291C` / `0x068A35A6` / `0x072A09B6` / `0x072A09BE` / `0x072A09F0` / `0x073636A6` / `0x073636AC` / `0x073636F2` |
 | **输入与按键** | `key_dispatch` / `phys_key_gate` / `phys_dispatch_{main,rep,alt,dial}` | prog | `0x06643680` / `0x066BFD22` / `0x0663EB5A, E87E, FE34, E3A6` |
 | **ISP / 系统** | `lv_lut_apply` / `lv_style_gate` / `rtos_dly_tsk` / `audio_play` / `audio_play_ex` / `adc_read` / `power_off_dram_sleep` / `memcmp` / `sha256` | prog | `0x066AE6BC` / `0x066A07F4` / `0x066C23E8` / `0x06479B38` / `0x0647994C` / `0x0659ED98` / `0x0644F9BE` / `0x0672D660` / `0x068C3384` |
 | **RAM 状态变量** | `photo_style` / `lut_slot` / `va_lcd_en` / `va_hdmi_en` / `lut_slot_ptrs[8]` / `drive_dial_adc` / `sound_table[224]` / `focus_beep_len` | bss / prog | `0x08CC1864` / `0x08CC576A` / `576B` / `576C` / `0x08A9D47C` / `0x08E21132` / `0x06E35100` / `0x06E35134` |

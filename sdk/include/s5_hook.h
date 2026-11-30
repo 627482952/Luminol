@@ -65,6 +65,10 @@ int s5_hook_remove(S5HookId id);
 /* Remove all active hook nodes across all chains and restore 100% stock firmware bytes. */
 void s5_hook_remove_all(void);
 
+/* Track owning plugin slot (-1 = core/system, 0..15 = plugin slot) for hot-unload cleanup. */
+void     s5_hook_set_loading_owner(int32_t owner_slot);
+uint32_t s5_hook_remove_owner(int32_t owner_slot);
+
 uint32_t s5_hook_active_count(void);
 uint32_t s5_hook_site_count(void);
 

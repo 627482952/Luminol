@@ -10,6 +10,7 @@
 #include "s5_sdk.h"
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
+#include "s5_devlink.h"
 
 extern int s5_hook_test_thumb16_safe(uint16_t hw);
 extern int s5_hook_test_thumb32_safe(uint16_t hw1, uint16_t hw2);
@@ -39,12 +40,16 @@ static int      v_open_slot = -1;
 static uint32_t v_open_pos  = 0u;
 static int      v_sd_present = 1;
 static uint32_t v_commit_calls = 0u;
+static uint32_t v_mkdir_calls  = 0u;
+static char     v_last_mkdir[64];
 
 static void vsd_reset(void) {
     memset(v_files, 0, sizeof(v_files));
     v_open_slot = -1;
     v_open_pos = 0u;
     v_sd_present = 1;
+    v_mkdir_calls = 0u;
+    v_last_mkdir[0] = '\0';
 }
 
 static int vsd_find(const char *path) {
@@ -114,6 +119,19 @@ uint32_t s5_fw_fs_read(uint32_t fd, void *b, uint32_t fl, uint32_t l, uint32_t z
     v_open_pos += n;
     st[0] = 0u; st[1] = n;
     return 0u;
+}
+uint32_t s5_fw_fs_seek(uint32_t fd, uint32_t offset, uint32_t whence) {
+    int idx = (int)fd - 1;
+    assert(idx >= 0 && idx < (int)VSD_MAX_FILES && v_files[idx].used);
+    if (whence == 0u)
+        v_open_pos = offset;
+    return 0u;
+}
+int32_t s5_fw_fs_mkdir(const char *path) {
+    v_mkdir_calls++;
+    strncpy(v_last_mkdir, path ? path : "", sizeof(v_last_mkdir) - 1u);
+    v_last_mkdir[sizeof(v_last_mkdir) - 1u] = '\0';
+    return 0;
 }
 uint32_t s5_fw_fs_close(uint32_t fd, uint32_t fl) { (void)fd; (void)fl; v_open_slot = -1; return 0u; }
 uint32_t s5_fw_egl_query_surface(uint32_t d, uint32_t s, uint32_t a, int32_t *v) { (void)d; (void)s; *v = (a == 0x3057u) ? 960 : 640; return 1u; }
@@ -575,11 +593,363 @@ static void test_stream_fs(void) {
     assert(memcmp(rbuf, "HELLO_SPK", 9u) == 0);
 }
 
+/* Mock Plugin Manager hooks for host DevLink transport tests (full ARMv7 .s5p hot-reload tested in L2 QEMU!) */
+static char     v_dl_last_push_name[32];
+static uint32_t v_dl_last_push_len = 0u;
+static uint8_t  v_dl_last_push_head[8];
+static char     v_dl_last_unload_name[32];
+static int      v_dl_push_rc = 0;
+
+int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_len,
+                       uint32_t *out_slot, uint32_t *out_load_base, int32_t *out_init_rc) {
+    strncpy(v_dl_last_push_name, name, sizeof(v_dl_last_push_name) - 1u);
+    v_dl_last_push_name[sizeof(v_dl_last_push_name) - 1u] = '\0';
+    v_dl_last_push_len = s5p_len;
+    uint32_t cpy = (s5p_len < sizeof(v_dl_last_push_head)) ? s5p_len : (uint32_t)sizeof(v_dl_last_push_head);
+    memcpy(v_dl_last_push_head, s5p_buf, cpy);
+    if (out_slot) *out_slot = 2u;
+    if (out_load_base) *out_load_base = 0x07140000u;
+    if (out_init_rc) *out_init_rc = 0;
+    return v_dl_push_rc;
+}
+
+int s5_plugin_unload(const char *name) {
+    strncpy(v_dl_last_unload_name, name, sizeof(v_dl_last_unload_name) - 1u);
+    v_dl_last_unload_name[sizeof(v_dl_last_unload_name) - 1u] = '\0';
+    return (strcmp(name, "missing.s5p") == 0) ? S5_ERR_INVAL : S5_OK;
+}
+
+uint32_t s5_plugin_arena_free_bytes(void) { return 524288u; }
+
+static S5PtpHdr v_ptp_cmd;
+static S5PtpHdr v_ptp_resp;
+static uint8_t  v_ptp_stage[4096];
+static uint8_t  v_ptp_tx_buf[4096];
+static uint32_t v_ptp_tx_len = 0u;
+static uint32_t v_ptp_resp_cnt = 0u;
+static uint32_t v_ptp_arm_cnt = 0u;
+static uint32_t v_ptp_fwd_cnt = 0u;
+
+static void *mock_get_tx(void) { return v_ptp_tx_buf; }
+static void  mock_send_data(void *buf, uint32_t len) { (void)buf; v_ptp_tx_len = len; }
+static void  mock_send_resp(void *buf) { (void)buf; v_ptp_resp_cnt++; }
+static void  mock_arm_out(void) { v_ptp_arm_cnt++; }
+static void  mock_fwd_stock(S5PtpMsg *m) { (void)m; v_ptp_fwd_cnt++; }
+
+static void dl_send_cmd(uint16_t op, uint32_t tid, uint32_t p0, uint32_t p1, uint32_t p2) {
+    memset(&v_ptp_cmd, 0, sizeof(v_ptp_cmd));
+    v_ptp_cmd.length   = 24u;
+    v_ptp_cmd.type     = 1u;
+    v_ptp_cmd.opcode   = op;
+    v_ptp_cmd.trans_id = tid;
+    v_ptp_cmd.param[0] = p0;
+    v_ptp_cmd.param[1] = p1;
+    v_ptp_cmd.param[2] = p2;
+    S5PtpMsg m = { 0u, 0u, S5_PTP_MSG_CMD, 0, 4u };
+    s5_devlink_handle_msg(&m);
+}
+
+static void dl_complete_data_in(void) {
+    S5PtpRxInfo done = { 1u, {0, 0, 0}, 0u, 0u };
+    S5PtpMsg m = { 0u, 0u, S5_PTP_MSG_DATA_DONE, &done, 4u };
+    s5_devlink_handle_msg(&m);
+}
+
+static void dl_complete_resp(void) {
+    S5PtpMsg m = { 0u, 0u, S5_PTP_MSG_RESP_DONE, 0, 4u };
+    s5_devlink_handle_msg(&m);
+}
+
+static void test_devlink_and_ownership(void) {
+    /* 1. Owner-tracked hook removal: slot 1 removed without touching core (-1) or slot 0 */
+    s5_hook_init();
+    S5HookId id_core = -1, id_p0 = -1, id_p1 = -1;
+    void *n_core = (void *)0x1111u, *n_p0 = (void *)0x2222u, *n_p1 = (void *)0x3333u;
+    s5_hook_set_loading_owner(-1);
+    assert(s5_hook_bl(0x064759C6u, (void *)0x07100101u, &id_core, &n_core) == S5_HOOK_OK);
+    s5_hook_set_loading_owner(0);
+    assert(s5_hook_bl(0x064759C6u, (void *)0x07100201u, &id_p0, &n_p0) == S5_HOOK_OK);
+    s5_hook_set_loading_owner(1);
+    assert(s5_hook_bl(0x064759C6u, (void *)0x07100301u, &id_p1, &n_p1) == S5_HOOK_OK);
+    s5_hook_set_loading_owner(-1);
+    assert(s5_hook_active_count() == 3u);
+    assert(s5_hook_remove_owner(1) == 1u);
+    assert(s5_hook_active_count() == 2u);
+    assert(s5_hook_remove_owner(0) == 1u);
+    assert(s5_hook_active_count() == 1u);
+    s5_hook_remove_all();
+
+    /* 2. Persistent ring log linearization */
+    s5_log_str("[test] line1\n");
+    s5_log_str("[test] line2\n");
+    char log_out[256];
+    uint32_t seq = 0u;
+    uint32_t ln = s5_log_read_linear(log_out, sizeof(log_out) - 1u, &seq);
+    log_out[ln] = '\0';
+    assert(seq >= 2u && strstr(log_out, "[test] line2") != 0);
+
+    /* 3. UI synthetic key injection */
+    s5_ui_init();
+    s5_ui_finalize_boot();
+    assert(!s5_ui_is_open());
+    s5_ui_inject_key(S5_UI_KEY_OPEN_PANEL);
+    assert(s5_ui_drain_injected_key() == 1 && s5_ui_is_open());
+    s5_ui_inject_key(S5_UI_KEY_CLOSE_PANEL);
+    assert(s5_ui_drain_injected_key() == 1 && !s5_ui_is_open());
+
+    /* 4. DevLink USB PTP state machine */
+    vsd_reset();
+    memset(&g_plugin_ledger, 0, sizeof(g_plugin_ledger));
+    g_plugin_ledger.magic = 0x474C5053u;
+    S5DevLinkTransport tr = {
+        .cmd_hdr      = &v_ptp_cmd,
+        .resp_hdr     = &v_ptp_resp,
+        .stage_buf    = v_ptp_stage,
+        .stage_cap    = (uint32_t)sizeof(v_ptp_stage),
+        .get_tx_buf   = mock_get_tx,
+        .send_data_in = mock_send_data,
+        .send_resp    = mock_send_resp,
+        .arm_data_out = mock_arm_out,
+        .fwd_stock    = mock_fwd_stock,
+    };
+    s5_devlink_init();
+    s5_devlink_set_transport(&tr);
+
+    /* Non-DevLink standard PTP opcode 0x1001 MUST pass directly to stock */
+    v_ptp_fwd_cnt = 0u;
+    dl_send_cmd(0x1001u, 1u, 0u, 0u, 0u);
+    assert(v_ptp_fwd_cnt == 1u);
+
+    /* PING (0x9D01) */
+    v_ptp_tx_len = 0u; v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_PING, 2u, 0u, 0u, 0u);
+    assert(v_ptp_tx_len == 12u + sizeof(S5DevLinkInfo));
+    S5DevLinkInfo info;
+    memcpy(&info, v_ptp_tx_buf + 12u, sizeof(info));
+    assert(info.magic == S5_DEVLINK_MAGIC && info.version == S5_DEVLINK_VERSION && info.arena_free_bytes == 524288u);
+    dl_complete_data_in();
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK && v_ptp_resp.trans_id == 2u);
+    dl_complete_resp();
+    assert(v_ptp_fwd_cnt == 2u); /* 0x0009C05B forwarded to stock for Bulk-OUT re-arm */
+
+    /* MEM_READ (0x9D04) MUST reject MMIO 0x70021000 */
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_MEM_READ, 3u, 0x70021000u, 64u, 0u);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_INVALID_PARAM);
+    dl_complete_resp();
+
+    /* PUSH_PLUGIN (0x9D05) across 2 USB Bulk-OUT chunks! */
+    v_ptp_arm_cnt = 0u; v_ptp_resp_cnt = 0u; v_dl_push_rc = 0;
+    dl_send_cmd(S5_PTP_OP_PUSH_PLUGIN, 4u, 0u, 44u, 0u);
+    assert(v_ptp_arm_cnt == 1u);
+    uint8_t chunk0[32];
+    memset(chunk0, 0, sizeof(chunk0));
+    uint32_t clen = 12u + 32u + 8u;
+    uint16_t ctype = 2u, cop = S5_PTP_OP_PUSH_PLUGIN;
+    uint32_t ctid = 4u;
+    memcpy(chunk0 + 0, &clen, 4u);
+    memcpy(chunk0 + 4, &ctype, 2u);
+    memcpy(chunk0 + 6, &cop, 2u);
+    memcpy(chunk0 + 8, &ctid, 4u);
+    memcpy(chunk0 + 12, "demo.s5p", 8u);
+    S5PtpRxInfo rx0 = { 0u, {0, 0, 0}, (uintptr_t)chunk0, 32u };
+    S5PtpMsg m0 = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx0, 4u };
+    s5_devlink_handle_msg(&m0);
+    assert(v_ptp_arm_cnt == 2u && v_ptp_resp_cnt == 0u);
+
+    uint8_t chunk1[20];
+    memset(chunk1, 0, sizeof(chunk1));
+    memcpy(chunk1 + 12, "S5P1DATA", 8u);
+    S5PtpRxInfo rx1 = { 1u, {0, 0, 0}, (uintptr_t)chunk1, 20u };
+    S5PtpMsg m1 = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx1, 4u };
+    s5_devlink_handle_msg(&m1);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK);
+    assert(strcmp(v_dl_last_push_name, "demo.s5p") == 0);
+    assert(v_dl_last_push_len == 8u && memcmp(v_dl_last_push_head, "S5P1DATA", 8u) == 0);
+    dl_complete_resp();
+
+    /* FILE_WRITE (0x9D09) MUST block MC801E.UPD, and allow A:\HELLO.TXT + FILE_READ roundtrip */
+    uint8_t fw_pkt[12 + 64 + 5];
+    memset(fw_pkt, 0, sizeof(fw_pkt));
+    clen = sizeof(fw_pkt); cop = S5_PTP_OP_FILE_WRITE; ctid = 5u;
+    memcpy(fw_pkt + 0, &clen, 4u); memcpy(fw_pkt + 4, &ctype, 2u);
+    memcpy(fw_pkt + 6, &cop, 2u);  memcpy(fw_pkt + 8, &ctid, 4u);
+    memcpy(fw_pkt + 12, "A:\\MC801E.UPD", 13u);
+    memcpy(fw_pkt + 12 + 64, "NOPE!", 5u);
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_FILE_WRITE, 5u, 69u, 0u, 0u);
+    S5PtpRxInfo rx_bad = { 1u, {0, 0, 0}, (uintptr_t)fw_pkt, (uint32_t)sizeof(fw_pkt) };
+    S5PtpMsg mb = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_bad, 4u };
+    s5_devlink_handle_msg(&mb);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_INVALID_PARAM);
+    dl_complete_resp();
+
+    memset(fw_pkt + 12, 0, 64u);
+    memcpy(fw_pkt + 12, "A:\\HELLO.TXT", 12u);
+    memcpy(fw_pkt + 12 + 64, "WORLD", 5u);
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_FILE_WRITE, 6u, 69u, 0u, 0u);
+    S5PtpRxInfo rx_ok = { 1u, {0, 0, 0}, (uintptr_t)fw_pkt, (uint32_t)sizeof(fw_pkt) };
+    S5PtpMsg mok = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_ok, 4u };
+    s5_devlink_handle_msg(&mok);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK);
+    dl_complete_resp();
+
+    /* SET_PATH + FILE_READ roundtrip */
+    uint8_t sp_pkt[12 + 64];
+    memset(sp_pkt, 0, sizeof(sp_pkt));
+    clen = sizeof(sp_pkt); cop = S5_PTP_OP_SET_PATH; ctid = 7u;
+    memcpy(sp_pkt + 0, &clen, 4u); memcpy(sp_pkt + 4, &ctype, 2u);
+    memcpy(sp_pkt + 6, &cop, 2u);  memcpy(sp_pkt + 8, &ctid, 4u);
+    memcpy(sp_pkt + 12, "A:\\HELLO.TXT", 12u);
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_SET_PATH, 7u, 0u, 0u, 0u);
+    S5PtpRxInfo rx_sp = { 1u, {0, 0, 0}, (uintptr_t)sp_pkt, (uint32_t)sizeof(sp_pkt) };
+    S5PtpMsg msp = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_sp, 4u };
+    s5_devlink_handle_msg(&msp);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK);
+    dl_complete_resp();
+
+    v_ptp_tx_len = 0u; v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_FILE_READ, 8u, 0u, 64u, 0u);
+    assert(v_ptp_tx_len == 12u + 5u && memcmp(v_ptp_tx_buf + 12u, "WORLD", 5u) == 0);
+    dl_complete_data_in();
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK &&
+           v_ptp_resp.param[0] == 5u && v_ptp_resp.param[1] == 1u);
+    dl_complete_resp();
+
+    /* Multi-chunk streaming FILE_WRITE (> 4 KiB stage cap!) + auto-mkdir + chunked FILE_READ */
+    assert(S5_OSD_FB_STRIDE == 1024u && S5_OSD_FB_BYTES == 1024u * 640u * 4u);
+    static uint8_t big_src[6000];
+    static uint8_t big_dst[6000];
+    for (uint32_t i = 0u; i < sizeof(big_src); ++i) big_src[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+
+    static uint8_t sw_pkt[12 + 64 + 3000];
+    /* Chunk 1: OPEN | MKDIR, path + first 2500 B */
+    memset(sw_pkt, 0, sizeof(sw_pkt));
+    clen = 12u + 64u + 2500u; cop = S5_PTP_OP_FILE_WRITE; ctid = 9u;
+    memcpy(sw_pkt + 0, &clen, 4u); memcpy(sw_pkt + 4, &ctype, 2u);
+    memcpy(sw_pkt + 6, &cop, 2u);  memcpy(sw_pkt + 8, &ctid, 4u);
+    memcpy(sw_pkt + 12, "A:\\SUB\\BIG.BIN", 14u);
+    memcpy(sw_pkt + 12 + 64, big_src, 2500u);
+    v_mkdir_calls = 0u; v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_FILE_WRITE, 9u, 64u + 2500u, S5_DEVLINK_FWR_OPEN | S5_DEVLINK_FWR_MKDIR, 0u);
+    S5PtpRxInfo rx_s1 = { 1u, {0, 0, 0}, (uintptr_t)sw_pkt, clen };
+    S5PtpMsg ms1 = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_s1, 4u };
+    s5_devlink_handle_msg(&ms1);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK && v_ptp_resp.param[1] == 2500u);
+    assert(v_mkdir_calls == 1u && strcmp(v_last_mkdir, "A:\\SUB") == 0);
+    dl_complete_resp();
+
+    /* Chunk 2: CONT, next 2000 B */
+    clen = 12u + 2000u; ctid = 10u;
+    memcpy(sw_pkt + 0, &clen, 4u); memcpy(sw_pkt + 8, &ctid, 4u);
+    memcpy(sw_pkt + 12, big_src + 2500u, 2000u);
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_FILE_WRITE, 10u, 2000u, S5_DEVLINK_FWR_CONT, 0u);
+    S5PtpRxInfo rx_s2 = { 1u, {0, 0, 0}, (uintptr_t)sw_pkt, clen };
+    S5PtpMsg ms2 = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_s2, 4u };
+    s5_devlink_handle_msg(&ms2);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK && v_ptp_resp.param[1] == 2000u);
+    dl_complete_resp();
+
+    /* Chunk 3: CONT | CLOSE, final 1500 B */
+    clen = 12u + 1500u; ctid = 11u;
+    memcpy(sw_pkt + 0, &clen, 4u); memcpy(sw_pkt + 8, &ctid, 4u);
+    memcpy(sw_pkt + 12, big_src + 4500u, 1500u);
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_FILE_WRITE, 11u, 1500u, S5_DEVLINK_FWR_CONT | S5_DEVLINK_FWR_CLOSE, 0u);
+    S5PtpRxInfo rx_s3 = { 1u, {0, 0, 0}, (uintptr_t)sw_pkt, clen };
+    S5PtpMsg ms3 = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_s3, 4u };
+    s5_devlink_handle_msg(&ms3);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK && v_ptp_resp.param[1] == 1500u);
+    dl_complete_resp();
+
+    /* Read back 6,000 B across 2 chunks (3000 + 3000) via SET_PATH + FILE_READ */
+    memset(sp_pkt + 12, 0, 64u);
+    clen = sizeof(sp_pkt); cop = S5_PTP_OP_SET_PATH; ctid = 12u;
+    memcpy(sp_pkt + 0, &clen, 4u); memcpy(sp_pkt + 6, &cop, 2u); memcpy(sp_pkt + 8, &ctid, 4u);
+    memcpy(sp_pkt + 12, "A:\\SUB\\BIG.BIN", 14u);
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_SET_PATH, 12u, 0u, 0u, 0u);
+    S5PtpRxInfo rx_sp2 = { 1u, {0, 0, 0}, (uintptr_t)sp_pkt, (uint32_t)sizeof(sp_pkt) };
+    S5PtpMsg msp2 = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_sp2, 4u };
+    s5_devlink_handle_msg(&msp2);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK);
+    dl_complete_resp();
+
+    uint32_t got_tot = 0u;
+    for (uint32_t step = 0u; step < 3u; ++step) {
+        v_ptp_tx_len = 0u; v_ptp_resp_cnt = 0u;
+        dl_send_cmd(S5_PTP_OP_FILE_READ, 13u + step, got_tot, 2500u, 0u);
+        uint32_t chunk_n = (v_ptp_tx_len >= 12u) ? (v_ptp_tx_len - 12u) : 0u;
+        assert(got_tot + chunk_n <= sizeof(big_dst));
+        if (chunk_n > 0u) memcpy(big_dst + got_tot, v_ptp_tx_buf + 12u, chunk_n);
+        got_tot += chunk_n;
+        dl_complete_data_in();
+        assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK && v_ptp_resp.param[0] == chunk_n);
+        dl_complete_resp();
+        if (v_ptp_resp.param[1] == 1u) break;
+    }
+    assert(got_tot == sizeof(big_src) && memcmp(big_src, big_dst, sizeof(big_src)) == 0);
+
+    s5_devlink_set_transport(0);
+}
+
+static void test_heap_service(void) {
+    s5_heap_init();
+    S5HeapStats st;
+    s5_heap_get_stats(&st);
+    /* Lazy init: 0 bytes consumed until first allocation */
+    assert(st.backend == S5_HEAP_BACKEND_NONE && st.pool_size == 0u && st.alloc_count == 0u);
+
+    /* Allocate 3 blocks across 2 owners with varied alignments (default 64B, 256B, 4096B) */
+    void *a = s5_heap_alloc_for_owner(1000u, 0u, 1);
+    void *b = s5_heap_alloc_for_owner(8192u, 256u, 2);
+    void *c = s5_heap_alloc_for_owner(4000u, 4096u, 1);
+    assert(a != 0 && b != 0 && c != 0);
+    assert((((uintptr_t)a) & 63u) == 0u);
+    assert((((uintptr_t)b) & 255u) == 0u);
+    assert((((uintptr_t)c) & 4095u) == 0u);
+
+    memset(a, 0xAA, 1000u);
+    memset(b, 0xBB, 8192u);
+    memset(c, 0xCC, 4000u);
+
+    s5_heap_get_stats(&st);
+    assert(st.backend == S5_HEAP_BACKEND_HOST_MOCK);
+    assert(st.alloc_count == 3u && st.used_bytes > 0u);
+    uint32_t total = st.pool_size;
+
+    /* Free middle block B and verify immediate coalescing / reuse */
+    s5_heap_free(b);
+    s5_heap_get_stats(&st);
+    assert(st.alloc_count == 2u);
+
+    /* Owner 1 auto-reclaim MUST free both A and C cleanly & coalesce 100% back to full pool */
+    uint32_t freed_o1 = s5_heap_free_owner(1);
+    assert(freed_o1 == 2u);
+    s5_heap_get_stats(&st);
+    assert(st.alloc_count == 0u && st.used_bytes == 0u &&
+           st.free_bytes == total && st.largest_free == total);
+
+    /* Oversized allocation must cleanly return NULL without corrupting pool */
+    assert(s5_heap_alloc_for_owner(total + 4096u, 64u, 0) == 0);
+    s5_heap_get_stats(&st);
+    assert(st.alloc_count == 0u && st.free_bytes == total);
+
+    s5_heap_shutdown();
+    s5_heap_get_stats(&st);
+    assert(st.backend == S5_HEAP_BACKEND_NONE && st.pool_size == 0u);
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
     test_kv_service();
     test_stream_fs();
-    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + Stream 8.3 FS\n");
+    test_devlink_and_ownership();
+    test_heap_service();
+    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + Stream 8.3 FS + DevLink PTP + Managed DRAM Heap\n");
     return 0;
 }

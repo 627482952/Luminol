@@ -26,7 +26,14 @@ void s5_dcache_clean_inv(uint32_t addr, uint32_t bytes);
 void s5_icache_sync_smp(uint32_t addr, uint32_t bytes);
 void s5_yield_ms(uint32_t ms);
 
+void s5_file_mkdir_parents(const char *path);
+int s5_file_stream_open(const char *path, int create_dirs, uint32_t *out_fd);
+int s5_file_stream_write(uint32_t fd, const void *data, uint32_t len);
+uint32_t s5_file_stream_read(uint32_t fd, void *dst, uint32_t len);
+void s5_file_stream_close(uint32_t fd);
 int s5_file_write_all(const char *path, const void *data, uint32_t len);
+int s5_file_read_chunk(const char *path, uint32_t offset, void *dst, uint32_t max_len,
+                       uint32_t *out_read, uint32_t *out_eof);
 int s5_file_read_all(const char *path, void *dst, uint32_t max_len, uint32_t *out_read);
 int s5_file_validate_83(const char *path);
 int s5_file_open(const char *path, uint32_t write_mode, uint32_t *out_fd);
@@ -38,6 +45,9 @@ void s5_gfx_rect_rgba8(int32_t x, int32_t y, int32_t w, int32_t h,
                        uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 
 s5_key_t s5_decode_phys_key(const uint32_t *pkt);
-void s5_log_str(const char *msg);
+void     s5_log_str(const char *msg);
+uint32_t s5_log_read_linear(char *dst, uint32_t cap, uint32_t *out_seq);
+uint32_t s5_crc32_update(uint32_t crc, const uint8_t *buf, uint32_t len);
+uint32_t s5_crc32_fast(const uint8_t *buf, uint32_t len);
 
 #endif /* S5_SDK_H */
