@@ -133,6 +133,9 @@
     { "name": "s5_fw_power_off_dram_sleep","domain": "program",  "addr": "0x0644F9BE", "isa": "thumb", "kind": "func", "ret": "void",     "args": "void", "group": "hw" },
     { "name": "s5_fw_memcmp",             "domain": "program",   "addr": "0x0672D660", "isa": "thumb", "kind": "func", "ret": "int",      "args": "const void *a, const void *b, uint32_t n", "group": "libc" },
     { "name": "s5_fw_sha256",             "domain": "program",   "addr": "0x068C3384", "isa": "thumb", "kind": "func", "ret": "void",     "args": "const void *data, uint32_t len, uint8_t *out32", "group": "crypto" },
+    { "name": "s5_fw_hw_reboot",          "domain": "program",   "addr": "0x06878F74", "isa": "thumb", "kind": "func", "ret": "void",     "args": "void", "group": "hw" },
+    { "name": "s5_fw_icc_write",          "domain": "program",   "addr": "0x068DA728", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint16_t dst_ch_id, const void *buf, uint32_t len, int32_t timeout", "group": "ipc" },
+    { "name": "s5_fw_icc_reg_cb",         "domain": "program",   "addr": "0x068DA7B0", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint16_t local_ch_id, void *cb", "group": "ipc" },
 
     { "name": "s5_fw_osd_get_lang",         "domain": "postboot1", "addr": "0x073636A6", "isa": "thumb", "kind": "func", "ret": "uint8_t",          "args": "void", "group": "ui" },
     { "name": "s5_fw_osd_get_char",         "domain": "postboot1", "addr": "0x073636AC", "isa": "thumb", "kind": "func", "ret": "uint16_t",         "args": "uint32_t str_id, uint32_t char_idx", "group": "ui" },

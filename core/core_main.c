@@ -32,6 +32,8 @@ typedef struct {
 
 S5CoreState g_core_state;
 
+static void core_cold_reboot(void);
+
 static const S5CoreApi g_core_api = {
     .abi_major            = S5_PLUGIN_ABI_MAJOR,
     .struct_size          = (uint32_t)sizeof(S5CoreApi),
@@ -84,6 +86,22 @@ static const S5CoreApi g_core_api = {
     .kv_del               = s5_kv_del,
     .kv_clear_self        = s5_kv_clear_self,
     .kv_flush             = s5_kv_flush,
+    .file_validate_83     = s5_file_validate_83,
+    .file_open            = s5_file_open,
+    .file_read            = s5_file_read,
+    .file_write           = s5_file_write,
+    .file_close           = s5_file_close,
+    .fw_sha256            = s5_fw_sha256,
+    .hw_cold_reboot       = core_cold_reboot,
+    .net_set_enabled      = s5_net_set_enabled,
+    .net_is_enabled       = s5_net_is_enabled,
+    .net_get_status       = s5_net_get_status,
+    .net_tcp_listen       = s5_net_tcp_listen,
+    .net_tcp_unlisten     = s5_net_tcp_unlisten,
+    .net_tcp_connect      = s5_net_tcp_connect,
+    .net_tcp_send         = s5_net_tcp_send,
+    .net_tcp_close        = s5_net_tcp_close,
+    .net_poll             = s5_net_poll,
 };
 
 static volatile S5BootstrapEnv *s_boot_env       = 0;
@@ -103,6 +121,7 @@ static void core_hook_power_off(void) {
     void (*orig_tramp)(void) = s_next_power_off;
     if (__sync_lock_test_and_set(&s_powering_off, 1u) == 0u) {
         s5_log_str("[core] pwr_off -> unload for warm-boot reload\n");
+        s5_net_shutdown();
         s5_ui_shutdown();
         s5_hook_remove_all();
         s_hk_power_off = S5_HOOK_INVALID_ID;
@@ -126,11 +145,30 @@ static void core_hook_power_off(void) {
 }
 
 int core_shutdown(void) {
+    s5_net_shutdown();
     s5_ui_shutdown();
     s5_hook_remove_all();
     s_hk_power_off = S5_HOOK_INVALID_ID;
     s_next_power_off = 0;
     return (int)s5_hook_active_count();
+}
+
+/* Safe cold reboot: flush KV, disable Linux net bridge, tear down hooks,
+ * clear SRAM warm-boot flag (0x70029CF4 = 0), then invoke native 0x06878F74. */
+static void core_cold_reboot(void) {
+    s5_log_str("[core] cold_reboot requested\n");
+    (void)s5_kv_flush();
+    s5_net_shutdown();
+    s5_ui_shutdown();
+    s5_hook_remove_all();
+    s_hk_power_off = S5_HOOK_INVALID_ID;
+    s_next_power_off = 0;
+#ifndef S5_HOST_TEST
+    volatile uint8_t *warm_flag = (volatile uint8_t *)(uintptr_t)0x70029CF4u;
+    *warm_flag = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+    s5_fw_hw_reboot();
 }
 
 static void core_append_str(char *buf, uint32_t *pos, uint32_t cap, const char *s) {
@@ -185,6 +223,7 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     s5_hook_init();
     s5_ui_init();
     s5_kv_init(env->drive_idx);
+    s5_net_init();
     s5_plugin_mgr_init(&g_core_api);
 
     g_core_state.magic = CORE_MAGIC;

@@ -1,0 +1,15 @@
+#!/bin/sh
+# LumiMod DC-S5 Network Bridge (zero CPU/RAM/socket overhead until explicitly enabled by RTOS)
+case "$1" in
+  start)
+    if [ -x /usr/pvc/bin/s5netd ]; then
+      /usr/pvc/bin/s5netd >/dev/null 2>&1 &
+    fi
+    ;;
+  stop)
+    killall s5netd 2>/dev/null
+    ;;
+  *)
+    ;;
+esac
+exit 0

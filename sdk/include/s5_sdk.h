@@ -28,6 +28,11 @@ void s5_yield_ms(uint32_t ms);
 
 int s5_file_write_all(const char *path, const void *data, uint32_t len);
 int s5_file_read_all(const char *path, void *dst, uint32_t max_len, uint32_t *out_read);
+int s5_file_validate_83(const char *path);
+int s5_file_open(const char *path, uint32_t write_mode, uint32_t *out_fd);
+int s5_file_read(uint32_t fd, void *dst, uint32_t len, uint32_t *out_read);
+int s5_file_write(uint32_t fd, const void *src, uint32_t len, uint32_t *out_written);
+int s5_file_close(uint32_t fd);
 
 void s5_gfx_rect_rgba8(int32_t x, int32_t y, int32_t w, int32_t h,
                        uint8_t r, uint8_t g, uint8_t b, uint8_t a);

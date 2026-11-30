@@ -5,6 +5,7 @@
 #include "s5_hook.h"
 #include "s5_ui_abi.h"
 #include "s5_kv_abi.h"
+#include "s5_net_abi.h"
 
 /* ============================================================================
  * Lumix DC-S5 Relocatable Plugin ABI ("S5P1" / Core API v2) — Strictly Explicit LIST.TXT Only
@@ -113,6 +114,24 @@ typedef struct {
     int         (*kv_del)(S5KvHandle h, const char *key);
     int         (*kv_clear_self)(S5KvHandle h);
     int         (*kv_flush)(void);
+    /* Streaming FAT32-8.3-checked DMA-safe Filesystem + Crypto + Cold Reboot */
+    int         (*file_validate_83)(const char *path);
+    int         (*file_open)(const char *path, uint32_t write_mode, uint32_t *out_fd);
+    int         (*file_read)(uint32_t fd, void *dst, uint32_t len, uint32_t *out_read);
+    int         (*file_write)(uint32_t fd, const void *src, uint32_t len, uint32_t *out_written);
+    int         (*file_close)(uint32_t fd);
+    void        (*fw_sha256)(const void *data, uint32_t len, uint8_t *out32);
+    void        (*hw_cold_reboot)(void);
+    /* General-Purpose Cross-CPU Network Layer (0 overhead when disabled) */
+    int         (*net_set_enabled)(int enable);
+    int         (*net_is_enabled)(void);
+    int         (*net_get_status)(S5NetStatus *out);
+    int         (*net_tcp_listen)(uint16_t port, s5_net_accept_cb on_accept, s5_net_event_cb on_event, void *ctx);
+    int         (*net_tcp_unlisten)(int32_t listener_id);
+    int         (*net_tcp_connect)(uint32_t ipv4_be, uint16_t port, s5_net_event_cb on_event, void *ctx);
+    int         (*net_tcp_send)(int32_t conn_id, const void *data, uint32_t len);
+    int         (*net_tcp_close)(int32_t conn_id);
+    int         (*net_poll)(void);
 } S5CoreApi;
 
 typedef int (*s5_plugin_init_fn)(const S5CoreApi *api); /* return 0=ok */

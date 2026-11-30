@@ -977,6 +977,9 @@ void s5_ui_on_poll_tick(uint32_t elapsed_ms) {
     if (elapsed_ms == 0u) elapsed_ms = S5_UI_POLL_TICK_MS;
     g_ui_state.now_ms += elapsed_ms;
 
+    /* 0. Drive cross-CPU network ring (returns immediately when disabled -> 0 overhead) */
+    (void)s5_net_poll();
+
     int need_redraw = 0;
 
     /* 1. Toast expiration check */

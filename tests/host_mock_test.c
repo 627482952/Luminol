@@ -126,6 +126,22 @@ void     s5_fw_key_dispatch(uint32_t *ev) { (void)ev; }
 int      s5_fw_phys_key_gate(void) { return 0; }
 int      s5_fw_lv_style_gate(uint32_t s) { return s == 0x0Bu; }
 int32_t  s5_fw_rtos_dly_tsk(uint32_t ms) { (void)ms; return 0; }
+void     s5_fw_sha256(const void *d, uint32_t l, uint8_t *o) { (void)d; (void)l; memset(o, 0, 32); }
+void     s5_fw_hw_reboot(void) {}
+static uint32_t v_icc_kicks = 0u;
+static uint32_t v_icc_last_op = 0u;
+int32_t  s5_fw_icc_write(uint16_t ch, const void *buf, uint32_t len, int32_t timeout) {
+    (void)timeout;
+    assert(ch == S5_NET_ICC_CH_LINUX);
+    if (len >= sizeof(S5NetIccDoorbell)) {
+        S5NetIccDoorbell db;
+        memcpy(&db, buf, sizeof(db));
+        v_icc_last_op = db.op;
+    }
+    v_icc_kicks++;
+    return (int32_t)len;
+}
+int32_t  s5_fw_icc_reg_cb(uint16_t ch, void *cb) { (void)ch; (void)cb; return 0; }
 void     s5_ui_render_overlay(uint32_t dpy, uint32_t surf) { (void)dpy; (void)surf; }
 
 /* Real C function chain simulation for LIST.TXT tail-appended order */
@@ -557,10 +573,109 @@ static void test_kv_service(void) {
     assert(s5_kv_get_str(hb, "secret", v_str, sizeof(v_str), 0) == S5_KV_ERR_NOT_FOUND);
 }
 
+static uint8_t s_mock_net_shm[S5_NET_SHM_SIZE];
+static int32_t s_net_test_cid = -1;
+static char    s_net_test_rx[64];
+static uint32_t s_net_test_rx_len = 0u;
+static int     s_net_test_closed = 0;
+
+static void net_test_accept(void *ctx, int32_t lid, int32_t cid, uint32_t ip, uint16_t port) {
+    (void)ctx; (void)lid; (void)ip; (void)port;
+    s_net_test_cid = cid;
+}
+static void net_test_event(void *ctx, int32_t cid, uint32_t ev, const uint8_t *d, uint32_t len) {
+    (void)ctx; (void)cid;
+    if (ev == S5_NET_EV_DATA && s_net_test_rx_len + len < sizeof(s_net_test_rx)) {
+        memcpy(s_net_test_rx + s_net_test_rx_len, d, len);
+        s_net_test_rx_len += len;
+        s_net_test_rx[s_net_test_rx_len] = '\0';
+    } else if (ev == S5_NET_EV_CLOSED) {
+        s_net_test_closed = 1;
+    }
+}
+
+static void test_net_and_stream_fs(void) {
+    /* 1. Streaming FAT32 8.3 validation & read/write */
+    vsd_reset();
+    assert(s5_file_validate_83("A:\\S5_DK.BIN") == S5_OK);
+    assert(s5_file_validate_83("B:\\MODS\\NETSSH.S5P") == S5_OK);
+    assert(s5_file_validate_83("A:\\TOO_LONG_NAME.BIN") == S5_ERR_INVAL);
+    assert(s5_file_validate_83("A:\\BAD.CUBE") == S5_ERR_INVAL);
+    assert(s5_file_validate_83("A:\\BAD.DIR\\FILE.TXT") == S5_ERR_INVAL);
+    uint32_t fd = 0u, wn = 0u, rn = 0u;
+    assert(s5_file_open("A:\\TEST83.BIN", 1u, &fd) == S5_OK);
+    assert(s5_file_write(fd, "HELLO_NET", 9u, &wn) == S5_OK && wn == 9u);
+    assert(s5_file_close(fd) == S5_OK);
+    char rbuf[16] = { 0 };
+    assert(s5_file_open("A:\\TEST83.BIN", 0u, &fd) == S5_OK);
+    assert(s5_file_read(fd, rbuf, sizeof(rbuf), &rn) == S5_OK && rn == 9u);
+    assert(s5_file_close(fd) == S5_OK);
+    assert(memcmp(rbuf, "HELLO_NET", 9u) == 0);
+
+    /* 2. s5_net strict zero-overhead disabled check */
+    memset(s_mock_net_shm, 0xA5, sizeof(s_mock_net_shm));
+    v_icc_kicks = 0u;
+    s5_net_host_set_shm(s_mock_net_shm);
+    s5_net_init();
+    assert(s5_net_is_enabled() == 0);
+    assert(s5_net_poll() == 0);
+    assert(v_icc_kicks == 0u);
+    assert(s_mock_net_shm[0] == 0xA5u); /* SHM completely untouched when disabled! */
+    assert(s5_net_tcp_listen(2222u, net_test_accept, net_test_event, 0) == S5_NET_ERR_DISABLED);
+
+    /* 3. Enable -> ICC ENABLE kick, listen -> TX frame, simulated Linux accept/data/close -> callbacks */
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    assert(v_icc_kicks == 1u && v_icc_last_op == S5_NET_ICC_ENABLE);
+    S5NetShmHdr *hdr = (S5NetShmHdr *)s_mock_net_shm;
+    assert(hdr->magic == S5_NET_SHM_MAGIC && hdr->rtos_enabled == 1u);
+    hdr->linux_ready = 1u;
+    hdr->wifi_up = 1u;
+    hdr->ipv4_be = 0x0136A8C0u; /* 192.168.54.1 */
+    strcpy(hdr->if_name, "wlan0");
+
+    S5NetStatus st;
+    assert(s5_net_get_status(&st) == S5_NET_OK);
+    assert(st.enabled == 1u && st.linux_ready == 1u && st.wifi_up == 1u && st.ipv4_be == 0x0136A8C0u);
+
+    int lid = s5_net_tcp_listen(2222u, net_test_accept, net_test_event, 0);
+    assert(lid == 0 && hdr->tx_frames == 1u);
+
+    /* Inject ACCEPT_EV + RECV_DATA + CONN_CLOSED from simulated Linux into RX ring */
+    s_net_test_cid = -1; s_net_test_rx_len = 0u; s_net_test_closed = 0;
+    uint8_t *rx = s_mock_net_shm + S5_NET_RX_RING_OFF;
+    uint32_t pos = 0u;
+    S5NetFrameHdr fh;
+    S5NetAcceptEv aev = { 0, 0x0236A8C0u, 54321u, 0u };
+    fh.type = S5_NET_MSG_ACCEPT_EV; fh.len = (uint16_t)sizeof(aev); fh.handle = 3;
+    memcpy(rx + pos, &fh, sizeof(fh)); pos += sizeof(fh);
+    memcpy(rx + pos, &aev, sizeof(aev)); pos += (sizeof(aev) + 3u) & ~3u;
+
+    const char *msg = "SSH-2.0";
+    fh.type = S5_NET_MSG_RECV_DATA; fh.len = 7u; fh.handle = 3;
+    memcpy(rx + pos, &fh, sizeof(fh)); pos += sizeof(fh);
+    memcpy(rx + pos, msg, 7u); pos += (7u + 3u) & ~3u;
+
+    int32_t reason = 0;
+    fh.type = S5_NET_MSG_CONN_CLOSED; fh.len = 4u; fh.handle = 3;
+    memcpy(rx + pos, &fh, sizeof(fh)); pos += sizeof(fh);
+    memcpy(rx + pos, &reason, 4u); pos += 4u;
+    hdr->rx_head = pos;
+
+    assert(s5_net_poll() == 3);
+    assert(s_net_test_cid == 3 && s_net_test_rx_len == 7u && memcmp(s_net_test_rx, "SSH-2.0", 7u) == 0);
+    assert(s_net_test_closed == 1);
+
+    /* 4. Disable -> ICC DISABLE kick & back to 0 overhead */
+    assert(s5_net_set_enabled(0) == S5_NET_OK);
+    assert(v_icc_last_op == S5_NET_ICC_DISABLE && s5_net_is_enabled() == 0);
+    assert(hdr->rtos_enabled == 0u);
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
     test_kv_service();
-    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store & Prune\n");
+    test_net_and_stream_fs();
+    printf("[PASS] Tier 1 Host Tests: Hook Engine + UI Framework + KV A/B Store + s5_net (0-overhead) & Stream 8.3 FS\n");
     return 0;
 }

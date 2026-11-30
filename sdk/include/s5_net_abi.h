@@ -1,0 +1,184 @@
+#ifndef S5_NET_ABI_H
+#define S5_NET_ABI_H
+
+#include <stdint.h>
+
+/* ============================================================================
+ * Lumix DC-S5 (MC801 V2.9) General-Purpose Cross-CPU Network Layer ABI (s5_net)
+ *
+ * Bridges CPU0~2 RTOS (S5_DK.BIN + .s5p plugins) and CPU3 ARM Linux 3.18.18
+ * (MT6630 Wi-Fi + TCP/IP stack) via:
+ *   - Control doorbell : Unused Panasonic ICC Channel 2 (0xC002 <-> /dev/icc2, SGI14)
+ *   - High-speed data  : 128 KiB uncached shared-memory dual ring @ 0x87A00000
+ *                        (07_postboot3 tail cave: 0B NAND patch, 0B from S5_DK.BIN)
+ *
+ * Strict Zero-Overhead Guarantee when disabled:
+ *   - RTOS  : enabled == 0 -> s5_net_poll() returns immediately; no ICC/SHM traffic.
+ *   - Linux : s5netd blocks inside kernel read(/dev/icc2) with 0% CPU, 0 open sockets,
+ *             and 0 /dev/mem mappings until RTOS explicitly sends S5_NET_ICC_ENABLE.
+ * ============================================================================ */
+
+#define S5_NET_SHM_MAGIC          0x544E3553u /* "S5NT" */
+#define S5_NET_SHM_VERSION        1u
+
+#define S5_NET_ICC_CH_LINUX       0xC002u     /* CPU3 /dev/icc2 (unused by Panasonic) */
+#define S5_NET_ICC_DEV_PATH       "/dev/icc2"
+#define S5_NET_ICC_IOCTL_TIMEOUT  0x5C01u     /* libicc.so verified ioctl cmd */
+
+/* 128 KiB uncached Bank-0 RAM right after high_tramp_pool (0x879F7900..0x879FB8FF) */
+#define S5_NET_SHM_PHYS_ADDR      0x87A00000u
+#define S5_NET_SHM_SIZE           0x00020000u /* 128 KiB */
+#define S5_NET_SHM_HDR_SIZE       0x00001000u /*   4 KiB header */
+#define S5_NET_RTOS_SCRATCH_OFF   0x00001000u /*   4 KiB RTOS RX staging (saves 4 KiB S5_DK.BIN .bss!) */
+#define S5_NET_TX_RING_OFF        0x00002000u /* RTOS -> Linux (56 KiB) */
+#define S5_NET_TX_RING_CAP        (56u * 1024u)
+#define S5_NET_RX_RING_OFF        0x00010000u /* Linux -> RTOS (64 KiB) */
+#define S5_NET_RX_RING_CAP        (64u * 1024u)
+
+#define S5_NET_MAX_LISTENERS      4u
+#define S5_NET_MAX_CONNS          8u
+#define S5_NET_MAX_FRAME_PAYLOAD  4096u
+
+/* Error codes */
+#define S5_NET_OK                 (0)
+#define S5_NET_ERR_DISABLED       (-1)
+#define S5_NET_ERR_INVAL          (-2)
+#define S5_NET_ERR_FULL           (-3)
+#define S5_NET_ERR_NOT_FOUND      (-4)
+#define S5_NET_ERR_IO             (-5)
+#define S5_NET_ERR_AGAIN          (-6)
+
+/* ICC doorbell opcodes (16-byte packet sent over /dev/icc2) */
+#define S5_NET_ICC_ENABLE         1u
+#define S5_NET_ICC_DISABLE        2u
+#define S5_NET_ICC_KICK           3u
+
+typedef struct {
+    uint32_t magic;    /* S5_NET_SHM_MAGIC */
+    uint32_t op;       /* S5_NET_ICC_* */
+    uint32_t shm_phys; /* Physical address of S5NetShm (0x87A00000) */
+    uint32_t shm_size; /* S5_NET_SHM_SIZE (0x20000) */
+} S5NetIccDoorbell;
+
+/* Shared memory header at offset 0 of S5_NET_SHM_PHYS_ADDR (padded to 4 KiB) */
+typedef struct {
+    volatile uint32_t magic;        /* S5_NET_SHM_MAGIC */
+    volatile uint32_t version;      /* S5_NET_SHM_VERSION */
+    volatile uint32_t rtos_enabled; /* 1 when RTOS network layer is enabled */
+    volatile uint32_t linux_ready;  /* 1 when Linux s5netd has mapped SHM & entered loop */
+
+    volatile uint32_t wifi_up;      /* 1 when wlan0 has an IPv4 address */
+    volatile uint32_t ipv4_be;      /* IPv4 address in network byte order */
+    char              if_name[16];  /* e.g. "wlan0" */
+
+    /* SPSC TX Ring (RTOS -> Linux): RTOS updates tx_head, Linux updates tx_tail */
+    volatile uint32_t tx_head;
+    volatile uint32_t tx_tail;
+    uint32_t          tx_cap;       /* S5_NET_TX_RING_CAP */
+    uint32_t          tx_pad;
+
+    /* SPSC RX Ring (Linux -> RTOS): Linux updates rx_head, RTOS updates rx_tail */
+    volatile uint32_t rx_head;
+    volatile uint32_t rx_tail;
+    uint32_t          rx_cap;       /* S5_NET_RX_RING_CAP */
+    uint32_t          rx_pad;
+
+    /* Diagnostics */
+    volatile uint32_t tx_frames;
+    volatile uint32_t rx_frames;
+    volatile uint32_t tx_bytes;
+    volatile uint32_t rx_bytes;
+    volatile uint32_t drops;
+    volatile uint32_t linux_ticks;
+} S5NetShmHdr;
+
+/* Ring frame header (8 bytes; followed by `len` payload bytes, padded to 4B boundary) */
+typedef struct {
+    uint16_t type;    /* S5_NET_MSG_* */
+    uint16_t len;     /* 0..S5_NET_MAX_FRAME_PAYLOAD */
+    int32_t  handle;  /* listener_id or conn_id */
+} S5NetFrameHdr;
+
+/* RTOS -> Linux ring message types */
+#define S5_NET_MSG_LISTEN_REQ     0x0001u /* payload: S5NetListenReq */
+#define S5_NET_MSG_LISTEN_CLOSE   0x0002u /* payload: empty */
+#define S5_NET_MSG_CONNECT_REQ    0x0003u /* payload: S5NetConnectReq */
+#define S5_NET_MSG_SEND_DATA      0x0004u /* payload: raw bytes */
+#define S5_NET_MSG_CLOSE_CONN     0x0005u /* payload: empty */
+#define S5_NET_MSG_QUERY_WIFI     0x0006u /* payload: empty */
+#define S5_NET_MSG_WIFI_CTRL      0x0007u /* reserved for Phase 2 background Wi-Fi */
+
+/* Linux -> RTOS ring message types */
+#define S5_NET_MSG_WIFI_STATUS    0x8001u /* payload: S5NetWifiStatusPayload */
+#define S5_NET_MSG_LISTEN_ACK     0x8002u /* payload: int32_t rc */
+#define S5_NET_MSG_ACCEPT_EV      0x8003u /* payload: S5NetAcceptEv */
+#define S5_NET_MSG_CONNECT_ACK    0x8004u /* payload: int32_t rc */
+#define S5_NET_MSG_RECV_DATA      0x8005u /* payload: raw bytes */
+#define S5_NET_MSG_CONN_CLOSED    0x8006u /* payload: int32_t reason */
+
+typedef struct {
+    uint16_t port;
+    uint16_t backlog;
+} S5NetListenReq;
+
+typedef struct {
+    uint32_t ipv4_be;
+    uint16_t port;
+    uint16_t reserved;
+} S5NetConnectReq;
+
+typedef struct {
+    uint8_t  wifi_up;
+    uint8_t  reserved[3];
+    uint32_t ipv4_be;
+    char     if_name[16];
+} S5NetWifiStatusPayload;
+
+typedef struct {
+    int32_t  listener_id;
+    uint32_t peer_ipv4_be;
+    uint16_t peer_port;
+    uint16_t reserved;
+} S5NetAcceptEv;
+
+/* Public status snapshot returned by api->net_get_status() */
+typedef struct {
+    uint8_t  enabled;       /* 1 if RTOS network layer enabled */
+    uint8_t  linux_ready;   /* 1 if Linux s5netd acknowledged SHM */
+    uint8_t  wifi_up;       /* 1 if wlan0 has valid IPv4 */
+    uint8_t  active_conns;  /* active TCP connection count */
+    uint32_t ipv4_be;       /* network byte order (e.g. 192.168.54.1) */
+    uint32_t tx_bytes;
+    uint32_t rx_bytes;
+    char     if_name[16];
+} S5NetStatus;
+
+/* Event types delivered to plugin callbacks */
+#define S5_NET_EV_CONNECTED       1u
+#define S5_NET_EV_DATA            2u
+#define S5_NET_EV_CLOSED          3u
+#define S5_NET_EV_TICK            4u /* Fired per poll tick ONLY for active conns when enabled */
+
+typedef void (*s5_net_accept_cb)(void *ctx, int32_t listener_id, int32_t conn_id,
+                                 uint32_t peer_ipv4_be, uint16_t peer_port);
+typedef void (*s5_net_event_cb)(void *ctx, int32_t conn_id, uint32_t ev_type,
+                                const uint8_t *data, uint32_t len);
+
+/* Core runtime API (implemented in sdk/src/s5_net.c) */
+void s5_net_init(void);
+void s5_net_shutdown(void);
+int  s5_net_set_enabled(int enable);
+int  s5_net_is_enabled(void);
+int  s5_net_get_status(S5NetStatus *out);
+int  s5_net_tcp_listen(uint16_t port, s5_net_accept_cb on_accept, s5_net_event_cb on_event, void *ctx);
+int  s5_net_tcp_unlisten(int32_t listener_id);
+int  s5_net_tcp_connect(uint32_t ipv4_be, uint16_t port, s5_net_event_cb on_event, void *ctx);
+int  s5_net_tcp_send(int32_t conn_id, const void *data, uint32_t len);
+int  s5_net_tcp_close(int32_t conn_id);
+int  s5_net_poll(void);
+
+#ifdef S5_HOST_TEST
+void s5_net_host_set_shm(void *shm_base);
+#endif
+
+#endif /* S5_NET_ABI_H */

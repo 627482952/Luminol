@@ -399,6 +399,7 @@ def main() -> None:
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_sdk_core.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_hook.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_kv.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_net.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c"),
         str(DEVKIT_ROOT / "tests" / "host_mock_test.c"),
         "-o", str(host_exe),
@@ -421,6 +422,7 @@ def main() -> None:
                 DEVKIT_ROOT / "sdk" / "src" / "s5_sdk_core.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_hook.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_kv.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_net.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_render.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_plugin_mgr.c",
@@ -472,6 +474,7 @@ def main() -> None:
             "v_patch.s5p\n"
             "# Optional plugins (uncomment to enable in Luminol):\n"
             "# sfx.s5p\n"
+            "# netssh.s5p  # Wi-Fi SSH-2.0 (reboot/get_file/send_file; requires S5___V29_DEVKIT_NET.bin)\n"
             "# neontst.s5p\n"
         )
         (mods_out_dir / "LIST.TXT").write_text(default_list, encoding="utf-8")
@@ -492,6 +495,7 @@ def main() -> None:
                 for k in (
                     "s5_devkit_main", "g_core_state", "g_plugin_ledger", "g_ui_state", "g_kv_state",
                     "core_shutdown", "s5_plugin_trace_clear", "s5_ui_on_poll_tick",
+                    "s5_net_set_enabled", "s5_net_poll",
                 )
                 if k in mod_syms
             },
@@ -566,7 +570,7 @@ def main() -> None:
 
     extra_suites: list[str] = []
     if args.with_plugin_tests or args.all_tests:
-        extra_suites.extend(["neon", "vpatch", "lut17", "sfx"])
+        extra_suites.extend(["neon", "vpatch", "lut17", "sfx", "netssh"])
     if args.with_pvc03v or args.all_tests:
         extra_suites.append("pvc03v")
     if extra_suites:
