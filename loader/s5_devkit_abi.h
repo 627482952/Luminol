@@ -12,13 +12,13 @@
  *   0x070F8000..0x070F9FFF (  8 KB) : LOCKED — lumix-s5-safe-updater In-Camera Gate v2.1 (5,224 B)
  *   0x070FA000..0x070FBFFF (  8 KB) : Stage-1 Minimal Bootstrapper (ZERO hardcoded feature hooks!)
  *   0x070FC000..0x070FFFFF ( 16 KB) : S5BootstrapEnv (+0x0000), Spinlock (+0x0100), 4KB DMA (+0x0400)
- *   0x07100000..0x071DFFFF (896 KB) : Hot-pluggable SD module A:\S5_DK.BIN (or B:\, <= Stage-1 1MB cap)
- *   0x071E0000..0x071FFFFF (128 KB) : Plugin Arena 1 (reclaimed from 1MB Core slot tail)
+ *   0x07100000..0x0713FFFF (256 KB) : Hot-pluggable SD module A:\S5_DK.BIN (~32KB payload + ~85KB bss, official FDL font)
+ *   0x07140000..0x071FFFFF (768 KB) : Plugin Arena 1 (contiguous RWX reclaimed from 1MB Core slot tail)
  *   0x07200000..0x07201FFF (  8 KB) : App/UI shared runtime state
  *   0x07202000..0x07203FFF (  8 KB) : S5BootGuard (+0x00) & 4KB diagnostic ring log (+0x40)
  *                                     (safely inside 03_program cave — avoids 20_osdover @ 0x0F000000!)
  *   0x07204000..0x07204FFF (  4 KB) : Low-VA Dynamic Hook Trampoline Pool (128 x 32B slots = 2x max hooks)
- *   0x07205000..0x07266FFF (392 KB) : Plugin Arena 0 primary (total 3-segment arena = 628 KB RWX)
+ *   0x07205000..0x07266FFF (392 KB) : Plugin Arena 0 primary (total 3-segment arena = 1,268 KB RWX)
  *
  * High-VA Dynamic Hook Trampoline Pool (07_postboot3.bin tail RWX cave — 0 bytes patched in NAND!):
  *   0x879F7900..0x879FB8FF ( 16 KB) : High-VA Dynamic Hook Trampoline Pool (512 x 32B slots)

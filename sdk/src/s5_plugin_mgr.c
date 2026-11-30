@@ -16,15 +16,10 @@ S5PluginLedger g_plugin_ledger;
 
 static const S5CoreApi *s_core_api = 0;
 static char             s_list_buf[2048];
-static uint8_t          s_io_buf[1024] __attribute__((aligned(32)));
+static uint8_t          s_io_buf[8192] __attribute__((aligned(32)));
 
 static uint32_t plg_crc32_update(uint32_t crc, const uint8_t *buf, uint32_t len) {
-    for (uint32_t i = 0u; i < len; ++i) {
-        crc ^= buf[i];
-        for (uint32_t b = 0u; b < 8u; ++b)
-            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
-    }
-    return crc;
+    return s5_crc32_update(crc, buf, len);
 }
 
 static uint32_t plg_strlen(const char *s) {
@@ -81,7 +76,7 @@ static uint32_t plg_fs_read_exact(uint32_t fd, uint8_t *dst, uint32_t len) {
         if (s5_fw_fs_read(fd, s_io_buf, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u)
             break;
         s5_dcache_clean_inv((uint32_t)(uintptr_t)s_io_buf, stat[1]);
-        for (uint32_t i = 0u; i < stat[1]; ++i) dst[off + i] = s_io_buf[i];
+        __builtin_memcpy(dst + off, s_io_buf, stat[1]);
         off += stat[1];
         if (stat[1] < chunk) break;
     }
@@ -207,8 +202,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
 
     /* Zero .bss (also wipes the temporary reloc table!) */
     uint32_t clear_tail = (hdr.bss_size > reloc_bytes) ? hdr.bss_size : reloc_bytes;
-    for (uint32_t i = 0u; i < clear_tail; ++i)
-        dst[hdr.payload_size + i] = 0u;
+    __builtin_memset(dst + hdr.payload_size, 0, clear_tail);
 
     s5_icache_sync_smp(load_base, image_bytes);
 

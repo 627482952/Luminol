@@ -77,7 +77,8 @@
 #define MODE_OFF               0
 #define MAX_SD_LUTS            256u
 #define AUTO_SCAN_MAX          100u
-#define AUTO_SCAN_MISS_LIMIT   10u
+#define AUTO_SCAN_MISS_LIMIT   3u
+#define AUTO_SCAN_EMPTY_LIMIT  2u
 
 typedef struct {
     char    fname[13];   /* Strict FAT32 8.3 filename (e.g. "001.S5L" / "KODAK23.S5L") */
@@ -725,7 +726,9 @@ static void scan_sd_luts(void) {
     scan_manifest_file("A:\\LUT\\LIST.TXT", 0);
     scan_manifest_file("B:\\LUT\\LIST.TXT", 1);
 
-    /* 2. Zero-config numbered auto-scan: 001.S5L .. 100.S5L (early stop after 10 empty slots) */
+    /* 2. Zero-config numbered auto-scan: 001.S5L .. 100.S5L
+     *    Fast early-stop on empty cards (2 misses if catalog still empty, 3 misses once found)
+     *    to avoid 20+ slow empty-slot B:\ fs_open probes during boot! */
     uint32_t consec_miss = 0u;
     for (uint32_t n = 1u; n <= AUTO_SCAN_MAX && s_catalog_cnt < MAX_SD_LUTS; ++n) {
         char num[12];
@@ -736,7 +739,8 @@ static void scan_sd_luts(void) {
         if (try_add_catalog_entry(num, 0)) {
             consec_miss = 0u;
         } else {
-            if (++consec_miss >= AUTO_SCAN_MISS_LIMIT)
+            uint32_t lim = (s_catalog_cnt == 0u) ? AUTO_SCAN_EMPTY_LIMIT : AUTO_SCAN_MISS_LIMIT;
+            if (++consec_miss >= lim)
                 break;
         }
     }

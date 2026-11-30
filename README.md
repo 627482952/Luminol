@@ -36,7 +36,7 @@
 
 3. **独立可重定位插件 (`A:\MODS\*.s5p`, `"S5P1"` 格式)**
    - 链接基址 `0x00000000`，通过 `-mword-relocations -Wl,--emit-relocs` 编译并自动审计全量重定位表（仅允许 PC 相对重定位和 `R_ARM_ABS32` / `R_ARM_TARGET1`）。
-   - 加载器将其载入 **3 段合计 `628 KB` RWX 插件竞技场**（`0x07205000` 392K + `0x071E0000` 128K + `0x070DD000` 108K，Best-Fit 自动排布），逐项完成 IEEE CRC32 校验、基址重定位、`bss` 清零、4 核 I-Cache 同步（`ICIALLUIS`），并按 `LIST.TXT` 顺序调用 `s5_plugin_init(const S5CoreApi *api)`。
+   - 加载器将其载入 **3 段合计 `1,268 KB`（`1.24 MiB`）RWX 插件竞技场**（`0x07205000` 392K + `0x07140000` 768K + `0x070DD000` 108K，Best-Fit 自动排布），逐项完成 IEEE CRC32 校验、基址重定位、`bss` 清零、4 核 I-Cache 同步（`ICIALLUIS`），并按 `LIST.TXT` 顺序调用 `s5_plugin_init(const S5CoreApi *api)`。
 
 ## SD 卡部署结构（⚠️ 强制 FAT32 严格 8.3 文件名规范）
 

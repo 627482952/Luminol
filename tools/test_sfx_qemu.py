@@ -55,10 +55,10 @@ ARENA_LO          = 0x07205000
 ARENA_HI          = 0x07267000
 ARENA_SEGMENTS    = (
     (0x07205000, 0x07267000),  # Arena 0: 392 KiB primary
-    (0x071E0000, 0x07200000),  # Arena 1: 128 KiB core-tail
+    (0x07140000, 0x07200000),  # Arena 1: 768 KiB core-tail (reclaimed via native FDL font!)
     (0x070DD000, 0x070F8000),  # Arena 2: 108 KiB pre-gate 03_program cave
 )
-ARENA_TOTAL_BYTES = sum(hi - lo for lo, hi in ARENA_SEGMENTS)  # 643,072 B (628 KiB)
+ARENA_TOTAL_BYTES = sum(hi - lo for lo, hi in ARENA_SEGMENTS)  # 1,298,432 B (1,268 KiB)
 SOUND_SLOTS       = 28
 SOUND_ENTRY_SZ    = 32
 SFX_TAIL_BYTES    = 2048
@@ -311,21 +311,21 @@ def main() -> None:
         # ======================================================================
         neontst_bin = args.mods_dir / "neontst.s5p"
         neontst_raw = neontst_bin.read_bytes()
-        # Craft a valid 114 KiB .s5p (strict 8.3 "pad112k.s5p") by expanding neontst's .bss to 108 KiB;
-        # Best-Fit MUST place it into Arena 1 (0x071E0000, 128K) since > 108K Arena 2 and < 392K Arena 0!
+        # Craft a valid ~406 KiB .s5p (strict 8.3 "pad400k.s5p") by expanding neontst's .bss to 400 KiB;
+        # Best-Fit MUST place it into 768 KiB Arena 1 (0x07140000..0x071FFFFF) since > 392K Arena 0 & > 108K Arena 2!
         pad_hdr = bytearray(neontst_raw[:32])
-        struct.pack_into("<I", pad_hdr, 16, 108 * 1024)  # bss_size = 108 KiB (CRC covers payload+relocs only)
-        pad112k_bytes = bytes(pad_hdr) + neontst_raw[32:]
+        struct.pack_into("<I", pad_hdr, 16, 400 * 1024)  # bss_size = 400 KiB (CRC covers payload+relocs only)
+        pad400k_bytes = bytes(pad_hdr) + neontst_raw[32:]
         gate_before = prog_bytes[0x070F8000 - 0x06280000 : 0x070F8000 - 0x06280000 + 64]
 
         sd_multi = {
             "A:\\S5_DK.BIN":         mod_bin.read_bytes(),
-            "A:\\MODS\\LIST.TXT":    b"lut17.s5p\nv_patch.s5p\nsfx.s5p\nneontst.s5p\npad112k.s5p\n",
+            "A:\\MODS\\LIST.TXT":    b"lut17.s5p\nv_patch.s5p\nsfx.s5p\nneontst.s5p\npad400k.s5p\n",
             "A:\\MODS\\lut17.s5p":   lut17_bin.read_bytes(),
             "A:\\MODS\\v_patch.s5p": vpatch_bin.read_bytes(),
             "A:\\MODS\\sfx.s5p":     sfx_bin.read_bytes(),
             "A:\\MODS\\neontst.s5p": neontst_raw,
-            "A:\\MODS\\pad112k.s5p": pad112k_bytes,
+            "A:\\MODS\\pad400k.s5p": pad400k_bytes,
             "A:\\SFX\\01.WAV":       wav_01,
         }
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_sfx_multi") as qb:
@@ -345,22 +345,22 @@ def main() -> None:
             led = vq.read_ledger(g, ledger_addr)
             assert led["loaded_count"] == 5 and led["failed_count"] == 0, f"Expected 5 plugins loaded, got {led}"
             assert [r["name"] for r in led["records"][:5]] == [
-                "lut17.s5p", "v_patch.s5p", "sfx.s5p", "neontst.s5p", "pad112k.s5p",
+                "lut17.s5p", "v_patch.s5p", "sfx.s5p", "neontst.s5p", "pad400k.s5p",
             ]
             assert led["trace"] == "VS", f"Expected trace 'VS', got {led['trace']!r}"
-            assert led["arena_used"] > 389_120, f"Expected > 380 KiB loaded across arenas, got {led['arena_used']}"
+            assert led["arena_used"] > 750_000, f"Expected > 750 KB loaded across arenas, got {led['arena_used']}"
             assert led["arena_used"] <= ARENA_TOTAL_BYTES, f"Arena overflow: {led['arena_used']}"
             recs = {r["name"]: r for r in led["records"][:5]}
-            # Best-Fit placement trace:
-            #   1. lut17 (~204K) -> Arena 0 (392K -> ~188K free)
-            #   2. v_patch (~4K) -> Arena 2 (108K -> ~104K free, smallest fitting)
-            #   3. sfx (~154K)   -> Arena 0 (~188K -> ~34K free)
-            #   4. neontst (~11K)-> Arena 0 (~34K < 104K < 128K, packs Arena 0 tail!)
-            #   5. pad112k (114K)-> Arena 1 (128K, only remaining segment >= 114K!)
+            # Best-Fit placement trace across 1,268 KiB (392K + 768K + 108K):
+            #   1. lut17 (~204K) -> Arena 0 (392K < 768K, smallest fitting -> ~188K free)
+            #   2. v_patch (~4K) -> Arena 2 (108K smallest fitting -> ~104K free)
+            #   3. sfx (~154K)   -> Arena 0 (~188K < 768K -> ~34K free)
+            #   4. neontst (~11K)-> Arena 0 (~34K < 104K < 768K, packs Arena 0 tail!)
+            #   5. pad400k (406K)-> Arena 1 (768K @ 0x07140000, only segment >= 406K!)
             assert 0x07205000 <= recs["lut17.s5p"]["load_base"] < 0x07267000, f"lut17 not in Arena 0: {recs['lut17.s5p']}"
             assert 0x07205000 <= recs["sfx.s5p"]["load_base"] < 0x07267000, f"sfx not in Arena 0: {recs['sfx.s5p']}"
             assert 0x07205000 <= recs["neontst.s5p"]["load_base"] < 0x07267000, f"neontst not packed into Arena 0 tail: {recs['neontst.s5p']}"
-            assert 0x071E0000 <= recs["pad112k.s5p"]["load_base"] < 0x07200000, f"pad112k not in Arena 1: {recs['pad112k.s5p']}"
+            assert 0x07140000 <= recs["pad400k.s5p"]["load_base"] < 0x07200000, f"pad400k not in 768K Arena 1: {recs['pad400k.s5p']}"
             assert 0x070DD000 <= recs["v_patch.s5p"]["load_base"] < 0x070F8000, f"v_patch not in Arena 2: {recs['v_patch.s5p']}"
             assert g.rmem(0x070F8000, 64) == gate_before, "Safe-Updater v2.1 gate @ 0x070F8000 was touched!"
 
@@ -397,8 +397,8 @@ def main() -> None:
             env_loaded = g.rmem(0x070FC000 + 0x0C, 1)[0]
             assert env_loaded == 0, f"Expected env->loaded==0 after warm-reboot teardown, got {env_loaded}"
             print(
-                f"[PASS] QEMU Test 5 (5-Plugin 3-Segment Arena [A0:lut17+sfx+neontst | A1:pad112k | A2:v_patch] + Warm-Reboot): "
-                f"arena={led['arena_used']:,}/{ARENA_TOTAL_BYTES:,} B (>380K!), gate@0x070F8000 intact, 28 slots + hooks restored!"
+                f"[PASS] QEMU Test 5 (5-Plugin 3-Segment 1.24 MiB Arena [A0:lut17+sfx+neontst | A1:pad400k | A2:v_patch] + Warm-Reboot): "
+                f"arena={led['arena_used']:,}/{ARENA_TOTAL_BYTES:,} B (>750K!), gate@0x070F8000 intact, 28 slots + hooks restored!"
             )
 
     dt = round(time.perf_counter() - t0, 2)

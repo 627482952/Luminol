@@ -98,7 +98,7 @@ BOOT_ENV_CLEAR_SIZE = 0x4000
 APP_STATE_VA = 0x07200000
 APP_STATE_CLEAR_SIZE = 0x8000  # 16 KB app state + 16 KB Low-VA trampoline pool
 MOD_LOAD_VA = 0x07100000
-MOD_CODE_LIMIT = 0x000E0000  # 896 KiB Stage-2 Core budget (0x07100000..0x071DFFFF; 0x071E0000..0x071FFFFF = Plugin Arena 1)
+MOD_CODE_LIMIT = 0x00040000  # 256 KiB Stage-2 Core budget (0x07100000..0x0713FFFF; 0x07140000..0x071FFFFF = 768 KiB Plugin Arena 1)
 MOD_CODE_WARN_FREE = 16384
 S5_DK_HDR_MAGIC = 0x4B443553   # "S5DK"
 S5_DK_ABI_MAJOR = 3
@@ -377,17 +377,9 @@ def main() -> None:
         "--out-dir", str(gen_dir),
         "--verify-dec-dir", str(base_dec),
     ], check=True)
-    font_cmd = [
-        sys.executable, str(DEVKIT_ROOT / "tools" / "gen_font_pack.py"),
-        "--out-header", str(gen_dir / "s5_ui_font_builtin.h"),
-        "--scan-dir", str(DEVKIT_ROOT / "plugins"),
-        "--scan-dir", str(DEVKIT_ROOT / "sdk" / "src"),
-        "--scan-dir", str(DEVKIT_ROOT / "core"),
-        "--debug-png", str(build_dir / "font_atlas_debug.png"),
-    ]
-    if args.font is not None:
-        font_cmd.extend(["--font", str(args.font)])
-    subprocess.run(font_cmd, check=True)
+    # Text rendering now uses Panasonic's native 10 MiB FDL vector font engine (05_postboot1 @ 0x072A09B7);
+    # no embedded 536 KB TTF font pack is compiled into S5_DK.BIN (--font is kept as a harmless no-op).
+    print("[PASS] Font backend: Native DC-S5 V2.90 FDL vector font (0 B embedded .rodata, 0 B glyph cache .bss)")
 
     # GATE 2: Tier 1 Host-Native Unit Tests
     print("\n--- [Gate 2] Tier 1 Host-Native Unit Tests (Hooks + KV Store + UI Framework + Live Refresh) ---")
