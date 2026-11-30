@@ -490,10 +490,17 @@ class OpenVGCanvas:
         # Flip bottom-up rows to top-down for framebuffer compositing
         sub_full = np.concatenate(rows, axis=0)[::-1, :, :].astype(np.float32) / 255.0
         m = self.matrices[0x1401]
+        sc_x, sc_y = float(m[0]), float(m[4])
+        dw = max(1, int(round(sw * sc_x)))
+        dh = max(1, int(round(sh * sc_y)))
+        if dw != sw or dh != sh:
+            ys = np.clip((np.arange(dh) * sh) // dh, 0, sh - 1)
+            xs = np.clip((np.arange(dw) * sw) // dw, 0, sw - 1)
+            sub_full = sub_full[ys[:, None], xs[None, :]]
         dx = int(round(m[6]))
-        dy = self.h - int(round(m[7])) - sh
+        dy = self.h - int(round(m[7])) - dh
         cx0, cy0 = max(0, dx), max(0, dy)
-        cx1, cy1 = min(self.w, dx + sw), min(self.h, dy + sh)
+        cx1, cy1 = min(self.w, dx + dw), min(self.h, dy + dh)
         if cx0 >= cx1 or cy0 >= cy1:
             return
         sub = sub_full[cy0 - dy:cy1 - dy, cx0 - dx:cx1 - dx]

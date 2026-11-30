@@ -6,25 +6,30 @@ S5___V29_DEVKIT_BASE.bin + S5_DK.BIN against the real 28-slot sound descriptor
 table (`0x06E35100`, 28 x 32 B) in `03_program.bin`:
 
   1. Boot sfx.s5p + OpenVG 960x640 UI rendering ("对焦与全局" & "28槽管理")
-     -> out/sfx_ui.png & out/sfx_ui_slots.png, asserting 0 OpenVG state leaks.
+     -> out/sfx_ui.png & out/sfx_ui_slots.png, asserting 0 OpenVG state leaks and
+     compact arena footprint (< 20 KiB, down from 154 KiB!).
   2. DMA-Safe Focus Beep Mute (slots 1/2/3):
-     - ON: addr & addr2 point to 32B-aligned all-zero buffer inside plugin arena
-       (0x07205000..0x07266FFF, ZERO touches to 0x0F000000 osdover!), stock size
-       (0x3880) strictly preserved (never 0), full 2*size + 2048 B zero-verified.
+     - ON: addr & addr2 point to 0x079FC000 (32 KiB all-zero silence buffer in
+       verified 07_postboot3 tail cave, ZERO touches to 0x0F000000 osdover!),
+       stock size (0x3880) strictly preserved (never 0), full 32 KiB zero-verified.
      - OFF: slots 1/2/3 restored byte-exact to stock.
-  3. Built-in Pure-Integer RIFF/WAVE Loader & 16.16 Linear Resampler:
-     - A:\SFX\01.WAV (44.1 kHz 16-bit mono): bit-exact PCM copy + 2,048 B zero tail.
-     - A:\SFX\20.WAV (22.05 kHz 16-bit stereo): (L+R)>>1 downmix + 2x linear resample
-       within <= 2 LSB + 2,048 B zero tail.
-     - B:\SFX\04.WAV: Card Slot 2 fallback verified + 2,048 B zero tail.
+  3. 4 KiB Streaming RIFF/WAVE Loader & Native 48,000 Hz 16.16 Linear Resampler
+     into 3.50 MiB Cave (0x07A04000..0x07D7BFFF):
+     - A:\SFX\01.WAV (48 kHz 16-bit mono): bit-exact PCM copy + 1x hw_size (no half-size hack) + 2 KiB tail.
+     - A:\SFX\20.WAV (24 kHz 16-bit stereo): (L+R)>>1 downmix + 2x linear resample
+       within <= 2 LSB + 2 KiB zero tail.
+     - A:\SFX\06.WAV (1.0 s 48 kHz mono = 96,000 B > old 32 KiB cap!): proves 4 KiB
+       streaming loader handles large WAVs cleanly into the 3.47 MiB cave pool!
+     - B:\SFX\04.WAV: Card Slot 2 fallback verified + 2 KiB zero tail.
      - A:\SFX\05.WAV: Corrupt WAV header cleanly rejected (slot 5 stays stock).
+     - A:\SFX\07.WAV: > 3.0 s WAV (3.1 s = 297,600 B) cleanly rejected (slot 7 stays stock).
   4. 28-Slot Management Actions:
-     - "试听当前槽位" invokes s5_fw_audio_play_ex(0x0647994C) with exact (slot=1, arg=0).
-     - "恢复当前槽原厂" restores slot 1 only while slots 20 & 4 stay custom.
+     - "试听当前槽位" invokes AUDIO_PlaySound(0x06479B38) with exact (slot=1, vol=2).
+     - "恢复当前槽原厂" restores slot 1 only while slots 20, 6 & 4 stay custom.
      - "恢复全部原厂音" restores all 28 slots (896 B) byte-exact to stock.
   5. 5-Plugin 3-Segment 1.24 MiB Arena Coexistence + Warm-Reboot Teardown:
-     - Verifies 5 plugins (~789 KB > 750 KB) pack across Arena 0 (392K) + Arena 1 (768K)
-       + Arena 2 (108K) with Safe-Updater v2.1 gate @ 0x070F8000 untouched.
+     - Verifies 5 plugins pack across Arena 0 (392K) + Arena 1 (768K) + Arena 2 (108K)
+       with Safe-Updater v2.1 gate @ 0x070F8000 untouched.
      - Fires 0x0644F9BE (dram_sleep): asserts hook_sfx_power_off runs BEFORE Core
        teardown, restoring all 28 sound table entries (896 B) + 0x0644F9BE bytes to
        byte-exact stock and clearing env->loaded = 0.
@@ -50,10 +55,12 @@ import verify_qemu as vq  # noqa: E402
 
 RET_TRAP          = 0x0A003F00
 VA_SOUND_TABLE    = 0x06E35100
-VA_AUDIO_PLAY_EX  = 0x0647994C
+VA_AUDIO_PLAY     = 0x06479B38
 VA_POWER_OFF      = 0x0644F9BE
-ARENA_LO          = 0x07205000
-ARENA_HI          = 0x07267000
+SFX_SILENCE_VA    = 0x079FC000
+SFX_SILENCE_BYTES = 32 * 1024
+SFX_POOL_LO       = 0x07A04000
+SFX_POOL_HI       = 0x07D7C000
 ARENA_SEGMENTS    = (
     (0x07205000, 0x07267000),  # Arena 0: 392 KiB primary
     (0x07140000, 0x07200000),  # Arena 1: 768 KiB core-tail (reclaimed via native FDL font!)
@@ -100,12 +107,12 @@ def main() -> None:
     exp = mod_man["exported_symbols"]
     ledger_addr = int(exp["g_plugin_ledger"], 16)
 
-    # Synthesize deterministic WAV fixtures:
-    #   1) 44.1 kHz mono sine/ramp (512 samples) -> bit-exact check
+    # Synthesize deterministic WAV fixtures for native 48,000 Hz target rate:
+    #   1) 48 kHz mono sine (512 samples) -> bit-exact check + 1x hw_size (no half-size hack!)
     s1_samples = [int(round(18000.0 * math.sin(2.0 * math.pi * i / 32.0))) for i in range(512)]
-    wav_01 = make_wav_pcm16(44100, 1, s1_samples)
+    wav_01 = make_wav_pcm16(48000, 1, s1_samples)
 
-    #   2) 22.05 kHz stereo (256 frames -> 512 resampled mono samples) -> downmix + 16.16 interp check
+    #   2) 24 kHz stereo (256 frames -> 512 resampled 48 kHz mono samples) -> downmix + 16.16 interp check
     s20_frames = []
     s20_mono_expected = []
     for i in range(256):
@@ -113,14 +120,23 @@ def main() -> None:
         r_val = -12000 + i * 100
         s20_frames.extend([l_val, r_val])
         s20_mono_expected.append((l_val + r_val) >> 1)
-    wav_20 = make_wav_pcm16(22050, 2, s20_frames)
+    wav_20 = make_wav_pcm16(24000, 2, s20_frames)
 
-    #   3) Slot 4 on Card B (44.1 kHz mono, 256 samples) -> B:\ fallback check
+    #   3) Slot 4 on Card B (48 kHz mono, 256 samples) -> B:\ fallback check
     s4_samples = [((i * 197) % 24000) - 12000 for i in range(256)]
-    wav_04_b = make_wav_pcm16(44100, 1, s4_samples)
+    wav_04_b = make_wav_pcm16(48000, 1, s4_samples)
 
     #   4) Corrupt WAV on slot 5 -> must be cleanly rejected
     wav_05_bad = b"NOPE" + b"\x00" * 120
+
+    #   5) Large valid WAV (1.0 s @ 48 kHz mono = 96,000 B PCM, 3x larger than old 32 KiB limit!)
+    #      on slot 6 -> MUST succeed via 4 KiB streaming loader into 3.50 MiB cave!
+    s6_large = [((i * 131) % 30000) - 15000 for i in range(48000)]
+    wav_06_large = make_wav_pcm16(48000, 1, s6_large)
+
+    #   6) Oversized WAV (> 3.0 s @ 48 kHz = 148,800 samples = 297,600 B > 3s cap)
+    #      on slot 7 -> must be cleanly rejected (-6), NEVER silently truncated!
+    wav_07_toolong = make_wav_pcm16(48000, 1, [0] * (48000 * 3 + 4800))
 
     with tempfile.TemporaryDirectory(prefix="s5-sfx-qemu-") as td:
         td_path = Path(td)
@@ -159,6 +175,8 @@ def main() -> None:
             "A:\\SFX\\20.WAV":    wav_20,
             "B:\\SFX\\04.WAV":    wav_04_b,
             "A:\\SFX\\05.WAV":    wav_05_bad,
+            "A:\\SFX\\06.WAV":    wav_06_large,
+            "A:\\SFX\\07.WAV":    wav_07_toolong,
         }
 
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_sfx") as qb:
@@ -171,14 +189,14 @@ def main() -> None:
             vg = vq.OpenVGCanvas(960, 640)
             h, _c, canvas = vq.make_hle(sd, vg)
 
-            # Intercept audio_play_ex (0x0647994C) to record preview invocations
+            # Intercept AUDIO_PlaySound (0x06479B38) to record preview invocations (vol MUST be 1 or 2, NEVER 0!)
             preview_calls: list[tuple[int, int]] = []
 
-            def hle_audio_play_ex(g_in: vq.GDB):
+            def hle_audio_play(g_in: vq.GDB):
                 preview_calls.append((g_in.rreg(0), g_in.rreg(1)))
                 g_in.wreg(0, 0)
 
-            h[VA_AUDIO_PLAY_EX] = hle_audio_play_ex
+            h[VA_AUDIO_PLAY] = hle_audio_play
             for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
                 g.bp(a)
 
@@ -197,13 +215,15 @@ def main() -> None:
             led = vq.read_ledger(g, ledger_addr)
             assert led["loaded_count"] == 1 and led["records"][0]["name"] == "sfx.s5p", f"Load failed: {led}"
             assert led["trace"] == "S", f"Expected trace 'S', got {led['trace']!r}"
+            sfx_arena_sz = led["records"][0]["payload_size"] + led["records"][0]["bss_size"]
+            assert sfx_arena_sz < 20_000, f"sfx.s5p arena footprint regressed to {sfx_arena_sz} B (expected < 20 KiB)!"
 
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             vg_pre = canvas.snapshot_vg_state()
             vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg_pre, "OpenVG state leak on sfx tab 0!"
             canvas.save_png(DEVKIT_ROOT / "out" / "sfx_ui.png")
-            print("[PASS] QEMU Test 1 (Boot sfx.s5p + OpenVG UI '对焦与全局'): trace='S', 0 VG leaks -> out/sfx_ui.png")
+            print(f"[PASS] QEMU Test 1 (Boot sfx.s5p + OpenVG UI '对焦与全局'): trace='S', arena={sfx_arena_sz} B (<20K!), 0 VG leaks -> out/sfx_ui.png")
 
             # ------------------------------------------------------------------
             # Test 2: DMA-Safe Focus Beep Mute ON -> Verify -> OFF -> Restore
@@ -213,63 +233,74 @@ def main() -> None:
             for sid in (1, 2, 3):
                 e = read_sound_entry(g, sid)
                 st = stock_entries[sid]
-                assert ARENA_LO <= e[1] < ARENA_HI, f"Slot {sid} silence addr 0x{e[1]:08X} outside arena!"
-                assert (e[1] & 31) == 0, f"Slot {sid} silence addr 0x{e[1]:08X} not 32B aligned!"
+                assert e[1] == SFX_SILENCE_VA, f"Slot {sid} silence addr 0x{e[1]:08X} != 0x{SFX_SILENCE_VA:08X}!"
+                assert (e[1] & 127) == 0, f"Slot {sid} silence addr 0x{e[1]:08X} not 128B aligned!"
                 assert e[2] == e[1], f"Slot {sid} addr2 0x{e[2]:08X} != addr 0x{e[1]:08X}"
                 assert e[5] == st[5] and e[5] > 0, f"Slot {sid} size changed ({e[5]} != stock {st[5]}) — DMA wedge risk!"
-                span = e[5] * 2 + SFX_TAIL_BYTES
-                sil_bytes = g.rmem(e[1], span)
-                assert sil_bytes == b"\x00" * span, f"Slot {sid} silence buffer ({span} B) contains non-zero byte!"
+                sil_bytes = g.rmem(e[1], SFX_SILENCE_BYTES)
+                assert sil_bytes == b"\x00" * SFX_SILENCE_BYTES, f"Slot {sid} 32 KiB silence buffer contains non-zero byte!"
             assert read_sound_entry(g, 0) == stock_entries[0], "Non-focus slot 0 modified by focus mute!"
 
             key(K_SET)      # Row 0 ("对焦提示音静音") -> OFF
             for sid in (1, 2, 3):
                 assert read_sound_entry(g, sid) == stock_entries[sid], f"Slot {sid} did not restore to stock on mute OFF!"
-            print("[PASS] QEMU Test 2 (DMA-Safe Focus Mute IDs 1/2/3): 32B-aligned zero PCM in arena, stock size preserved (0x3880), 0 osdover touch, clean restore!")
+            print("[PASS] QEMU Test 2 (DMA-Safe Focus Mute IDs 1/2/3): 32 KiB zero PCM @ 0x079FC000 cave, stock size preserved (0x3880), 0 osdover touch, clean restore!")
 
             # ------------------------------------------------------------------
-            # Test 3: Load All SD WAVs (44.1k mono, 22.05k stereo, B:\ fallback, corrupt reject)
+            # Test 3: 4 KiB Streaming WAV Loader & Native 48 kHz 16.16 Resampler in 3.50 MiB Cave
             # ------------------------------------------------------------------
             key(K_DOWN)     # Row 1
             key(K_DOWN)     # Row 2
             key(K_DOWN)     # Row 3 ("加载全部SD提示音")
             key(K_SET)
 
-            # Slot 1: 44.1 kHz mono bit-exact + 2 KiB silent tail
+            # Slot 1 (focus beep): 128B aligned addr in cave & exact 1x hw_size (no half-size hack!)
             e1 = read_sound_entry(g, 1)
-            assert ARENA_LO <= e1[1] < ARENA_HI and (e1[1] & 31) == 0, f"Slot 1 bad addr 0x{e1[1]:08X}"
-            assert e1[5] == len(s1_samples) * 2, f"Slot 1 size {e1[5]} != {len(s1_samples)*2}"
-            got1 = list(struct.unpack(f"<{len(s1_samples)}h", g.rmem(e1[1], e1[5])))
+            pcm1_bytes = len(s1_samples) * 2
+            exp_hw1 = (pcm1_bytes + 127) & ~127
+            assert SFX_POOL_LO <= e1[1] < SFX_POOL_HI and (e1[1] & 127) == 0, f"Slot 1 bad cave addr 0x{e1[1]:08X}"
+            assert e1[5] == exp_hw1 and (e1[5] & 127) == 0, f"Slot 1 focus hw_size {e1[5]} != {exp_hw1}"
+            got1 = list(struct.unpack(f"<{len(s1_samples)}h", g.rmem(e1[1], pcm1_bytes)))
             max_err1 = max(abs(a - b) for a, b in zip(got1, s1_samples))
-            assert max_err1 == 0, f"Slot 1 44.1kHz mono not bit-exact: max_err={max_err1}"
-            assert g.rmem(e1[1] + e1[5], SFX_TAIL_BYTES) == b"\x00" * SFX_TAIL_BYTES, "Slot 1 missing 2 KiB zero tail!"
+            assert max_err1 == 0, f"Slot 1 48kHz mono not bit-exact: max_err={max_err1}"
+            assert g.rmem(e1[1] + pcm1_bytes, SFX_TAIL_BYTES) == b"\x00" * SFX_TAIL_BYTES, "Slot 1 missing 2 KiB zero tail!"
 
-            # Slot 20: 22.05 kHz stereo -> downmix + 2x linear resample to 44.1 kHz mono
+            # Slot 20: 24 kHz stereo -> downmix + 2x linear resample to 48 kHz mono (128B aligned in cave)
             e20 = read_sound_entry(g, 20)
-            assert ARENA_LO <= e20[1] < ARENA_HI and (e20[1] & 31) == 0, f"Slot 20 bad addr 0x{e20[1]:08X}"
-            assert e20[5] == 512 * 2, f"Slot 20 resampled size {e20[5]} != 1024"
+            assert SFX_POOL_LO <= e20[1] < SFX_POOL_HI and (e20[1] & 127) == 0, f"Slot 20 bad cave addr 0x{e20[1]:08X}"
+            assert e20[5] == 512 * 2 and (e20[5] & 127) == 0, f"Slot 20 resampled size {e20[5]} != 1024"
             got20 = list(struct.unpack("<512h", g.rmem(e20[1], e20[5])))
-            # Check even indices match downmixed frames & odd indices match midpoint interpolation
             max_err20 = 0
             for k in range(255):
                 max_err20 = max(max_err20, abs(got20[2 * k] - s20_mono_expected[k]))
                 mid = (s20_mono_expected[k] + s20_mono_expected[k + 1]) // 2
                 max_err20 = max(max_err20, abs(got20[2 * k + 1] - mid))
-            assert max_err20 <= 2, f"Slot 20 22.05k stereo resample error too high: max_err={max_err20}"
+            assert max_err20 <= 2, f"Slot 20 24k stereo resample error too high: max_err={max_err20}"
             assert g.rmem(e20[1] + e20[5], SFX_TAIL_BYTES) == b"\x00" * SFX_TAIL_BYTES, "Slot 20 missing 2 KiB zero tail!"
+
+            # Slot 6: 1.0 s 48 kHz mono = 96,000 B (> 3x old 32 KiB limit!) streamed in 4 KiB chunks into cave
+            e6 = read_sound_entry(g, 6)
+            pcm6_bytes = len(s6_large) * 2
+            assert SFX_POOL_LO <= e6[1] < SFX_POOL_HI and (e6[1] & 127) == 0, f"Slot 6 bad cave addr 0x{e6[1]:08X}"
+            assert e6[5] == pcm6_bytes and (e6[5] & 127) == 0, f"Slot 6 size {e6[5]} != {pcm6_bytes}"
+            got6 = list(struct.unpack(f"<{len(s6_large)}h", g.rmem(e6[1], pcm6_bytes)))
+            assert got6 == s6_large, "Slot 6 96 KiB streaming WAV PCM mismatch!"
+            assert g.rmem(e6[1] + pcm6_bytes, SFX_TAIL_BYTES) == b"\x00" * SFX_TAIL_BYTES, "Slot 6 missing 2 KiB zero tail!"
 
             # Slot 4: Card Slot 2 B:\SFX\04.WAV fallback
             e4 = read_sound_entry(g, 4)
-            assert ARENA_LO <= e4[1] < ARENA_HI and e4[5] == len(s4_samples) * 2
+            assert SFX_POOL_LO <= e4[1] < SFX_POOL_HI and (e4[1] & 127) == 0 and e4[5] == len(s4_samples) * 2
             got4 = list(struct.unpack(f"<{len(s4_samples)}h", g.rmem(e4[1], e4[5])))
             assert got4 == s4_samples, "Slot 4 B:\\ fallback PCM mismatch!"
             assert g.rmem(e4[1] + e4[5], SFX_TAIL_BYTES) == b"\x00" * SFX_TAIL_BYTES
 
             # Slot 5: Corrupt WAV rejected cleanly
             assert read_sound_entry(g, 5) == stock_entries[5], "Corrupt A:\\SFX\\05.WAV modified sound table!"
+            # Slot 7: > 3.0 s WAV rejected cleanly — NEVER silently truncated!
+            assert read_sound_entry(g, 7) == stock_entries[7], "Over-3s A:\\SFX\\07.WAV must be rejected, not truncated!"
             print(
-                f"[PASS] QEMU Test 3 (WAV Parser & 16.16 Resampler): A:\\01.WAV 44.1k mono err={max_err1} (bit-exact), "
-                f"A:\\20.WAV 22.05k stereo->44.1k mono err={max_err20}, B:\\04.WAV fallback OK, corrupt 05.WAV rejected, 2 KiB zero tails OK!"
+                f"[PASS] QEMU Test 3 (4 KiB Streaming WAV & 48 kHz Cave Pool): A:\\01.WAV 48k mono err={max_err1} (1x hw_size={e1[5]}), "
+                f"A:\\20.WAV 24k stereo->48k mono err={max_err20}, A:\\06.WAV 96 KiB 1.0s streamed OK, B:\\04.WAV OK, corrupt 05 & >3s 07 rejected!"
             )
 
             # ------------------------------------------------------------------
@@ -285,7 +316,7 @@ def main() -> None:
             key(K_DOWN)     # Row 2 (load cur)
             key(K_DOWN)     # Row 3 ("试听当前槽位")
             key(K_SET)
-            assert preview_calls == [(1, 0)], f"Expected audio_play_ex(1, 0), got {preview_calls}"
+            assert preview_calls == [(1, 2)], f"Expected AUDIO_PlaySound(1, 2 [HIGH]), got {preview_calls}"
 
             key(K_DOWN)     # Row 4 ("恢复当前槽原厂")
             key(K_SET)
@@ -303,7 +334,7 @@ def main() -> None:
             assert g.rmem(VA_SOUND_TABLE, SOUND_SLOTS * SOUND_ENTRY_SZ) == stock_tbl_bytes, (
                 "Restore-all did not restore all 28 slots byte-for-byte!"
             )
-            print("[PASS] QEMU Test 4 (28-Slot Tab): audio_play_ex(1,0) preview OK, single-slot & full 28-slot restore byte-exact -> out/sfx_ui_slots.png")
+            print("[PASS] QEMU Test 4 (28-Slot Tab): AUDIO_PlaySound(1,2) preview OK, single-slot & full 28-slot restore byte-exact -> out/sfx_ui_slots.png")
 
         # ======================================================================
         # Run B: 5-Plugin Multi-Segment Coexistence (~487 KB > old 380 KB!) across
@@ -349,20 +380,20 @@ def main() -> None:
                 "lut17.s5p", "v_patch.s5p", "sfx.s5p", "neontst.s5p", "pad400k.s5p",
             ]
             assert led["trace"] == "VS", f"Expected trace 'VS', got {led['trace']!r}"
-            assert led["arena_used"] > 750_000, f"Expected > 750 KB loaded across arenas, got {led['arena_used']}"
+            assert led["arena_used"] > 600_000, f"Expected > 600 KB loaded across arenas, got {led['arena_used']}"
             assert led["arena_used"] <= ARENA_TOTAL_BYTES, f"Arena overflow: {led['arena_used']}"
             recs = {r["name"]: r for r in led["records"][:5]}
-            # Best-Fit placement trace across 1,268 KiB (392K + 768K + 108K):
+            # Best-Fit placement trace across 1,268 KiB (392K + 768K + 108K) with compact ~14.3 KiB sfx.s5p:
             #   1. lut17 (~204K) -> Arena 0 (392K < 768K, smallest fitting -> ~188K free)
             #   2. v_patch (~4K) -> Arena 2 (108K smallest fitting -> ~104K free)
-            #   3. sfx (~154K)   -> Arena 0 (~188K < 768K -> ~34K free)
-            #   4. neontst (~11K)-> Arena 0 (~34K < 104K < 768K, packs Arena 0 tail!)
+            #   3. sfx (~14.3K!) -> Arena 2 (~104K < 188K < 768K, packs Arena 2!)
+            #   4. neontst (~11K)-> Arena 2 (~90K < 188K < 768K, packs Arena 2!)
             #   5. pad400k (406K)-> Arena 1 (768K @ 0x07140000, only segment >= 406K!)
             assert 0x07205000 <= recs["lut17.s5p"]["load_base"] < 0x07267000, f"lut17 not in Arena 0: {recs['lut17.s5p']}"
-            assert 0x07205000 <= recs["sfx.s5p"]["load_base"] < 0x07267000, f"sfx not in Arena 0: {recs['sfx.s5p']}"
-            assert 0x07205000 <= recs["neontst.s5p"]["load_base"] < 0x07267000, f"neontst not packed into Arena 0 tail: {recs['neontst.s5p']}"
-            assert 0x07140000 <= recs["pad400k.s5p"]["load_base"] < 0x07200000, f"pad400k not in 768K Arena 1: {recs['pad400k.s5p']}"
             assert 0x070DD000 <= recs["v_patch.s5p"]["load_base"] < 0x070F8000, f"v_patch not in Arena 2: {recs['v_patch.s5p']}"
+            assert 0x070DD000 <= recs["sfx.s5p"]["load_base"] < 0x070F8000, f"compact sfx not in Arena 2: {recs['sfx.s5p']}"
+            assert 0x070DD000 <= recs["neontst.s5p"]["load_base"] < 0x070F8000, f"neontst not in Arena 2: {recs['neontst.s5p']}"
+            assert 0x07140000 <= recs["pad400k.s5p"]["load_base"] < 0x07200000, f"pad400k not in 768K Arena 1: {recs['pad400k.s5p']}"
             assert g.rmem(0x070F8000, 64) == gate_before, "Safe-Updater v2.1 gate @ 0x070F8000 was touched!"
 
             # Open UI, navigate L1 down twice to "提示音", enable Focus Mute so sound table is dirty
@@ -398,8 +429,8 @@ def main() -> None:
             env_loaded = g.rmem(0x070FC000 + 0x0C, 1)[0]
             assert env_loaded == 0, f"Expected env->loaded==0 after warm-reboot teardown, got {env_loaded}"
             print(
-                f"[PASS] QEMU Test 5 (5-Plugin 3-Segment 1.24 MiB Arena [A0:lut17+sfx+neontst | A1:pad400k | A2:v_patch] + Warm-Reboot): "
-                f"arena={led['arena_used']:,}/{ARENA_TOTAL_BYTES:,} B (>750K!), gate@0x070F8000 intact, 28 slots + hooks restored!"
+                f"[PASS] QEMU Test 5 (5-Plugin 3-Segment 1.24 MiB Arena [A0:lut17 | A1:pad400k | A2:v_patch+sfx+neontst] + Warm-Reboot): "
+                f"arena={led['arena_used']:,}/{ARENA_TOTAL_BYTES:,} B (sfx shrunk 154K->14.3K!), gate@0x070F8000 intact, 28 slots + hooks restored!"
             )
 
     dt = round(time.perf_counter() - t0, 2)

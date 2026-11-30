@@ -516,6 +516,7 @@ void s5_devlink_handle_msg(S5PtpMsg *msg) {
             return;
         case S5_PTP_OP_KEY_INJECT:
             s5_ui_inject_key(s_cmd_snap.param[0]);
+            (void)s5_ui_drain_injected_key();
             dl_reply_now(S5_PTP_RC_OK, 0, 0u);
             return;
         case S5_PTP_OP_SCREEN_GRAB:
