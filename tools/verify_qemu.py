@@ -1159,7 +1159,7 @@ def main() -> None:
         stock_pb3_bytes    = pb3_raw[0x877537A2 - 0x87707000:0x877537A2 - 0x87707000 + 4]
         stock_lut17_sites  = {
             va: prog_raw[va - 0x06280000:va - 0x06280000 + 4]
-            for va in (0x066AE7C4, 0x0677A6E6, 0x06890D38)
+            for va in (0x066AE702, 0x066AE7C4, 0x066AE7DC, 0x0677A6E6, 0x06890D38)
         }
         stock_vpatch_sites = {
             va: prog_raw[va - 0x06280000:va - 0x06280000 + 4]

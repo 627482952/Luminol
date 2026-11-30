@@ -41,7 +41,11 @@ RET_TRAP = 0x0A003F00
 VA_CDU_ENC = 0x068243C0
 VA_CDU_A = 0x0677A6E6
 VA_CDU_B = 0x06890D38
+VA_LV_UPDATE_ALL = 0x066AE6EC
+VA_LV_HLG_CALL = 0x066AE702
 VA_LV_STYLE_CALL = 0x066AE7C4
+VA_LV_APPLY_CALL = 0x066AE7DC
+VA_LV_LUT_APPLY = 0x066AE6BC
 ADDR_LIVE_CLOCK = 0x08AA047A  # Verified 0x06795EBE: u16 year, u8 mon,day,hr,min,sec
 
 
@@ -311,9 +315,12 @@ def main() -> None:
         prog_bin = unpack_dir / "03_program.bin"
         pb1_bin = unpack_dir / "05_postboot1.bin"
         pb3_bin = unpack_dir / "07_postboot3.bin"
-        stock_a = prog_bin.read_bytes()[VA_CDU_A - 0x06280000:VA_CDU_A - 0x06280000 + 4]
-        stock_b = prog_bin.read_bytes()[VA_CDU_B - 0x06280000:VA_CDU_B - 0x06280000 + 4]
-        stock_style = prog_bin.read_bytes()[VA_LV_STYLE_CALL - 0x06280000:VA_LV_STYLE_CALL - 0x06280000 + 4]
+        prog_raw = prog_bin.read_bytes()
+        stock_a = prog_raw[VA_CDU_A - 0x06280000:VA_CDU_A - 0x06280000 + 4]
+        stock_b = prog_raw[VA_CDU_B - 0x06280000:VA_CDU_B - 0x06280000 + 4]
+        stock_hlg = prog_raw[VA_LV_HLG_CALL - 0x06280000:VA_LV_HLG_CALL - 0x06280000 + 4]
+        stock_style = prog_raw[VA_LV_STYLE_CALL - 0x06280000:VA_LV_STYLE_CALL - 0x06280000 + 4]
+        stock_apply = prog_raw[VA_LV_APPLY_CALL - 0x06280000:VA_LV_APPLY_CALL - 0x06280000 + 4]
 
         y_in_path = td_path / "orig_y.bin"
         c_in_path = td_path / "orig_c.bin"
@@ -501,12 +508,14 @@ def main() -> None:
             log_txt = sd["A:\\LUT17.LOG"].decode("utf-8", errors="replace")
             assert "baked=1" in log_txt and f"{W}x{H}" in log_txt, f"Unexpected LUT17.LOG:\n{log_txt}"
 
-            # Atomic core_shutdown() restores ALL 3 hooks (CDU A/B + LV style gate BL) to exact stock bytes!
+            # Atomic core_shutdown() restores ALL 5 hooks (CDU A/B + LV HLG/style/apply BLs) to exact stock bytes!
             _, rem = vq.run_thumb(g, core_shutdown_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert rem == 0
             assert g.rmem(VA_CDU_A, 4) == stock_a and g.rmem(VA_CDU_B, 4) == stock_b
+            assert g.rmem(VA_LV_HLG_CALL, 4) == stock_hlg
             assert g.rmem(VA_LV_STYLE_CALL, 4) == stock_style
-            print(f"[PASS] QEMU Test 4 (CRC32 Reject + B:\\ NV12 B&W max_chroma={max_bw_chroma} + Manual LUT17.LOG + Atomic Restore A/B/LV): 100% PASS!")
+            assert g.rmem(VA_LV_APPLY_CALL, 4) == stock_apply
+            print(f"[PASS] QEMU Test 4 (CRC32 Reject + B:\\ NV12 B&W max_chroma={max_bw_chroma} + Manual LUT17.LOG + Atomic Restore A/B/LV3): 100% PASS!")
         finally:
             qb.__exit__(None, None, None)
 
@@ -622,6 +631,120 @@ def main() -> None:
         finally:
             qb.__exit__(None, None, None)
 
+        # --- Scenario 7: Real Firmware 0x066AE6EC Live View ISP Sync Survival ---
+        # Tests: (a) UI toggle ON, (b) ISO/param resync clobbering 0x08CC576A/B/C to 0,
+        # (c) HLG photo style (0x0C) bypass, (d) 0x08AA45B5 suppression deferral + recovery,
+        # (e) Playback mode (0x08AA0CA7==2) isolation + Rec recovery, (f) clean disable & restore!
+        qb, g, h, c, _, key = boot_lut17()
+        try:
+            STOCK_SLOT1_PTR = 0x0E001200
+            g.wmem(STOCK_SLOT1_PTR, struct.pack("<HH", 0xBEEF, 1))
+            g.wmem(0x08A9D47C + 4, struct.pack("<I", STOCK_SLOT1_PTR))
+            g.wmem(0x08AA0CA7, b"\x01")  # disp_mode = 1 (Live View / Rec)
+            g.wmem(0x08AA45B5, b"\x00")  # suppressed = 0
+            g.wmem(0x08CC1864, b"\x00")  # photo_style = 0x00 (Standard)
+
+            lv_calls: list[dict] = []
+            orig_lv_apply = h[VA_LV_LUT_APPLY]
+
+            def trace_lv_apply(gg: vq.GDB) -> None:
+                orig_lv_apply(gg)
+                lv_calls.append({
+                    "slot": gg.rreg(0),
+                    "lcd": gg.rreg(1),
+                    "hdmi": gg.rreg(2),
+                    "force_dirty": gg.rmem(0x08A9D471, 2),
+                    "lcd_dirty": gg.rmem(0x08AA0CB6, 1)[0],
+                    "hdmi_dirty": gg.rmem(0x08AA0CB9, 1)[0],
+                    "va_type": struct.unpack("<II", gg.rmem(0x08BDC310, 8)),
+                    "slot1_ptr": struct.unpack("<I", gg.rmem(0x08A9D47C + 4, 4))[0],
+                })
+                # Emulate avio_plane_log_change clearing force_dirty & updating va_type on real HW
+                gg.wmem(0x08A9D471, b"\x00\x00")
+                gg.wmem(0x08AA0CB6, b"\x00")
+                gg.wmem(0x08AA0CB9, b"\x00")
+                gg.wmem(0x08BDC310, struct.pack("<II", 1 if gg.rreg(1) else 0, 1 if gg.rreg(2) else 0))
+
+            h[VA_LV_LUT_APPLY] = trace_lv_apply
+
+            # 7A. Enable 取景ISP同步 (row 5) in DevKit UI
+            key(b0=0)
+            for _ in range(5): key(b0=K_DOWN)  # row 0 -> row 5 (取景ISP同步)
+            key(b0=K_SET)                      # s_lv_sync = 1
+            assert len(lv_calls) == 1, f"Expected 1 lv_lut_apply on enable, got {lv_calls}"
+            assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (1, 1, 1)
+            assert lv_calls[-1]["force_dirty"] == b"\x01\x01"
+            assert lv_calls[-1]["slot1_ptr"] != STOCK_SLOT1_PTR
+            beef_ptr = lv_calls[-1]["slot1_ptr"]
+
+            # 7B. Simulate ISO / Shutter / Aperture / WB change (0x0645A9B2 resets 0x08CC576A/B/C=0 -> 0x066AE6EC!)
+            g.wmem(0x08CC576A, b"\x00\x00\x00")
+            g.wmem(0x08CC1864, b"\x00")  # Standard (non-V-Log!)
+            vq.run_thumb(g, VA_LV_UPDATE_ALL, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert len(lv_calls) == 2, f"0x066AE6EC after ISO clobber did not call lv_lut_apply! calls={lv_calls}"
+            assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (1, 1, 1), (
+                f"ISO clobber broke LV preview! got {lv_calls[-1]}"
+            )
+            assert lv_calls[-1]["force_dirty"] == b"\x01\x01", "First boot sync should force-refresh hardware!"
+            assert g.rmem(0x08CC576A, 3) == b"\x00\x00\x00", "Should NOT pollute stock 0x08CC576A/B/C!"
+
+            # Second ISO change should stay (1, 1, 1) WITHOUT redundant force_dirty (zero flicker!)
+            vq.run_thumb(g, VA_LV_UPDATE_ALL, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert len(lv_calls) == 3
+            assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (1, 1, 1)
+            assert lv_calls[-1]["force_dirty"] == b"\x00\x00", "Steady-state ISO change should not thrash force_dirty!"
+
+            # 7C. HLG photo style (0x0C) with s_all_styles==1 MUST bypass HLG VA (0x066AE702) and apply LUT!
+            g.wmem(0x08CC1864, b"\x0C")  # HLG
+            vq.run_thumb(g, VA_LV_UPDATE_ALL, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert len(lv_calls) == 4, f"HLG photo style bypassed LV LUT! calls={lv_calls}"
+            assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (1, 1, 1)
+            g.wmem(0x08CC1864, b"\x00")
+
+            # 7D. Suppression deferral (0x08AA45B5 == 1 during LUT switch -> clears -> 0x066AE6EC force-pushes!)
+            g.wmem(0x08AA45B5, b"\x01")
+            for _ in range(4): key(b0=0x04)  # UP x4 -> row 1 (LUT槽位)
+            key(b1=0x02)                     # mode 1 -> 2 while suppressed!
+            assert len(lv_calls) == 4, "Should defer lv_lut_apply while 0x08AA45B5 != 0!"
+            assert g.rmem(0x08A9D471, 2) == b"\x00\x00", "Must NOT leave force_dirty stuck at 1 while suppressed!"
+            g.wmem(0x08AA45B5, b"\x00")
+            vq.run_thumb(g, VA_LV_UPDATE_ALL, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert len(lv_calls) == 5
+            assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (1, 1, 1)
+            assert lv_calls[-1]["force_dirty"] == b"\x01\x01", "Deferred dirty LUT must force-push once suppression clears!"
+
+            # 7E. Playback mode (0x08AA0CA7 == 2) MUST pass stock args through untouched (zero double-LUT!)
+            g.wmem(0x08AA0CA7, b"\x02")
+            g.bp(VA_LV_APPLY_CALL + 4)
+            vq.run_thumb(g, VA_LV_APPLY_CALL, 0x0A002FF0, {VA_LV_APPLY_CALL + 4}, h, r0=0, r1=0, r2=0)
+            g.unbp(VA_LV_APPLY_CALL + 4)
+            assert len(lv_calls) == 6
+            assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (0, 0, 0), (
+                f"Playback mode leaked LV override! got {lv_calls[-1]}"
+            )
+            # Return to Live View (disp_mode = 1) -> 0x066AE6EC immediately restores (1, 1, 1)!
+            g.wmem(0x08AA0CA7, b"\x01")
+            vq.run_thumb(g, VA_LV_UPDATE_ALL, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert len(lv_calls) == 7
+            assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (1, 1, 1)
+
+            # 7F. Clean disable (toggle 取景ISP同步 OFF): restores slot_ptrs[1], keeps va_type intact before call, sets force_dirty!
+            for _ in range(4): key(b0=K_DOWN)  # row 1 -> row 5 (取景ISP同步)
+            key(b0=K_SET)                      # s_lv_sync = 0
+            assert len(lv_calls) == 8
+            assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (0, 0, 0)
+            assert lv_calls[-1]["force_dirty"] == b"\x01\x01", "Disable MUST set force_dirty so HW actually turns off!"
+            assert lv_calls[-1]["va_type"] == (1, 1), "Disable must NOT pre-zero va_type before lv_lut_apply(0,0,0)!"
+            assert lv_calls[-1]["slot1_ptr"] == STOCK_SLOT1_PTR, (
+                f"Disable failed to restore stock slot1_ptr! got 0x{lv_calls[-1]['slot1_ptr']:08X}"
+            )
+            print(
+                f"[PASS] QEMU Test 7 (Real 0x066AE6EC LV ISP Sync: ISO-clobber survival + HLG bypass + "
+                f"0x08AA45B5 deferral + Playback isolation + clean disable, beef=0x{beef_ptr:08X}): 100% PASS!"
+            )
+        finally:
+            qb.__exit__(None, None, None)
+
         # Save side-by-side comparison PNG (Original | 100% TealOrange 17^3+Bayer | 50% Strength)
         im_orig = nv16_to_pil(orig_y, orig_c, W, H, scale=2)
         im_100  = nv16_to_pil(to100_y, to100_c, W, H, scale=2)
@@ -632,7 +755,7 @@ def main() -> None:
         cmp.paste(im_50, (im_orig.width * 2 + 16, 0))
         cmp_path = DEVKIT_ROOT / "out" / "lut17_qemu_compare.png"
         cmp.save(cmp_path)
-        print(f"[DONE] All 6/6 lut17.s5p Cortex-A7 QEMU pixel tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
+        print(f"[DONE] All 7/7 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
 
 
 if __name__ == "__main__":
