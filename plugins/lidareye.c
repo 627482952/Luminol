@@ -29,6 +29,7 @@
  */
 #include <stddef.h>
 #include "s5_plugin_abi.h"
+#include "common/s5_common.h"
 
 #define FOURCC_LEYE               0x4559454Cu /* "LEYE" */
 #define VA_POWER_OFF_DRAM_SLEEP   0x0644F9BEu
@@ -117,66 +118,12 @@ static uint32_t         s_last_p1        = 0u;
 static int32_t          s_last_cam_rc    = -1; /* -1=none yet, 0=OK, 2=INVAL, 5=NOT_MF/NOT_READY */
 static uint16_t         s_last_cmd_id    = 0u;
 
-/* ============================================================================
- * Pure-Integer Helpers (Zero-FPU, Zero-Unaligned-Access, Zero-libc)
- * ============================================================================ */
-
-static inline void dmb_sy(void) {
-    __asm__ volatile("dmb sy" ::: "memory");
-}
-
-static inline uint32_t rd_u32(uint32_t va) {
-    return *(const volatile uint32_t *)(uintptr_t)va;
-}
-
-static inline uint16_t rd_u16(uint32_t va) {
-    return *(const volatile uint16_t *)(uintptr_t)va;
-}
-
-static uint32_t unpack_u32le(const uint8_t *p) {
-    return (uint32_t)p[0]
-         | ((uint32_t)p[1] << 8)
-         | ((uint32_t)p[2] << 16)
-         | ((uint32_t)p[3] << 24);
-}
-
 static int wr_u32_data_verified(uint32_t va, uint32_t val) {
-    volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)va;
-    *p = val;
-    dmb_sy();
+    s5_mmio_wr32(va, val);
+    s5_dmb_sy();
     if (s_api && s_api->dcache_clean_inv)
         s_api->dcache_clean_inv(va, 4u);
-    return (*p == val) ? 1 : 0;
-}
-
-static void str_cat(char *dst, uint32_t *pos, uint32_t cap, const char *s) {
-    while (*s && *pos + 1u < cap)
-        dst[(*pos)++] = *s++;
-    if (*pos < cap) dst[*pos] = '\0';
-}
-
-static void str_cat_u32(char *dst, uint32_t *pos, uint32_t cap, uint32_t v) {
-    char tmp[12];
-    uint32_t n = 0u;
-    if (v == 0u) {
-        str_cat(dst, pos, cap, "0");
-        return;
-    }
-    while (v > 0u && n < (uint32_t)sizeof(tmp)) {
-        tmp[n++] = (char)('0' + (v % 10u));
-        v /= 10u;
-    }
-    while (n > 0u && *pos + 1u < cap)
-        dst[(*pos)++] = tmp[--n];
-    if (*pos < cap) dst[*pos] = '\0';
-}
-
-static const char k_hex[] = "0123456789ABCDEF";
-
-static void str_cat_hex8(char *dst, uint32_t *pos, uint32_t cap, uint32_t v) {
-    for (int sh = 28; sh >= 0 && *pos + 1u < cap; sh -= 4)
-        dst[(*pos)++] = k_hex[(v >> sh) & 0xFu];
-    if (*pos < cap) dst[*pos] = '\0';
+    return (s5_mmio_rd32(va) == val) ? 1 : 0;
 }
 
 /* ============================================================================
@@ -185,10 +132,10 @@ static void str_cat_hex8(char *dst, uint32_t *pos, uint32_t cap, uint32_t v) {
 
 static uint8_t eye_verify_pb5_anchors(void) {
     uint8_t ok = 0u;
-    if (rd_u32(VA_PB5_LIDAR_FUNC)      == PB5_LIDAR_FUNC_STOCK)    ok++;
-    if (rd_u32(VA_PB5_LIDAR_GATE_BL)   == PB5_LIDAR_GATE_BL_STOCK) ok++;
-    if (rd_u32(VA_PB5_LIDAR_LIT_FLAG)  == VA_EEP_OW_S5D_FLAG)      ok++;
-    if (rd_u32(VA_PB5_LIDAR_LIT_NEG31) == 0xFCFEFFCFu)             ok++;
+    if (s5_mmio_rd32(VA_PB5_LIDAR_FUNC)      == PB5_LIDAR_FUNC_STOCK)    ok++;
+    if (s5_mmio_rd32(VA_PB5_LIDAR_GATE_BL)   == PB5_LIDAR_GATE_BL_STOCK) ok++;
+    if (s5_mmio_rd32(VA_PB5_LIDAR_LIT_FLAG)  == VA_EEP_OW_S5D_FLAG)      ok++;
+    if (s5_mmio_rd32(VA_PB5_LIDAR_LIT_NEG31) == 0xFCFEFFCFu)             ok++;
     s_anchors_ok = ok;
     return ok;
 }
@@ -207,7 +154,7 @@ static void eye_apply_model_spoof(int enable) {
 
     /* Pre-check ALL 5 literal-pool words before mutating any of them */
     for (uint32_t i = 0u; i < n; ++i) {
-        uint32_t cur  = rd_u32(k_model_lit_slots[i].lit_addr);
+        uint32_t cur  = s5_mmio_rd32(k_model_lit_slots[i].lit_addr);
         uint32_t fake = eye_fake_addr_for_slot(i);
         if (cur != k_model_lit_slots[i].stock_val && cur != fake) {
             if (!enable) s_spoof_applied = 0u;
@@ -257,9 +204,9 @@ static int eye_hook_lidar_ptp(uint32_t ptp_id, const uint8_t *payload, uint32_t 
             s_last_cam_rc = 2; /* Invalid parameter length */
             return 0;
         }
-        params[0] = unpack_u32le(payload);
+        params[0] = s5_rd_u32le(payload);
         if (need_bytes == 8u)
-            params[1] = unpack_u32le(payload + 4u);
+            params[1] = s5_rd_u32le(payload + 4u);
         send_ptr = params;
         send_len = need_bytes;
     }
@@ -280,7 +227,7 @@ static void eye_ensure_pb5_ready(void) {
     if (eye_verify_pb5_anchors() != 4u) return;
 
     /* Install BL hook at 0x07F6163E once stock instruction is resident in RAM */
-    if (!s_pb5_hooked && rd_u32(VA_PB5_LIDAR_CALLSITE) == PB5_LIDAR_CALLSITE_STOCK) {
+    if (!s_pb5_hooked && s5_mmio_rd32(VA_PB5_LIDAR_CALLSITE) == PB5_LIDAR_CALLSITE_STOCK) {
         if (s_api->hook_bl(VA_PB5_LIDAR_CALLSITE, (void *)eye_hook_lidar_ptp,
                            &s_hk_lidar, (void **)&s_next_lidar) == S5_HOOK_OK) {
             s_pb5_hooked = 1u;
@@ -350,21 +297,21 @@ static void eye_fmt_status(void *ctx, char *buf, uint32_t cap) {
         eye_ensure_pb5_ready();
 
     if (!s_pb5_hooked) {
-        str_cat(buf, &pos, cap, "待PB5就绪 锚点");
-        str_cat_u32(buf, &pos, cap, s_anchors_ok);
-        str_cat(buf, &pos, cap, "/4");
+        s5_str_append(buf, &pos, cap, "待PB5就绪 锚点");
+        s5_str_append_u32(buf, &pos, cap, s_anchors_ok);
+        s5_str_append(buf, &pos, cap, "/4");
         return;
     }
 
-    str_cat(buf, &pos, cap, s_enable_lidar ? "通道开 " : "通道关 ");
+    s5_str_append(buf, &pos, cap, s_enable_lidar ? "通道开 " : "通道关 ");
     if (s_spoof_s5d && s_spoof_applied == 5u) {
-        str_cat(buf, &pos, cap, "S5D(5/5)");
+        s5_str_append(buf, &pos, cap, "S5D(5/5)");
     } else if (s_spoof_s5d) {
-        str_cat(buf, &pos, cap, "伪装");
-        str_cat_u32(buf, &pos, cap, s_spoof_applied);
-        str_cat(buf, &pos, cap, "/5");
+        s5_str_append(buf, &pos, cap, "伪装");
+        s5_str_append_u32(buf, &pos, cap, s_spoof_applied);
+        s5_str_append(buf, &pos, cap, "/5");
     } else {
-        str_cat(buf, &pos, cap, "原厂DC-S5");
+        s5_str_append(buf, &pos, cap, "原厂DC-S5");
     }
 }
 
@@ -374,15 +321,15 @@ static void eye_fmt_telemetry(void *ctx, char *buf, uint32_t cap) {
     if (!buf || cap < 8u) return;
     buf[0] = '\0';
 
-    str_cat(buf, &pos, cap, "31:");
-    str_cat_u32(buf, &pos, cap, s_cmd31_hits);
-    str_cat(buf, &pos, cap, " 32:");
-    str_cat_u32(buf, &pos, cap, s_cmd32_hits);
-    str_cat(buf, &pos, cap, " rc=");
+    s5_str_append(buf, &pos, cap, "31:");
+    s5_str_append_u32(buf, &pos, cap, s_cmd31_hits);
+    s5_str_append(buf, &pos, cap, " 32:");
+    s5_str_append_u32(buf, &pos, cap, s_cmd32_hits);
+    s5_str_append(buf, &pos, cap, " rc=");
     if (s_last_cam_rc < 0) {
-        str_cat(buf, &pos, cap, "-");
+        s5_str_append(buf, &pos, cap, "-");
     } else {
-        str_cat_u32(buf, &pos, cap, (uint32_t)s_last_cam_rc);
+        s5_str_append_u32(buf, &pos, cap, (uint32_t)s_last_cam_rc);
     }
 }
 
@@ -393,22 +340,20 @@ static void eye_fmt_last_params(void *ctx, char *buf, uint32_t cap) {
     buf[0] = '\0';
 
     if (s_last_cmd_id == 0u) {
-        uint16_t flg  = rd_u16(VA_EEP_OW_S5D_FLAG);
-        uint16_t dest = rd_u16(VA_EEP_OW_DEST_CODE);
-        str_cat(buf, &pos, cap, "无包 F=");
-        str_cat_u32(buf, &pos, cap, flg);
-        str_cat(buf, &pos, cap, " D=0x");
-        for (int sh = 12; sh >= 0 && pos + 1u < cap; sh -= 4)
-            buf[pos++] = k_hex[(dest >> sh) & 0xFu];
-        if (pos < cap) buf[pos] = '\0';
+        uint16_t flg  = s5_mmio_rd16(VA_EEP_OW_S5D_FLAG);
+        uint16_t dest = s5_mmio_rd16(VA_EEP_OW_DEST_CODE);
+        s5_str_append(buf, &pos, cap, "无包 F=");
+        s5_str_append_u32(buf, &pos, cap, flg);
+        s5_str_append(buf, &pos, cap, " D=0x");
+        s5_str_append_hex16(buf, &pos, cap, dest);
         return;
     }
 
-    str_cat(buf, &pos, cap, "0x");
-    str_cat_hex8(buf, &pos, cap, s_last_p0);
+    s5_str_append(buf, &pos, cap, "0x");
+    s5_str_append_hex32(buf, &pos, cap, s_last_p0);
     if (s_last_cmd_id == CAM_CTL_CMD_LIDAR_2) {
-        str_cat(buf, &pos, cap, " / ");
-        str_cat_hex8(buf, &pos, cap, s_last_p1);
+        s5_str_append(buf, &pos, cap, " / ");
+        s5_str_append_hex32(buf, &pos, cap, s_last_p1);
     }
 }
 
