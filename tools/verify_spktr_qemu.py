@@ -118,7 +118,8 @@ def main() -> None:
             stock_sites = {
                 va: g.rmem(va, 4)
                 for va in (
-                    0x066AE7C4, 0x0677A6E6, 0x06890D38,
+                    0x066AE702, 0x066AE7C4, 0x066AE7DC,
+                    0x0677A6E6, 0x06890D38,
                     0x072E90C6, 0x072E838E,
                     0x078B061E, 0x078D3DC8,
                 )
@@ -152,9 +153,13 @@ def main() -> None:
             assert c["lv_lut_apply"] >= 1, "spktr.s5p did not push baked 9^3 0xBEEF LUT to lv_lut_apply!"
             for va, exp_b in stock_sites.items():
                 assert g.rmem(va, 4) != exp_b, f"Hook not live @ 0x{va:08X}!"
+            arena_used = led.get("arena_used", led.get("arena_used_bytes", 0))
+            assert arena_used < 96 * 1024, (
+                f"Expected spktr.s5p + v_patch.s5p RWX arena footprint < 96 KiB after heap migration, got {arena_used} B!"
+            )
             print(
                 f"[PASS] 1. Arena Load & ARMv7 Spectral Bake: spktr.s5p + v_patch.s5p loaded "
-                f"(arena_used={led.get('arena_used', led.get('arena_used_bytes', 0))} B), "
+                f"(arena_used={arena_used} B, ~318 KB on Managed DRAM Heap!), "
                 f"lv_lut_apply={c['lv_lut_apply']}, QEMU wall={t_bake_ms:.0f} ms"
             )
 
@@ -649,13 +654,166 @@ def main() -> None:
             assert "EV+0.4" in exif_reboot and "Y+10" in exif_reboot, (
                 f"KV darkroom params not restored after reboot: {exif_reboot!r}"
             )
-            # Clean final shutdown
+            # 8. Real Firmware 0x066AE6EC Live View ISP Sync & Toggle Survival (mirrors lut17 Scenario 7!)
+            VA_LV_UPDATE_ALL = 0x066AE6EC
+            VA_LV_APPLY_CALL = 0x066AE7DC
+            VA_LV_LUT_APPLY  = 0x066AE6BC
+            STOCK_SLOT1_PTR  = 0x0E000800
+            g.wmem(STOCK_SLOT1_PTR, struct.pack("<HH", 0xBEEF, 1))
+            g.wmem(0x08AA0CA7, b"\x01")  # disp_mode = 1 (Live View / Rec)
+            g.wmem(0x08AA45B5, b"\x00")  # suppressed = 0
+            g.wmem(0x08BDC310, struct.pack("<II", 1, 1))  # HW VA currently active
+
+            lv_calls: list[dict] = []
+            orig_lv_apply = h[VA_LV_LUT_APPLY]
+
+            def trace_lv_apply(gg: GDB) -> None:
+                orig_lv_apply(gg)
+                lv_calls.append({
+                    "slot": gg.rreg(0),
+                    "lcd": gg.rreg(1),
+                    "hdmi": gg.rreg(2),
+                    "force_dirty": gg.rmem(0x08A9D471, 2),
+                    "lcd_dirty": gg.rmem(0x08AA0CB6, 1)[0],
+                    "hdmi_dirty": gg.rmem(0x08AA0CB9, 1)[0],
+                    "va_type": struct.unpack("<II", gg.rmem(0x08BDC310, 8)),
+                    "slot1_ptr": struct.unpack("<I", gg.rmem(0x08A9D47C + 4, 4))[0],
+                })
+                # Emulate avio_plane_log_change clearing force_dirty & updating va_type on real HW
+                gg.wmem(0x08A9D471, b"\x00\x00")
+                gg.wmem(0x08AA0CB6, b"\x00")
+                gg.wmem(0x08AA0CB9, b"\x00")
+                gg.wmem(0x08BDC310, struct.pack("<II", 1 if gg.rreg(1) else 0, 1 if gg.rreg(2) else 0))
+
+            h[VA_LV_LUT_APPLY] = trace_lv_apply
+
+            # 8A. ISO/param resync clobbers 0x08CC576A/B/C=0 on Standard (0x00) -> 0x066AE6EC MUST keep (1,1,1)!
+            g.wmem(0x08CC576A, b"\x00\x00\x00")
+            g.wmem(0x08CC1864, b"\x00")  # Standard (non-V-Log!)
+            run_thumb(g, VA_LV_UPDATE_ALL, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert len(lv_calls) == 1, f"8A: expected 1 lv_lut_apply call, got {lv_calls}"
+            assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (1, 1, 1), f"8A failed: {lv_calls[-1]}"
+            assert lv_calls[-1]["force_dirty"] == b"\x01\x01", "8A: first LV pass after boot must force-dirty HW!"
+            assert lv_calls[-1]["slot1_ptr"] != STOCK_SLOT1_PTR
+            assert g.rmem(0x08CC576A, 3) == b"\x00\x00\x00", "8A: must NOT pollute 0x08CC576A/B/C!"
+            beef_ptr = lv_calls[-1]["slot1_ptr"]
+
+            # Steady-state second ISO change must stay (1,1,1) WITHOUT thrashing force_dirty!
+            run_thumb(g, VA_LV_UPDATE_ALL, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert len(lv_calls) == 2
+            assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (1, 1, 1)
+            assert lv_calls[-1]["force_dirty"] == b"\x00\x00", "8A: steady-state ISO change must not thrash force_dirty!"
+
+            # 8B. HLG Photo Style (0x0C) MUST bypass HLG View Assist (0x066AE702) and keep (1,1,1)!
+            g.wmem(0x08CC1864, b"\x0C")
+            run_thumb(g, VA_LV_UPDATE_ALL, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert len(lv_calls) == 3, f"8B: HLG photo style bypassed LV LUT! calls={lv_calls}"
+            assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (1, 1, 1)
+            g.wmem(0x08CC1864, b"\x00")
+
+            # 8C. Playback mode (0x08AA0CA7 == 2) MUST pass stock (0,0,0) through untouched (zero double-LUT!)
+            g.wmem(0x08AA0CA7, b"\x02")
+            g.bp(VA_LV_APPLY_CALL + 4)
+            run_thumb(g, VA_LV_APPLY_CALL, 0x0A002FF0, {VA_LV_APPLY_CALL + 4}, h, r0=0, r1=0, r2=0)
+            g.unbp(VA_LV_APPLY_CALL + 4)
+            assert len(lv_calls) == 4
+            assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (0, 0, 0), f"8C Playback leaked: {lv_calls[-1]}"
+            g.wmem(0x08AA0CA7, b"\x01")
+            run_thumb(g, VA_LV_UPDATE_ALL, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert len(lv_calls) == 5
+            assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (1, 1, 1)
+
+            # 8D. Open Luminol UI -> L2[1] "Film Stock" -> row 5 "LiveView LUT": toggle OFF (unsuppressed)!
+            run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            for _ in range(12):
+                press_key(0x00)
+            press_key(0x01)  # LEFT: LIST (Recipes) -> L2 rail
+            press_key(0x08)  # DOWN on L2 rail: L2[0] "Recipes" -> L2[1] "Film Stock"
+            press_key(0x02)  # RIGHT: enter "Film Stock" list (cursor=0: "SpektraFilm")
+            for _ in range(5):
+                press_key(0x08)  # DOWN x5 -> row 5 ("LiveView LUT")
+            press_key(0x10)  # CENTER: toggle LiveView LUT OFF!
+            assert len(lv_calls) == 6, f"8D: UI toggle OFF did not call lv_lut_apply! calls={lv_calls}"
+            assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (0, 0, 0)
+            assert lv_calls[-1]["force_dirty"] == b"\x01\x01", "8D: disable MUST set force_dirty!"
+            assert lv_calls[-1]["va_type"] == (1, 1), "8D: disable must NOT pre-zero va_type before lv_lut_apply(0,0,0)!"
+            assert lv_calls[-1]["slot1_ptr"] == STOCK_SLOT1_PTR, f"8D: slot1_ptr not restored: 0x{lv_calls[-1]['slot1_ptr']:08X}"
+
+            # 8E. Toggle LiveView LUT ON while suppressed (0x08AA45B5 == 1) -> defers -> clears -> 0x066AE6EC pushes (1,1,1)!
+            g.wmem(0x08AA45B5, b"\x01")
+            press_key(0x10)  # CENTER: toggle LiveView LUT ON while suppressed!
+            assert len(lv_calls) == 6, "8E: must defer lv_lut_apply while 0x08AA45B5 != 0!"
+            assert g.rmem(0x08A9D471, 2) == b"\x00\x00", "8E: must NOT leave force_dirty stuck at 1 while suppressed!"
+            g.wmem(0x08AA45B5, b"\x00")
+            run_thumb(g, VA_LV_UPDATE_ALL, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert len(lv_calls) == 7
+            assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (1, 1, 1)
+            assert lv_calls[-1]["force_dirty"] == b"\x01\x01", "8E: deferred enable must force-dirty once suppression clears!"
+            assert lv_calls[-1]["slot1_ptr"] == beef_ptr
+
+            # 8F. Toggle LiveView LUT OFF while suppressed (0x08AA45B5 == 1) on Standard (0x00) ->
+            # defers -> clears -> 0x066AE6EC takes 0x066AE79A -> 0x066AE540(0,0) & 0x066AE4FE(0,0) with force_dirty!
+            VA_LCD_VA_SET  = 0x066AE540
+            VA_HDMI_VA_SET = 0x066AE4FE
+            va_off_calls: list[dict] = []
+
+            def trace_va_off(name: str):
+                def _cb(gg: GDB) -> None:
+                    va_off_calls.append({
+                        "fn": name,
+                        "r0": gg.rreg(0),
+                        "r1": gg.rreg(1),
+                        "force_dirty": gg.rmem(0x08A9D471, 2),
+                        "lcd_dirty": gg.rmem(0x08AA0CB6, 1)[0],
+                        "hdmi_dirty": gg.rmem(0x08AA0CB9, 1)[0],
+                        "slot1_ptr": struct.unpack("<I", gg.rmem(0x08A9D47C + 4, 4))[0],
+                    })
+                    gg.wreg(15, gg.rreg(14) & ~1)
+                return _cb
+
+            g.wmem(0x08AA45B5, b"\x01")
+            press_key(0x10)  # CENTER: toggle LiveView LUT OFF while suppressed!
+            assert len(lv_calls) == 7, "8F: must defer disable lv_lut_apply while 0x08AA45B5 != 0!"
+            assert g.rmem(0x08A9D471, 2) == b"\x00\x00", "8F: must NOT leave force_dirty stuck at 1 while suppressed!"
+            h[VA_LCD_VA_SET] = trace_va_off("lcd")
+            h[VA_HDMI_VA_SET] = trace_va_off("hdmi")
+            g.bp(VA_LCD_VA_SET)
+            g.bp(VA_HDMI_VA_SET)
+            g.wmem(0x08AA45B5, b"\x00")
+            run_thumb(g, VA_LV_UPDATE_ALL, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            g.unbp(VA_LCD_VA_SET)
+            g.unbp(VA_HDMI_VA_SET)
+            del h[VA_LCD_VA_SET]
+            del h[VA_HDMI_VA_SET]
+            assert len(va_off_calls) == 2, f"8F: 0x066AE6EC non-V-Log disable path did not call lcd/hdmi_va_set! {va_off_calls}"
+            assert va_off_calls[0]["fn"] == "lcd" and va_off_calls[0]["r0"] == 0 and va_off_calls[0]["r1"] == 0
+            assert va_off_calls[1]["fn"] == "hdmi" and va_off_calls[1]["r0"] == 0 and va_off_calls[1]["r1"] == 0
+            assert va_off_calls[0]["force_dirty"] == b"\x01\x01", f"8F: deferred disable must set force_dirty! {va_off_calls}"
+            assert va_off_calls[0]["lcd_dirty"] == 1 and va_off_calls[0]["hdmi_dirty"] == 1
+            assert va_off_calls[0]["slot1_ptr"] == STOCK_SLOT1_PTR
+            g.wmem(0x08A9D471, b"\x00\x00")
+            g.wmem(0x08BDC310, struct.pack("<II", 0, 0))
+
+            # 8G. Toggle LiveView LUT ON while unsuppressed -> immediately pushes (1,1,1) + force_dirty!
+            press_key(0x10)  # CENTER: toggle LiveView LUT ON!
+            assert len(lv_calls) == 8
+            assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (1, 1, 1)
+            assert lv_calls[-1]["force_dirty"] == b"\x01\x01"
+            assert lv_calls[-1]["slot1_ptr"] == beef_ptr
+
+            h[VA_LV_LUT_APPLY] = orig_lv_apply
+            print(
+                f"[PASS] 8. Real 0x066AE6EC Live View ISP Sync & Toggle Survival: "
+                f"ISO-clobber=OK, HLG=OK, Playback-iso=OK, UI-OFF/ON(direct+suppressed)=OK, beef=0x{beef_ptr:08X}"
+            )
+
+            # Clean final shutdown (also exercises spktr_on_deinit -> slot1 restore + all 9 hooks restored!)
             run_thumb(g, shutdown_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert struct.unpack("<I", g.rmem(0x08A9D47C + 4, 4))[0] == STOCK_SLOT1_PTR, "deinit did not restore slot1_ptr!"
             for va, exp_b in stock_sites.items():
                 assert g.rmem(va, 4) == exp_b, f"Final hook restore failed @ 0x{va:08X}!"
             print(
-                f"[PASS] 7. Power-Off -> Warm Reboot DevKit KV Persistence & Hook Teardown: "
-                f"auto-restored \"{exif_reboot}\" (all 4 hooks cleanly restored!)"
+                f"[PASS] 7+9. Warm Reboot KV Persistence (\"{exif_reboot}\") + spktr_on_deinit + all 9 hooks cleanly restored!"
             )
 
     print(f"\n[PASS] ALL SPEKTRAFILM QEMU CORTEX-A7 LIVE TESTS PASSED in {time.perf_counter() - t0:.2f}s!")

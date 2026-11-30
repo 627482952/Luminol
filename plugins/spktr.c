@@ -34,7 +34,9 @@
 /* Verified Panasonic DC-S5 (MC801 V2.9) Hook & Hardware Register Addresses */
 #define VA_CDU_ENC_CALL_A      0x0677A6E6u /* BL 0x068243C0 */
 #define VA_CDU_ENC_CALL_B      0x06890D38u /* BL 0x068243C0 */
-#define VA_LV_STYLE_GATE_CALL  0x066AE7C4u /* BL 0x066A07F4 */
+#define VA_LV_HLG_GATE_CALL    0x066AE702u /* BL 0x066A2034 (Live View HLG gate inside 0x066AE6EC) */
+#define VA_LV_STYLE_GATE_CALL  0x066AE7C4u /* BL 0x066A07F4 (Live View V-Log style gate inside 0x066AE6EC) */
+#define VA_LV_LUT_APPLY_CALL   0x066AE7DCu /* BL 0x066AE6BC (Sole lv_lut_apply callsite inside 0x066AE6EC) */
 #define FN_LV_LUT_APPLY        0x066AE6BDu /* Thumb |1 */
 
 /* Verified 07_postboot3.bin (Cached Low-VA 0x07707000) EXIF IFD0 Writer Hook */
@@ -46,16 +48,12 @@
 #define EXIF_TAG_IMAGE_DESC    0x010Eu     /* Standard TIFF/EXIF ImageDescription (ASCII) */
 
 #define ADDR_PHOTO_STYLE       0x08CC1864u
-#define ADDR_LUT_SLOT_U8       0x08CC576Au
-#define ADDR_LCD_VA_EN_U8      0x08CC576Bu
-#define ADDR_HDMI_VA_EN_U8     0x08CC576Cu
-#define ADDR_LCD_VA_TYPE       0x08BDC310u
-#define ADDR_HDMI_VA_TYPE      0x08BDC314u
-#define ADDR_LUT_SLOT_U32      0x08BDC330u
 #define ADDR_LUT_SLOT_PTRS     0x08A9D47Cu
 #define ADDR_LUT_FORCE_DIRTY   0x08A9D471u
-#define ADDR_LCD_LUT_DIRTY     0x08AA0CB6u
-#define ADDR_HDMI_LUT_DIRTY    0x08AA0CB9u
+#define ADDR_LV_DISP_MODE      0x08AA0CA7u /* 0x08AA0C90 + 0x17: 2 = Playback, !=2 = Live View/Rec */
+#define ADDR_LCD_LUT_DIRTY     0x08AA0CB6u /* 0x08AA0C90 + 0x26: LCD VA dirty flag */
+#define ADDR_HDMI_LUT_DIRTY    0x08AA0CB9u /* 0x08AA0C90 + 0x29: HDMI VA dirty flag */
+#define ADDR_LV_SUPPRESS       0x08AA45B5u /* 0x08AA45A4 + 0x11: read by 0x066B40B6; !=0 skips AVIO_ViewAssistSet */
 
 /* Verified 3-Core SMP uITRON RTOS primitives (03_program.bin) */
 #define ADDR_RTOS_MAX_TID      0x08AA7FD4u
@@ -66,6 +64,7 @@
 #define FN_WUP_TSK             0x0674E755u
 #define FN_TSLP_TSK            0x066F2485u
 #define FN_GET_PRI             0x0675B789u
+#define FN_TER_TSK             0x0658E419u /* int32_t ter_tsk(int32_t tid) — fallback shutdown */
 
 #define FOURCC_SPKR            0x524B5053u /* "SPKR" */
 #define SPK_BEEF9_WORDS        1472u       /* 2,944 B (32B aligned) */
@@ -135,6 +134,7 @@ typedef int32_t (*rtos_sta_tsk_fn)(int32_t tid, uint32_t stacd);
 typedef int32_t (*rtos_wup_tsk_fn)(int32_t tid);
 typedef int32_t (*rtos_tslp_tsk_fn)(int32_t tmout_ms);
 typedef int32_t (*rtos_get_pri_fn)(int32_t tid, uint32_t *p_pri);
+typedef int32_t (*rtos_ter_tsk_fn)(int32_t tid);
 
 /* Persistent user configuration (stored in A/B KV blob "cfg", 112 B; migrates SPK3 104B / SPK2 80B) */
 #define SPK_CFG_MAGIC_V2 0x324B5053u /* "SPK2" (legacy 80 B) */
@@ -183,6 +183,8 @@ enum {
 
 typedef struct {
     volatile uint32_t running;
+    volatile uint32_t shutdown;
+    volatile uint32_t alive_mask;
     volatile uint32_t active_mask;
     volatile uint32_t next_idx;
     uint32_t          kind;
@@ -218,18 +220,22 @@ typedef struct {
 } SpkSmpJob;
 
 /* ============================================================================
- * Static BSS Arena (Zero malloc; total image ~352 KB inside 380 KB arena!)
+ * Minimal Static BSS (~12 KB in RWX Arena; large ~318 KB buffers on Managed Heap)
  * ============================================================================ */
 
-static const S5CoreApi *s_api          = 0;
-static S5KvHandle       s_kv           = S5_KV_INVALID_HANDLE;
-static cdu_enc_fn       s_orig_cdu_a   = 0;
-static cdu_enc_fn       s_orig_cdu_b   = 0;
-static lv_style_fn      s_orig_lv_gate = 0;
-static exif_ifd_write_fn s_orig_ifd_wr = 0;
-static S5HookId         s_exif_hook_id = -1;
-static volatile uint32_t s_exif_lock   = 0u;
-static uint32_t         s_exif_hits    = 0u;
+static const S5CoreApi *s_api           = 0;
+static S5KvHandle       s_kv            = S5_KV_INVALID_HANDLE;
+static cdu_enc_fn       s_orig_cdu_a    = 0;
+static cdu_enc_fn       s_orig_cdu_b    = 0;
+static lv_style_fn      s_orig_lv_hlg   = 0;
+static lv_style_fn      s_orig_lv_gate  = 0;
+static lv_lut_apply_fn  s_orig_lv_apply = 0;
+static exif_ifd_write_fn s_orig_ifd_wr  = 0;
+static S5HookId         s_exif_hook_id  = -1;
+static volatile uint32_t s_exif_lock    = 0u;
+static volatile uint32_t s_cdu_busy     = 0u;
+static volatile uint32_t s_hsp_busy     = 0u;
+static uint32_t         s_exif_hits     = 0u;
 static S5ExifTagDesc    s_ifd0_tbl[EXIF_JPEG_IFD0_CNT + 1u];
 static char             s_exif_desc[224];
 
@@ -259,21 +265,43 @@ static uint8_t          s_rcp_io_buf[SPK_RCP_IO_BUF_SZ] __attribute__((aligned(3
 static char             s_rename_buf[SPK_RCP_NAME_MAX];
 static int32_t          s_rename_pos   = 0;
 
-/* Active spectral assets (~51.4 KB) */
-static SpkCoreFile      s_core        __attribute__((aligned(32)));
-static SpkFilmFile      s_film        __attribute__((aligned(32)));
-static SpkPrintFile     s_print       __attribute__((aligned(32)));
-static SpkBakeCtx       s_ctx         __attribute__((aligned(32)));
+/* ============================================================================
+ * Managed Dynamic DRAM Heap Block (~318 KB via api->heap_alloc, 64B aligned)
+ *
+ * Keeps spktr.s5p static .bss tiny (~12 KB in RWX Arena, zero Gate 3 warning!)
+ * while placing spectral assets, 33^3 LUT, and 24MP spatial scratch buffers in
+ * Luminol's 16 MiB Bank-0 Cached Managed DRAM Heap (auto-reclaimed on unload).
+ * ============================================================================ */
 
-/* Active baked LUT tables (~151.6 KB) */
+typedef struct __attribute__((aligned(64))) {
+    /* Active spectral assets (~51.4 KB) */
+    SpkCoreFile  core        __attribute__((aligned(64)));
+    SpkFilmFile  film        __attribute__((aligned(64)));
+    SpkPrintFile print       __attribute__((aligned(64)));
+    SpkBakeCtx   ctx         __attribute__((aligned(64)));
+    /* Active baked Direct-YCbCr LUT tables (~148.7 KB) */
+    uint32_t     lut_ycbcr[SPK_YCBCR33_NODES] __attribute__((aligned(64)));
+    uint8_t      lut17_y[SPK_YCBCR17_NODES]   __attribute__((aligned(64)));
+    /* 24MP Spatial effect buffers (~117 KB) */
+    uint8_t      hal_buf[SPK_HAL_H][SPK_HAL_W][3] __attribute__((aligned(64)));
+    int8_t       row_noise[3][SPK_MAX_ROW_W]      __attribute__((aligned(64)));
+    uint8_t      row_usm[3][SPK_MAX_ROW_W]        __attribute__((aligned(64)));
+} SpkHeapBuf;
+
+static SpkHeapBuf *s_hb = 0;
+
+#define s_core      (s_hb->core)
+#define s_film      (s_hb->film)
+#define s_print     (s_hb->print)
+#define s_ctx       (s_hb->ctx)
+#define s_lut_ycbcr (s_hb->lut_ycbcr)
+#define s_lut17_y   (s_hb->lut17_y)
+#define s_hal_buf   (s_hb->hal_buf)
+#define s_row_noise (s_hb->row_noise)
+#define s_row_usm   (s_hb->row_usm)
+
+/* Live View 9^3 0xBEEF hardware LUT stays in static RWX Arena (2.9 KB, 32B aligned) */
 static uint16_t         s_beef9[SPK_BEEF9_WORDS]      __attribute__((aligned(32)));
-static uint32_t         s_lut_ycbcr[SPK_YCBCR33_NODES] __attribute__((aligned(32)));
-static uint8_t          s_lut17_y[SPK_YCBCR17_NODES]  __attribute__((aligned(32)));
-
-/* 24MP Spatial effect buffers (~117 KB) */
-static uint8_t          s_hal_buf[SPK_HAL_H][SPK_HAL_W][3] __attribute__((aligned(32)));
-static int8_t           s_row_noise[3][SPK_MAX_ROW_W]      __attribute__((aligned(32)));
-static uint8_t          s_row_usm[3][SPK_MAX_ROW_W]        __attribute__((aligned(32)));
 
 /* 3-Core SMP worker stacks (4 KB) & job control */
 static uint8_t          s_w_stk[2][2048] __attribute__((aligned(8)));
@@ -281,17 +309,24 @@ static SpkSmpJob        s_job            __attribute__((aligned(32)));
 
 /* Runtime & UI state */
 static SpkUserCfg       s_cfg;
-static uint8_t          s_core_ok     = 0u;
-static uint8_t          s_ready       = 0u;
-static uint8_t          s_active_grid = 17u;
-static uint8_t          s_baked_cs    = 0xFFu; /* Effective engine CS (0=V-Log, 1=sRGB/709, 2=HLG) */
-static uint8_t          s_lut_fmt     = 0u;    /* 0=8-bit sRGB/JPG, 1=10-bit HLG-SDR, 2=10-bit HLG-HDR */
-static uint8_t          s_last_pipe   = 0u;    /* 0=None, 1=JPG(CDU), 2=HSP10(HEVC) */
-static uint8_t          s_loaded_drv  = 0u;
-static int32_t          s_loaded_film = -1;
-static int32_t          s_loaded_prnt = -1;
-static uint32_t         s_saved_slot1 = 0u;
-static uint32_t         s_last_bake_ms = 0u;
+static uint8_t          s_core_ok            = 0u;
+static uint8_t          s_ready              = 0u;
+static uint8_t          s_beef_ready         = 0u;
+static uint8_t          s_lv_applied         = 0u;
+static uint8_t          s_lv_pending_dirty   = 0u;
+static uint8_t          s_lv_pending_disable = 0u;
+static uint8_t          s_lv_boot_sync       = 1u;
+static uint8_t          s_active_grid        = 17u;
+static uint8_t          s_baked_cs           = 0xFFu; /* Effective engine CS (0=V-Log, 1=sRGB/709, 2=HLG) */
+static uint8_t          s_lut_fmt            = 0u;    /* 0=8-bit sRGB/JPG, 1=10-bit HLG-SDR, 2=10-bit HLG-HDR */
+static uint8_t          s_last_pipe          = 0u;    /* 0=None, 1=JPG(CDU), 2=HSP10(HEVC) */
+static uint8_t          s_loaded_drv         = 0u;
+static int32_t          s_loaded_film        = -1;
+static int32_t          s_loaded_prnt        = -1;
+static uint32_t         s_saved_slot1        = 0u;
+static uint32_t         s_lv_apply_hits      = 0u;
+static uint32_t         s_lv_defer_hits      = 0u;
+static uint32_t         s_last_bake_ms       = 0u;
 static uint32_t         s_last_cdu_ms  = 0u;
 static uint32_t         s_cdu_hits     = 0u;
 static uint32_t         s_prev_y_va    = 0u;
@@ -504,53 +539,177 @@ static const uint16_t BEEF9_SLOT_OFF[729] = {
     112, 221, 113, 222, 114, 223, 115, 224, 124
 };
 
-static void sync_liveview_isp(void) {
+/* ============================================================================
+ * Live View ISP 3D-LUT Hardware Sync (Hardened on DC-S5 V2.9 0x066AE6EC)
+ *
+ * Verified DC-S5 V2.9 (03_program.bin) Live View LUT Pipeline:
+ *   1. Changing ANY camera parameter (ISO, shutter, aperture, WB, photo style, mode dial)
+ *      invokes 0x0645CED6 -> 0x0645A9B2 (master settings rebuilder), resetting runtime RAM
+ *      0x08CC576A/B/C to 0 from NVRAM, then calls 0x064526BA -> 0x066AE6EC (lv_lut_update_all).
+ *   2. 0x066AE6EC handles 100% of Live View / Playback LUT updates:
+ *        - [0x08AA0CA7] == 2 -> Playback path (left untouched so baked JPEGs aren't double-LUTed!)
+ *        - BL 0x066AE702 (is_hlg_style)  -> hooked so HLG styles do not bypass SpektraFilm preview
+ *        - BL 0x066AE7C4 (is_vlog_style) -> hooked so all Photo Styles reach lv_lut_apply
+ *        - BL 0x066AE7DC (lv_lut_apply)  -> hooked so Live View ALWAYS passes (1, 1, 1) when enabled,
+ *          surviving ISO/parameter resyncs without polluting NVRAM/0x08CC576A/B/C!
+ *   3. Inside lv_lut_apply -> 0x066AE540/0x066AE4FE, if [0x08AA45B5] != 0 (e.g. menu open),
+ *      AVIO_ViewAssistSet is silently skipped. We defer both enable (s_lv_pending_dirty) AND
+ *      disable (s_lv_pending_disable) cleanly without leaving ADDR_LUT_FORCE_DIRTY stuck at 1!
+ *   4. On disable, we NEVER pre-zero ADDR_LCD_VA_TYPE / ADDR_HDMI_VA_TYPE before calling
+ *      lv_lut_apply(0, 0, 0), otherwise avio_plane_log_change (0x067BE050) early-returns
+ *      without disabling the hardware 3D-LUT!
+ * ============================================================================ */
+
+static int lv_lut_should_enable(void) {
+    return s_cfg.enabled && s_cfg.lv_sync && s_ready && s_beef_ready &&
+           s_beef9[0] == 0xBEEFu && s_beef9[1] == 1u;
+}
+
+static void lv_bind_slot1_beef(void) {
     volatile uint32_t *slot_ptrs = (volatile uint32_t *)(uintptr_t)ADDR_LUT_SLOT_PTRS;
     uint32_t beef_addr = (uint32_t)(uintptr_t)&s_beef9[0];
+    if (s_api && s_api->dcache_clean)
+        s_api->dcache_clean(beef_addr, SPK_BEEF9_WORDS * 2u);
+    if (slot_ptrs[1] != beef_addr && slot_ptrs[1] != 0u)
+        s_saved_slot1 = slot_ptrs[1];
+    slot_ptrs[1] = beef_addr;
+}
 
-    if (!s_cfg.enabled || !s_cfg.lv_sync || !s_ready) {
-        if (slot_ptrs[1] == beef_addr && s_saved_slot1 != 0u) {
-            slot_ptrs[1] = s_saved_slot1;
-            *(volatile uint8_t *)(uintptr_t)ADDR_LCD_VA_EN_U8 = 0u;
-            *(volatile uint8_t *)(uintptr_t)ADDR_HDMI_VA_EN_U8 = 0u;
-            *(volatile uint32_t *)(uintptr_t)ADDR_LCD_VA_TYPE = 0u;
-            *(volatile uint32_t *)(uintptr_t)ADDR_HDMI_VA_TYPE = 0u;
-            ((lv_lut_apply_fn)(uintptr_t)FN_LV_LUT_APPLY)(0u, 0u, 0u);
+static void lv_restore_slot1(void) {
+    volatile uint32_t *slot_ptrs = (volatile uint32_t *)(uintptr_t)ADDR_LUT_SLOT_PTRS;
+    uint32_t beef_addr = (uint32_t)(uintptr_t)&s_beef9[0];
+    if (slot_ptrs[1] == beef_addr && s_saved_slot1 != 0u)
+        slot_ptrs[1] = s_saved_slot1;
+}
+
+static void lv_mark_hw_force_dirty(void) {
+    volatile uint8_t *dirty = (volatile uint8_t *)(uintptr_t)ADDR_LUT_FORCE_DIRTY;
+    dirty[0] = 1u;
+    dirty[1] = 1u;
+    *(volatile uint8_t *)(uintptr_t)ADDR_LCD_LUT_DIRTY  = 1u;
+    *(volatile uint8_t *)(uintptr_t)ADDR_HDMI_LUT_DIRTY = 1u;
+}
+
+static void sync_liveview_isp(void) {
+    volatile uint32_t *slot_ptrs = (volatile uint32_t *)(uintptr_t)ADDR_LUT_SLOT_PTRS;
+    uint32_t beef_addr  = (uint32_t)(uintptr_t)&s_beef9[0];
+    uint8_t  disp_mode  = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_DISP_MODE;
+    uint8_t  suppressed = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_SUPPRESS;
+
+    if (!lv_lut_should_enable()) {
+        int was_active = (s_lv_applied != 0u) || (slot_ptrs[1] == beef_addr);
+        lv_restore_slot1();
+        s_lv_applied = 0u;
+        s_lv_pending_dirty = 0u;
+        if (was_active) {
+            if (disp_mode != 2u && suppressed == 0u) {
+                s_lv_pending_disable = 0u;
+                lv_mark_hw_force_dirty();
+                ((lv_lut_apply_fn)(uintptr_t)FN_LV_LUT_APPLY)(0u, 0u, 0u);
+            } else {
+                s_lv_pending_disable = 1u;
+                *(volatile uint8_t *)(uintptr_t)ADDR_LCD_LUT_DIRTY  = 1u;
+                *(volatile uint8_t *)(uintptr_t)ADDR_HDMI_LUT_DIRTY = 1u;
+                s_lv_defer_hits++;
+            }
         }
         return;
     }
 
-    if (s_beef9[0] != 0xBEEFu || s_beef9[1] != 1u)
-        return;
+    lv_bind_slot1_beef();
+    s_lv_applied = 1u;
+    s_lv_pending_disable = 0u;
 
-    s_api->dcache_clean(beef_addr, SPK_BEEF9_WORDS * 2u);
-    if (slot_ptrs[1] != beef_addr && slot_ptrs[1] != 0u)
-        s_saved_slot1 = slot_ptrs[1];
-    slot_ptrs[1] = beef_addr;
-
-    *(volatile uint8_t *)(uintptr_t)ADDR_LUT_SLOT_U8 = 1u;
-    *(volatile uint32_t *)(uintptr_t)ADDR_LUT_SLOT_U32 = 1u;
-    *(volatile uint8_t *)(uintptr_t)ADDR_LCD_VA_EN_U8 = 1u;
-    *(volatile uint8_t *)(uintptr_t)ADDR_HDMI_VA_EN_U8 = 1u;
-    *(volatile uint32_t *)(uintptr_t)ADDR_LCD_VA_TYPE = 1u;
-    *(volatile uint32_t *)(uintptr_t)ADDR_HDMI_VA_TYPE = 1u;
-
-    volatile uint8_t *dirty = (volatile uint8_t *)(uintptr_t)ADDR_LUT_FORCE_DIRTY;
-    dirty[0] = 1u;
-    dirty[1] = 1u;
-    *(volatile uint8_t *)(uintptr_t)ADDR_LCD_LUT_DIRTY = 1u;
-    *(volatile uint8_t *)(uintptr_t)ADDR_HDMI_LUT_DIRTY = 1u;
-
-    ((lv_lut_apply_fn)(uintptr_t)FN_LV_LUT_APPLY)(1u, 1u, 1u);
+    if (disp_mode != 2u && suppressed == 0u) {
+        lv_mark_hw_force_dirty();
+        s_lv_pending_dirty = 0u;
+        ((lv_lut_apply_fn)(uintptr_t)FN_LV_LUT_APPLY)(1u, 1u, 1u);
+    } else {
+        /* Deferred until suppression clears or Playback returns to Live View (0x066AE6EC) */
+        s_lv_pending_dirty = 1u;
+        *(volatile uint8_t *)(uintptr_t)ADDR_LCD_LUT_DIRTY  = 1u;
+        *(volatile uint8_t *)(uintptr_t)ADDR_HDMI_LUT_DIRTY = 1u;
+        s_lv_defer_hits++;
+    }
 }
 
+/* Live View HLG gate hook @ 0x066AE702 (BL 0x066A2034 inside 0x066AE6EC):
+ * Prevents HLG/Like2100/HLG-Photo styles from diverting into HLG View Assist (0x066AE580)
+ * when SpektraFilm Live View preview is active. */
+static int hook_lv_hlg_gate(uint32_t style) {
+    if (lv_lut_should_enable())
+        return 0;
+    if (s_lv_pending_disable) {
+        uint8_t disp_mode  = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_DISP_MODE;
+        uint8_t suppressed = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_SUPPRESS;
+        if (disp_mode != 2u && suppressed == 0u) {
+            lv_mark_hw_force_dirty();
+            s_lv_pending_disable = 0u;
+        }
+    }
+    return s_orig_lv_hlg ? s_orig_lv_hlg(style) : 0;
+}
+
+/* Live View V-Log style gate hook @ 0x066AE7C4 (BL 0x066A07F4 inside 0x066AE6EC):
+ * Allows non-V-Log photo styles to reach the 3D-LUT apply callsite 0x066AE7DC.
+ * When a suppressed disable is pending and suppression has cleared, marks hardware
+ * force-dirty BEFORE returning 0 so the non-V-Log 0x066AE79A -> 0x066AE540/0x066AE4FE(0,0)
+ * path (which bypasses 0x066AE7DC!) reliably disables the hardware 3D-LUT too! */
 static int hook_lv_style_gate(uint32_t style) {
     /* Fast 2-cycle self-healing check in case 07_postboot3 loaded late or reloaded on mode switch */
     maybe_ensure_exif_hook();
     maybe_ensure_hsp_hook();
-    if (s_cfg.enabled && s_cfg.lv_sync && s_ready)
-        return 1; /* Unlock 9^3 Live View ISP preview for ALL Photo Styles */
+    if (lv_lut_should_enable())
+        return 1;
+    if (s_lv_pending_disable) {
+        uint8_t disp_mode  = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_DISP_MODE;
+        uint8_t suppressed = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_SUPPRESS;
+        if (disp_mode != 2u && suppressed == 0u) {
+            lv_restore_slot1();
+            lv_mark_hw_force_dirty();
+            s_lv_pending_disable = 0u;
+            s_lv_applied = 0u;
+        }
+    }
     return s_orig_lv_gate ? s_orig_lv_gate(style) : 0;
+}
+
+/* Sole Live View / Playback lv_lut_apply callsite hook @ 0x066AE7DC (BL 0x066AE6BC):
+ * Survives 0x0645CED6 -> 0x0645A9B2 (ISO/aperture/shutter/WB/mode changes) resetting
+ * 0x08CC576A/B/C back to 0 from NVRAM without polluting NVRAM, while leaving Playback
+ * mode ([0x08AA0CA7] == 2) 100% untouched! */
+static void hook_lv_lut_apply(uint32_t slot, uint32_t lcd_en, uint32_t hdmi_en) {
+    uint8_t disp_mode = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_DISP_MODE;
+    if (disp_mode != 2u) {
+        uint8_t suppressed = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_SUPPRESS;
+        if (lv_lut_should_enable()) {
+            lv_bind_slot1_beef();
+            if (suppressed == 0u) {
+                if (s_lv_pending_dirty || s_lv_boot_sync) {
+                    lv_mark_hw_force_dirty();
+                    s_lv_pending_dirty = 0u;
+                    s_lv_boot_sync = 0u;
+                }
+            } else {
+                s_lv_pending_dirty = 1u;
+                s_lv_defer_hits++;
+            }
+            s_lv_applied = 1u;
+            s_lv_pending_disable = 0u;
+            s_lv_apply_hits++;
+            if (s_orig_lv_apply)
+                s_orig_lv_apply(1u, 1u, 1u);
+            return;
+        }
+        lv_restore_slot1();
+        if (s_lv_pending_disable && suppressed == 0u) {
+            lv_mark_hw_force_dirty();
+            s_lv_pending_disable = 0u;
+        }
+        s_lv_applied = 0u;
+    }
+    if (s_orig_lv_apply)
+        s_orig_lv_apply(slot, lcd_en, hdmi_en);
 }
 
 /* ============================================================================
@@ -648,9 +807,9 @@ static void bake_ycbcr10_slice(uint32_t cr_i, const SpkBakeParams *bp) {
 }
 
 static void bake_beef9_all(const SpkBakeParams *bp) {
-    for (uint32_t i = 0u; i < SPK_BEEF9_WORDS; ++i) s_beef9[i] = 0u;
-    s_beef9[0] = 0xBEEFu;
-    s_beef9[1] = 1u;
+    /* Keep s_beef9[0..1] == {0xBEEF, 1} valid during in-place rebuilds! */
+    for (uint32_t i = 2u + 729u * 2u; i < SPK_BEEF9_WORDS; ++i)
+        s_beef9[i] = 0u;
 
     for (uint32_t b = 0u; b < 9u; ++b) {
         float bf = (float)b * 0.125f;
@@ -672,6 +831,13 @@ static void bake_beef9_all(const SpkBakeParams *bp) {
             }
         }
     }
+    s_beef9[0] = 0xBEEFu;
+    s_beef9[1] = 1u;
+    __asm__ volatile("dmb sy" ::: "memory");
+    if (s_api && s_api->dcache_clean)
+        s_api->dcache_clean((uint32_t)(uintptr_t)&s_beef9[0], SPK_BEEF9_WORDS * 2u);
+    s_lv_pending_dirty = 1u;
+    s_beef_ready = 1u;
 }
 
 /* ============================================================================
@@ -1178,11 +1344,14 @@ static void smp_run_work_loop(uint32_t worker_slot) {
 static void smp_worker_entry(uint32_t idx) {
     rtos_tslp_tsk_fn fn_tslp = (rtos_tslp_tsk_fn)(uintptr_t)FN_TSLP_TSK;
     if (idx > 1u) idx = 0u;
+    s5_atomic_or_u32(&s_job.alive_mask, 1u << idx);
     for (;;) {
         (void)fn_tslp(-1); /* TMO_FEVR: zero CPU when idle */
+        if (s_job.shutdown)
+            break;
         s5_atomic_or_u32(&s_job.active_mask, 1u << idx);
         __asm__ volatile("dmb sy" ::: "memory");
-        if (s_job.running) {
+        if (s_job.running && !s_job.shutdown) {
             smp_run_work_loop(idx + 1u);
             __asm__ volatile("dsb sy" ::: "memory");
         }
@@ -1190,6 +1359,9 @@ static void smp_worker_entry(uint32_t idx) {
         s5_atomic_and_not_u32(&s_job.active_mask, 1u << idx);
         __asm__ volatile("dsb sy" ::: "memory");
     }
+    s5_atomic_and_not_u32(&s_job.active_mask, 1u << idx);
+    s5_atomic_and_not_u32(&s_job.alive_mask, 1u << idx);
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 static void smp_ensure_init(void) {
@@ -1281,8 +1453,27 @@ static void smp_dispatch_job(uint32_t kind) {
  * SD Binary Asset Loading & Full In-Camera Spectral Rebuild
  * ============================================================================ */
 
+static int spk_ensure_heap(void) {
+    if (s_hb)
+        return 1;
+    if (!s_api || !s_api->heap_alloc)
+        return 0;
+    SpkHeapBuf *p = (SpkHeapBuf *)s_api->heap_alloc((uint32_t)sizeof(SpkHeapBuf), 64u);
+    if (!p)
+        return 0;
+    volatile uint32_t *w = (volatile uint32_t *)p;
+    uint32_t n32 = (uint32_t)sizeof(SpkHeapBuf) / 4u;
+    for (uint32_t i = 0u; i < n32; ++i)
+        w[i] = 0u;
+    s_hb = p;
+    return 1;
+}
+
 static int load_core_asset(void) {
-    if (!s_api) return 0;
+    if (!s_api || !spk_ensure_heap()) {
+        s_core_ok = 0u;
+        return 0;
+    }
     for (uint8_t d = 0u; d < 2u; ++d) {
         char path[28];
         uint32_t got = 0u;
@@ -1362,6 +1553,7 @@ static void cfg_to_bake_params(SpkBakeParams *bp, uint8_t eff_cs) {
 /* Re-bake LUTs from already-loaded RAM assets ONLY (zero SD I/O -> safe in CDU/HSP hot paths!)
  * out_mode: SPK_OUT_SRGB (8-bit JPG + 9^3 LiveView), SPK_OUT_HLG_SDR / SPK_OUT_HLG_HDR (10-bit 33^3 HSP) */
 static void rebake_from_ram(uint8_t eff_cs, uint8_t out_mode) {
+    if (!s_hb) return;
     uint32_t t0 = s5_prof_tick_ms();
     SpkBakeParams bp;
     cfg_to_bake_params(&bp, eff_cs);
@@ -1395,6 +1587,7 @@ static void rebake_from_ram(uint8_t eff_cs, uint8_t out_mode) {
 static int rebuild_spectral_luts(void) {
     if (!ensure_stock_assets_loaded()) {
         s_ready = 0u;
+        s_beef_ready = 0u;
         sync_liveview_isp();
         return 0;
     }
@@ -1410,7 +1603,7 @@ static int rebuild_spectral_luts(void) {
 static void process_cdu_frame(void *param) {
     maybe_ensure_exif_hook();
     maybe_ensure_hsp_hook();
-    if (!s_cfg.enabled || !s_ready || !param) return;
+    if (!s_cfg.enabled || !s_ready || !s_hb || !param) return;
 
     const unsigned char *p = (const unsigned char *)param;
     uint32_t y_addr = get32_le(p + 0x04);
@@ -1496,12 +1689,16 @@ static void process_cdu_frame(void *param) {
 }
 
 static uint32_t hook_cdu_enc_a(void *param) {
+    s5_atomic_fetch_add_u32(&s_cdu_busy, 1u);
     process_cdu_frame(param);
+    s5_atomic_fetch_add_u32(&s_cdu_busy, 0xFFFFFFFFu);
     return s_orig_cdu_a ? s_orig_cdu_a(param) : 0u;
 }
 
 static uint32_t hook_cdu_enc_b(void *param) {
+    s5_atomic_fetch_add_u32(&s_cdu_busy, 1u);
     process_cdu_frame(param);
+    s5_atomic_fetch_add_u32(&s_cdu_busy, 0xFFFFFFFFu);
     return s_orig_cdu_b ? s_orig_cdu_b(param) : 0u;
 }
 
@@ -1543,7 +1740,7 @@ static uint32_t format_exif_desc(char *buf, uint32_t cap) {
         str_append_n(buf, &p, cap, s_cfg.active_recipe, SPK_RCP_NAME_MAX);
         str_append(buf, &p, cap, "] ");
     }
-    if (s_film.name[0])
+    if (s_hb && s_film.name[0])
         str_append_n(buf, &p, cap, s_film.name, 24u);
     else
         str_append(buf, &p, cap, "Film");
@@ -1552,7 +1749,7 @@ static uint32_t format_exif_desc(char *buf, uint32_t cap) {
         str_append(buf, &p, cap, " (Scan)");
     } else {
         str_append(buf, &p, cap, " -> ");
-        if (s_print.name[0])
+        if (s_hb && s_print.name[0])
             str_append_n(buf, &p, cap, s_print.name, 24u);
         else
             str_append(buf, &p, cap, "Print");
@@ -1751,7 +1948,7 @@ static void hsp_log_probe_line(uint32_t w, uint32_t h, uint32_t comp, uint32_t m
 
 static void process_hsp_frame(void *param) {
     maybe_ensure_exif_hook();
-    if (!s_cfg.enabled || !s_ready || s_cfg.hsp_mode == SPK_HSP_OFF || !param) return;
+    if (!s_cfg.enabled || !s_ready || !s_hb || s_cfg.hsp_mode == SPK_HSP_OFF || !param) return;
 
     const unsigned char *p = (const unsigned char *)param;
     uint32_t comp   = get32_le(p + 0x1C);
@@ -1986,7 +2183,9 @@ static int hook_hsp_send(void *param, void *res, void *cb) {
 }
 
 static int hook_hsp_enc_start(void *this_obj, void *param) {
+    s5_atomic_fetch_add_u32(&s_hsp_busy, 1u);
     process_hsp_frame(param);
+    s5_atomic_fetch_add_u32(&s_hsp_busy, 0xFFFFFFFFu);
     return s_orig_hsp_enc ? s_orig_hsp_enc(this_obj, param) : 0;
 }
 
@@ -2356,14 +2555,21 @@ static int32_t cb_get_i32(void *ctx) {
 }
 
 static void cb_set_toggle(void *ctx, int32_t val) {
-    if (ctx) *(int32_t *)ctx = val;
+    if (ctx) *(int32_t *)ctx = val ? 1 : 0;
     save_cfg();
+    if (s_cfg.enabled && s_cfg.lv_sync && s_core_ok && s_hb) {
+        uint8_t eff_cs = resolve_effective_input_cs();
+        if (!s_ready || !s_beef_ready || eff_cs != s_baked_cs)
+            rebake_from_ram(eff_cs, SPK_OUT_SRGB);
+    }
     sync_liveview_isp();
+    if (s_api && s_api->ui_invalidate)
+        s_api->ui_invalidate();
 }
 
 static void cb_set_film(void *ctx, int32_t val) {
     if (ctx) *(int32_t *)ctx = val;
-    if (s_core_ok && val >= 0 && val < (int32_t)s_core.n_films) {
+    if (s_core_ok && s_hb && val >= 0 && val < (int32_t)s_core.n_films) {
         s_cfg.print_idx = (int32_t)s_core.films[val].def_print;
         s_cfg.scan_film = (s_core.films[val].flags & SPK_FLAG_POSITIVE) ? 1 : 0;
     }
@@ -3209,14 +3415,84 @@ static void register_ui(void) {
 }
 
 /* ============================================================================
+ * Hot-Unload & Warm-Reboot Cleanup (spktr_on_deinit)
+ * ============================================================================ */
+
+static void spktr_on_deinit(void) {
+    s_cfg.enabled = 0;
+    s_cfg.lv_sync = 0;
+    s_ready       = 0u;
+    s_beef_ready  = 0u;
+    s_core_ok     = 0u;
+    __asm__ volatile("dmb sy" ::: "memory");
+
+    /* 1. Drain any in-flight CDU JPEG or 10-bit HSP encode pass */
+    for (uint32_t wait_ms = 0u;
+         (s_cdu_busy != 0u || s_hsp_busy != 0u) && wait_ms < 500u;
+         wait_ms += 2u) {
+        if (s_api && s_api->yield_ms)
+            s_api->yield_ms(2u);
+    }
+
+    /* 2. Shut down SMP worker tasks cleanly before plugin arena memory is reclaimed */
+    if (s_smp_workers > 0u) {
+        s_job.running  = 0u;
+        s_job.shutdown = 1u;
+        __asm__ volatile("dmb sy" ::: "memory");
+
+        rtos_wup_tsk_fn fn_wup = (rtos_wup_tsk_fn)(uintptr_t)FN_WUP_TSK;
+        for (uint32_t i = 0u; i < s_smp_workers; ++i) {
+            if (s_w_tid[i] > 0)
+                (void)fn_wup(s_w_tid[i]);
+        }
+
+        for (uint32_t wait_ms = 0u;
+             (s_job.alive_mask != 0u || s_job.active_mask != 0u) && wait_ms < 200u;
+             wait_ms += 2u) {
+            if (s_api && s_api->yield_ms)
+                s_api->yield_ms(2u);
+        }
+
+        if (s_job.alive_mask != 0u || s_job.active_mask != 0u) {
+            rtos_ter_tsk_fn fn_ter = (rtos_ter_tsk_fn)(uintptr_t)FN_TER_TSK;
+            for (uint32_t i = 0u; i < s_smp_workers; ++i) {
+                if (s_w_tid[i] > 0)
+                    (void)fn_ter(s_w_tid[i]);
+            }
+        } else if (s_api && s_api->yield_ms) {
+            s_api->yield_ms(10u);
+        }
+
+        s_smp_workers = 0u;
+        s_smp_state   = 2u;
+        s_w_tid[0]    = 0;
+        s_w_tid[1]    = 0;
+    }
+
+    /* 3. Restore stock Live View ISP 0xBEEF slot pointer and turn off LV LUT */
+    sync_liveview_isp();
+
+    /* 4. Release managed DRAM heap block (~318 KB) cleanly */
+    if (s_hb && s_api && s_api->heap_free) {
+        SpkHeapBuf *p = s_hb;
+        s_hb = 0;
+        s_loaded_film = -1;
+        s_loaded_prnt = -1;
+        __asm__ volatile("dmb sy" ::: "memory");
+        s_api->heap_free(p);
+    }
+}
+
+/* ============================================================================
  * Plugin Entry Point (s5_plugin_init)
  * ============================================================================ */
 
 __attribute__((section(".text.s5_plugin_init")))
 int s5_plugin_init(const S5CoreApi *api) {
-    /* Require streaming FS APIs (file_open/read/write/close); old 204B S5_DK.BIN lacks them! */
+    /* Require Managed DRAM Heap + streaming FS APIs from current S5_DK.BIN! */
     if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR ||
         api->struct_size < (uint32_t)sizeof(S5CoreApi) ||
+        !api->heap_alloc || !api->heap_free ||
         !api->file_open || !api->file_read || !api->file_write || !api->file_close)
         return -1;
 
@@ -3224,13 +3500,24 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_kv  = api->kv_open_self();
     load_cfg();
 
-    S5HookId id_a = 0, id_b = 0, id_lv = 0;
+    S5HookId id_a = 0, id_b = 0, id_hlg = 0, id_lv = 0, id_apply = 0;
     if (api->hook_bl(VA_CDU_ENC_CALL_A, (void *)(uintptr_t)hook_cdu_enc_a, &id_a, (void **)&s_orig_cdu_a) != S5_HOOK_OK)
         return -2;
     if (api->hook_bl(VA_CDU_ENC_CALL_B, (void *)(uintptr_t)hook_cdu_enc_b, &id_b, (void **)&s_orig_cdu_b) != S5_HOOK_OK)
         return -3;
-    if (api->hook_bl(VA_LV_STYLE_GATE_CALL, (void *)(uintptr_t)hook_lv_style_gate, &id_lv, (void **)&s_orig_lv_gate) != S5_HOOK_OK)
+    /* Attach all 3 Live View LUT BL callsites inside 0x066AE6EC (zero global inline hooks!):
+     *   - 0x066AE702: BL 0x066A2034 (HLG style bypass)
+     *   - 0x066AE7C4: BL 0x066A07F4 (V-Log style gate for Live View ONLY)
+     *   - 0x066AE7DC: BL 0x066AE6BC (sole lv_lut_apply callsite: survives ISO/param resync!) */
+    if (api->hook_bl(VA_LV_HLG_GATE_CALL, (void *)(uintptr_t)hook_lv_hlg_gate, &id_hlg, (void **)&s_orig_lv_hlg) != S5_HOOK_OK)
         return -4;
+    if (api->hook_bl(VA_LV_STYLE_GATE_CALL, (void *)(uintptr_t)hook_lv_style_gate, &id_lv, (void **)&s_orig_lv_gate) != S5_HOOK_OK)
+        return -5;
+    if (api->hook_bl(VA_LV_LUT_APPLY_CALL, (void *)(uintptr_t)hook_lv_lut_apply, &id_apply, (void **)&s_orig_lv_apply) != S5_HOOK_OK)
+        return -6;
+
+    if (api->register_deinit)
+        (void)api->register_deinit(spktr_on_deinit);
 
     /* Best-effort EXIF ImageDescription + 10-bit HLG (.HSP) hooks on 07_postboot3 (auto-heal on reload) */
     maybe_ensure_exif_hook();
