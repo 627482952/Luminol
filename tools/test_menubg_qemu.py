@@ -299,9 +299,24 @@ def main() -> None:
             assert p_amber == 0xF0AD14FF, f"Amber highlight bar corrupted by smart blend: {hex(p_amber)}"
             assert p_blue == 0x1860D8FF, f"LUMIX blue header rule corrupted by smart blend: {hex(p_blue)}"
 
-            # Anti-double-tint: repeat 0x072895F8 on already-blended FB0 -> p_bg1 MUST NOT drift!
+            # Anti-double-tint + Translucent Frosted Zebra Stripe (0x111111FF) on partial redraw:
+            # Repaint a fresh official zebra-stripe row (y=160..210, x=450..850 = 0x111111FF)
+            # onto the already-blended FB0 -> fill_only=1 MUST blend 0x111111FF into frosted glass
+            # (brighter than pure-black row by gentle +12 lift, tinted by wallpaper) while leaving
+            # already-blended p_bg1 100% unchanged!
+            zebra_row = struct.pack("<I", 0x111111FF) * 32
+            g.wmem(FB0_PA + (170 * DMP_STRIDE + 500) * 4, zebra_row)
             vq.run_thumb(g, VA_PB1_COMP_0, 0x0A002FF0, {VA_PB1_COMP_0 + 4}, h, r0=VA_PAGE_STRUCT, r1=0, r2=0, r3=0)
             assert fb_pixel(g, FB0_PA, 880, 22) == p_bg1, "Repeated partial redraw double-tinted background!"
+            p_zebra = fb_pixel(g, FB0_PA, 510, 170)
+            assert p_zebra != 0x111111FF, "Partial redraw left official zebra-stripe (0x111111FF) opaque unblended!"
+            zr, zg, zb = (p_zebra >> 24) & 0xFF, (p_zebra >> 16) & 0xFF, (p_zebra >> 8) & 0xFF
+            assert max(zr, zg, zb) > 17 and (max(zr, zg, zb) - min(zr, zg, zb) > 0), (
+                f"Zebra stripe not frosted-tinted by wallpaper: {hex(p_zebra)}"
+            )
+            # Repeating once more MUST NOT double-tint the frosted zebra stripe!
+            vq.run_thumb(g, VA_PB1_COMP_0, 0x0A002FF0, {VA_PB1_COMP_0 + 4}, h, r0=VA_PAGE_STRUCT, r1=0, r2=0, r3=0)
+            assert fb_pixel(g, FB0_PA, 510, 170) == p_zebra, "Frosted zebra stripe drifted on second partial redraw!"
 
             # All official dark menus (e.g. dark submenu with NO LUMIX blue lines, still has 0xFF010101 marker)
             submenu_fb = np.full((BG_H, DMP_STRIDE), 0x010101FF, dtype=np.uint32)

@@ -242,12 +242,22 @@ static int bg_load_sd_slot(uint32_t slot_1_to_8) {
  * Fast Official Dark-Menu Detection & ARMv7 NEON Cached Smart-Blend Kernel
  * ============================================================================ */
 
+static inline int is_unblended_bg_px(uint32_t px) {
+    if ((px & 0xFFu) < 0xF8u) return 0;
+    uint32_t r = (px >> 24) & 0xFFu;
+    uint32_t g = (px >> 16) & 0xFFu;
+    uint32_t b = (px >> 8)  & 0xFFu;
+    if (r <= 2u && g <= 2u && b <= 2u) return 1;      /* 0x000000 / 0x010101 base black */
+    if (r == 17u && g == 17u && b == 17u) return 1;   /* 0x111111 official zebra stripe */
+    return 0;
+}
+
 /* Strict 4-corner full-screen opaque gate + 2-point fresh-frame probe (0xRRGGBBAA, stride 1024):
  *   - ALL 4 extreme corners (4,4), (955,4), (4,635), (955,635) MUST have alpha >= 0xF0!
  *     In LiveView / Video Recording, transparent corners fail immediately (even if an opaque
  *     AF box sits at center (480,320) or icons sit at edges -> 0% NEON/DDR false-positive drain!).
- *   - bit0: opaque dark probe at (880, 22)  [header right]
- *   - bit1: opaque dark probe at (60, 355)  [left rail lower]
+ *   - bit0: unblended official bg at (880, 22)  [header right]
+ *   - bit1: unblended official bg at (60, 355)  [left rail lower]
  *   - bit2: confirmed full-screen opaque official dark menu */
 static uint32_t dark_menu_probe_mask(const volatile uint32_t *fb_nc) {
     uint32_t c0 = fb_nc[4u   * DMP_FB_STRIDE + 4u];
@@ -261,16 +271,8 @@ static uint32_t dark_menu_probe_mask(const volatile uint32_t *fb_nc) {
     uint32_t p2 = fb_nc[355u * DMP_FB_STRIDE + 60u];
     uint32_t m = 4u;
 
-    if ((p1 & 0xFFu) >= 0xF8u &&
-        ((p1 >> 24) & 0xFFu) <= 32u &&
-        ((p1 >> 16) & 0xFFu) <= 32u &&
-        ((p1 >> 8) & 0xFFu) <= 32u)
-        m |= 1u;
-    if ((p2 & 0xFFu) >= 0xF8u &&
-        ((p2 >> 24) & 0xFFu) <= 32u &&
-        ((p2 >> 16) & 0xFFu) <= 32u &&
-        ((p2 >> 8) & 0xFFu) <= 32u)
-        m |= 2u;
+    if (is_unblended_bg_px(p1)) m |= 1u;
+    if (is_unblended_bg_px(p2)) m |= 2u;
     return m;
 }
 
@@ -284,7 +286,8 @@ static uint32_t blend_row_neon(uint32_t *drow, const uint16_t *srow,
     const uint8x8_t v_ff    = vdup_n_u8(0xFFu);
     const uint8x8_t v_96    = vdup_n_u8(96u);
     const uint8x8_t v_28    = vdup_n_u8(28u);
-    const uint8x8_t v_8     = vdup_n_u8(8u);
+    const uint8x8_t v_2     = vdup_n_u8(2u);
+    const uint8x8_t v_17    = vdup_n_u8(17u);
     const uint8x8_t v_alpha = vdup_n_u8(alpha);
     const uint8x8_t v_slope = vdup_n_u8(slope_q7);
     const uint8x8_t v_f8    = vdup_n_u8(0xF8u);
@@ -309,9 +312,13 @@ static uint32_t blend_row_neon(uint32_t *drow, const uint16_t *srow,
 
         uint8x8_t eff_a;
         if (fill_only) {
-            /* Partial redraw: only refill freshly cleared black pixels (mx <= 8) */
-            uint8x8_t m_blk = vand_u8(m_opaq, vcle_u8(mx, v_8));
-            eff_a = vand_u8(v_alpha, m_blk);
+            /* Partial redraw: refill BOTH freshly cleared black rows (mx <= 2) AND
+             * official alternating zebra-stripe bars (0x111111: R==17 && G==17 && B==17)
+             * into translucent frosted glass stripes, while never double-tinting! */
+            uint8x8_t m_base  = vcle_u8(mx, v_2);
+            uint8x8_t m_zebra = vand_u8(vand_u8(vceq_u8(dr, v_17), vceq_u8(dg, v_17)), vceq_u8(db, v_17));
+            uint8x8_t m_fresh = vand_u8(m_opaq, vorr_u8(m_base, m_zebra));
+            eff_a = vand_u8(v_alpha, m_fresh);
         } else {
             /* Smart text protection: mx >= 96 -> 0; 28 < mx < 96 -> smooth ramp; mx <= 28 -> alpha */
             uint8x8_t mx_c = vmax_u8(mx, v_28);
