@@ -464,7 +464,7 @@ def main() -> None:
             assert rc == s5_dev.PTP_RC_OK
             _, _, p_ac = drv.transact(s5_dev.OP_PING)
             used_ac = s5_dev.parse_devlink_info(p_ac)["arena_used_bytes"]
-            assert used_ac < used_abc - 10000, f"Middle-slot unload did not reclaim arena ({used_abc} -> {used_ac})!"
+            assert used_ac < used_abc - 8000, f"Middle-slot unload did not reclaim arena ({used_abc} -> {used_ac})!"
 
             # Unload remaining two plugins and verify 100% coalescing back to 0 used / 1,036,288 free!
             for nm in ("v_patch.s5p", "menu_bg.s5p"):
@@ -498,8 +498,115 @@ def main() -> None:
                 f"[PASS] DevLink Test 9 (Middle-Slot Arena Coalescing {used_abc}->{used_ac}->0 B + lut17 deinit 0 B leak): PASS!"
             )
 
+        # --- Test 10: Official 1.75 GiB DRAM Backend + Bank-1 Reject + Warm-Reboot Reclaim + Clean Teardown ---
+        with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_dram_heap") as qb2:
+            g2 = qb2.gdb
+            g2.wmem(RET_TRAP, b"\x00\xbf\x00\xbf")
+            g2.wmem(0x064C3CDE, bytes.fromhex("0120bde8f081"))
+            g2.bp(RET_TRAP)
+            vq.enable_normal_mmu(g2, trap=RET_TRAP)
+
+            vg2 = vq.OpenVGCanvas(960, 640)
+            h2, _, _ = vq.make_hle(sd, vg2)
+
+            # Mock Panasonic's 1.75 GiB DRAM allocator (0x067E2E80 / 2F40 / 30C8 / 310C)
+            # Mark allocator initialized @ 0x08AB0F98 = 1
+            g2.wmem(0x08AB0F98, struct.pack("<I", 1))
+            dram_alloc_calls: list[tuple[int, int, int]] = []
+            dram_free_calls: list[int] = []
+            dram_handles: dict[int, tuple[int, int]] = {}
+
+            def hle_dram_alloc(gg: vq.GDB) -> None:
+                sz, tag, fl = gg.rreg(0), gg.rreg(1), gg.rreg(2)
+                dram_alloc_calls.append((sz, tag, fl))
+                assert tag == 1 and fl == 0, f"Unexpected official DRAM tag/flags: tag={tag}, flags={fl}"
+                if len(dram_alloc_calls) == 1:
+                    # Attempt 0 (16 MiB): deliberately return Bank-1 address >= 0x40000000 to verify strict rejection!
+                    dram_handles[0x11] = (0x40100000, sz)
+                    gg.wreg(0, 0x11)
+                else:
+                    # Attempt 1 (8 MiB): return valid Bank-0 Cached RWX slab @ 0x10000000
+                    dram_handles[0x22] = (0x10000000, sz)
+                    gg.wreg(0, 0x22)
+
+            def hle_dram_free(gg: vq.GDB) -> None:
+                hdl = gg.rreg(0)
+                dram_free_calls.append(hdl)
+                dram_handles.pop(hdl, None)
+                gg.wreg(0, 0)
+
+            def hle_dram_get_addr(gg: vq.GDB) -> None:
+                hdl = gg.rreg(0)
+                gg.wreg(0, dram_handles[hdl][0] if hdl in dram_handles else 0)
+
+            def hle_dram_get_size(gg: vq.GDB) -> None:
+                hdl = gg.rreg(0)
+                gg.wreg(0, dram_handles[hdl][1] if hdl in dram_handles else 0)
+
+            h2[0x067E2E80] = hle_dram_alloc
+            h2[0x067E2F40] = hle_dram_free
+            h2[0x067E30C8] = hle_dram_get_addr
+            h2[0x067E310C] = hle_dram_get_size
+
+            for a in list(h2) + [0x064759CA, 0x06642F60, 0x0685942E]:
+                g2.bp(a)
+
+            # Boot S5_DK.BIN cleanly
+            g2.wmem(0x0A003000, struct.pack("<II", 3, 1))
+            vq.run_thumb(g2, 0x064759C6, 0x0A002FF0, {0x064759CA}, h2, r0=0x0A003000)
+
+            st_va = 0x0A003300
+            fn_heap_init  = int(exp["s5_heap_init"], 16) | 1
+            fn_heap_alloc = int(exp["s5_heap_alloc"], 16) | 1
+            fn_heap_free  = int(exp["s5_heap_free"], 16) | 1
+            fn_heap_stats = int(exp["s5_heap_get_stats"], 16) | 1
+            fn_shutdown   = int(exp["core_shutdown"], 16) | 1
+
+            def get_stats() -> tuple[int, ...]:
+                vq.run_thumb(g2, fn_heap_stats, 0x0A002FF0, {RET_TRAP}, h2, r0=st_va, lr=RET_TRAP)
+                return struct.unpack("<10I", g2.rmem(st_va, 40))
+
+            # 1) Lazy init: 0 official calls before first allocation
+            st0 = get_stats()
+            assert st0[0] == 0 and len(dram_alloc_calls) == 0, f"Expected lazy NONE backend: {st0}"
+
+            # 2) First allocation triggers 16 MiB (Bank-1 -> REJECTED & FREED!) -> 8 MiB Bank-0 (ACCEPTED!)
+            _, p1 = vq.run_thumb(g2, fn_heap_alloc, 0x0A002FF0, {RET_TRAP}, h2, r0=128 * 1024, r1=128, lr=RET_TRAP)
+            assert 0x10000000 <= p1 < 0x10800000 and (p1 & 127) == 0, f"Bad Bank-0 ptr 0x{p1:08X}"
+            assert dram_free_calls == [0x11], f"Bank-1 handle 0x11 not rejected & freed: {dram_free_calls}"
+            st1 = get_stats()
+            assert st1[0] == 1 and st1[1] == 0x10000000 and st1[2] == 8 * 1024 * 1024 and st1[8] == 0x22, (
+                f"Unexpected OFFICIAL stats: {st1}"
+            )
+            persist_rec = struct.unpack("<5I", g2.rmem(0x07200000, 20))
+            assert persist_rec[0] == 0x50483553 and persist_rec[1] == 0x22 and persist_rec[2] == 0x10000000, (
+                f"0x07200000 S5HP persist record mismatch: {persist_rec}"
+            )
+            vq.run_thumb(g2, fn_heap_free, 0x0A002FF0, {RET_TRAP}, h2, r0=p1, lr=RET_TRAP)
+            assert get_stats()[3] == 0, "Heap free did not return used_bytes to 0!"
+
+            # 3) Crash warm-reboot simulation: re-run s5_heap_init() WITHOUT s5_heap_shutdown();
+            #    MUST reclaim handle 0x22 from 0x07200000 with ZERO new 0x067E2E80 calls!
+            alloc_cnt_before = len(dram_alloc_calls)
+            vq.run_thumb(g2, fn_heap_init, 0x0A002FF0, {RET_TRAP}, h2, lr=RET_TRAP)
+            _, p2 = vq.run_thumb(g2, fn_heap_alloc, 0x0A002FF0, {RET_TRAP}, h2, r0=4096, r1=64, lr=RET_TRAP)
+            assert 0x10000000 <= p2 < 0x10800000 and (p2 & 63) == 0
+            assert len(dram_alloc_calls) == alloc_cnt_before, "Warm reboot leaked handle instead of reclaiming!"
+            st2 = get_stats()
+            assert st2[0] == 1 and st2[8] == 0x22 and st2[9] == 1, f"Expected warm_reclaims==1, got {st2}"
+
+            # 4) Clean core_shutdown() MUST free handle 0x22 via 0x067E2F40 & clear 0x07200000!
+            vq.run_thumb(g2, fn_shutdown, 0x0A002FF0, {RET_TRAP}, h2, lr=RET_TRAP)
+            assert dram_free_calls == [0x11, 0x22], f"core_shutdown did not free handle 0x22: {dram_free_calls}"
+            assert struct.unpack("<I", g2.rmem(0x07200000, 4))[0] == 0, "0x07200000 S5HP sentinel not cleared on shutdown!"
+            assert get_stats()[0] == 0, "Heap backend not reset to NONE after shutdown!"
+            print(
+                "[PASS] DevLink Test 10 (Official 1.75 GiB DRAM Backend): lazy init OK, Bank-1 rejected & freed (0x11), "
+                "Bank-0 slab acquired (0x22 @ 0x10000000), 0x07200000 S5HP warm-reboot reclaim=1 (0 leaks), clean shutdown freed!"
+            )
+
     dt = time.perf_counter() - t0
-    print(f"\n[PASS] ALL 9/9 LUMINOL DEVLINK CORTEX-A7 QEMU E2E TESTS PASSED in {dt:.2f}s!")
+    print(f"\n[PASS] ALL 10/10 LUMINOL DEVLINK + DRAM HEAP CORTEX-A7 QEMU E2E TESTS PASSED in {dt:.2f}s!")
 
 
 if __name__ == "__main__":

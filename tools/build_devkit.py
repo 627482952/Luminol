@@ -293,6 +293,11 @@ def build_s5p_plugin(arm_bin: Path | None, src: Path, plugin_ld: Path, build_dir
         f"relocs={len(relocs)}, total={len(hdr) + len(payload) + len(reloc_bytes)} B, "
         f"{fpu_tag}, Zero-ARM-BLX=OK, max_stack={max_stk} B"
     )
+    if bss_sz > 64 * 1024:
+        print(
+            f"[WARN] [plugin:{name}.s5p] static .bss={bss_sz:,} B > 64 KiB — "
+            f"prefer api->heap_alloc() (16 MiB managed DRAM heap) for large data buffers >= 16 KiB!"
+        )
     return {
         "name": f"{name}.s5p",
         "path": str(out_s5p),
@@ -392,6 +397,7 @@ def main() -> None:
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_sdk_core.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_hook.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_kv.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_heap.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c"),
         str(DEVKIT_ROOT / "tests" / "host_mock_test.c"),
@@ -415,6 +421,7 @@ def main() -> None:
                 DEVKIT_ROOT / "sdk" / "src" / "s5_sdk_core.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_hook.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_kv.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_heap.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_render.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_plugin_mgr.c",
@@ -494,6 +501,7 @@ def main() -> None:
                     "core_shutdown", "s5_plugin_trace_clear", "s5_ui_on_poll_tick",
                     "s5_ui_drain_injected_key", "s5_devlink_poll_heal", "s5_devlink_set_transport",
                     "s5_devlink_handle_msg", "s5_plugin_hot_load", "s5_plugin_unload",
+                    "s5_heap_init", "s5_heap_alloc", "s5_heap_free", "s5_heap_get_stats", "s5_heap_shutdown",
                 )
                 if k in mod_syms
             },

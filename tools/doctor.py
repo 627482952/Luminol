@@ -46,6 +46,7 @@ S5_PLG_ABI = 2
 MOD_LOAD_VA = 0x07100000
 MOD_CODE_LIMIT = 0x00040000
 MOD_CODE_WARN_FREE = 16384
+PLUGIN_BSS_WARN_BYTES = 64 * 1024
 FAT32_83_STEM_RE = re.compile(r"^[A-Za-z0-9_-]{1,8}$")
 
 
@@ -178,6 +179,8 @@ def _check_artifacts() -> list[dict]:
         add("artifacts.plugins", "SKIP", "out/mods/*.s5p not built yet")
     else:
         bad: list[str] = []
+        bss_warns: list[str] = []
+        total_arena_est = 0
         for p in s5ps:
             if not FAT32_83_STEM_RE.match(p.stem):
                 bad.append(f"{p.name}: non-8.3")
@@ -186,7 +189,7 @@ def _check_artifacts() -> list[dict]:
             if len(raw) < 32:
                 bad.append(f"{p.name}: truncated")
                 continue
-            magic, abi, _ent, pay_sz, _bss, rel_cnt, crc, _fl = struct.unpack_from("<8I", raw, 0)
+            magic, abi, _ent, pay_sz, bss_sz, rel_cnt, crc, _fl = struct.unpack_from("<8I", raw, 0)
             body = raw[32:]
             if magic != S5_PLG_MAGIC or abi != S5_PLG_ABI:
                 bad.append(f"{p.name}: bad header")
@@ -194,6 +197,10 @@ def _check_artifacts() -> list[dict]:
                 bad.append(f"{p.name}: length mismatch")
             elif (zlib.crc32(body) & 0xFFFFFFFF) != crc:
                 bad.append(f"{p.name}: CRC mismatch")
+            else:
+                total_arena_est += (pay_sz + bss_sz + 127) & ~127
+                if bss_sz > PLUGIN_BSS_WARN_BYTES:
+                    bss_warns.append(f"{p.name} (.bss={bss_sz:,} B > 64 KiB)")
         list_txt = mods_dir / "LIST.TXT"
         if list_txt.is_file():
             for line in list_txt.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -204,8 +211,18 @@ def _check_artifacts() -> list[dict]:
                     bad.append(f"LIST.TXT references missing {entry}")
         if bad:
             add("artifacts.plugins", "FAIL", "; ".join(bad))
+        elif bss_warns:
+            add(
+                "artifacts.plugins",
+                "WARN",
+                f"{len(s5ps)} .s5p verified, large static .bss (use api->heap_alloc): {', '.join(bss_warns)}",
+            )
         else:
-            add("artifacts.plugins", "PASS", f"{len(s5ps)} .s5p plugin(s) + LIST.TXT verified (CRC32 & 8.3 OK)")
+            add(
+                "artifacts.plugins",
+                "PASS",
+                f"{len(s5ps)} .s5p + LIST.TXT verified (CRC32 & 8.3 OK, all .bss<=64K, sum={total_arena_est:,} B)",
+            )
 
     # 5. Manifest sync
     man_path = DEVKIT_ROOT / "build" / "mod_manifest.json"

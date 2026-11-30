@@ -358,8 +358,10 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     s5_hook_set_loading_owner((int32_t)slot_idx);
     s5_ui_set_loading_owner((int32_t)slot_idx);
     s5_kv_set_loading_owner(name);
+    s5_heap_set_loading_owner((int32_t)slot_idx);
     s5_plugin_init_fn init_fn = (s5_plugin_init_fn)(uintptr_t)(load_base + hdr.entry_off);
     int rc = init_fn(s_core_api);
+    s5_heap_set_loading_owner(-1);
     s5_kv_set_loading_owner(0);
     s5_ui_set_loading_owner(-1);
     s5_hook_set_loading_owner(-1);
@@ -368,6 +370,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     if (rc != 0) {
         (void)s5_hook_remove_owner((int32_t)slot_idx);
         s5_ui_rollback_owner((int32_t)slot_idx);
+        (void)s5_heap_free_owner((int32_t)slot_idx);
         __builtin_memset((void *)(uintptr_t)load_base, 0, alloc_size);
         s5_icache_sync_smp(load_base, alloc_size);
         plg_arena_free(load_base, alloc_size, seg_idx);
@@ -485,6 +488,18 @@ static int plg_find_slot_by_name(const char *name) {
     return -1;
 }
 
+int32_t s5_plugin_find_owner_by_pc(uintptr_t pc) {
+    uint32_t addr = (uint32_t)pc;
+    for (uint32_t i = 0u; i < S5_PLUGIN_MAX_COUNT; ++i) {
+        if (!s_slot_meta[i].active) continue;
+        uint32_t lo = g_plugin_ledger.records[i].load_base;
+        uint32_t sz = g_plugin_ledger.records[i].payload_size;
+        if (lo != 0u && sz != 0u && addr >= lo && addr < lo + sz)
+            return (int32_t)i;
+    }
+    return -1;
+}
+
 void s5_plugin_deinit_all(void) {
     /* Reverse-order deinit during power-off/core_shutdown (pure RAM, idempotent) */
     for (int32_t i = (int32_t)S5_PLUGIN_MAX_COUNT - 1; i >= 0; --i) {
@@ -519,6 +534,9 @@ static void plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
             m->deinit_fn = 0;
             fn();
         }
+
+        /* 3B. Auto-reclaim any remaining managed DRAM heap blocks owned by this plugin */
+        (void)s5_heap_free_owner((int32_t)slot);
 
         /* 4. Zero old code + .bss and flush 4-core I-cache */
         if (m->load_base != 0u && m->alloc_size > 0u) {
@@ -683,8 +701,10 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
     s5_hook_set_loading_owner((int32_t)slot);
     s5_ui_set_loading_owner((int32_t)slot);
     s5_kv_set_loading_owner(rec->name);
+    s5_heap_set_loading_owner((int32_t)slot);
     s5_plugin_init_fn init_fn = (s5_plugin_init_fn)(uintptr_t)(load_base + hdr.entry_off);
     int rc = init_fn(s_core_api);
+    s5_heap_set_loading_owner(-1);
     s5_kv_set_loading_owner(0);
     s5_ui_set_loading_owner(-1);
     s5_hook_set_loading_owner(-1);
@@ -698,6 +718,7 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
     if (rc != 0) {
         (void)s5_hook_remove_owner((int32_t)slot);
         s5_ui_rollback_owner((int32_t)slot);
+        (void)s5_heap_free_owner((int32_t)slot);
         __builtin_memset((void *)(uintptr_t)load_base, 0, alloc_size);
         s5_icache_sync_smp(load_base, alloc_size);
         plg_arena_free(load_base, alloc_size, seg_idx);

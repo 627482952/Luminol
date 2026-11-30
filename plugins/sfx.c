@@ -2,24 +2,24 @@
  *
  * Purely dynamic SD-card plugin for Panasonic Lumix DC-S5 (MC801 V2.9) DevKit:
  *   - 0 bytes modified in NAND, ZERO touches to 0x0F000000 (20_osdover.bin FDL Font!)
- *   - Uses the real-HW verified 07_postboot3 tail cave (S5_CAVE_SFX_POOL_ADDR = 0x079FC000,
- *     3.50 MiB RW): 32 KiB DMA-safe silence + 3.47 MiB (3,552 x 1 KiB) custom PCM pool
- *     -> ~37.8 s total audio at native 48,000 Hz 16-bit mono (up to 3.0 s per slot!),
- *     while shrinking plugin .bss from 148 KiB to ~9 KiB!
+ *   - Allocates DMA-safe silence (32 KiB, 128B aligned) and per-slot custom PCM buffers
+ *     on demand from Core's managed DRAM heap (api->heap_alloc / api->heap_free:
+ *     16 MiB Bank-0 official DRAM slab on real HW, automatic 4.92 MiB PB3 cave fallback)
+ *     -> up to 3.0 s per slot at native 48,000 Hz 16-bit mono, with ~5.5 KiB plugin .bss!
  *   - Built-in 4 KiB streaming RIFF/WAVE loader & 16.16 fixed-point linear resampler
  *     directly to native hardware 48,000 Hz mono s16le (verified from 0x064C034A SP804
  *     Timer #3 constants: 0x44AA2 = 281,250 ticks/page @ 27 MHz) with 128B alignment
  *     and mandatory 2,048 B zero silent DMA tail
  *   - Strict FAT32 8.3 paths: A:\SFX\00.WAV..27.WAV (fallback A:\SFX\DEF.WAV, then B:\SFX\...)
  *   - Hot-unload & warm-reboot safe: registers api->register_deinit() AND hooks 0x0644F9BE
- *     (dram_sleep) to restore all 28 stock sound table entries atomically in pure RAM
+ *     (dram_sleep) to restore all 28 stock sound table entries atomically before freeing RAM
  */
 #include <stddef.h>
 #include "s5_plugin_abi.h"
 
 #define FOURCC_SFX              0x58465353u /* "SSFX" */
 
-/* Verified MC801 V2.9 03_program.bin audio, FS & power-off addresses (outside all 47 redlines) */
+/* Verified MC801 V2.9 03_program.bin audio, FS & power-off addresses (outside all 49 redlines) */
 #define VA_SOUND_TABLE          0x06E35100u /* 28 x 32B sound descriptor table */
 #define VA_AUDIO_PLAY           0x06479B38u /* AUDIO_PlaySound(id, vol: 1=low, 2=high; 0=mute!) */
 #define VA_POWER_OFF_DRAM_SLEEP 0x0644F9BEu /* dram_sleep power-off entry */
@@ -36,16 +36,8 @@
 #define SFX_MAX_SLOT_SECS       3u          /* Max 3.0s per slot (288,000 B PCM @ 48 kHz mono) */
 #define SFX_MAX_SLOT_SAMPLES    (SFX_TARGET_RATE * SFX_MAX_SLOT_SECS)
 #define SFX_TAIL_BYTES          2048u       /* Mandatory silent DMA overrun tail */
-#define SFX_BLK_SIZE            1024u       /* 1 KiB allocation granularity */
-
-/* Real-HW verified 07_postboot3 tail cave layout (0x079FC000..0x07D7BFFF = 3.50 MiB):
- *   0x079FC000..0x07A03FFF ( 32 KiB) : DMA-safe all-zero focus-mute silence buffer (128B aligned)
- *   0x07A04000..0x07D7BFFF (3.47 MiB): 3,552 x 1 KiB custom PCM pool (~37.8s @ 48 kHz mono) */
-#define SFX_SILENCE_VA          S5_CAVE_SFX_POOL_ADDR
+#define SFX_DMA_ALIGN           128u        /* Hardware audio DMA + Cortex-A7 cache-line alignment */
 #define SFX_SILENCE_BYTES       (32u * 1024u)
-#define SFX_POOL_VA             (S5_CAVE_SFX_POOL_ADDR + SFX_SILENCE_BYTES)
-#define SFX_POOL_BYTES          (S5_CAVE_SFX_POOL_SIZE - SFX_SILENCE_BYTES)
-#define SFX_POOL_BLOCKS         (SFX_POOL_BYTES / SFX_BLK_SIZE) /* 3,552 blocks */
 #define SFX_IO_CHUNK_BYTES      4096u
 
 typedef struct {
@@ -81,7 +73,7 @@ typedef uint32_t (*fs_read_fn)(uint32_t fd, void *buf, uint32_t flags, uint32_t 
 typedef uint32_t (*fs_close_fn)(uint32_t fd, uint32_t flags);
 
 /* ============================================================================
- * Compact Relocatable State (~9 KiB .bss total — Zero-FPU, Zero-libc)
+ * Compact Relocatable State (~5.5 KiB .bss total — Zero-FPU, Zero-libc)
  * ============================================================================ */
 static const S5CoreApi *s_api = 0;
 static S5KvHandle       s_kv  = S5_KV_INVALID_HANDLE;
@@ -92,12 +84,13 @@ static power_off_fn     s_next_power_off = 0;
 /* Single 4 KiB 64B-aligned (Cortex-A7 L1 D-Cache line) DMA streaming chunk buffer */
 static uint8_t          s_io_chunk[SFX_IO_CHUNK_BYTES] __attribute__((aligned(64)));
 
-/* Stock snapshot & block allocator metadata */
+/* Stock snapshot & Core-managed DRAM heap allocations */
 static S5SoundEntry     s_stock_tbl[SFX_SLOT_COUNT];
 static uint8_t          s_stock_saved = 0u;
-static uint8_t          s_blk_owner[SFX_POOL_BLOCKS]; /* 0xFF = free, 0..27 = slot id */
-static uint32_t         s_slot_pcm_addr[SFX_SLOT_COUNT];
+static uint8_t         *s_silence_buf = 0;
+static uint8_t         *s_slot_pcm_ptr[SFX_SLOT_COUNT];
 static uint32_t         s_slot_pcm_size[SFX_SLOT_COUNT];
+static uint32_t         s_slot_pcm_alloc[SFX_SLOT_COUNT];
 static uint8_t          s_slot_has_custom[SFX_SLOT_COUNT];
 
 /* User-configurable state (persisted via S5_UI_FLAG_PERSIST + KV) */
@@ -198,8 +191,14 @@ static int is_focus_beep_slot(uint32_t slot) {
 }
 
 /* ============================================================================
- * Sound Table Access, DMA-Safe Mute & 3.47 MiB Cave Block Allocator
+ * Sound Table Access, DMA-Safe Mute & Core-Managed DRAM Heap Allocator
  * ============================================================================ */
+
+static int sfx_has_heap(void) {
+    return (s_api &&
+            s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, heap_get_stats) + sizeof(s_api->heap_get_stats)) &&
+            s_api->heap_alloc && s_api->heap_free && s_api->heap_get_stats) ? 1 : 0;
+}
 
 static void sfx_clean_entry(uint32_t slot) {
     if (s_api && slot < SFX_SLOT_COUNT) {
@@ -208,24 +207,19 @@ static void sfx_clean_entry(uint32_t slot) {
     }
 }
 
-static int sfx_pb3_cave_ready(void) {
-    return (*(const volatile uint32_t *)(uintptr_t)S5_PB3_BASE_ADDR == S5_PB3_LOAD_MAGIC) ? 1 : 0;
-}
-
-static uint8_t s_silence_ready = 0u;
-
-static void sfx_ensure_silence_buf(void) {
-    if (s_silence_ready || !sfx_pb3_cave_ready()) return;
-    mem_zero((void *)(uintptr_t)SFX_SILENCE_VA, SFX_SILENCE_BYTES);
-    if (s_api) s_api->dcache_clean(SFX_SILENCE_VA, SFX_SILENCE_BYTES);
-    s_silence_ready = 1u;
+static int sfx_ensure_silence_buf(void) {
+    if (s_silence_buf) return 1;
+    if (!sfx_has_heap()) return 0;
+    uint8_t *buf = (uint8_t *)s_api->heap_alloc(SFX_SILENCE_BYTES, SFX_DMA_ALIGN);
+    if (!buf) return 0;
+    mem_zero(buf, SFX_SILENCE_BYTES);
+    s_api->dcache_clean((uint32_t)(uintptr_t)buf, SFX_SILENCE_BYTES);
+    s_silence_buf = buf;
+    return 1;
 }
 
 static void sfx_snapshot_stock(void) {
-    if (s_stock_saved) {
-        sfx_ensure_silence_buf();
-        return;
-    }
+    if (s_stock_saved) return;
     const volatile S5SoundEntry *tbl = (const volatile S5SoundEntry *)(uintptr_t)VA_SOUND_TABLE;
     for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i) {
         s_stock_tbl[i].id      = tbl[i].id;
@@ -237,28 +231,25 @@ static void sfx_snapshot_stock(void) {
         s_stock_tbl[i].cfg_ptr = tbl[i].cfg_ptr;
         s_stock_tbl[i].flags   = tbl[i].flags;
     }
-    for (uint32_t b = 0u; b < SFX_POOL_BLOCKS; ++b)
-        s_blk_owner[b] = 0xFFu;
-    sfx_ensure_silence_buf();
     s_stock_saved = 1u;
 }
 
 static void sfx_pool_free_slot(uint32_t slot) {
-    for (uint32_t b = 0u; b < SFX_POOL_BLOCKS; ++b) {
-        if (s_blk_owner[b] == (uint8_t)slot)
-            s_blk_owner[b] = 0xFFu;
-    }
+    if (slot >= SFX_SLOT_COUNT) return;
+    uint8_t *old_ptr = s_slot_pcm_ptr[slot];
     s_slot_has_custom[slot] = 0u;
-    s_slot_pcm_addr[slot]   = 0u;
+    s_slot_pcm_ptr[slot]    = 0;
     s_slot_pcm_size[slot]   = 0u;
+    s_slot_pcm_alloc[slot]  = 0u;
+    if (old_ptr && sfx_has_heap())
+        s_api->heap_free(old_ptr);
 }
 
-static uint32_t sfx_pool_used_blocks(void) {
-    uint32_t n = 0u;
-    for (uint32_t b = 0u; b < SFX_POOL_BLOCKS; ++b) {
-        if (s_blk_owner[b] != 0xFFu) n++;
-    }
-    return n;
+static uint32_t sfx_used_bytes(void) {
+    uint32_t sum = s_silence_buf ? SFX_SILENCE_BYTES : 0u;
+    for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i)
+        sum += s_slot_pcm_alloc[i];
+    return sum;
 }
 
 static uint32_t sfx_custom_count(void) {
@@ -269,53 +260,27 @@ static uint32_t sfx_custom_count(void) {
     return n;
 }
 
-/* First-fit contiguous 1 KiB block allocator inside verified 07_postboot3 cave @ 0x07A04000 */
-static uint8_t *sfx_pool_alloc(uint32_t slot, uint32_t total_bytes) {
-    if (!sfx_pb3_cave_ready())
-        return 0;
-    uint32_t need_blks = (total_bytes + SFX_BLK_SIZE - 1u) / SFX_BLK_SIZE;
-    if (need_blks == 0u || need_blks > SFX_POOL_BLOCKS)
-        return 0;
-
-    uint32_t run = 0u;
-    uint32_t start = 0u;
-    for (uint32_t b = 0u; b < SFX_POOL_BLOCKS; ++b) {
-        if (s_blk_owner[b] == 0xFFu || s_blk_owner[b] == (uint8_t)slot) {
-            if (run == 0u) start = b;
-            run++;
-            if (run == need_blks) {
-                sfx_pool_free_slot(slot);
-                for (uint32_t k = 0u; k < need_blks; ++k)
-                    s_blk_owner[start + k] = (uint8_t)slot;
-                return (uint8_t *)(uintptr_t)(SFX_POOL_VA + start * SFX_BLK_SIZE);
-            }
-        } else {
-            run = 0u;
-        }
-    }
-    return 0;
-}
-
 /* Apply effective (custom / muted / stock) pointer & size for one slot */
 static void sfx_sync_slot_hw(uint32_t slot) {
     if (!s_stock_saved || slot >= SFX_SLOT_COUNT) return;
     volatile S5SoundEntry *tbl = (volatile S5SoundEntry *)(uintptr_t)VA_SOUND_TABLE;
 
     if (s_mute_focus && is_focus_beep_slot(slot)) {
-        sfx_ensure_silence_buf();
-        if (!s_silence_ready) return;
+        if (!sfx_ensure_silence_buf()) return;
+        uint32_t sil_va  = (uint32_t)(uintptr_t)s_silence_buf;
         uint32_t keep_sz = s_stock_tbl[slot].size;
         if (keep_sz == 0u || keep_sz + SFX_TAIL_BYTES > SFX_SILENCE_BYTES)
             keep_sz = 0x3880u;
-        tbl[slot].addr  = SFX_SILENCE_VA;
-        tbl[slot].addr2 = (s_stock_tbl[slot].addr2 != 0u) ? SFX_SILENCE_VA : 0u;
+        tbl[slot].addr  = sil_va;
+        tbl[slot].addr2 = (s_stock_tbl[slot].addr2 != 0u) ? sil_va : 0u;
         tbl[slot].size  = keep_sz;
-    } else if (s_slot_has_custom[slot] && s_slot_pcm_addr[slot] != 0u && s_slot_pcm_size[slot] > 0u) {
+    } else if (s_slot_has_custom[slot] && s_slot_pcm_ptr[slot] != 0 && s_slot_pcm_size[slot] > 0u) {
         /* 0x064C034A SP804 Timer #3 counts 1 x entry.size (page_size) for ALL 28 slots;
          * round up to 128B hardware alignment (safely inside 2,048 B zero tail). */
+        uint32_t pcm_va  = (uint32_t)(uintptr_t)s_slot_pcm_ptr[slot];
         uint32_t hw_size = (s_slot_pcm_size[slot] + 127u) & ~127u;
-        tbl[slot].addr  = s_slot_pcm_addr[slot];
-        tbl[slot].addr2 = (s_stock_tbl[slot].addr2 != 0u) ? s_slot_pcm_addr[slot] : 0u;
+        tbl[slot].addr  = pcm_va;
+        tbl[slot].addr2 = (s_stock_tbl[slot].addr2 != 0u) ? pcm_va : 0u;
         tbl[slot].size  = hw_size;
     } else {
         tbl[slot].addr  = s_stock_tbl[slot].addr;
@@ -325,17 +290,26 @@ static void sfx_sync_slot_hw(uint32_t slot) {
     sfx_clean_entry(slot);
 }
 
-static void sfx_restore_all_stock_ram(void) {
+static void sfx_restore_all_stock_ram(int free_heap) {
     if (!s_stock_saved) return;
     volatile S5SoundEntry *tbl = (volatile S5SoundEntry *)(uintptr_t)VA_SOUND_TABLE;
+    /* 1. Restore hardware sound descriptor table FIRST so DMA never reads freed memory */
     for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i) {
         tbl[i].addr  = s_stock_tbl[i].addr;
         tbl[i].addr2 = s_stock_tbl[i].addr2;
         tbl[i].size  = s_stock_tbl[i].size;
-        sfx_pool_free_slot(i);
     }
     if (s_api) {
         s_api->dcache_clean(VA_SOUND_TABLE, SFX_SLOT_COUNT * (uint32_t)sizeof(S5SoundEntry));
+    }
+    /* 2. Optionally return custom PCM + silence buffers to Core's managed DRAM heap */
+    if (free_heap) {
+        for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i)
+            sfx_pool_free_slot(i);
+        if (s_silence_buf && sfx_has_heap()) {
+            s_api->heap_free(s_silence_buf);
+            s_silence_buf = 0;
+        }
     }
 }
 
@@ -488,12 +462,29 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
         return -6; /* Exceeds 3.0s per-slot limit */
     }
 
-    uint32_t pcm_bytes  = out_samples * 2u;
-    uint32_t need_bytes = pcm_bytes + SFX_TAIL_BYTES;
-    uint8_t *dst_raw    = sfx_pool_alloc(slot, need_bytes);
+    if (!sfx_has_heap()) {
+        f_close(fd, 0u);
+        return -5;
+    }
+
+    uint32_t pcm_bytes   = out_samples * 2u;
+    uint32_t need_bytes  = pcm_bytes + SFX_TAIL_BYTES;
+    uint32_t alloc_bytes = (need_bytes + 127u) & ~127u;
+    uint8_t *old_ptr     = s_slot_pcm_ptr[slot];
+
+    /* Allocate new buffer BEFORE freeing old_ptr so hardware DMA table never dangles.
+     * If tight on space and this slot already holds a buffer, restore stock first and retry. */
+    uint8_t *dst_raw = (uint8_t *)s_api->heap_alloc(alloc_bytes, SFX_DMA_ALIGN);
+    if (!dst_raw && old_ptr) {
+        s_slot_has_custom[slot] = 0u;
+        sfx_sync_slot_hw(slot);
+        sfx_pool_free_slot(slot);
+        old_ptr = 0;
+        dst_raw = (uint8_t *)s_api->heap_alloc(alloc_bytes, SFX_DMA_ALIGN);
+    }
     if (!dst_raw) {
         f_close(fd, 0u);
-        return -5; /* Insufficient contiguous cave RAM */
+        return -5; /* Insufficient managed DRAM heap */
     }
 
     int16_t *dst = (int16_t *)(void *)dst_raw;
@@ -539,21 +530,25 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
     f_close(fd, 0u);
 
     if (actual_out == 0u) {
-        sfx_pool_free_slot(slot);
+        s_api->heap_free(dst_raw);
         return -4;
     }
     uint32_t final_pcm_bytes = actual_out * 2u;
 
     /* Mandatory 2,048-byte zero silent tail to prevent DMA overrun crackle */
     mem_zero(dst_raw + final_pcm_bytes, SFX_TAIL_BYTES);
-    uint32_t clean_span = ((final_pcm_bytes + SFX_TAIL_BYTES + SFX_BLK_SIZE - 1u) / SFX_BLK_SIZE) * SFX_BLK_SIZE;
-    if (s_api)
-        s_api->dcache_clean((uint32_t)(uintptr_t)dst_raw, clean_span);
+    uint32_t clean_span = (final_pcm_bytes + SFX_TAIL_BYTES + 127u) & ~127u;
+    if (clean_span > alloc_bytes) clean_span = alloc_bytes;
+    s_api->dcache_clean((uint32_t)(uintptr_t)dst_raw, clean_span);
 
-    s_slot_pcm_addr[slot]   = (uint32_t)(uintptr_t)dst_raw;
+    /* Atomically swap hardware table to new buffer, THEN free the previous buffer */
+    s_slot_pcm_ptr[slot]    = dst_raw;
     s_slot_pcm_size[slot]   = final_pcm_bytes;
+    s_slot_pcm_alloc[slot]  = alloc_bytes;
     s_slot_has_custom[slot] = 1u;
     sfx_sync_slot_hw(slot);
+    if (old_ptr)
+        s_api->heap_free(old_ptr);
     return 0;
 }
 
@@ -626,11 +621,11 @@ static void sfx_persist_now(int flush_if_open) {
  * ============================================================================ */
 
 static void sfx_on_deinit(void) {
-    sfx_restore_all_stock_ram();
+    sfx_restore_all_stock_ram(1);
 }
 
 static void hook_sfx_power_off(void) {
-    sfx_restore_all_stock_ram();
+    sfx_restore_all_stock_ram(0);
     if (s_next_power_off)
         s_next_power_off();
 }
@@ -647,6 +642,10 @@ static void sfx_set_mute_focus(void *ctx, int32_t v) {
     *(int32_t *)ctx = v ? 1 : 0;
     for (uint32_t id = 1u; id <= 3u; ++id)
         sfx_sync_slot_hw(id);
+    if (!s_mute_focus && s_silence_buf && sfx_has_heap()) {
+        s_api->heap_free(s_silence_buf);
+        s_silence_buf = 0;
+    }
     sfx_persist_now(1);
     if (s_api) s_api->ui_invalidate();
 }
@@ -675,10 +674,17 @@ static void sfx_fmt_pool_status(void *ctx, char *buf, uint32_t max_len) {
     buf[0] = '\0';
     str_append_u32(buf, &pos, max_len, sfx_custom_count());
     str_append(buf, &pos, max_len, "槽 ");
-    str_append_u32(buf, &pos, max_len, sfx_pool_used_blocks());
-    str_append(buf, &pos, max_len, "/");
-    str_append_u32(buf, &pos, max_len, SFX_POOL_BLOCKS);
-    str_append(buf, &pos, max_len, "KB");
+    str_append_u32(buf, &pos, max_len, (sfx_used_bytes() + 1023u) / 1024u);
+    str_append(buf, &pos, max_len, "K");
+    if (sfx_has_heap()) {
+        S5HeapStats st;
+        s_api->heap_get_stats(&st);
+        if (st.pool_size > 0u) {
+            str_append(buf, &pos, max_len, st.backend == S5_HEAP_BACKEND_OFFICIAL ? " D" : " C");
+            str_append_u32(buf, &pos, max_len, st.pool_size / (1024u * 1024u));
+            str_append(buf, &pos, max_len, "M");
+        }
+    }
 }
 
 static void sfx_fmt_slot_state(void *ctx, char *buf, uint32_t max_len) {
@@ -722,7 +728,7 @@ static void sfx_act_restore_all(void *ctx) {
     s_mute_focus = 0;
     s_auto_load  = 0;
     s_slot_mask  = 0u;
-    sfx_restore_all_stock_ram();
+    sfx_restore_all_stock_ram(1);
     sfx_persist_now(1);
     if (s_api) {
         s_api->ui_invalidate();
@@ -745,7 +751,7 @@ static void sfx_act_load_cur(void *ctx) {
         else if (rc == -6)
             s_api->ui_toast("WAV超时(单槽最长3.0s)", 1800u);
         else if (rc == -5)
-            s_api->ui_toast("提示音3.5M池空间不足", 1600u);
+            s_api->ui_toast("动态内存池空间不足", 1600u);
         else if (rc == -10)
             s_api->ui_toast("未找到对应WAV提示音文件", 1600u);
         else
@@ -766,8 +772,9 @@ static void sfx_act_restore_cur(void *ctx) {
     (void)ctx;
     uint32_t slot = selected_slot_id();
     s_slot_mask &= ~(1u << slot);
-    sfx_pool_free_slot(slot);
+    s_slot_has_custom[slot] = 0u;
     sfx_sync_slot_hw(slot);
+    sfx_pool_free_slot(slot);
     sfx_persist_now(1);
     if (s_api) {
         s_api->ui_invalidate();
@@ -786,7 +793,7 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_api = api;
     s_kv  = api->kv_open_self();
 
-    /* 1. Snapshot stock 28-slot sound table & prepare 32 KiB silence in 07_postboot3 cave */
+    /* 1. Snapshot stock 28-slot sound table (silence & PCM allocated lazily via Core DRAM heap) */
     sfx_snapshot_stock();
 
     /* 1B. Restore persisted settings & per-slot custom WAVs from unified A/B KV
@@ -851,7 +858,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 3u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "提示音3.5M池",
+            .label = "动态内存池",
             .format_val = sfx_fmt_pool_status,
         },
         {
@@ -909,6 +916,6 @@ int s5_plugin_init(const S5CoreApi *api) {
     }
 
     s_api->trace_push('S');
-    s_api->log_str("[sfx] 28-slot 48kHz streaming SFX ready (3.50 MiB PB3 cave)\n");
+    s_api->log_str("[sfx] 28-slot 48kHz streaming SFX ready (Core managed DRAM heap)\n");
     return 0;
 }

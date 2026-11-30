@@ -5,6 +5,7 @@
 #include "s5_hook.h"
 #include "s5_ui_abi.h"
 #include "s5_kv_abi.h"
+#include "s5_heap_abi.h"
 
 /* ============================================================================
  * Lumix DC-S5 Relocatable Plugin ABI ("S5P1" / Core API v2) — Strictly Explicit LIST.TXT Only
@@ -131,6 +132,10 @@ typedef struct {
     int         (*kv_flush)(void);
     /* Hot-Reload lifecycle extension (check struct_size in older ABI v2 plugins) */
     int         (*register_deinit)(void (*deinit_fn)(void));
+    /* Managed Dynamic DRAM Heap (16 MiB official Bank-0 Cached slab + PB3 fallback; auto-reclaimed per plugin) */
+    void       *(*heap_alloc)(uint32_t size, uint32_t align);
+    void        (*heap_free)(void *ptr);
+    void        (*heap_get_stats)(S5HeapStats *out_stats);
 } S5CoreApi;
 
 typedef int  (*s5_plugin_init_fn)(const S5CoreApi *api); /* return 0=ok */
@@ -170,6 +175,7 @@ int      s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s
                             uint32_t *out_slot, uint32_t *out_load_base, int32_t *out_init_rc);
 int      s5_plugin_unload(const char *name);
 void     s5_plugin_deinit_all(void);
+int32_t  s5_plugin_find_owner_by_pc(uintptr_t pc);
 uint32_t s5_plugin_arena_free_bytes(void);
 void     s5_plugin_trace_push(char tag);
 void     s5_plugin_trace_clear(void);
