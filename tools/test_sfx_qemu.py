@@ -9,7 +9,7 @@ table (`0x06E35100`, 28 x 32 B) in `03_program.bin`:
      -> out/sfx_ui.png & out/sfx_ui_slots.png, asserting 0 OpenVG state leaks.
   2. DMA-Safe Focus Beep Mute (slots 1/2/3):
      - ON: addr & addr2 point to 32B-aligned all-zero buffer inside plugin arena
-       (0x07208000..0x07266FFF, ZERO touches to 0x0F000000 osdover!), stock size
+       (0x07205000..0x07266FFF, ZERO touches to 0x0F000000 osdover!), stock size
        (0x3880) strictly preserved (never 0), full 2*size + 2048 B zero-verified.
      - OFF: slots 1/2/3 restored byte-exact to stock.
   3. Built-in Pure-Integer RIFF/WAVE Loader & 16.16 Linear Resampler:
@@ -22,8 +22,9 @@ table (`0x06E35100`, 28 x 32 B) in `03_program.bin`:
      - "试听当前槽位" invokes s5_fw_audio_play_ex(0x0647994C) with exact (slot=1, arg=0).
      - "恢复当前槽原厂" restores slot 1 only while slots 20 & 4 stay custom.
      - "恢复全部原厂音" restores all 28 slots (896 B) byte-exact to stock.
-  5. 3-Plugin Coexistence ([lut17.s5p, v_patch.s5p, sfx.s5p]) + Warm-Reboot Teardown:
-     - Verifies all 3 production plugins fit inside the 380 KB plugin arena (trace='LVS').
+  5. 5-Plugin 3-Segment 1.24 MiB Arena Coexistence + Warm-Reboot Teardown:
+     - Verifies 5 plugins (~789 KB > 750 KB) pack across Arena 0 (392K) + Arena 1 (768K)
+       + Arena 2 (108K) with Safe-Updater v2.1 gate @ 0x070F8000 untouched.
      - Fires 0x0644F9BE (dram_sleep): asserts hook_sfx_power_off runs BEFORE Core
        teardown, restoring all 28 sound table entries (896 B) + 0x0644F9BE bytes to
        byte-exact stock and clearing env->loaded = 0.
@@ -51,8 +52,14 @@ RET_TRAP          = 0x0A003F00
 VA_SOUND_TABLE    = 0x06E35100
 VA_AUDIO_PLAY_EX  = 0x0647994C
 VA_POWER_OFF      = 0x0644F9BE
-ARENA_LO          = 0x07208000
+ARENA_LO          = 0x07205000
 ARENA_HI          = 0x07267000
+ARENA_SEGMENTS    = (
+    (0x07205000, 0x07267000),  # Arena 0: 392 KiB primary
+    (0x07140000, 0x07200000),  # Arena 1: 768 KiB core-tail (reclaimed via native FDL font!)
+    (0x070DD000, 0x070F8000),  # Arena 2: 108 KiB pre-gate 03_program cave
+)
+ARENA_TOTAL_BYTES = sum(hi - lo for lo, hi in ARENA_SEGMENTS)  # 1,298,432 B (1,268 KiB)
 SOUND_SLOTS       = 28
 SOUND_ENTRY_SZ    = 32
 SFX_TAIL_BYTES    = 2048
@@ -299,15 +306,28 @@ def main() -> None:
             print("[PASS] QEMU Test 4 (28-Slot Tab): audio_play_ex(1,0) preview OK, single-slot & full 28-slot restore byte-exact -> out/sfx_ui_slots.png")
 
         # ======================================================================
-        # Run B: 3-Plugin Coexistence ([lut17, v_patch, sfx]) + Warm-Reboot 0x0644F9BE Restore
+        # Run B: 5-Plugin Multi-Segment Coexistence (~487 KB > old 380 KB!) across
+        #        Arena 0 (0x07205000, 392K) + Arena 1 (0x071E0000, 128K) + Arena 2 (0x070DD000, 108K)
+        #        + Warm-Reboot 0x0644F9BE Restore + Safe-Gate @ 0x070F8000 Integrity
         # ======================================================================
+        neontst_bin = args.mods_dir / "neontst.s5p"
+        neontst_raw = neontst_bin.read_bytes()
+        # Craft a valid ~406 KiB .s5p (strict 8.3 "pad400k.s5p") by expanding neontst's .bss to 400 KiB;
+        # Best-Fit MUST place it into 768 KiB Arena 1 (0x07140000..0x071FFFFF) since > 392K Arena 0 & > 108K Arena 2!
+        pad_hdr = bytearray(neontst_raw[:32])
+        struct.pack_into("<I", pad_hdr, 16, 400 * 1024)  # bss_size = 400 KiB (CRC covers payload+relocs only)
+        pad400k_bytes = bytes(pad_hdr) + neontst_raw[32:]
+        gate_before = prog_bytes[0x070F8000 - 0x06280000 : 0x070F8000 - 0x06280000 + 64]
+
         sd_multi = {
-            "A:\\S5_DK.BIN":        mod_bin.read_bytes(),
-            "A:\\MODS\\LIST.TXT":   b"lut17.s5p\nv_patch.s5p\nsfx.s5p\n",
-            "A:\\MODS\\lut17.s5p":  lut17_bin.read_bytes(),
+            "A:\\S5_DK.BIN":         mod_bin.read_bytes(),
+            "A:\\MODS\\LIST.TXT":    b"lut17.s5p\nv_patch.s5p\nsfx.s5p\nneontst.s5p\npad400k.s5p\n",
+            "A:\\MODS\\lut17.s5p":   lut17_bin.read_bytes(),
             "A:\\MODS\\v_patch.s5p": vpatch_bin.read_bytes(),
-            "A:\\MODS\\sfx.s5p":    sfx_bin.read_bytes(),
-            "A:\\SFX\\01.WAV":      wav_01,
+            "A:\\MODS\\sfx.s5p":     sfx_bin.read_bytes(),
+            "A:\\MODS\\neontst.s5p": neontst_raw,
+            "A:\\MODS\\pad400k.s5p": pad400k_bytes,
+            "A:\\SFX\\01.WAV":       wav_01,
         }
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_sfx_multi") as qb:
             g = qb.gdb
@@ -324,10 +344,26 @@ def main() -> None:
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             led = vq.read_ledger(g, ledger_addr)
-            assert led["loaded_count"] == 3, f"Expected 3 plugins loaded, got {led}"
-            assert [r["name"] for r in led["records"][:3]] == ["lut17.s5p", "v_patch.s5p", "sfx.s5p"]
+            assert led["loaded_count"] == 5 and led["failed_count"] == 0, f"Expected 5 plugins loaded, got {led}"
+            assert [r["name"] for r in led["records"][:5]] == [
+                "lut17.s5p", "v_patch.s5p", "sfx.s5p", "neontst.s5p", "pad400k.s5p",
+            ]
             assert led["trace"] == "VS", f"Expected trace 'VS', got {led['trace']!r}"
-            assert led["arena_used"] <= (ARENA_HI - ARENA_LO), f"Arena overflow: {led['arena_used']}"
+            assert led["arena_used"] > 750_000, f"Expected > 750 KB loaded across arenas, got {led['arena_used']}"
+            assert led["arena_used"] <= ARENA_TOTAL_BYTES, f"Arena overflow: {led['arena_used']}"
+            recs = {r["name"]: r for r in led["records"][:5]}
+            # Best-Fit placement trace across 1,268 KiB (392K + 768K + 108K):
+            #   1. lut17 (~204K) -> Arena 0 (392K < 768K, smallest fitting -> ~188K free)
+            #   2. v_patch (~4K) -> Arena 2 (108K smallest fitting -> ~104K free)
+            #   3. sfx (~154K)   -> Arena 0 (~188K < 768K -> ~34K free)
+            #   4. neontst (~11K)-> Arena 0 (~34K < 104K < 768K, packs Arena 0 tail!)
+            #   5. pad400k (406K)-> Arena 1 (768K @ 0x07140000, only segment >= 406K!)
+            assert 0x07205000 <= recs["lut17.s5p"]["load_base"] < 0x07267000, f"lut17 not in Arena 0: {recs['lut17.s5p']}"
+            assert 0x07205000 <= recs["sfx.s5p"]["load_base"] < 0x07267000, f"sfx not in Arena 0: {recs['sfx.s5p']}"
+            assert 0x07205000 <= recs["neontst.s5p"]["load_base"] < 0x07267000, f"neontst not packed into Arena 0 tail: {recs['neontst.s5p']}"
+            assert 0x07140000 <= recs["pad400k.s5p"]["load_base"] < 0x07200000, f"pad400k not in 768K Arena 1: {recs['pad400k.s5p']}"
+            assert 0x070DD000 <= recs["v_patch.s5p"]["load_base"] < 0x070F8000, f"v_patch not in Arena 2: {recs['v_patch.s5p']}"
+            assert g.rmem(0x070F8000, 64) == gate_before, "Safe-Updater v2.1 gate @ 0x070F8000 was touched!"
 
             # Open UI, navigate L1 down twice to "提示音", enable Focus Mute so sound table is dirty
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
@@ -347,7 +383,7 @@ def main() -> None:
             key_m(K_RIGHT)  # L1 -> L2
             key_m(K_RIGHT)  # L2 -> List Row 0 ("对焦提示音静音")
             key_m(K_SET)    # Mute ON
-            assert read_sound_entry(g, 1)[1] != stock_entries[1][1], "Focus mute did not activate in 3-plugin run!"
+            assert read_sound_entry(g, 1)[1] != stock_entries[1][1], "Focus mute did not activate in 5-plugin run!"
 
             # Trigger real power-off entry 0x0644F9BE (stop right after stock 0x0644F9BE prologue is reached)
             g.wmem(VA_POWER_OFF + 4, b"\x00\xbf\x00\xbf")  # safe trap right after restored 4B prologue
@@ -362,8 +398,8 @@ def main() -> None:
             env_loaded = g.rmem(0x070FC000 + 0x0C, 1)[0]
             assert env_loaded == 0, f"Expected env->loaded==0 after warm-reboot teardown, got {env_loaded}"
             print(
-                f"[PASS] QEMU Test 5 (3-Plugin Coexistence [lut17+v_patch+sfx] + Warm-Reboot 0x0644F9BE): "
-                f"trace='VS', arena={led['arena_used']:,}/{ARENA_HI-ARENA_LO:,} B, all 28 slots + hooks restored byte-exact!"
+                f"[PASS] QEMU Test 5 (5-Plugin 3-Segment 1.24 MiB Arena [A0:lut17+sfx+neontst | A1:pad400k | A2:v_patch] + Warm-Reboot): "
+                f"arena={led['arena_used']:,}/{ARENA_TOTAL_BYTES:,} B (>750K!), gate@0x070F8000 intact, 28 slots + hooks restored!"
             )
 
     dt = round(time.perf_counter() - t0, 2)

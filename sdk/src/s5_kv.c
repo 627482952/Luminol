@@ -93,13 +93,7 @@ static void kv_wr32(uint8_t *p, uint32_t v) {
 }
 
 static uint32_t kv_crc32(const uint8_t *buf, uint32_t len) {
-    uint32_t crc = 0xFFFFFFFFu;
-    for (uint32_t i = 0u; i < len; ++i) {
-        crc ^= buf[i];
-        for (uint32_t b = 0u; b < 8u; ++b)
-            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
-    }
-    return ~crc;
+    return s5_crc32_fast(buf, len);
 }
 
 static uint32_t kv_strlen(const char *s) {

@@ -71,7 +71,7 @@
 # 一键完成 Safe-Updater v2.1 --strict 核验 + 8.3 命名 S5___V30.BIN + 90 MB 读回 SHA-256 + S5_DK.BIN + MODS/
 python3 tools/deploy_sd.py stage-first-flash --target /path/to/sd_card
 
-# 如需默认同时启用自定义提示音插件 sfx.s5p（3 插件共占 ~361 KB / 380 KB 竞技场）：
+# 如需默认同时启用自定义提示音插件 sfx.s5p（3 插件共占 ~362 KB / 1,268 KiB 3 段式竞技场）：
 python3 tools/deploy_sd.py stage-first-flash --target /path/to/sd_card --enable-sfx
 ```
 
@@ -79,7 +79,7 @@ python3 tools/deploy_sd.py stage-first-flash --target /path/to/sd_card --enable-
 - 目标卡根目录存在 `MC801e.upd`；
 - 固件未通过 `safe-updater/tools/verify_s5_v29_flash_safety.mjs --strict`；
 - 任何非 FAT32 8.3 文件名（防止 `<= 32 GB` FAT32 卡报 `0xA402`）；
-- 启用插件总内存超出 380 KiB 插件竞技场；
+- 启用插件总内存无法装入 1,268 KiB（`392K + 768K + 108K`）3 段式插件竞技场；
 - SD 根目录保持 100% 纯净 8.3（不写入任何长文件名 manifest）。
 
 完成后**安全弹出 SD 卡**备用。

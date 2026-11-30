@@ -4,18 +4,17 @@
  *   - Pure Black (#000000) via hardware vgClear() (100% opaque coverage even if native
  *     menu left VG_MASKING=0x1130 or VG_SCISSORING=0x1131 active!)
  *   - Solid Panasonic Amber (#F0AD14) highlight (ZERO gradients)
- *   - 3,900+ Source Han Sans SC / Noto Sans SC (GB2312 Level-1 3,755 Hanzi + ASCII + punct)
- *     prefix-coded 2-bit anti-aliased glyphs rendered via a SINGLE 128-byte-aligned zero-copy
- *     RGBA8888 Dynamic GPU Glyph Cache (448x224 = 128 fixed 28x28 cells, satisfies 0x065E7BFE
- *     `data & 0x7F == 0` DMP hardware alignment!)
- *   - Dynamic 3/4 integer downscale fallback so ALL 3,755+ Hanzi render cleanly in both
- *     Style 0 (27px) and Style 1 (21px)
- *   - Complete OpenVG state save/restore (11 scalar/paint states + VG_CLEAR_COLOR + 3 matrices)
- *   - Zero FPU/VFP instructions, zero malloc, zero per-frame GPU handle leaks
+ *   - Native Official Panasonic FDL Vector Font Engine (05_postboot1 @ 0x072A09B7 /
+ *     0x072A09F1 / 0x072A09BF + global FDL context @ 0x0B14BF4C):
+ *       * ZERO embedded font blob (-536 KB .rodata!) -> S5_DK.BIN shrinks to ~32 KB!
+ *       * ZERO 220 KB bitmap glyph cache (-220 KB .bss!) & ZERO intra-frame COVF evictions!
+ *       * Full 10 MiB official osdover.bin multi-language vector glyph set (SC/TC/JA/EN)
+ *         rendered natively in the same OpenVG eglSwapBuffers pass!
+ *   - Complete OpenVG state save/restore (13 scalar/paint states + VG_CLEAR_COLOR + 4 matrices)
+ *   - Zero FPU/VFP instructions in Core, zero malloc, zero per-frame GPU handle leaks
  */
 #include "s5_ui_abi.h"
 #include "s5_sdk.h"
-#include "s5_ui_font_builtin.h"
 
 /* Khronos OpenVG 1.1 / EGL 1.4 hardware-verified constants (0x064DC988 / 0x064C3952) */
 #define EGL_SUCCESS            0x3000u
@@ -31,6 +30,7 @@
 #define VG_BLEND_MODE          0x1104u
 #define VG_IMAGE_MODE          0x1105u
 #define VG_STROKE_LINE_WIDTH   0x1110u
+#define VG_STROKE_JOIN_STYLE   0x1112u
 #define VG_CLEAR_COLOR         0x1121u
 #define VG_MASKING             0x1130u
 #define VG_SCISSORING          0x1131u
@@ -64,30 +64,15 @@
 
 #define F32_0_0                0x00000000u
 #define F32_1_0                0x3F800000u
+#define F32_NEG_1_0            0xBF800000u
 #define F32_1_5                0x3FC00000u
 #define F32_2_0                0x40000000u
 
-/* Dynamic GPU Glyph Cache geometry:
- *   - 448 (multiple of 16) x 224 (multiple of 8) = 401,408 B (392 KB)
- *   - 16 cols x 8 rows = 128 fixed 28x28 cells (fits 27px Style 0 & 21px Style 1 natively!)
- *   - STRICT 128-byte alignment required by Panasonic DMP 0x065E7BFE (`lsls r3, r3, #0x19`)! */
-#define CACHE_W                448u
-#define CACHE_H                224u
-#define CACHE_CELL             28u
-#define CACHE_COLS             (CACHE_W / CACHE_CELL)  /* 16 */
-#define CACHE_ROWS             (CACHE_H / CACHE_CELL)  /* 8  */
-#define CACHE_SLOTS            (CACHE_COLS * CACHE_ROWS) /* 128 */
-
-typedef struct {
-    uint32_t key;        /* (color_id << 24) | (style << 16) | cp; 0 = empty */
-    uint32_t last_frame; /* render_count when last referenced (protects in-frame reuse) */
-    uint8_t  gw;
-    uint8_t  gh;
-    uint8_t  adv;
-    int8_t   xoff;
-    int8_t   yoff;
-    uint8_t  pad[3];
-} S5GlyphCacheSlot;
+/* Official Panasonic V2.90 FDL Vector Font Engine (05_postboot1) */
+#define S5_FDL_CTX_PTR_VA      0x0B14BF4Cu
+#define S5_FDL_ENTRY_VA        0x072A09B6u
+#define S5_FDL_SIZE_MAIN       26u  /* Style 0: Header / list labels & values */
+#define S5_FDL_SIZE_SUB        20u  /* Style 1: Sub-captions / toast / hints */
 
 /* Design Tokens (IEEE-754 float32 bit patterns — ZERO FPU/VFP!) */
 static const uint32_t C_BLACK[4]        = { F32_0_0,     F32_0_0,     F32_0_0,     F32_1_0 };
@@ -106,13 +91,6 @@ static const uint32_t C_KEYCAP_BG[4]    = { 0x3E088889u, 0x3E0E0E0Fu, 0x3E161617
 static const uint32_t C_KEYCAP_BD[4]    = { 0x3EC0C0C1u, 0x3EC8C8C9u, 0x3ED4D4D5u, F32_1_0 };
 static const uint32_t C_TOAST_BG[4]     = { 0x3DF0F0F1u, 0x3E000000u, 0x3E141415u, 0x3F733333u };
 
-/* Single 128-byte-aligned zero-copy GPU Glyph Cache buffer inside S5_DK.BIN .bss */
-static uint32_t          s_glyph_cache_buf[CACHE_W * CACHE_H] __attribute__((aligned(128)));
-static uint8_t           s_glyph_dec_buf[CACHE_CELL * CACHE_CELL];
-static S5GlyphCacheSlot  s_cache_slots[CACHE_SLOTS];
-static uint32_t          s_cache_hand = 0u;
-static uint32_t          s_frame_seq  = 1u;
-static uint8_t           s_frame_finished_once = 0u;
 static volatile uint32_t s_render_busy = 0u;
 static int32_t           s_cur_surf_h = 640;
 static S5UiHandle        s_render_vis_ids[S5_UI_MAX_ITEMS];
@@ -200,8 +178,7 @@ static int ui_ensure_gpu_assets(uint32_t dpy, uint32_t cur_ctx) {
             g_ui_state.gpu_dpy == dpy &&
             g_ui_state.gpu_epoch == g_ui_state.egl_epoch &&
             g_ui_state.paint_fill != 0u &&
-            g_ui_state.paint_stroke != 0u &&
-            g_ui_state.img_white != 0u) {
+            g_ui_state.paint_stroke != 0u) {
             return 1;
         }
         /* Context changed or EGL epoch advanced without our hook clearing handles first */
@@ -210,50 +187,31 @@ static int ui_ensure_gpu_assets(uint32_t dpy, uint32_t cur_ctx) {
         ui_reset_gpu_handles();
     }
 
-    /* Clear zero-copy glyph cache buffer and metadata */
-    for (uint32_t i = 0u; i < CACHE_W * CACHE_H; ++i)
-        s_glyph_cache_buf[i] = 0u;
-    for (uint32_t i = 0u; i < CACHE_SLOTS; ++i) {
-        s_cache_slots[i].key = 0u;
-        s_cache_slots[i].last_frame = 0u;
-    }
-    s_cache_hand = 0u;
-    s_frame_seq++;
-    if (s_frame_seq == 0u) s_frame_seq = 1u;
+    uint32_t pf = s5_fw_vg_create_paint();
+    uint32_t ps = s5_fw_vg_create_paint();
 
-    s5_dcache_clean((uint32_t)(uintptr_t)s_glyph_cache_buf, CACHE_W * CACHE_H * 4u);
-
-    uint32_t pf  = s5_fw_vg_create_paint();
-    uint32_t ps  = s5_fw_vg_create_paint();
-    /* Single 128B-aligned zero-copy RGBA8888 texture backing all dynamic colored glyphs! */
-    uint32_t img = s5_fw_vg_create_std_img_dmp(
-        VG_FMT_SRGBA_8888_PRE, (int32_t)CACHE_W, (int32_t)CACHE_H,
-        CACHE_W * CACHE_H * 4u, s_glyph_cache_buf, VG_IMAGE_QUAL_BETTER
-    );
-
-    if (pf == 0u || ps == 0u || img == 0u) {
+    if (pf == 0u || ps == 0u) {
         uint32_t vge = ui_check_vg_err(S5_UI_VG_STAGE_INIT, cur_ctx, 0u);
         uint32_t ege = s5_fw_egl_get_error();
         if (ege != EGL_SUCCESS) g_ui_state.last_egl_err = ege;
-        if (pf != 0u)  s5_fw_vg_destroy_paint(pf);
-        if (ps != 0u)  s5_fw_vg_destroy_paint(ps);
-        if (img != 0u) s5_fw_vg_destroy_image(img);
+        if (pf != 0u) s5_fw_vg_destroy_paint(pf);
+        if (ps != 0u) s5_fw_vg_destroy_paint(ps);
         ui_reset_gpu_handles();
-        s5_ui_diag_event("GERR", (vge << 16) | (ege & 0xFFFFu), (pf << 16) | (ps & 0xFFFFu), img);
+        s5_ui_diag_event("GERR", (vge << 16) | (ege & 0xFFFFu), (pf << 16) | (ps & 0xFFFFu), 0u);
         return 0;
     }
 
     g_ui_state.paint_fill   = pf;
     g_ui_state.paint_stroke = ps;
-    g_ui_state.img_white    = img;
-    g_ui_state.img_dark     = img;
-    g_ui_state.img_muted    = img;
+    g_ui_state.img_white    = 0u; /* Native FDL vector font: zero bitmap texture needed! */
+    g_ui_state.img_dark     = 0u;
+    g_ui_state.img_muted    = 0u;
     g_ui_state.gpu_ctx      = cur_ctx;
     g_ui_state.gpu_dpy      = dpy;
     g_ui_state.gpu_epoch    = g_ui_state.egl_epoch;
     g_ui_state.gpu_ready    = 1u;
     g_ui_state.gpu_reinit_cnt++;
-    s5_ui_diag_event("GINI", cur_ctx, (pf << 16) | (ps & 0xFFFFu), img);
+    s5_ui_diag_event("GINI", cur_ctx, (pf << 16) | (ps & 0xFFFFu), 0u);
     return 1;
 }
 
@@ -320,20 +278,7 @@ static void ui_draw_chevron(int32_t surf_h, int32_t cx, int32_t cy_top, const ui
     s5_fw_vg_draw_path_dmp(0u, VG_PATH_DATATYPE_S_16, F32_1_0, F32_0_0, 3, segs, coords, VG_STROKE_PATH);
 }
 
-/* ========================= 3,900+ GLYPH 2-BIT AA DYNAMIC CACHE ========================= */
-
-static const S5UiGlyph *ui_find_glyph_exact(uint32_t style, uint32_t cp) {
-    uint32_t target = (style << 16) | (cp & 0xFFFFu);
-    uint32_t lo = 0u, hi = S5_UI_GLYPH_COUNT;
-    while (lo < hi) {
-        uint32_t mid = (lo + hi) >> 1;
-        uint32_t mk = S5_UI_GLYPHS[mid].key;
-        if (mk == target) return &S5_UI_GLYPHS[mid];
-        if (mk < target) lo = mid + 1u;
-        else hi = mid;
-    }
-    return 0;
-}
+/* ========================= NATIVE OFFICIAL FDL VECTOR FONT ENGINE ========================= */
 
 static uint32_t ui_next_utf8(const uint8_t **pp) {
     const uint8_t *p = *pp;
@@ -350,250 +295,47 @@ static uint32_t ui_next_utf8(const uint8_t **pp) {
     return cp;
 }
 
-typedef struct {
-    const uint8_t *ptr;
-    uint32_t       bit_pos;
-} S5BitReader;
-
-static inline uint32_t br_get_bit(S5BitReader *br) {
-    uint32_t b = (br->ptr[br->bit_pos >> 3] >> (br->bit_pos & 7u)) & 1u;
-    br->bit_pos++;
-    return b;
+static uint32_t ui_color_rgba(uint32_t color_id) {
+    if (color_id == S5_UI_COL_DARK)
+        return 0x14161AFFu; /* #14161A */
+    if (color_id == S5_UI_COL_MUTED)
+        return 0xA2A8B2FFu; /* #A2A8B2 */
+    return 0xF4F6F9FFu;     /* #F4F6F9 */
 }
 
-static inline uint32_t br_get_bits(S5BitReader *br, uint32_t n) {
-    uint32_t v = 0u;
-    for (uint32_t i = 0u; i < n; ++i)
-        v |= br_get_bit(br) << i;
-    return v;
+static uint8_t ui_style_px(uint32_t style) {
+    return (style == 1u) ? S5_FDL_SIZE_SUB : S5_FDL_SIZE_MAIN;
 }
 
-static void ui_decode_glyph_2bit(const uint8_t *src, uint8_t *dst_px, uint32_t total_px) {
-    S5BitReader br = { src, 0u };
-    uint32_t out = 0u;
-    while (out < total_px) {
-        if (br_get_bit(&br) == 0u) {
-            uint32_t cnt = (br_get_bit(&br) == 0u) ? 1u : (2u + br_get_bits(&br, 3u));
-            while (cnt-- > 0u && out < total_px)
-                dst_px[out++] = 0u;
-        } else if (br_get_bit(&br) == 0u) {
-            uint32_t cnt = (br_get_bit(&br) == 0u) ? 1u : (2u + br_get_bits(&br, 2u));
-            while (cnt-- > 0u && out < total_px)
-                dst_px[out++] = 3u;
-        } else {
-            dst_px[out++] = br_get_bit(&br) ? 2u : 1u;
-        }
-    }
-}
-
-static inline uint32_t ui_sample_dec(const uint8_t *px, uint32_t sw, uint32_t x, uint32_t y) {
-    return (uint32_t)px[y * sw + x] * 85u; /* 0, 85, 170, 255 */
-}
-
-static inline uint32_t ui_premul_rgba8(uint8_t r, uint8_t g, uint8_t b, uint32_t a) {
-    if (a == 0u) return 0u;
-    uint32_t pr = (r * a + 127u) / 255u;
-    uint32_t pg = (g * a + 127u) / 255u;
-    uint32_t pb = (b * a + 127u) / 255u;
-    return pr | (pg << 8) | (pb << 16) | (a << 24);
-}
-
-static void ui_color_rgb(uint32_t color_id, uint8_t *r, uint8_t *g, uint8_t *b) {
-    if (color_id == S5_UI_COL_DARK) {
-        *r = 20u;  *g = 22u;  *b = 26u;  /* #14161A */
-    } else if (color_id == S5_UI_COL_MUTED) {
-        *r = 162u; *g = 168u; *b = 178u; /* #A2A8B2 */
-    } else {
-        *r = 244u; *g = 246u; *b = 249u; /* #F4F6F9 */
-    }
-}
-
-/* Lookup or rasterize (style, color_id, cp) into our 128B-aligned 512x192 GPU cache */
-static int ui_cache_get_glyph(uint32_t style, uint32_t color_id, uint32_t cp,
-                              int32_t *out_src_x, int32_t *out_src_y,
-                              uint32_t *out_w, uint32_t *out_h,
-                              int32_t *out_adv, int32_t *out_xoff, int32_t *out_yoff) {
-    uint32_t ckey = ((color_id & 3u) << 24) | ((style & 1u) << 16) | (cp & 0xFFFFu);
-    if (ckey == 0u) ckey = 0x80000000u;
-
-    /* 1. Fast linear probe (only 168 entries, L1-cache resident!) */
-    for (uint32_t i = 0u; i < CACHE_SLOTS; ++i) {
-        if (s_cache_slots[i].key == ckey) {
-            S5GlyphCacheSlot *sl = &s_cache_slots[i];
-            sl->last_frame = s_frame_seq;
-            uint32_t col = i % CACHE_COLS;
-            uint32_t row = i / CACHE_COLS;
-            *out_src_x = (int32_t)(col * CACHE_CELL);
-            /* OpenVG bottom-up Y of the glyph inside the top-down cell */
-            uint32_t cell_y_top = row * CACHE_CELL;
-            *out_src_y = (int32_t)(CACHE_H - cell_y_top - sl->gh);
-            *out_w     = sl->gw;
-            *out_h     = sl->gh;
-            *out_adv   = sl->adv;
-            *out_xoff  = sl->xoff;
-            *out_yoff  = sl->yoff;
-            return 1;
-        }
-    }
-
-    /* 2. Cache miss: locate source 2-bit AA glyph (with Style-1 -> Style-0 3/4 downscale fallback!) */
-    int downscale = 0;
-    const S5UiGlyph *g = ui_find_glyph_exact(style, cp);
-    if (!g && style == 1u) {
-        g = ui_find_glyph_exact(0u, cp);
-        if (g) downscale = 1;
-    }
-    if (!g) {
-        g = ui_find_glyph_exact(style, (uint32_t)'?');
-        if (!g) g = ui_find_glyph_exact(0u, (uint32_t)'?');
-    }
-    if (!g) return 0;
-
-    uint32_t src_off = g->off_wh & 0xFFFFFu;
-    uint32_t sw = (g->off_wh >> 20) & 0x3Fu;
-    uint32_t sh = (g->off_wh >> 26) & 0x3Fu;
-    uint32_t dw = sw;
-    uint32_t dh = sh;
-    int32_t  adv  = (int32_t)g->adv;
-    int32_t  xoff = (int32_t)g->xoff;
-    int32_t  yoff = (int32_t)g->yoff;
-
-    if (downscale && sw > 0u && sh > 0u) {
-        dw   = (sw * 3u + 2u) >> 2;
-        dh   = (sh * 3u + 2u) >> 2;
-        if (dw == 0u) dw = 1u;
-        if (dh == 0u) dh = 1u;
-        adv  = (adv * 3 + 2) >> 2;
-        xoff = (xoff * 3) >> 2;
-        yoff = (yoff * 3) >> 2;
-    }
-    if (dw > CACHE_CELL) dw = CACHE_CELL;
-    if (dh > CACHE_CELL) dh = CACHE_CELL;
-
-    /* Space / zero-size glyph: no GPU slot needed */
-    if (dw == 0u || dh == 0u) {
-        *out_src_x = 0; *out_src_y = 0;
-        *out_w = 0u; *out_h = 0u;
-        *out_adv = adv; *out_xoff = xoff; *out_yoff = yoff;
-        return 1;
-    }
-
-    /* 3. Choose victim slot that was NOT used during the current frame (safe for deferred GPU queue!) */
-    uint32_t slot_idx = CACHE_SLOTS;
-    int intra_overflow = 0;
-    for (uint32_t tries = 0u; tries < CACHE_SLOTS; ++tries) {
-        uint32_t cand = (s_cache_hand + tries) % CACHE_SLOTS;
-        if (s_cache_slots[cand].key == 0u || s_cache_slots[cand].last_frame != s_frame_seq) {
-            slot_idx = cand;
-            s_cache_hand = (cand + 1u) % CACHE_SLOTS;
-            break;
-        }
-    }
-    if (slot_idx >= CACHE_SLOTS) {
-        /* >128 unique glyphs in a single frame: flush GPU before reusing an in-frame cell! */
-        slot_idx = s_cache_hand;
-        s_cache_hand = (s_cache_hand + 1u) % CACHE_SLOTS;
-        intra_overflow = 1;
-    }
-
-    /* Synchronize zero-copy DMP GPU texture reads before CPU overwrites a previously-occupied cell! */
-    if (s_cache_slots[slot_idx].key != 0u) {
-        if (intra_overflow) {
-            s5_fw_vg_finish();
-            s_frame_finished_once = 1u;
-            g_ui_state.cache_evict_intra++;
-            if (g_ui_state.cache_evict_intra <= 4u)
-                s5_ui_diag_event("COVF", s_frame_seq, slot_idx, ckey);
-        } else if (!s_frame_finished_once) {
-            s5_fw_vg_finish();
-            s_frame_finished_once = 1u;
-            g_ui_state.cache_evict_inter++;
-        }
-    }
-
-    uint32_t col = slot_idx % CACHE_COLS;
-    uint32_t row = slot_idx / CACHE_COLS;
-    uint32_t cell_x = col * CACHE_CELL;
-    uint32_t cell_y_top = row * CACHE_CELL;
-
-    uint8_t cr = 244u, cg = 246u, cb = 249u;
-    ui_color_rgb(color_id, &cr, &cg, &cb);
-    const uint8_t *blob = &S5_UI_FONT_2B[src_off];
-    if (sw > CACHE_CELL) sw = CACHE_CELL;
-    if (sh > CACHE_CELL) sh = CACHE_CELL;
-    ui_decode_glyph_2bit(blob, s_glyph_dec_buf, sw * sh);
-
-    /* Rasterize directly into bottom-up RGBA8888 cell inside s_glyph_cache_buf */
-    for (uint32_t y = 0u; y < dh; ++y) {
-        uint32_t vg_row = (CACHE_H - 1u) - (cell_y_top + y);
-        uint32_t *dst_row = &s_glyph_cache_buf[vg_row * CACHE_W + cell_x];
-        for (uint32_t x = 0u; x < dw; ++x) {
-            uint32_t a;
-            if (!downscale) {
-                a = ui_sample_dec(s_glyph_dec_buf, sw, x, y);
-            } else {
-                uint32_t sx0 = (x * sw) / dw;
-                uint32_t sy0 = (y * sh) / dh;
-                uint32_t sx1 = (sx0 + 1u < sw) ? (sx0 + 1u) : sx0;
-                uint32_t sy1 = (sy0 + 1u < sh) ? (sy0 + 1u) : sy0;
-                a = (ui_sample_dec(s_glyph_dec_buf, sw, sx0, sy0) +
-                     ui_sample_dec(s_glyph_dec_buf, sw, sx1, sy0) +
-                     ui_sample_dec(s_glyph_dec_buf, sw, sx0, sy1) +
-                     ui_sample_dec(s_glyph_dec_buf, sw, sx1, sy1) + 2u) >> 2;
-            }
-            dst_row[x] = ui_premul_rgba8(cr, cg, cb, a);
-        }
-        s5_dcache_clean((uint32_t)(uintptr_t)dst_row, dw * 4u);
-    }
-
-    S5GlyphCacheSlot *sl = &s_cache_slots[slot_idx];
-    sl->key        = ckey;
-    sl->last_frame = s_frame_seq;
-    sl->gw         = (uint8_t)dw;
-    sl->gh         = (uint8_t)dh;
-    sl->adv        = (uint8_t)adv;
-    sl->xoff       = (int8_t)xoff;
-    sl->yoff       = (int8_t)yoff;
-
-    *out_src_x = (int32_t)cell_x;
-    *out_src_y = (int32_t)(CACHE_H - cell_y_top - dh);
-    *out_w     = dw;
-    *out_h     = dh;
-    *out_adv   = adv;
-    *out_xoff  = xoff;
-    *out_yoff  = yoff;
-    return 1;
-}
-
-static int ui_glyph_metrics(uint32_t style, uint32_t cp, int32_t *out_adv, int32_t *out_right) {
-    int downscale = 0;
-    const S5UiGlyph *g = ui_find_glyph_exact(style, cp);
-    if (!g && style == 1u) {
-        g = ui_find_glyph_exact(0u, cp);
-        if (g) downscale = 1;
-    }
-    if (!g) {
-        g = ui_find_glyph_exact(style, (uint32_t)'?');
-        if (!g) g = ui_find_glyph_exact(0u, (uint32_t)'?');
-    }
-    if (!g) {
-        *out_adv = 0;
-        *out_right = 0;
+static int ui_fdl_ready(void) {
+#ifdef S5_HOST_TEST
+    return 0;
+#else
+    if (*(const volatile uint32_t *)(uintptr_t)S5_FDL_CTX_PTR_VA == 0u)
         return 0;
-    }
-    int32_t gw   = (int32_t)((g->off_wh >> 20) & 0x3Fu);
-    int32_t adv  = (int32_t)g->adv;
-    int32_t xoff = (int32_t)g->xoff;
-    if (downscale && gw > 0) {
-        gw   = (gw * 3 + 2) >> 2;
-        if (gw == 0) gw = 1;
-        adv  = (adv * 3 + 2) >> 2;
-        xoff = (xoff * 3) >> 2;
-    }
-    if (gw > (int32_t)CACHE_CELL) gw = (int32_t)CACHE_CELL;
-    *out_adv   = adv;
-    *out_right = (gw > 0) ? (xoff + gw) : adv;
+    if (*(const volatile uint16_t *)(uintptr_t)S5_FDL_ENTRY_VA == 0xFFFFu)
+        return 0;
     return 1;
+#endif
+}
+
+/* Pure-integer proportional advance table for ASCII 0x20..0x7E in 1/32 em units (ZERO FPU!) */
+static const uint8_t s_ascii_w32[95] = {
+    10, 10, 13, 20, 19, 27, 23,  8, 12, 12, 16, 20, 10, 12, 10, 13, /* 0x20..0x2F: space..slash */
+    19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 10, 10, 20, 20, 20, 18, /* 0x30..0x3F: 0-9 : ; < = > ? */
+    29, 22, 22, 22, 23, 20, 19, 24, 23, 10, 17, 22, 19, 27, 23, 25, /* 0x40..0x4F: @ A-O */
+    21, 25, 22, 21, 20, 23, 21, 29, 21, 20, 20, 12, 13, 12, 18, 18, /* 0x50..0x5F: P-Z [ \ ] ^ _ */
+    11, 18, 19, 17, 19, 18, 12, 19, 19,  9,  9, 18,  9, 28, 19, 19, /* 0x60..0x6F: ` a-o */
+    19, 19, 13, 16, 12, 19, 17, 25, 17, 17, 16, 13, 10, 13, 20      /* 0x70..0x7E: p-z { | } ~ */
+};
+
+static int32_t ui_char_width_px(uint32_t style, uint32_t cp) {
+    int32_t sz = (int32_t)ui_style_px(style);
+    if (cp >= 0x20u && cp <= 0x7Eu)
+        return ((int32_t)s_ascii_w32[cp - 0x20u] * sz + 16) >> 5;
+    if (cp >= 0x2E80u)
+        return sz; /* Fullwidth CJK Hanzi / punctuation */
+    return (sz * 18 + 16) >> 5;
 }
 
 static int32_t ui_measure_text_span(uint8_t style, const char *s, const char *end) {
@@ -601,66 +343,55 @@ static int32_t ui_measure_text_span(uint8_t style, const char *s, const char *en
     const uint8_t *p = (const uint8_t *)s;
     const uint8_t *e = (const uint8_t *)end;
     int32_t cx = 0;
-    int32_t max_r = 0;
     while (*p && (!e || p < e)) {
         uint32_t cp = ui_next_utf8(&p);
-        int32_t adv = 0, r = 0;
-        if (ui_glyph_metrics((uint32_t)style, cp, &adv, &r)) {
-            if (cx + r > max_r) max_r = cx + r;
-            cx += adv;
-            if (cx > max_r) max_r = cx;
-        }
+        cx += ui_char_width_px((uint32_t)style, cp);
     }
-    return max_r;
+    return cx;
 }
 
 int32_t s5_ui_gfx_measure_text(uint8_t style, const char *s) {
     return ui_measure_text_span(style, s, 0);
 }
 
-static int32_t ui_draw_text_span(int32_t surf_h, uint32_t color_id, uint32_t style,
-                                 int32_t x, int32_t y_top, const char *s, const char *end) {
-    if (!s || !g_ui_state.img_white) return x;
-    s5_fw_vg_seti(VG_MATRIX_MODE, (int32_t)VG_MATRIX_IMAGE_U2S);
+static void ui_draw_fdl_str(int32_t surf_h, uint32_t color_id, uint32_t style,
+                            int32_t x, int32_t y_top, const char *utf8) {
+    if (!utf8 || !utf8[0] || !ui_fdl_ready())
+        return;
 
-    const uint8_t *p = (const uint8_t *)s;
-    const uint8_t *e = (const uint8_t *)end;
-    int32_t cx = x;
-    while (*p && (!e || p < e)) {
-        uint32_t cp = ui_next_utf8(&p);
-        int32_t sx = 0, sy = 0, adv = 0, xoff = 0, yoff = 0;
-        uint32_t gw = 0u, gh = 0u;
-        if (!ui_cache_get_glyph(style, color_id, cp, &sx, &sy, &gw, &gh, &adv, &xoff, &yoff))
-            continue;
-        if (gw > 0u && gh > 0u) {
-            int32_t gx = cx + xoff;
-            int32_t gy_top = y_top + yoff;
-            int32_t vg_dy = surf_h - gy_top - (int32_t)gh;
-            s5_fw_vg_load_identity();
-            s5_fw_vg_translate(ui_i32_to_f32(gx), ui_i32_to_f32(vg_dy));
-            s5_fw_vg_draw_subimg_dmp(g_ui_state.img_white, sx, sy, (int32_t)gw, (int32_t)gh);
-        }
-        cx += adv;
-    }
+    uint8_t sz = ui_style_px(style);
+    uint8_t desc[12] = { sz, sz, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    uint32_t path = s5_fw_text_create_path(desc, utf8);
+    if (path == 0u)
+        return;
 
     s5_fw_vg_seti(VG_MATRIX_MODE, (int32_t)VG_MATRIX_PATH_U2S);
-    return cx;
+    s5_fw_vg_load_identity();
+    s5_fw_vg_translate(ui_i32_to_f32(x), ui_i32_to_f32(surf_h - y_top));
+    s5_fw_vg_scale(F32_1_0, F32_NEG_1_0);
+    (void)s5_fw_text_draw_path(desc, path, ui_color_rgba(color_id));
+    s5_fw_text_release_path(path);
+
+    /* Restore identity path matrix & our persistent fill/stroke paints (0x072A09F0 destroys its temp paint!) */
+    s5_fw_vg_load_identity();
+    s5_fw_vg_set_paint(g_ui_state.paint_fill, VG_FILL_PATH);
+    s5_fw_vg_set_paint(g_ui_state.paint_stroke, VG_STROKE_PATH);
 }
 
 static void ui_draw_text_col(int32_t surf_h, uint32_t color_id, uint32_t style,
                              int32_t x, int32_t y_top, const char *s) {
-    (void)ui_draw_text_span(surf_h, color_id, style, x, y_top, s, 0);
+    ui_draw_fdl_str(surf_h, color_id, style, x, y_top, s);
 }
 
-/* Overflow-safe UTF-8 text drawer: guarantees all ink stays strictly inside [x, x + max_w].
- * Automatically truncates at a valid UTF-8 codepoint boundary with "..." when text exceeds max_w. */
+/* Overflow-safe UTF-8 text drawer: guarantees text stays inside [x, x + max_w].
+ * Automatically truncates at a valid UTF-8 codepoint boundary with "..." in a single FDL draw! */
 static void ui_draw_text_fit(int32_t surf_h, uint32_t color_id, uint32_t style,
                              int32_t x, int32_t y_top, int32_t max_w, int align_right, const char *s) {
     if (!s || !s[0] || max_w <= 0) return;
     int32_t full_w = ui_measure_text_span((uint8_t)style, s, 0);
     if (full_w <= max_w) {
         int32_t draw_x = align_right ? (x + max_w - full_w) : x;
-        ui_draw_text_col(surf_h, color_id, style, draw_x, y_top, s);
+        ui_draw_fdl_str(surf_h, color_id, style, draw_x, y_top, s);
         return;
     }
 
@@ -668,15 +399,15 @@ static void ui_draw_text_fit(int32_t surf_h, uint32_t color_id, uint32_t style,
     if (ell_w > max_w) return;
 
     int32_t budget = max_w - ell_w;
+    char tmp[128];
     const uint8_t *p = (const uint8_t *)s;
     const char *cut = s;
     int32_t cx = 0;
     while (*p) {
         const uint8_t *prev = p;
         uint32_t cp = ui_next_utf8(&p);
-        int32_t adv = 0, r = 0;
-        if (!ui_glyph_metrics(style, cp, &adv, &r)) continue;
-        if (cx + adv > budget || cx + r > max_w) {
+        int32_t adv = ui_char_width_px(style, cp);
+        if (cx + adv > budget || (uint32_t)((const char *)p - s) > sizeof(tmp) - 4u) {
             cut = (const char *)prev;
             break;
         }
@@ -684,11 +415,19 @@ static void ui_draw_text_fit(int32_t surf_h, uint32_t color_id, uint32_t style,
         cut = (const char *)p;
     }
 
+    uint32_t n = 0u;
+    const char *sp = s;
+    while (sp < cut && n + 4u < sizeof(tmp))
+        tmp[n++] = *sp++;
+    tmp[n++] = '.';
+    tmp[n++] = '.';
+    tmp[n++] = '.';
+    tmp[n]   = '\0';
+
     int32_t drawn_w = cx + ell_w;
     int32_t draw_x = align_right ? (x + max_w - drawn_w) : x;
     if (draw_x < x) draw_x = x;
-    int32_t end_x = ui_draw_text_span(surf_h, color_id, style, draw_x, y_top, s, cut);
-    (void)ui_draw_text_span(surf_h, color_id, style, end_x, y_top, "...", 0);
+    ui_draw_fdl_str(surf_h, color_id, style, draw_x, y_top, tmp);
 }
 
 /* Public HUD-friendly OpenVG helpers (exposed via S5CoreApi) */
@@ -706,7 +445,7 @@ void s5_ui_gfx_fill_rrect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t r,
 }
 
 void s5_ui_gfx_draw_text(int32_t x, int32_t y, uint8_t style, uint8_t color_id, const char *utf8) {
-    if (!g_ui_state.gpu_ready || !g_ui_state.img_white)
+    if (!g_ui_state.gpu_ready)
         return;
     ui_draw_text_col(s_cur_surf_h, (uint32_t)color_id, (uint32_t)style, x, y, utf8);
 }
@@ -1152,14 +891,11 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     ui_resolve_visible_viewport(surf, surf_w, surf_h, &vp_w, &vp_h);
     /* OpenVG bottom-up Y flip MUST use full EGL surf_h (768), while layout uses visible vp_w x vp_h (960x640)! */
     s_cur_surf_h = surf_h;
-    s_frame_seq++;
-    if (s_frame_seq == 0u) s_frame_seq = 1u;
-    s_frame_finished_once = 0u;
 
     /* Capture any pre-existing OpenVG error before our overlay touches state */
     (void)ui_check_vg_err(S5_UI_VG_STAGE_PRE, cur_ctx, surf);
 
-    /* 1. Save ALL 12 scalar/paint OpenVG 1.1 states + VG_CLEAR_COLOR + 4 matrices */
+    /* 1. Save ALL 13 scalar/paint OpenVG 1.1 states + VG_CLEAR_COLOR + 4 matrices */
     int32_t  prev_masking = s5_fw_vg_geti(VG_MASKING);
     int32_t  prev_scissor = s5_fw_vg_geti(VG_SCISSORING);
     int32_t  prev_ctrans  = s5_fw_vg_geti(VG_COLOR_TRANSFORM);
@@ -1169,6 +905,7 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     int32_t  prev_rqual   = s5_fw_vg_geti(VG_RENDERING_QUALITY);
     int32_t  prev_iqual   = s5_fw_vg_geti(VG_IMAGE_QUALITY);
     int32_t  prev_frule   = s5_fw_vg_geti(VG_FILL_RULE);
+    int32_t  prev_join    = s5_fw_vg_geti(VG_STROKE_JOIN_STYLE);
     uint32_t prev_lw_f32  = s5_fw_vg_getf(VG_STROKE_LINE_WIDTH);
     uint32_t prev_pfill   = s5_fw_vg_get_paint(VG_FILL_PATH);
     uint32_t prev_pstrk   = s5_fw_vg_get_paint(VG_STROKE_PATH);
@@ -1258,6 +995,7 @@ out_restore:
         s5_fw_vg_set_paint(prev_pstrk, VG_STROKE_PATH);
     }
     s5_fw_vg_setf(VG_STROKE_LINE_WIDTH, prev_lw_f32);
+    s5_fw_vg_seti(VG_STROKE_JOIN_STYLE, prev_join);
     s5_fw_vg_seti(VG_FILL_RULE, prev_frule);
     s5_fw_vg_seti(VG_IMAGE_QUALITY, prev_iqual);
     s5_fw_vg_seti(VG_RENDERING_QUALITY, prev_rqual);

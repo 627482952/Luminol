@@ -14,14 +14,16 @@
       "osdover":   { "low_va": "0x0F000000", "high_va": "0x8F000000", "size": "0x00A00000", "component": null, "note": "20_osdover.bin (10 MiB FDL Font + EN string table @ 0x0F300000; DO NOT use as scratch RAM)" }
     },
     "memory_map": {
-      "safe_updater_gate": { "addr": "0x070F8000", "size": "0x00002000", "owner": "lumix-s5-safe-updater", "desc": "LOCKED 8KB reserved for in-camera Safe-To-Flash gate v2 (5,144B)" },
+      "plugin_arena_2":    { "addr": "0x070DD000", "size": "0x0001B000", "owner": "sd_module",             "desc": "Plugin Arena 2 (108KB RWX in 03_program tail cave, 1.7KB after .data @ 0x070DC95C, live pvc03v 100% 0xFF)" },
+      "safe_updater_gate": { "addr": "0x070F8000", "size": "0x00002000", "owner": "lumix-s5-safe-updater", "desc": "LOCKED 8KB reserved for in-camera Safe-To-Flash gate v2.1 (5,224B)" },
       "loader_code":       { "addr": "0x070FA000", "size": "0x00002000", "owner": "lumix-s5-devkit",       "desc": "Stage-1 minimal bootstrapper (8KB RWX, zero hardcoded feature hooks)" },
       "abi_region":        { "addr": "0x070FC000", "size": "0x00004000", "owner": "shared",                "desc": "S5BootstrapEnv (+0x0000), lock (+0x0100), 4KB DMA (+0x0400)" },
-      "mod_code":          { "addr": "0x07100000", "size": "0x00100000", "owner": "sd_module",             "desc": "Hot-pluggable SD module S5_DK.BIN (1MB RWX)" },
+      "mod_code":          { "addr": "0x07100000", "size": "0x00040000", "owner": "sd_module",             "desc": "Hot-pluggable SD module S5_DK.BIN (256KB RWX; ~32KB payload + ~85KB bss using official FDL vector font, <= Stage-1 1MB cap)" },
+      "plugin_arena_1":    { "addr": "0x07140000", "size": "0x000C0000", "owner": "sd_module",             "desc": "Plugin Arena 1 (768KB contiguous RWX reclaimed from 1MB Core slot tail — 0 NAND reflash!)" },
       "app_state":         { "addr": "0x07200000", "size": "0x00002000", "owner": "sd_module",             "desc": "Core/UI shared runtime state (8KB)" },
       "persist_scratch":   { "addr": "0x07202000", "size": "0x00002000", "owner": "shared",                "desc": "Boot-loop breaker (+0x00) & 4KB ring log (+0x40) safely inside 03_program cave (avoids 20_osdover @ 0x0F000000!)" },
-      "low_tramp_pool":    { "addr": "0x07204000", "size": "0x00004000", "owner": "sd_module",             "desc": "Low-VA Dynamic Hook Trampoline Pool (512 x 32B RWX)" },
-      "plugin_arena":      { "addr": "0x07208000", "size": "0x0005F000", "owner": "sd_module",             "desc": "Expansion arena (~380KB RWX)" },
+      "low_tramp_pool":    { "addr": "0x07204000", "size": "0x00001000", "owner": "sd_module",             "desc": "Low-VA Dynamic Hook Trampoline Pool (128 x 32B RWX = 2x S5_HOOK_MAX_NODES)" },
+      "plugin_arena":      { "addr": "0x07205000", "size": "0x00062000", "owner": "sd_module",             "desc": "Plugin Arena 0 primary (392KB RWX; total 3-segment arena = 1,268KB)" },
       "high_tramp_pool":   { "addr": "0x879F7900", "size": "0x00004000", "owner": "sd_module",             "desc": "High-VA Dynamic Hook Trampoline Pool in 07_postboot3 RWX RAM (0B NAND patch!)" }
     }
   },
@@ -97,6 +99,7 @@
     { "name": "s5_fw_vg_load_matrix",       "domain": "program",   "addr": "0x065D9306", "isa": "thumb", "kind": "func", "ret": "void",     "args": "const uint32_t *m", "group": "gfx" },
     { "name": "s5_fw_vg_get_matrix",        "domain": "program",   "addr": "0x065D931E", "isa": "thumb", "kind": "func", "ret": "void",     "args": "uint32_t *m", "group": "gfx" },
     { "name": "s5_fw_vg_translate",         "domain": "program",   "addr": "0x065D934E", "isa": "thumb", "kind": "func", "ret": "void",     "args": "uint32_t sx_f32, uint32_t sy_f32", "group": "gfx" },
+    { "name": "s5_fw_vg_scale",             "domain": "program",   "addr": "0x065D936A", "isa": "thumb", "kind": "func", "ret": "void",     "args": "uint32_t sx_f32, uint32_t sy_f32", "group": "gfx" },
     { "name": "s5_fw_vg_setf",              "domain": "program",   "addr": "0x065D93BA", "isa": "thumb", "kind": "func", "ret": "void",     "args": "uint32_t param, uint32_t val_f32", "group": "gfx" },
     { "name": "s5_fw_vg_seti",              "domain": "program",   "addr": "0x065D93D6", "isa": "thumb", "kind": "func", "ret": "void",     "args": "uint32_t param, int32_t val", "group": "gfx" },
     { "name": "s5_fw_vg_setfv",             "domain": "program",   "addr": "0x065D93F2", "isa": "thumb", "kind": "func", "ret": "void",     "args": "uint32_t param, int32_t count, const uint32_t *vals", "group": "gfx" },
@@ -106,6 +109,7 @@
     { "name": "s5_fw_vg_set_param_i",       "domain": "program",   "addr": "0x065D9572", "isa": "thumb", "kind": "func", "ret": "void",     "args": "uint32_t obj, uint32_t param, int32_t val", "group": "gfx" },
     { "name": "s5_fw_vg_set_param_fv",      "domain": "program",   "addr": "0x065D961C", "isa": "thumb", "kind": "func", "ret": "void",     "args": "uint32_t obj, uint32_t param, int32_t count, const uint32_t *vals", "group": "gfx" },
     { "name": "s5_fw_vg_clear",             "domain": "program",   "addr": "0x065D9B0C", "isa": "thumb", "kind": "func", "ret": "void",     "args": "int32_t x, int32_t y, int32_t w, int32_t h", "group": "gfx" },
+    { "name": "s5_fw_vg_draw_path",         "domain": "program",   "addr": "0x065D9D4E", "isa": "thumb", "kind": "func", "ret": "void",     "args": "uint32_t path, uint32_t modes", "group": "gfx" },
     { "name": "s5_fw_vg_create_paint",      "domain": "program",   "addr": "0x065D9DA4", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "void", "group": "gfx" },
     { "name": "s5_fw_vg_destroy_paint",     "domain": "program",   "addr": "0x065D9DBE", "isa": "thumb", "kind": "func", "ret": "void",     "args": "uint32_t paint", "group": "gfx" },
     { "name": "s5_fw_vg_set_paint",         "domain": "program",   "addr": "0x065D9DE8", "isa": "thumb", "kind": "func", "ret": "void",     "args": "uint32_t paint, uint32_t modes", "group": "gfx" },
@@ -134,6 +138,9 @@
     { "name": "s5_fw_memcmp",             "domain": "program",   "addr": "0x0672D660", "isa": "thumb", "kind": "func", "ret": "int",      "args": "const void *a, const void *b, uint32_t n", "group": "libc" },
     { "name": "s5_fw_sha256",             "domain": "program",   "addr": "0x068C3384", "isa": "thumb", "kind": "func", "ret": "void",     "args": "const void *data, uint32_t len, uint8_t *out32", "group": "crypto" },
 
+    { "name": "s5_fw_text_create_path",     "domain": "postboot1", "addr": "0x072A09B6", "isa": "thumb", "kind": "func", "ret": "uint32_t",         "args": "const uint8_t *desc, const char *utf8", "group": "gfx" },
+    { "name": "s5_fw_text_release_path",    "domain": "postboot1", "addr": "0x072A09BE", "isa": "thumb", "kind": "func", "ret": "void",             "args": "uint32_t path", "group": "gfx" },
+    { "name": "s5_fw_text_draw_path",       "domain": "postboot1", "addr": "0x072A09F0", "isa": "thumb", "kind": "func", "ret": "int32_t",          "args": "const uint8_t *desc, uint32_t path, uint32_t rgba", "group": "gfx" },
     { "name": "s5_fw_osd_get_lang",         "domain": "postboot1", "addr": "0x073636A6", "isa": "thumb", "kind": "func", "ret": "uint8_t",          "args": "void", "group": "ui" },
     { "name": "s5_fw_osd_get_char",         "domain": "postboot1", "addr": "0x073636AC", "isa": "thumb", "kind": "func", "ret": "uint16_t",         "args": "uint32_t str_id, uint32_t char_idx", "group": "ui" },
     { "name": "s5_fw_osd_get_str",          "domain": "postboot1", "addr": "0x073636F2", "isa": "thumb", "kind": "func", "ret": "const uint16_t *", "args": "uint32_t str_id", "group": "ui" },
