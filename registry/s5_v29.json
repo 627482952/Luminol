@@ -157,6 +157,8 @@
     { "name": "s5_fw_osd_get_lang",         "domain": "postboot1", "addr": "0x073636A6", "isa": "thumb", "kind": "func", "ret": "uint8_t",          "args": "void", "group": "ui" },
     { "name": "s5_fw_osd_get_char",         "domain": "postboot1", "addr": "0x073636AC", "isa": "thumb", "kind": "func", "ret": "uint16_t",         "args": "uint32_t str_id, uint32_t char_idx", "group": "ui" },
     { "name": "s5_fw_osd_get_str",          "domain": "postboot1", "addr": "0x073636F2", "isa": "thumb", "kind": "func", "ret": "const uint16_t *", "args": "uint32_t str_id", "group": "ui" },
+    { "name": "s5_fw_avio_set_wfm",         "domain": "program",   "addr": "0x0678DA82", "isa": "thumb", "kind": "func", "ret": "void",             "args": "uint32_t type, uint32_t h_pos, uint32_t v_pos, uint32_t h_size, uint32_t v_size", "group": "osd" },
+    { "name": "s5_fw_pb1_wfm_update",       "domain": "postboot1", "addr": "0x0733E5C8", "isa": "thumb", "kind": "func", "ret": "void",             "args": "void", "group": "osd" },
 
     { "name": "s5_fw_pb3_get_image_desc",   "domain": "postboot3", "addr": "0x87864ACC", "isa": "thumb", "kind": "func", "ret": "int",              "args": "uint32_t image_id, uint8_t *desc", "group": "jpeg" },
 
@@ -165,6 +167,8 @@
     { "name": "s5_var_va_lcd_en",         "domain": "dram_bss",  "addr": "0x08CC576B", "isa": "data",  "kind": "var",  "c_type": "volatile uint8_t",  "group": "isp" },
     { "name": "s5_var_va_hdmi_en",        "domain": "dram_bss",  "addr": "0x08CC576C", "isa": "data",  "kind": "var",  "c_type": "volatile uint8_t",  "group": "isp" },
     { "name": "s5_var_lut_slot_ptrs",     "domain": "dram_bss",  "addr": "0x08A9D47C", "isa": "data",  "kind": "arr",  "c_type": "volatile uint32_t", "count": 8, "group": "isp" },
+    { "name": "s5_var_avio_wfm_state",    "domain": "dram_bss",  "addr": "0x08A9D560", "isa": "data",  "kind": "arr",  "c_type": "volatile uint32_t", "count": 6, "group": "osd" },
+    { "name": "s5_var_disp_info_type",    "domain": "dram_bss",  "addr": "0x08A9D664", "isa": "data",  "kind": "var",  "c_type": "volatile uint32_t", "group": "osd" },
     { "name": "s5_var_drive_dial_adc",    "domain": "dram_bss",  "addr": "0x08E21132", "isa": "data",  "kind": "var",  "c_type": "volatile uint16_t", "group": "hw" },
     { "name": "s5_var_sound_table",       "domain": "program",   "addr": "0x06E35100", "isa": "data",  "kind": "arr",  "c_type": "volatile uint32_t", "count": 224, "group": "audio" },
     { "name": "s5_var_focus_beep_len",    "domain": "program",   "addr": "0x06E35134", "isa": "data",  "kind": "var",  "c_type": "volatile uint32_t", "group": "audio" }
@@ -185,6 +189,7 @@
     { "id": "egl_destroy_ctx_prologue",   "domain": "program",   "addr": "0x064C33EE", "kind": "inline_prologue", "expected_hex": "2de9f047" },
     { "id": "egl_swap_prologue",          "domain": "program",   "addr": "0x064C3CDA", "kind": "inline_prologue", "expected_hex": "2de9f041" },
     { "id": "power_off_dram_sleep_prologue","domain": "program", "addr": "0x0644F9BE", "kind": "inline_prologue", "expected_hex": "2de9f047" },
+    { "id": "pb1_wfm_update_call",        "domain": "postboot1", "addr": "0x0727BEC2", "kind": "bl_callsite",     "expected_target": "0x0733E5C8" },
     { "id": "pb1_page_compose_0",         "domain": "postboot1", "addr": "0x072895F8", "kind": "bl_callsite",     "expected_target": "0x072890D8" },
     { "id": "pb1_page_compose_1",         "domain": "postboot1", "addr": "0x0728962E", "kind": "bl_callsite",     "expected_target": "0x072890D8" },
     { "id": "osd_get_char_prologue",      "domain": "postboot1", "addr": "0x073636AC", "kind": "inline_prologue", "expected_hex": "70b50446" },

@@ -290,7 +290,12 @@ def parse_list_txt(text: str) -> list[str]:
     return entries
 
 
-def build_list_txt(available_plugins: list[str], enable_sfx: bool, enable_neon: bool) -> str:
+def build_list_txt(
+    available_plugins: list[str],
+    enable_sfx: bool,
+    enable_neon: bool,
+    enable_wfm: bool = False,
+) -> str:
     avail_map = {p.lower(): p for p in available_plugins}
     lines = [
         "# Luminol explicit plugin load list (strict FAT32 8.3, top-to-bottom Hook & UI order)",
@@ -299,6 +304,8 @@ def build_list_txt(available_plugins: list[str], enable_sfx: bool, enable_neon: 
     preferred_enabled = ["lut17.s5p", "v_patch.s5p"]
     if enable_sfx:
         preferred_enabled.append("sfx.s5p")
+    if enable_wfm:
+        preferred_enabled.append("wfm.s5p")
     if enable_neon:
         preferred_enabled.append("neontst.s5p")
 
@@ -341,6 +348,7 @@ def _stage_mods_tree(
     write_list: bool,
     enable_sfx: bool,
     enable_neon: bool,
+    enable_wfm: bool = False,
 ) -> dict[str, Any]:
     dk_info = verify_s5_dk_bin(mod_bin)
     if not mods_dir.is_dir():
@@ -358,7 +366,12 @@ def _stage_mods_tree(
     dst_mods = target / "MODS"
     dst_list = dst_mods / "LIST.TXT"
     if write_list or not dst_list.is_file():
-        list_text = build_list_txt([p.name for p in s5ps], enable_sfx=enable_sfx, enable_neon=enable_neon)
+        list_text = build_list_txt(
+            [p.name for p in s5ps],
+            enable_sfx=enable_sfx,
+            enable_neon=enable_neon,
+            enable_wfm=enable_wfm,
+        )
         enabled = parse_list_txt(list_text)
         will_write_list = True
     else:
@@ -439,6 +452,7 @@ def cmd_stage_first_flash(args: argparse.Namespace) -> int:
             write_list=True,
             enable_sfx=args.enable_sfx,
             enable_neon=args.enable_neon,
+            enable_wfm=args.enable_wfm,
         )
     else:
         if not args.json:
@@ -484,7 +498,7 @@ def cmd_sync_mods(args: argparse.Namespace) -> int:
     if danger:
         raise SystemExit(f"REFUSED: Dangerous `MC801e.upd` detected on {target}; remove it first!")
 
-    write_list = bool(args.update_list or args.enable_sfx or args.enable_neon)
+    write_list = bool(args.update_list or args.enable_sfx or args.enable_neon or args.enable_wfm)
     mods_res = _stage_mods_tree(
         target=target,
         mod_bin=Path(args.mod_bin).resolve(),
@@ -492,6 +506,7 @@ def cmd_sync_mods(args: argparse.Namespace) -> int:
         write_list=write_list,
         enable_sfx=args.enable_sfx,
         enable_neon=args.enable_neon,
+        enable_wfm=args.enable_wfm,
     )
     audit_res = run_audit(target)
     if not audit_res["ok"]:
@@ -717,6 +732,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_first.add_argument("--mod-bin", default=str(DEFAULT_MOD_BIN), help="Path to S5_DK.BIN")
     p_first.add_argument("--mods-dir", default=str(DEFAULT_MODS_DIR), help="Directory containing *.s5p plugins")
     p_first.add_argument("--enable-sfx", action="store_true", help="Enable sfx.s5p in MODS/LIST.TXT")
+    p_first.add_argument("--enable-wfm", action="store_true", help="Enable wfm.s5p (Hardware Waveform & Vectorscope) in MODS/LIST.TXT")
     p_first.add_argument("--enable-neon", action="store_true", help="Enable neontst.s5p in MODS/LIST.TXT")
     p_first.add_argument("--only-firmware", action="store_true", help="Stage only the base firmware UPD without S5_DK.BIN/MODS")
 
@@ -726,6 +742,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--mods-dir", default=str(DEFAULT_MODS_DIR), help="Directory containing *.s5p plugins")
     p_sync.add_argument("--update-list", action="store_true", help="Regenerate MODS/LIST.TXT (default: preserve existing)")
     p_sync.add_argument("--enable-sfx", action="store_true", help="Enable sfx.s5p (implies --update-list)")
+    p_sync.add_argument("--enable-wfm", action="store_true", help="Enable wfm.s5p (implies --update-list)")
     p_sync.add_argument("--enable-neon", action="store_true", help="Enable neontst.s5p (implies --update-list)")
 
     p_res = sub.add_parser("make-rescue", help="Build Channel 4 emergency recovery SD card (MC801.upd)")

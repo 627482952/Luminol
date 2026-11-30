@@ -480,6 +480,7 @@ def main() -> None:
             "# Optional plugins (uncomment to enable in Luminol):\n"
             "# sfx.s5p\n"
             "# menu_bg.s5p\n"
+            "# wfm.s5p\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
             "# lidareye.s5p\n"
             "# neontst.s5p\n"
@@ -591,7 +592,7 @@ def main() -> None:
 
     extra_suites: list[str] = []
     if args.with_plugin_tests or args.all_tests:
-        extra_suites.extend(["neon", "vpatch", "lut17", "sfx"])
+        extra_suites.extend(["neon", "vpatch", "lut17", "sfx", "wfm"])
     if args.with_pvc03v or args.all_tests:
         extra_suites.extend(["pvc03v", "deploy"])
     if extra_suites:

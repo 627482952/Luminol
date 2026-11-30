@@ -672,7 +672,10 @@ void s5_ui_gfx_fill_rrect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t r,
         ui_u8_to_f32((uint8_t)((rgba8      ) & 0xFFu)),
     };
     ui_set_solid(g_ui_state.paint_fill, col);
-    ui_draw_rrect(s_cur_surf_h, x, y, w, h, r, VG_FILL_PATH);
+    if (r <= 0)
+        ui_draw_rect(s_cur_surf_h, x, y, w, h, VG_FILL_PATH);
+    else
+        ui_draw_rrect(s_cur_surf_h, x, y, w, h, r, VG_FILL_PATH);
 }
 
 void s5_ui_gfx_draw_text(int32_t x, int32_t y, uint8_t style, uint8_t color_id, const char *utf8) {

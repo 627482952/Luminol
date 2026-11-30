@@ -53,6 +53,7 @@ SUITE_META = (
     ("lut17",  "L2", "~16s", "5 pixel-exact 17^3 LUT + Pass-2 dedup + date-stamp tests"),
     ("sfx",    "L2", " ~5s", "5 28-slot custom WAV SFX + 3.50 MiB PB3 cave + 48kHz streaming + warm-reboot tests"),
     ("menubg", "L2", " ~4s", "5 1.42 MiB PB3 cave zero-copy OpenVG menu wallpaper + make_bg.py + hot-unload tests"),
+    ("wfm",    "L2", " ~3s", "5 Hardware Waveform & Vectorscope (wfm.s5p) AVIO_SetWfm + LCD/EVF + graticule tests"),
     ("lidareye","L2"," ~4s", "5 LidarEye (lidareye.s5p) 09_postboot5 S5D gate bypass + USB/PTP spoof tests"),
     ("devlink","L2", " ~4s", "7 USB-C PTP DevLink hot-reload/unload/MEM_READ/FILE_IO/09_postboot5 hook tests"),
     ("pvc03v", "L3", "~15s", "Full loader1->program->287-task RTOS->960x640 GUI + live DRAM/NAND audit"),
@@ -61,7 +62,7 @@ SUITE_META = (
 ALL_SUITES = tuple(s[0] for s in SUITE_META)
 TIER_MAP = {
     "all": ALL_SUITES,
-    "l2": ("core", "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "menubg", "lidareye", "devlink"),
+    "l2": ("core", "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "menubg", "wfm", "lidareye", "devlink"),
     "l3": ("pvc03v", "deploy"),
 }
 
@@ -125,6 +126,7 @@ def _save_failure_bundle(
             "lut17.s5p": _sha256_if_exists(out_dir / "mods" / "lut17.s5p"),
             "v_patch.s5p": _sha256_if_exists(out_dir / "mods" / "v_patch.s5p"),
             "sfx.s5p": _sha256_if_exists(out_dir / "mods" / "sfx.s5p"),
+            "wfm.s5p": _sha256_if_exists(out_dir / "mods" / "wfm.s5p"),
             "neontst.s5p": _sha256_if_exists(out_dir / "mods" / "neontst.s5p"),
         },
     }
@@ -154,6 +156,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_sfx_qemu.py"), *common]
     if suite == "menubg":
         return [sys.executable, str(TOOLS_DIR / "test_menubg_qemu.py"), *common]
+    if suite == "wfm":
+        return [sys.executable, str(TOOLS_DIR / "test_wfm_qemu.py"), *common]
     if suite == "lidareye":
         return [sys.executable, str(TOOLS_DIR / "test_lidareye_qemu.py"), *common]
     if suite == "devlink":
