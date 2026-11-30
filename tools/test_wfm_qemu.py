@@ -203,7 +203,7 @@ def main() -> None:
             assert led["loaded_count"] == 1 and led["trace"] == "W", f"Boot failed: {led}"
             rec = led["records"][0]
             arena_sz = rec["payload_size"] + rec["bss_size"]
-            assert arena_sz < 4096, f"wfm arena too large: {arena_sz} B"
+            assert arena_sz < 6144, f"wfm arena too large: {arena_sz} B"
             assert g.rmem(VA_PB1_WFM_CALLSITE, 4) != stock_wfm_bl, "0x0727BEC2 BL hook not installed!"
             assert g.rmem(VA_PB1_WFM_STUB, 4) == stock_wfm_stub, "0x0733E5C8 must NOT be raw-SMC patched!"
 

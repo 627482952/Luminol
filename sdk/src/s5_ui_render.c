@@ -339,6 +339,14 @@ static uint32_t ui_color_rgba(uint32_t color_id) {
         return 0x14161AFFu; /* #14161A */
     if (color_id == S5_UI_COL_MUTED)
         return 0xA2A8B2FFu; /* #A2A8B2 */
+    if (color_id == S5_UI_COL_GREEN)
+        return 0x3CE07AFFu; /* #3CE07A */
+    if (color_id == S5_UI_COL_AMBER)
+        return 0xF0AD14FFu; /* #F0AD14 */
+    if (color_id == S5_UI_COL_RED)
+        return 0xF53B3BFFu; /* #F53B3B */
+    if (color_id == S5_UI_COL_CYAN)
+        return 0x33E6F2FFu; /* #33E6F2 */
     return 0xF4F6F9FFu;     /* #F4F6F9 */
 }
 

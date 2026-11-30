@@ -1079,15 +1079,36 @@ void s5_ui_on_poll_tick(uint32_t elapsed_ms) {
         }
     }
 
-    /* 4. Active HUD periodic refresh */
-    for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) {
-        if (!s_huds[h].used || !s_huds[h].visible || s_huds[h].spec.refresh_ms == 0u)
-            continue;
-        uint32_t period = s_huds[h].spec.refresh_ms;
-        if (period < S5_UI_MIN_REFRESH_MS) period = S5_UI_MIN_REFRESH_MS;
-        if ((g_ui_state.now_ms - s_huds[h].last_check_ms) >= period) {
-            s_huds[h].last_check_ms = g_ui_state.now_ms;
-            need_redraw = 1;
+    /* 4. Active HUD periodic refresh (gated out of Playback / Stock Menu / Dialogs on real HW) */
+    int hud_tick_ok = 1;
+#ifndef S5_HOST_TEST
+    if (!g_ui_state.visible) {
+        uint8_t  va_m = *(const volatile uint8_t  *)(uintptr_t)0x08AA0CA7u;
+        uint16_t scr  = *(const volatile uint16_t *)(uintptr_t)0x0B392E98u;
+        if (va_m == 2u || (scr != 0u && scr != 0x1001u)) {
+            hud_tick_ok = 0;
+        } else if (scr == 0x1001u) {
+            if (*(const volatile uint8_t  *)(uintptr_t)0x0B392E90u != 0u ||
+                *(const volatile uint8_t  *)(uintptr_t)0x0B392E91u != 0u ||
+                *(const volatile uint8_t  *)(uintptr_t)0x0B392E92u != 0u ||
+                *(const volatile uint16_t *)(uintptr_t)0x0B392E94u != 0u ||
+                *(const volatile uint8_t  *)(uintptr_t)0x0B392ED3u != 0u ||
+                *(const volatile uint8_t  *)(uintptr_t)0x0B392ED4u != 0u) {
+                hud_tick_ok = 0;
+            }
+        }
+    }
+#endif
+    if (hud_tick_ok) {
+        for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) {
+            if (!s_huds[h].used || !s_huds[h].visible || s_huds[h].spec.refresh_ms == 0u)
+                continue;
+            uint32_t period = s_huds[h].spec.refresh_ms;
+            if (period < S5_UI_MIN_REFRESH_MS) period = S5_UI_MIN_REFRESH_MS;
+            if ((g_ui_state.now_ms - s_huds[h].last_check_ms) >= period) {
+                s_huds[h].last_check_ms = g_ui_state.now_ms;
+                need_redraw = 1;
+            }
         }
     }
 

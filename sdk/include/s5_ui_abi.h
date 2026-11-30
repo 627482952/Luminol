@@ -26,7 +26,7 @@
 
 #define S5_UI_MAX_PAGES           24u
 #define S5_UI_MAX_ITEMS           96u
-#define S5_UI_MAX_HUDS            4u
+#define S5_UI_MAX_HUDS            8u
 #define S5_UI_NAV_DEPTH           3u
 #define S5_UI_ROWS_PER_PAGE       7u         /* No bottom footer bar -> 7 crisp rows fit cleanly */
 #define S5_UI_RAIL_ROWS_MAX       7u         /* Visible slots per vertical L1/L2 rail */
@@ -77,6 +77,10 @@ typedef enum {
 #define S5_UI_COL_WHITE           0u
 #define S5_UI_COL_DARK            1u
 #define S5_UI_COL_MUTED           2u
+#define S5_UI_COL_GREEN           3u
+#define S5_UI_COL_AMBER           4u
+#define S5_UI_COL_RED             5u
+#define S5_UI_COL_CYAN            6u
 
 /* Standard UI key codes (matching verified DC-S5 V2.9 0x0663EB5A / 0x06F10054 table:
  *   b0 0x01=LEFT->3, 0x02=RIGHT->4, 0x04=UP->5, 0x08=DOWN->6, 0x10=CENTER->7) */

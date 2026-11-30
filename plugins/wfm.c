@@ -38,6 +38,8 @@
 
 /* Verified MC801 V2.90 03_program.bin & DRAM addresses */
 #define VA_AVIO_SET_WFM           0x0678DA82u /* Thumb: void AVIO_SetWfm(type, hPos, vPos, hSize, vSize) */
+#define VA_AVIO_WFM_CFG_BL        0x0678DA14u /* BL 0x0658BE58 (WFM_SetConfig, cfg[0x20]=opacity pct) */
+#define VA_AVIO_VSC_CFG_BL        0x0678D9ACu /* BL 0x0658C04A (VSC_SetConfig, cfg[0x20]=opacity pct) */
 #define AVIO_SET_WFM_PROLOGUE     0x4FFEE92Du /* push.w {r1-r11, lr} */
 #define VA_AVIO_WFM_STATE         0x08A9D560u /* +0 u8 mute[2], +4 type, +8 hPos, +0xC vPos, +0x10 hSize, +0x14 vSize */
 #define VA_DISP_INFO_TYPE         0x08A9D664u /* u32: 1 = EVF (1024x768), != 1 = Rear LCD (960x640) */
@@ -78,19 +80,30 @@
 #define WFM_GATE_ALL_MODES        1
 #define WFM_GATE_COUNT            2u
 
+#define WFM_OPA_25                0
+#define WFM_OPA_50                1
+#define WFM_OPA_75                2
+#define WFM_OPA_100               3
+#define WFM_OPA_COUNT             4u
+
 /* Exterior graticule RGBA8 colors (0xRRGGBBAA; zero interior fill!) */
 #define COL_SCOPE_BD              0xBFD9E6A6u /* Cool cyan-white 65% 1px perimeter & minor ticks */
 #define COL_IRE_50                0xF2BF33CCu /* Warm amber 80% 50% IRE mid-gray edge ticks */
 
 typedef void (*pb1_wfm_upd_fn)(void);
 typedef void (*avio_set_wfm_fn)(uint32_t type, uint32_t h_pos, uint32_t v_pos, uint32_t h_size, uint32_t v_size);
+typedef uint32_t (*avio_set_cfg_fn)(uint32_t ch, uint8_t *cfg);
 
 /* ============================================================================
- * Compact Relocatable Plugin State (.bss < 128 B — zero heap, zero libc)
+ * Compact Relocatable Plugin State (.bss < 160 B — zero heap, zero libc)
  * ============================================================================ */
 static const S5CoreApi *s_api          = 0;
 static S5HookId         s_hk_wfm_upd   = S5_HOOK_INVALID_ID;
 static pb1_wfm_upd_fn   s_next_wfm_upd = 0;
+static S5HookId         s_hk_wfm_cfg   = S5_HOOK_INVALID_ID;
+static avio_set_cfg_fn  s_next_wfm_cfg = 0;
+static S5HookId         s_hk_vsc_cfg   = S5_HOOK_INVALID_ID;
+static avio_set_cfg_fn  s_next_vsc_cfg = 0;
 static S5UiHandle       s_hud_handle   = S5_UI_INVALID_HANDLE;
 
 /* User-configurable settings (persisted in A:\S5_UD_A/B.BIN via unified A/B KV) */
@@ -99,6 +112,8 @@ static int32_t          s_wfm_size     = WFM_SZ_MED;
 static int32_t          s_wfm_pos      = WFM_POS_BR;
 static int32_t          s_scope_gate   = WFM_GATE_VIDEO_ONLY;
 static int32_t          s_graticule    = 1;
+static int32_t          s_opacity      = WFM_OPA_75;
+static int32_t          s_top_clear    = 0;
 
 /* Runtime hook & hardware change-detection state */
 static uint8_t          s_pb1_hooked   = 0u;
@@ -128,6 +143,12 @@ static const char *const WFM_POS_LABELS[WFM_POS_COUNT] = {
 static const char *const WFM_GATE_LABELS[WFM_GATE_COUNT] = {
     "仅视频/录影", "拍照+视频常显",
 };
+
+static const char *const WFM_OPA_LABELS[WFM_OPA_COUNT] = {
+    "25% (极透)", "50% (半透)", "75% (原厂)", "100% (实心)",
+};
+
+static const uint8_t WFM_OPA_PCT[WFM_OPA_COUNT] = { 25u, 50u, 75u, 100u };
 
 /* Strict alignment-safe MMIO/RAM accessors (-mno-unaligned-access clean for 2B-aligned Thumb VAs) */
 static inline uint8_t wfm_rd8(uint32_t va) {
@@ -240,7 +261,7 @@ static void wfm_compute_rect(int32_t mode, int32_t sz, int32_t pos,
     uint32_t bot_bar = disp_h - (vid_y0 + vid_h);
 
     uint32_t mx     = 24u;
-    uint32_t my_top = vid_y0 + 8u;
+    uint32_t my_top = vid_y0 + (s_top_clear ? 48u : 8u);
     uint32_t my_bot = bot_bar + 8u;
 
     uint32_t hp   = mx;
@@ -374,6 +395,22 @@ static void wfm_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
 }
 
 /* ============================================================================
+ * Chained BL Hooks on 0x0678DA14 (WFM) & 0x0678D9AC (VSC) for HW Opacity
+ * ============================================================================ */
+
+static uint32_t wfm_bl_set_wfm_cfg(uint32_t ch, uint8_t *cfg) {
+    if (!s_deinited && cfg && s_opacity >= 0 && s_opacity < (int32_t)WFM_OPA_COUNT)
+        cfg[0x20] = WFM_OPA_PCT[s_opacity];
+    return s_next_wfm_cfg ? s_next_wfm_cfg(ch, cfg) : 0u;
+}
+
+static uint32_t wfm_bl_set_vsc_cfg(uint32_t ch, uint8_t *cfg) {
+    if (!s_deinited && cfg && s_opacity >= 0 && s_opacity < (int32_t)WFM_OPA_COUNT)
+        cfg[0x20] = WFM_OPA_PCT[s_opacity];
+    return s_next_vsc_cfg ? s_next_vsc_cfg(ch, cfg) : 0u;
+}
+
+/* ============================================================================
  * Pure-RAM Lifecycle Teardown (DevLink Hot-Unload & Warm-Reboot dram_sleep)
  * ============================================================================ */
 
@@ -393,6 +430,16 @@ static void wfm_on_deinit(void) {
         s_hk_wfm_upd   = S5_HOOK_INVALID_ID;
         s_next_wfm_upd = 0;
         s_pb1_hooked   = 0u;
+    }
+    if (s_api && s_hk_wfm_cfg != S5_HOOK_INVALID_ID) {
+        (void)s_api->hook_remove(s_hk_wfm_cfg);
+        s_hk_wfm_cfg   = S5_HOOK_INVALID_ID;
+        s_next_wfm_cfg = 0;
+    }
+    if (s_api && s_hk_vsc_cfg != S5_HOOK_INVALID_ID) {
+        (void)s_api->hook_remove(s_hk_vsc_cfg);
+        s_hk_vsc_cfg   = S5_HOOK_INVALID_ID;
+        s_next_vsc_cfg = 0;
     }
 }
 
@@ -447,6 +494,18 @@ static void wfm_set_gate(void *ctx, int32_t v) {
 }
 
 static void wfm_set_graticule(void *ctx, int32_t v) {
+    *(int32_t *)ctx = v ? 1 : 0;
+    wfm_sync_ui_and_commit();
+}
+
+static void wfm_set_opacity(void *ctx, int32_t v) {
+    if (v < WFM_OPA_25) v = WFM_OPA_25;
+    if (v >= (int32_t)WFM_OPA_COUNT) v = (int32_t)(WFM_OPA_COUNT - 1u);
+    *(int32_t *)ctx = v;
+    wfm_sync_ui_and_commit();
+}
+
+static void wfm_set_top_clear(void *ctx, int32_t v) {
     *(int32_t *)ctx = v ? 1 : 0;
     wfm_sync_ui_and_commit();
 }
@@ -510,6 +569,8 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_wfm_pos      = WFM_POS_BR;
     s_scope_gate   = WFM_GATE_VIDEO_ONLY;
     s_graticule    = 1;
+    s_opacity      = WFM_OPA_75;
+    s_top_clear    = 0;
     s_deinited     = 0u;
     s_pb1_hooked   = 0u;
     s_hw_active    = 0u;
@@ -518,6 +579,10 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_apply_hits   = 0u;
     s_hk_wfm_upd   = S5_HOOK_INVALID_ID;
     s_next_wfm_upd = 0;
+    s_hk_wfm_cfg   = S5_HOOK_INVALID_ID;
+    s_next_wfm_cfg = 0;
+    s_hk_vsc_cfg   = S5_HOOK_INVALID_ID;
+    s_next_vsc_cfg = 0;
     s_hud_handle   = S5_UI_INVALID_HANDLE;
 
     /* 1. Register pure-RAM hot-unload & dram_sleep teardown */
@@ -526,8 +591,10 @@ int s5_plugin_init(const S5CoreApi *api) {
         (void)api->register_deinit(wfm_on_deinit);
     }
 
-    /* 2. Attach chained BL hook at 05_postboot1 @ 0x0727BEC2 */
+    /* 2. Attach chained BL hooks: 05_postboot1 @ 0x0727BEC2 + AVIO opacity callsites */
     wfm_ensure_pb1_hook();
+    (void)api->hook_bl(VA_AVIO_WFM_CFG_BL, (void *)wfm_bl_set_wfm_cfg, &s_hk_wfm_cfg, (void **)&s_next_wfm_cfg);
+    (void)api->hook_bl(VA_AVIO_VSC_CFG_BL, (void *)wfm_bl_set_vsc_cfg, &s_hk_vsc_cfg, (void **)&s_next_vsc_cfg);
 
     /* 3. Register passive OpenVG exterior graticule HUD (0% idle wakeups) */
     static const S5UiHudSpec hud_spec = {
@@ -540,11 +607,11 @@ int s5_plugin_init(const S5CoreApi *api) {
     };
     s_hud_handle = api->ui_register_hud(&hud_spec);
 
-    /* 4. Register Luminol L1 tab ("波形图", 7 items = 1 clean page) */
+    /* 4. Register Luminol L1 tab ("波形图", 9 items; rows 0..4 match baseline order) */
     S5UiHandle l1 = api->ui_add_l1_tab("波形图", FOURCC_WFM);
     if (l1 < 0) return -10;
 
-    static const S5UiItemSpec items[7] = {
+    static const S5UiItemSpec items[9] = {
         {
             .plugin_fourcc = FOURCC_WFM, .item_id = 1u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
@@ -580,6 +647,19 @@ int s5_plugin_init(const S5CoreApi *api) {
             .ctx = &s_graticule, .get_val = wfm_get_i32, .set_val = wfm_set_graticule,
         },
         {
+            .plugin_fourcc = FOURCC_WFM, .item_id = 8u, .kind = S5_UI_ENUM,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "硬件透明度",
+            .enum_labels = WFM_OPA_LABELS, .enum_count = WFM_OPA_COUNT,
+            .ctx = &s_opacity, .get_val = wfm_get_i32, .set_val = wfm_set_opacity,
+        },
+        {
+            .plugin_fourcc = FOURCC_WFM, .item_id = 9u, .kind = S5_UI_TOGGLE,
+            .flags = S5_UI_FLAG_PERSIST,
+            .label = "顶部避让状态栏",
+            .ctx = &s_top_clear, .get_val = wfm_get_i32, .set_val = wfm_set_top_clear,
+        },
+        {
             .plugin_fourcc = FOURCC_WFM, .item_id = 6u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 500u,
@@ -593,7 +673,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         },
     };
 
-    for (uint32_t i = 0u; i < 7u; ++i) {
+    for (uint32_t i = 0u; i < 9u; ++i) {
         if (api->ui_register_item(l1, &items[i]) < 0)
             return -11;
     }
