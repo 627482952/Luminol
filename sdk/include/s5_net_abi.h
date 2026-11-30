@@ -37,6 +37,11 @@
 
 #define S5_NET_MAX_LISTENERS      4u
 #define S5_NET_MAX_CONNS          8u
+/* Partition conn_id ownership to eliminate cross-CPU split-brain collisions:
+ *   - Inbound (Linux accept)  : 0 .. S5_NET_INBOUND_MAX - 1 (0..3)
+ *   - Outbound (RTOS connect) : S5_NET_OUTBOUND_BASE .. S5_NET_MAX_CONNS - 1 (4..7) */
+#define S5_NET_INBOUND_MAX        4u
+#define S5_NET_OUTBOUND_BASE      4u
 #define S5_NET_MAX_FRAME_PAYLOAD  4096u
 
 /* Error codes */
@@ -83,13 +88,16 @@ typedef struct {
     uint32_t          rx_cap;       /* S5_NET_RX_RING_CAP */
     uint32_t          rx_pad;
 
-    /* Diagnostics */
+    /* Diagnostics (separated per-CPU to avoid non-atomic cross-CPU RMW) */
     volatile uint32_t tx_frames;
     volatile uint32_t rx_frames;
     volatile uint32_t tx_bytes;
     volatile uint32_t rx_bytes;
-    volatile uint32_t drops;
+    volatile uint32_t rtos_drops;
+    volatile uint32_t linux_drops;
     volatile uint32_t linux_ticks;
+    volatile uint32_t entropy_seq;  /* Incremented by Linux after populating entropy[32] */
+    uint8_t           entropy[32];  /* Hardware /dev/urandom seed from CPU3 Linux */
 } S5NetShmHdr;
 
 /* Ring frame header (8 bytes; followed by `len` payload bytes, padded to 4B boundary) */

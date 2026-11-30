@@ -29,7 +29,9 @@
 #define __NR_connect      283
 #define __NR_listen       284
 #define __NR_accept       285
+#define __NR_send         289
 #define __NR_setsockopt   294
+#define __NR_getsockopt   295
 
 /* Standard flags */
 #define O_RDONLY          0
@@ -51,8 +53,10 @@
 #define SOCK_DGRAM        2
 #define SOL_SOCKET        1
 #define SO_REUSEADDR      2
+#define SO_ERROR          4
 #define IPPROTO_TCP       6
 #define TCP_NODELAY       1
+#define MSG_NOSIGNAL      0x4000
 
 #define POLLIN            0x0001
 #define POLLOUT           0x0004
@@ -159,6 +163,12 @@ static inline int32_t sys_accept(int fd, void *addr, uint32_t *len) { return sys
 static inline int32_t sys_connect(int fd, const void *addr, uint32_t len) { return sys3(__NR_connect, fd, (int32_t)(uintptr_t)addr, (int32_t)len); }
 static inline int32_t sys_setsockopt(int fd, int lvl, int opt, const void *val, uint32_t len) {
     return sys5(__NR_setsockopt, fd, lvl, opt, (int32_t)(uintptr_t)val, (int32_t)len);
+}
+static inline int32_t sys_getsockopt(int fd, int lvl, int opt, void *val, uint32_t *len) {
+    return sys5(__NR_getsockopt, fd, lvl, opt, (int32_t)(uintptr_t)val, (int32_t)(uintptr_t)len);
+}
+static inline int32_t sys_send(int fd, const void *buf, uint32_t n, int flags) {
+    return sys5(__NR_send, fd, (int32_t)(uintptr_t)buf, (int32_t)n, flags, 0);
 }
 static inline void sys_sleep_ms(uint32_t ms) {
     struct linux_timespec ts;

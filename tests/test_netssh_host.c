@@ -158,7 +158,7 @@ int main(int argc, char **argv) {
     SshBackend be = {
         NULL, be_tcp_send, be_tcp_close,
         be_file_open, be_file_read, be_file_write, be_file_close,
-        be_on_reboot, be_get_random, be_log
+        be_on_reboot, be_get_random, be_log, NULL
     };
     uint8_t seed[32];
     for (int i = 0; i < 32; ++i) seed[i] = (uint8_t)(0x42 + i);

@@ -50,9 +50,12 @@
 #define SSH_SERVER_BANNER  "SSH-2.0-LumiMod_1.0"
 #define SSH_RX_BUF_CAP     4096u
 #define SSH_TX_BUF_CAP     4096u
-#define SSH_KEX_BUF_CAP    1536u
+#define SSH_KEX_BUF_CAP    2048u
 #define SSH_IO_CHUNK_SIZE  1024u
 #define SSH_LOCAL_WIN_INIT 65536u
+#define SSH_MAX_AUTH_FAILS 5u
+#define SSH_HANDSHAKE_TIMEOUT_TICKS 1500u  /* ~30s @ 50Hz */
+#define SSH_IDLE_TIMEOUT_TICKS      15000u /* ~300s @ 50Hz */
 
 typedef enum {
     SSH_ST_IDLE = 0,
@@ -71,8 +74,11 @@ typedef enum {
     SSH_CMD_SHELL,
     SSH_CMD_GET_FILE,
     SSH_CMD_SEND_FILE,
+    SSH_CMD_MEM_DUMP,
     SSH_CMD_REBOOT_PENDING
 } SshCmdMode;
+
+struct SshServer;
 
 typedef struct {
     void    *ctx;
@@ -85,6 +91,8 @@ typedef struct {
     void   (*on_reboot)(void *ctx);
     void   (*get_random)(void *ctx, uint8_t *dst, uint32_t len);
     void   (*log_str)(void *ctx, const char *msg);
+    /* Optional extended command dispatcher: returns 1 if handled, 0 if unknown */
+    int    (*exec_ext)(void *ctx, struct SshServer *srv, const char *verb, const char *arg, int from_shell);
 } SshBackend;
 
 typedef struct {
@@ -96,10 +104,14 @@ typedef struct {
     uint8_t    chan_open;
     uint8_t    cmd_mode;
     uint8_t    file_open_flag;
+    uint8_t    auth_fails;
+    uint8_t    skip_kex_guess;
+    uint8_t    pad2[2];
 
     int32_t    conn_id;
     uint32_t   rx_seq;
     uint32_t   tx_seq;
+    uint32_t   idle_ticks;
 
     uint32_t   local_chan;
     uint32_t   remote_chan;
@@ -129,16 +141,35 @@ typedef struct {
     char       line_buf[160];
     uint32_t   line_len;
     uint32_t   reboot_ticks;
+    uint32_t   pending_len;
+    uint8_t    pending_eof;
+    uint8_t    pending_pad[3];
+    /* Active raw memory dump stream (`mem_dump <addr> <len>`) */
+    const volatile uint8_t *mem_ptr;
+    uint32_t   mem_off;
+    uint32_t   mem_len;
 } SshSession;
 
 typedef struct {
-    SshBackend backend;
-    uint8_t    host_seed[32];
-    uint8_t    host_pk[32];
-    char       password[32];
-    SshSession sess;
-    uint32_t   total_sessions;
-    uint32_t   cmd_count;
+    SshSha256  hc;
+    uint8_t    e_priv[32];
+    uint8_t    qs[32];
+    uint8_t    k_raw[32];
+    uint8_t    H[32];
+    uint8_t    ks_blob[64];
+    uint8_t    sig[64];
+    uint8_t    sig_blob[96];
+} SshKexScratch;
+
+typedef struct SshServer {
+    SshBackend    backend;
+    uint8_t       host_seed[32];
+    uint8_t       host_pk[32];
+    char          password[32];
+    SshSession    sess;
+    SshKexScratch kex_tmp;
+    uint32_t      total_sessions;
+    uint32_t      cmd_count;
 } SshServer;
 
 /* ========================= TINY STRING / CRC HELPERS ===================== */
@@ -153,6 +184,17 @@ static void ssh_memcpy(void *dst, const void *src, uint32_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
     while (n--) *d++ = *s++;
+}
+
+static void ssh_memmove(void *dst, const void *src, uint32_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    if (d < s) {
+        while (n--) *d++ = *s++;
+    } else if (d > s) {
+        d += n; s += n;
+        while (n--) *--d = *--s;
+    }
 }
 
 static void ssh_memset(void *dst, uint8_t v, uint32_t n) {
@@ -205,10 +247,10 @@ static void sw_u8(SshWriter *w, uint8_t v) {
     if (w->pos < w->cap) w->buf[w->pos++] = v;
 }
 static void sw_u32(SshWriter *w, uint32_t v) {
-    if (w->pos + 4u <= w->cap) { ssh_wr32be(w->buf + w->pos, v); w->pos += 4u; }
+    if (w->cap - w->pos >= 4u) { ssh_wr32be(w->buf + w->pos, v); w->pos += 4u; }
 }
 static void sw_raw(SshWriter *w, const void *p, uint32_t n) {
-    if (w->pos + n <= w->cap) { ssh_memcpy(w->buf + w->pos, p, n); w->pos += n; }
+    if (n <= w->cap - w->pos) { ssh_memcpy(w->buf + w->pos, p, n); w->pos += n; }
 }
 static void sw_str(SshWriter *w, const void *p, uint32_t n) {
     sw_u32(w, n);
@@ -225,19 +267,19 @@ typedef struct {
 } SshReader;
 
 static int sr_u8(SshReader *r, uint8_t *out) {
-    if (r->pos + 1u > r->len) return 0;
+    if (r->len - r->pos < 1u) return 0;
     *out = r->buf[r->pos++];
     return 1;
 }
 static int sr_u32(SshReader *r, uint32_t *out) {
-    if (r->pos + 4u > r->len) return 0;
+    if (r->len - r->pos < 4u) return 0;
     *out = ssh_rd32be(r->buf + r->pos);
     r->pos += 4u;
     return 1;
 }
 static int sr_str(SshReader *r, const uint8_t **out_p, uint32_t *out_len) {
     uint32_t n = 0u;
-    if (!sr_u32(r, &n) || r->pos + n > r->len) return 0;
+    if (!sr_u32(r, &n) || n > r->len - r->pos) return 0;
     *out_p = r->buf + r->pos;
     *out_len = n;
     r->pos += n;
@@ -273,10 +315,25 @@ static void ssh_sha256_update_mpint(SshSha256 *c, const uint8_t *be, uint32_t n)
 
 /* ========================= PACKET FRAMING TX ============================= */
 
-static void ssh_send_pkt(SshServer *srv, const uint8_t *payload, uint32_t payload_len) {
+static void ssh_server_on_close(SshServer *srv, int32_t conn_id);
+
+static void ssh_abort_session(SshServer *srv) {
     SshSession *s = &srv->sess;
-    if (!s->active || s->state == SSH_ST_CLOSING) return;
-    if (payload_len + 64u > SSH_TX_BUF_CAP) return;
+    if (!s->active) return;
+    int32_t cid = s->conn_id;
+    s->state = SSH_ST_CLOSING;
+    srv->backend.tcp_close(srv->backend.ctx, cid);
+    ssh_server_on_close(srv, cid);
+}
+
+static int ssh_send_pkt(SshServer *srv, const uint8_t *payload, uint32_t payload_len) {
+    SshSession *s = &srv->sess;
+    if (!s->active || s->state == SSH_ST_CLOSING) return -1;
+    if (payload_len + 64u > SSH_TX_BUF_CAP) return -1;
+    if (s->tx_seq == 0xFFFFFFFFu) {
+        ssh_abort_session(srv);
+        return -1;
+    }
 
     uint32_t block = 8u;
     /* OpenSSH chacha20-poly1305 aligns packet_length (excluding 4B AAD) to 8;
@@ -303,17 +360,23 @@ static void ssh_send_pkt(SshServer *srv, const uint8_t *payload, uint32_t payloa
         ssh_poly1305_mac(out + wire_len, out, wire_len, poly_blk);
         wire_len += 16u;
     }
-    s->tx_seq++;
-    (void)srv->backend.tcp_send(srv->backend.ctx, s->conn_id, out, wire_len);
+    int rc = srv->backend.tcp_send(srv->backend.ctx, s->conn_id, out, wire_len);
+    if (rc == (int)wire_len) {
+        s->tx_seq++;
+        return 0;
+    }
+    if (rc == -3) return -3; /* S5_NET_ERR_FULL: caller may retry without advancing tx_seq */
+    ssh_abort_session(srv);
+    return -1;
 }
 
 /* ========================= CHANNEL HELPERS =============================== */
 
 static uint8_t s_ssh_pkt_scratch[2048];
 
-static void ssh_send_chan_data(SshServer *srv, const void *data, uint32_t len, int is_stderr) {
+static int ssh_send_chan_data(SshServer *srv, const void *data, uint32_t len, int is_stderr) {
     SshSession *s = &srv->sess;
-    if (!s->chan_open || len == 0u) return;
+    if (!s->chan_open || len == 0u) return 0;
     const uint8_t *p = (const uint8_t *)data;
     while (len > 0u) {
         uint32_t chunk = len;
@@ -330,15 +393,17 @@ static void ssh_send_chan_data(SshServer *srv, const void *data, uint32_t len, i
             sw_u32(&w, s->remote_chan);
             sw_str(&w, p, chunk);
         }
-        ssh_send_pkt(srv, w.buf, w.pos);
+        int rc = ssh_send_pkt(srv, w.buf, w.pos);
+        if (rc != 0) return rc;
         if (s->remote_win >= chunk) s->remote_win -= chunk; else s->remote_win = 0u;
         p += chunk;
         len -= chunk;
     }
+    return 0;
 }
 
 static void ssh_send_chan_str(SshServer *srv, const char *str, int is_stderr) {
-    ssh_send_chan_data(srv, str, ssh_strlen(str), is_stderr);
+    (void)ssh_send_chan_data(srv, str, ssh_strlen(str), is_stderr);
 }
 
 static void ssh_send_win_adjust(SshServer *srv, uint32_t add_bytes) {
@@ -387,6 +452,16 @@ static void ssh_finish_channel(SshServer *srv, uint32_t exit_code) {
 
 /* ========================= COMMAND EXECUTION ============================= */
 
+static inline void ssh_start_mem_stream(SshServer *srv, const volatile uint8_t *ptr, uint32_t len) {
+    SshSession *s = &srv->sess;
+    s->mem_ptr     = ptr;
+    s->mem_off     = 0u;
+    s->mem_len     = len;
+    s->pending_len = 0u;
+    s->pending_eof = 0u;
+    s->cmd_mode    = SSH_CMD_MEM_DUMP;
+}
+
 static void ssh_exec_command(SshServer *srv, const char *cmdline, int from_shell) {
     SshSession *s = &srv->sess;
     srv->cmd_count++;
@@ -404,10 +479,20 @@ static void ssh_exec_command(SshServer *srv, const char *cmdline, int from_shell
     verb[vn] = '\0';
     const char *arg = cmdline + vn;
     while (*arg == ' ' || *arg == '\t') arg++;
-    /* Trim trailing whitespace from arg into local path buffer */
+    /* Close any previously open file handle to prevent FD leaks */
+    if (s->file_open_flag) {
+        (void)srv->backend.file_close(srv->backend.ctx, s->file_fd);
+        s->file_open_flag = 0u;
+    }
+    s->pending_len = 0u;
+    s->pending_eof = 0u;
+
+    /* Trim trailing whitespace from arg into local path buffer; reject silent truncation */
     char path[96];
     uint32_t pn = 0u;
-    while (arg[pn] && arg[pn] != '\r' && arg[pn] != '\n' && pn + 1u < sizeof(path)) {
+    int path_too_long = 0;
+    while (arg[pn] && arg[pn] != '\r' && arg[pn] != '\n') {
+        if (pn + 1u >= sizeof(path)) { path_too_long = 1; break; }
         path[pn] = arg[pn];
         pn++;
     }
@@ -420,15 +505,19 @@ static void ssh_exec_command(SshServer *srv, const char *cmdline, int from_shell
         s->reboot_ticks = 3u;
         ssh_finish_channel(srv, 0u);
     } else if (ssh_streq_buf((const uint8_t *)verb, vn, "get_file")) {
-        if (pn == 0u) {
+        if (from_shell) {
+            ssh_send_chan_str(srv, "ERR use non-interactive exec: ssh ... \"get_file A:\\FILE.EXT\"\n", 1);
+            return;
+        }
+        if (pn == 0u || path_too_long) {
             ssh_send_chan_str(srv, "ERR usage: get_file A:\\FILE.EXT (FAT32 8.3)\n", 1);
-            if (!from_shell) ssh_finish_channel(srv, 1u);
+            ssh_finish_channel(srv, 1u);
             return;
         }
         uint32_t fd = 0u;
         if (srv->backend.file_open(srv->backend.ctx, path, 0u, &fd) != 0) {
             ssh_send_chan_str(srv, "ERR open failed (check FAT32 8.3 path & SD card)\n", 1);
-            if (!from_shell) ssh_finish_channel(srv, 1u);
+            ssh_finish_channel(srv, 1u);
             return;
         }
         s->file_fd = fd;
@@ -438,15 +527,19 @@ static void ssh_exec_command(SshServer *srv, const char *cmdline, int from_shell
         s->cmd_mode = SSH_CMD_GET_FILE;
         /* Stream immediately as much as peer window allows */
     } else if (ssh_streq_buf((const uint8_t *)verb, vn, "send_file")) {
-        if (pn == 0u) {
+        if (from_shell) {
+            ssh_send_chan_str(srv, "ERR use non-interactive exec: ssh ... \"send_file A:\\FILE.EXT\" < file\n", 1);
+            return;
+        }
+        if (pn == 0u || path_too_long) {
             ssh_send_chan_str(srv, "ERR usage: send_file A:\\FILE.EXT (FAT32 8.3)\n", 1);
-            if (!from_shell) ssh_finish_channel(srv, 1u);
+            ssh_finish_channel(srv, 1u);
             return;
         }
         uint32_t fd = 0u;
         if (srv->backend.file_open(srv->backend.ctx, path, 1u, &fd) != 0) {
             ssh_send_chan_str(srv, "ERR create failed (check FAT32 8.3 path & SD card)\n", 1);
-            if (!from_shell) ssh_finish_channel(srv, 1u);
+            ssh_finish_channel(srv, 1u);
             return;
         }
         s->file_fd = fd;
@@ -455,6 +548,10 @@ static void ssh_exec_command(SshServer *srv, const char *cmdline, int from_shell
         s->file_crc = 0u;
         s->cmd_mode = SSH_CMD_SEND_FILE;
     } else if (ssh_streq_buf((const uint8_t *)verb, vn, "help") || vn == 0u) {
+        if (srv->backend.exec_ext &&
+            srv->backend.exec_ext(srv->backend.ctx, srv, "help", "", from_shell)) {
+            return;
+        }
         ssh_send_chan_str(srv,
             "LumiMod DC-S5 SSH Commands:\n"
             "  reboot               - Safe KV flush + cold hardware reboot\n"
@@ -464,9 +561,13 @@ static void ssh_exec_command(SshServer *srv, const char *cmdline, int from_shell
             "  exit                 - Close shell\n", 0);
         if (!from_shell) ssh_finish_channel(srv, 0u);
     } else if (ssh_streq_buf((const uint8_t *)verb, vn, "status")) {
+        if (srv->backend.exec_ext &&
+            srv->backend.exec_ext(srv->backend.ctx, srv, "status", arg, from_shell)) {
+            return;
+        }
         char msg[96];
         uint32_t p = 0u;
-        const char *hdr = "LumiMod S5 SSH v1.0 sessions=";
+        const char *hdr = "LumiMod S5 SSH v1.1 sessions=";
         while (*hdr) msg[p++] = *hdr++;
         p += ssh_fmt_u32(msg + p, srv->total_sessions);
         const char *c2 = " cmds=";
@@ -477,34 +578,115 @@ static void ssh_exec_command(SshServer *srv, const char *cmdline, int from_shell
         if (!from_shell) ssh_finish_channel(srv, 0u);
     } else if (from_shell && ssh_streq_buf((const uint8_t *)verb, vn, "exit")) {
         ssh_finish_channel(srv, 0u);
+    } else if (srv->backend.exec_ext &&
+               srv->backend.exec_ext(srv->backend.ctx, srv, verb, arg, from_shell)) {
+        return;
     } else {
-        ssh_send_chan_str(srv, "ERR unknown command (try: reboot, get_file, send_file, help)\n", 1);
+        ssh_send_chan_str(srv, "ERR unknown command (try: help)\n", 1);
         if (!from_shell) ssh_finish_channel(srv, 127u);
     }
 }
 
 static uint8_t s_ssh_io_chunk[SSH_IO_CHUNK_SIZE];
 
-/* Pump pending streaming `get_file` chunks & delayed `reboot` */
+/* Pump pending streaming `get_file` chunks, idle/handshake timeouts & delayed `reboot` */
 static void ssh_server_tick(SshServer *srv) {
     SshSession *s = &srv->sess;
     if (!s->active) return;
 
+    s->idle_ticks++;
+    uint32_t limit = (s->state < SSH_ST_CONN) ? SSH_HANDSHAKE_TIMEOUT_TICKS : SSH_IDLE_TIMEOUT_TICKS;
+    if (s->cmd_mode != SSH_CMD_REBOOT_PENDING && s->idle_ticks > limit) {
+        ssh_abort_session(srv);
+        return;
+    }
+
     if (s->cmd_mode == SSH_CMD_GET_FILE && s->chan_open && s->file_open_flag) {
-        /* Stream up to 8 chunks per tick while peer window has space */
-        for (int iter = 0; iter < 8 && s->remote_win >= SSH_IO_CHUNK_SIZE; ++iter) {
+        /* Stream up to 8 chunks per tick while peer window has space, with clean TX backpressure retry */
+        for (int iter = 0; iter < 8 && s->remote_win > 0u; ++iter) {
+            if (s->pending_len > 0u) {
+                if (s->remote_win < s->pending_len) break;
+                int src = ssh_send_chan_data(srv, s_ssh_io_chunk, s->pending_len, 0);
+                if (src == -3) break; /* TX ring temporarily full -> retry next tick */
+                if (src != 0) return;
+                s->file_bytes += s->pending_len;
+                s->pending_len = 0u;
+                s->idle_ticks = 0u;
+                if (s->pending_eof) {
+                    s->pending_eof = 0u;
+                    ssh_finish_channel(srv, 0u);
+                    return;
+                }
+                continue;
+            }
+            uint32_t req = SSH_IO_CHUNK_SIZE;
+            if (req > s->remote_win) req = s->remote_win;
+            if (s->remote_maxpkt > 0u && req > s->remote_maxpkt) req = s->remote_maxpkt;
+            if (req == 0u) break;
+
             uint32_t got = 0u;
-            int rc = srv->backend.file_read(srv->backend.ctx, s->file_fd, s_ssh_io_chunk, sizeof(s_ssh_io_chunk), &got);
+            int rc = srv->backend.file_read(srv->backend.ctx, s->file_fd, s_ssh_io_chunk, req, &got);
             if (rc != 0) {
                 ssh_send_chan_str(srv, "ERR read failed\n", 1);
                 ssh_finish_channel(srv, 1u);
                 return;
             }
             if (got > 0u) {
+                int src = ssh_send_chan_data(srv, s_ssh_io_chunk, got, 0);
+                if (src == -3) {
+                    /* Hold chunk for next tick without losing bytes or advancing tx_seq */
+                    s->pending_len = got;
+                    s->pending_eof = (got < req) ? 1u : 0u;
+                    break;
+                }
+                if (src != 0) return;
                 s->file_bytes += got;
-                ssh_send_chan_data(srv, s_ssh_io_chunk, got, 0);
+                s->idle_ticks = 0u;
             }
-            if (got < sizeof(s_ssh_io_chunk)) {
+            if (got < req) {
+                ssh_finish_channel(srv, 0u);
+                return;
+            }
+        }
+    } else if (s->cmd_mode == SSH_CMD_MEM_DUMP && s->chan_open && s->mem_ptr) {
+        /* Stream up to 8 chunks per tick of raw camera memory with TX backpressure retry */
+        for (int iter = 0; iter < 8 && s->remote_win > 0u; ++iter) {
+            if (s->pending_len > 0u) {
+                if (s->remote_win < s->pending_len) break;
+                int src = ssh_send_chan_data(srv, s_ssh_io_chunk, s->pending_len, 0);
+                if (src == -3) break;
+                if (src != 0) return;
+                s->mem_off += s->pending_len;
+                s->pending_len = 0u;
+                s->idle_ticks = 0u;
+                if (s->mem_off >= s->mem_len) {
+                    s->cmd_mode = SSH_CMD_NONE;
+                    ssh_finish_channel(srv, 0u);
+                    return;
+                }
+                continue;
+            }
+            if (s->mem_off >= s->mem_len) {
+                s->cmd_mode = SSH_CMD_NONE;
+                ssh_finish_channel(srv, 0u);
+                return;
+            }
+            uint32_t rem = s->mem_len - s->mem_off;
+            uint32_t req = (rem > SSH_IO_CHUNK_SIZE) ? SSH_IO_CHUNK_SIZE : rem;
+            if (req > s->remote_win) req = s->remote_win;
+            if (s->remote_maxpkt > 0u && req > s->remote_maxpkt) req = s->remote_maxpkt;
+            if (req == 0u) break;
+            for (uint32_t i = 0u; i < req; ++i) s_ssh_io_chunk[i] = s->mem_ptr[s->mem_off + i];
+            int src = ssh_send_chan_data(srv, s_ssh_io_chunk, req, 0);
+            if (src == -3) {
+                s->pending_len = req;
+                break;
+            }
+            if (src != 0) return;
+            s->mem_off += req;
+            s->idle_ticks = 0u;
+            if (s->mem_off >= s->mem_len) {
+                s->cmd_mode = SSH_CMD_NONE;
                 ssh_finish_channel(srv, 0u);
                 return;
             }
@@ -563,19 +745,10 @@ static void ssh_derive_key64(uint8_t out[64], const uint8_t K_raw[32],
     ssh_sha256_final(&c, out + 32);
 }
 
-static void ssh_server_on_close(SshServer *srv, int32_t conn_id);
-
-static void ssh_abort_session(SshServer *srv) {
-    SshSession *s = &srv->sess;
-    if (!s->active) return;
-    int32_t cid = s->conn_id;
-    s->state = SSH_ST_CLOSING;
-    srv->backend.tcp_close(srv->backend.ctx, cid);
-    ssh_server_on_close(srv, cid);
-}
-
+__attribute__((noinline))
 static void ssh_handle_kex_ecdh_init(SshServer *srv, const uint8_t *payload, uint32_t len) {
     SshSession *s = &srv->sess;
+    SshKexScratch *k = &srv->kex_tmp;
     SshReader r = { payload, 1u, len };
     const uint8_t *qc = 0;
     uint32_t qc_len = 0u;
@@ -584,58 +757,68 @@ static void ssh_handle_kex_ecdh_init(SshServer *srv, const uint8_t *payload, uin
         return;
     }
 
-    uint8_t e_priv[32], qs[32], k_raw[32];
-    srv->backend.get_random(srv->backend.ctx, e_priv, 32u);
-    ssh_x25519_base(qs, e_priv);
-    ssh_x25519(k_raw, e_priv, qc);
+    srv->backend.get_random(srv->backend.ctx, k->e_priv, 32u);
+    ssh_x25519_base(k->qs, k->e_priv);
+    ssh_x25519(k->k_raw, k->e_priv, qc);
+
+    /* RFC 8731 Section 3.1: MUST reject all-zero X25519 shared secret (low-order point) */
+    uint8_t k_or = 0u;
+    for (uint32_t i = 0u; i < 32u; ++i) k_or |= k->k_raw[i];
+    if (k_or == 0u) {
+        ssh_memset(k, 0u, (uint32_t)sizeof(*k));
+        ssh_abort_session(srv);
+        return;
+    }
 
     /* Build host public key blob K_S = string("ssh-ed25519") || string(host_pk[32]) */
-    uint8_t ks_blob[64];
-    SshWriter kw = { ks_blob, 0u, sizeof(ks_blob) };
+    SshWriter kw = { k->ks_blob, 0u, sizeof(k->ks_blob) };
     sw_cstr(&kw, "ssh-ed25519");
     sw_str(&kw, srv->host_pk, 32u);
 
     /* Exchange hash H = SHA256(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || mpint(K)) */
-    SshSha256 hc;
-    ssh_sha256_init(&hc);
-    ssh_sha256_update_str(&hc, s->client_banner, s->client_banner_len);
-    ssh_sha256_update_str(&hc, SSH_SERVER_BANNER, ssh_strlen(SSH_SERVER_BANNER));
-    ssh_sha256_update_str(&hc, s->client_kexinit, s->client_kexinit_len);
-    ssh_sha256_update_str(&hc, s->server_kexinit, s->server_kexinit_len);
-    ssh_sha256_update_str(&hc, ks_blob, kw.pos);
-    ssh_sha256_update_str(&hc, qc, 32u);
-    ssh_sha256_update_str(&hc, qs, 32u);
-    ssh_sha256_update_mpint(&hc, k_raw, 32u);
-    uint8_t H[32];
-    ssh_sha256_final(&hc, H);
+    ssh_sha256_init(&k->hc);
+    ssh_sha256_update_str(&k->hc, s->client_banner, s->client_banner_len);
+    ssh_sha256_update_str(&k->hc, SSH_SERVER_BANNER, ssh_strlen(SSH_SERVER_BANNER));
+    ssh_sha256_update_str(&k->hc, s->client_kexinit, s->client_kexinit_len);
+    ssh_sha256_update_str(&k->hc, s->server_kexinit, s->server_kexinit_len);
+    ssh_sha256_update_str(&k->hc, k->ks_blob, kw.pos);
+    ssh_sha256_update_str(&k->hc, qc, 32u);
+    ssh_sha256_update_str(&k->hc, k->qs, 32u);
+    ssh_sha256_update_mpint(&k->hc, k->k_raw, 32u);
+    ssh_sha256_final(&k->hc, k->H);
 
     if (!s->has_session_id) {
-        ssh_memcpy(s->session_id, H, 32u);
+        ssh_memcpy(s->session_id, k->H, 32u);
         s->has_session_id = 1u;
     }
 
     /* Ed25519 signature over H */
-    uint8_t sig[64];
-    ssh_ed25519_sign(sig, H, 32u, srv->host_seed, srv->host_pk);
-    uint8_t sig_blob[96];
-    SshWriter sw = { sig_blob, 0u, sizeof(sig_blob) };
+    ssh_ed25519_sign(k->sig, k->H, 32u, srv->host_seed, srv->host_pk);
+    SshWriter sw = { k->sig_blob, 0u, sizeof(k->sig_blob) };
     sw_cstr(&sw, "ssh-ed25519");
-    sw_str(&sw, sig, 64u);
+    sw_str(&sw, k->sig, 64u);
 
     /* Send SSH_MSG_KEX_ECDH_REPLY */
     SshWriter rw = { s_ssh_pkt_scratch, 0u, sizeof(s_ssh_pkt_scratch) };
     sw_u8(&rw, SSH_MSG_KEX_ECDH_REPLY);
-    sw_str(&rw, ks_blob, kw.pos);
-    sw_str(&rw, qs, 32u);
-    sw_str(&rw, sig_blob, sw.pos);
-    ssh_send_pkt(srv, rw.buf, rw.pos);
+    sw_str(&rw, k->ks_blob, kw.pos);
+    sw_str(&rw, k->qs, 32u);
+    sw_str(&rw, k->sig_blob, sw.pos);
+    if (ssh_send_pkt(srv, rw.buf, rw.pos) != 0) {
+        ssh_memset(k, 0u, (uint32_t)sizeof(*k));
+        return;
+    }
 
     /* Send SSH_MSG_NEWKEYS & derive keys ('C' = c2s rx, 'D' = s2c tx) */
     uint8_t nk = SSH_MSG_NEWKEYS;
-    ssh_send_pkt(srv, &nk, 1u);
+    if (ssh_send_pkt(srv, &nk, 1u) != 0) {
+        ssh_memset(k, 0u, (uint32_t)sizeof(*k));
+        return;
+    }
 
-    ssh_derive_key64(s->rx_key, k_raw, H, (uint8_t)'C', s->session_id);
-    ssh_derive_key64(s->tx_key, k_raw, H, (uint8_t)'D', s->session_id);
+    ssh_derive_key64(s->rx_key, k->k_raw, k->H, (uint8_t)'C', s->session_id);
+    ssh_derive_key64(s->tx_key, k->k_raw, k->H, (uint8_t)'D', s->session_id);
+    ssh_memset(k, 0u, (uint32_t)sizeof(*k));
     s->tx_enc = 1u;
     s->state  = SSH_ST_NEWKEYS;
 }
@@ -655,15 +838,38 @@ static void ssh_handle_packet(SshServer *srv, const uint8_t *payload, uint32_t l
     }
 
     if (msg == SSH_MSG_KEXINIT) {
-        if (len <= sizeof(s->client_kexinit)) {
-            ssh_memcpy(s->client_kexinit, payload, len);
-            s->client_kexinit_len = len;
-            s->state = SSH_ST_KEX_DH;
+        if (s->state != SSH_ST_KEXINIT || len > sizeof(s->client_kexinit) || len < 17u) {
+            ssh_abort_session(srv);
+            return;
         }
+        ssh_memcpy(s->client_kexinit, payload, len);
+        s->client_kexinit_len = len;
+        /* Parse first_kex_packet_follows (skip 1B msg + 16B cookie + 10 name-lists) */
+        SshReader kr = { payload, 17u, len };
+        const uint8_t *kex_list = 0; uint32_t kex_len = 0u;
+        int parse_ok = sr_str(&kr, &kex_list, &kex_len);
+        for (int li = 1; li < 10 && parse_ok; ++li) {
+            const uint8_t *tmp = 0; uint32_t tl = 0u;
+            parse_ok = sr_str(&kr, &tmp, &tl);
+        }
+        uint8_t follows = 0u;
+        if (parse_ok && sr_u8(&kr, &follows) && follows) {
+            uint32_t first_len = 0u;
+            while (first_len < kex_len && kex_list[first_len] != ',') first_len++;
+            if (!ssh_streq_buf(kex_list, first_len, "curve25519-sha256") &&
+                !ssh_streq_buf(kex_list, first_len, "curve25519-sha256@libssh.org")) {
+                s->skip_kex_guess = 1u;
+            }
+        }
+        s->state = SSH_ST_KEX_DH;
         return;
     }
 
     if (msg == SSH_MSG_KEX_ECDH_INIT && s->state == SSH_ST_KEX_DH) {
+        if (s->skip_kex_guess) {
+            s->skip_kex_guess = 0u;
+            return;
+        }
         ssh_handle_kex_ecdh_init(srv, payload, len);
         return;
     }
@@ -693,27 +899,40 @@ static void ssh_handle_packet(SshServer *srv, const uint8_t *payload, uint32_t l
         uint32_t ul = 0u, sl = 0u, ml = 0u;
         int ok = 0;
         if (sr_str(&r, &user, &ul) && sr_str(&r, &svc, &sl) && sr_str(&r, &meth, &ml)) {
-            if (ssh_streq_buf(meth, ml, "password")) {
+            if (ssh_streq_buf(svc, sl, "ssh-connection") && ssh_streq_buf(meth, ml, "password")) {
                 uint8_t chg = 0u;
                 const uint8_t *pw = 0; uint32_t pwl = 0u;
                 if (sr_u8(&r, &chg) && !chg && sr_str(&r, &pw, &pwl)) {
                     uint32_t exp_len = ssh_strlen(srv->password);
-                    if (pwl == exp_len && ssh_ct_eq(pw, (const uint8_t *)srv->password, exp_len))
-                        ok = 1;
+                    /* Fixed-length constant-time password compare (no length early exit) */
+                    uint8_t pad_in[32], pad_exp[32];
+                    ssh_memset(pad_in, 0u, sizeof(pad_in));
+                    ssh_memset(pad_exp, 0u, sizeof(pad_exp));
+                    uint32_t cpy_in = (pwl < sizeof(pad_in)) ? pwl : (uint32_t)sizeof(pad_in);
+                    ssh_memcpy(pad_in, pw, cpy_in);
+                    ssh_memcpy(pad_exp, srv->password, exp_len);
+                    int eq = ssh_ct_eq(pad_in, pad_exp, sizeof(pad_exp));
+                    if (eq && pwl == exp_len && exp_len > 0u) ok = 1;
+                    ssh_memset(pad_in, 0u, sizeof(pad_in));
+                    ssh_memset(pad_exp, 0u, sizeof(pad_exp));
                 }
             }
         }
         if (ok) {
             uint8_t succ = SSH_MSG_USERAUTH_SUCCESS;
-            ssh_send_pkt(srv, &succ, 1u);
+            (void)ssh_send_pkt(srv, &succ, 1u);
             s->state = SSH_ST_CONN;
             if (srv->backend.log_str) srv->backend.log_str(srv->backend.ctx, "[ssh] auth ok\n");
         } else {
+            s->auth_fails++;
             SshWriter w = { s_ssh_pkt_scratch, 0u, sizeof(s_ssh_pkt_scratch) };
             sw_u8(&w, SSH_MSG_USERAUTH_FAILURE);
             sw_cstr(&w, "password");
             sw_u8(&w, 0u);
-            ssh_send_pkt(srv, w.buf, w.pos);
+            (void)ssh_send_pkt(srv, w.buf, w.pos);
+            if (s->auth_fails >= SSH_MAX_AUTH_FAILS) {
+                ssh_abort_session(srv);
+            }
         }
         return;
     }
@@ -733,30 +952,40 @@ static void ssh_handle_packet(SshServer *srv, const uint8_t *payload, uint32_t l
         const uint8_t *ctype = 0; uint32_t cl = 0u;
         uint32_t rchan = 0u, rwin = 0u, rmax = 0u;
         if (sr_str(&r, &ctype, &cl) && sr_u32(&r, &rchan) &&
-            sr_u32(&r, &rwin) && sr_u32(&r, &rmax) &&
-            ssh_streq_buf(ctype, cl, "session") && !s->chan_open) {
-            s->chan_open     = 1u;
-            s->local_chan    = 0u;
-            s->remote_chan   = rchan;
-            s->remote_win    = rwin;
-            s->remote_maxpkt = rmax;
-            s->local_win     = SSH_LOCAL_WIN_INIT;
-            s->cmd_mode      = SSH_CMD_NONE;
-            s->line_len      = 0u;
+            sr_u32(&r, &rwin) && sr_u32(&r, &rmax)) {
+            if (ssh_streq_buf(ctype, cl, "session") && !s->chan_open) {
+                s->chan_open     = 1u;
+                s->local_chan    = 0u;
+                s->remote_chan   = rchan;
+                s->remote_win    = rwin;
+                s->remote_maxpkt = rmax;
+                s->local_win     = SSH_LOCAL_WIN_INIT;
+                s->cmd_mode      = SSH_CMD_NONE;
+                s->line_len      = 0u;
 
-            SshWriter w = { s_ssh_pkt_scratch, 0u, sizeof(s_ssh_pkt_scratch) };
-            sw_u8(&w, SSH_MSG_CHANNEL_OPEN_CONFIRM);
-            sw_u32(&w, rchan);
-            sw_u32(&w, s->local_chan);
-            sw_u32(&w, s->local_win);
-            sw_u32(&w, SSH_IO_CHUNK_SIZE);
-            ssh_send_pkt(srv, w.buf, w.pos);
+                SshWriter w = { s_ssh_pkt_scratch, 0u, sizeof(s_ssh_pkt_scratch) };
+                sw_u8(&w, SSH_MSG_CHANNEL_OPEN_CONFIRM);
+                sw_u32(&w, rchan);
+                sw_u32(&w, s->local_chan);
+                sw_u32(&w, s->local_win);
+                sw_u32(&w, SSH_IO_CHUNK_SIZE);
+                (void)ssh_send_pkt(srv, w.buf, w.pos);
+            } else {
+                SshWriter w = { s_ssh_pkt_scratch, 0u, sizeof(s_ssh_pkt_scratch) };
+                sw_u8(&w, SSH_MSG_CHANNEL_OPEN_FAILURE);
+                sw_u32(&w, rchan);
+                sw_u32(&w, 4u); /* SSH_OPEN_RESOURCE_SHORTAGE */
+                sw_cstr(&w, "channel rejected");
+                sw_cstr(&w, "");
+                (void)ssh_send_pkt(srv, w.buf, w.pos);
+            }
         }
     } else if (msg == SSH_MSG_CHANNEL_WINDOW_ADJUST) {
         SshReader r = { payload, 1u, len };
         uint32_t ch = 0u, add = 0u;
         if (sr_u32(&r, &ch) && sr_u32(&r, &add) && s->chan_open) {
-            s->remote_win += add;
+            if (add > 0xFFFFFFFFu - s->remote_win) s->remote_win = 0xFFFFFFFFu;
+            else s->remote_win += add;
             ssh_server_tick(srv);
         }
     } else if (msg == SSH_MSG_CHANNEL_REQUEST && s->chan_open) {
@@ -772,11 +1001,11 @@ static void ssh_handle_packet(SshServer *srv, const uint8_t *payload, uint32_t l
                 if (want) {
                     uint8_t okp[5]; okp[0] = SSH_MSG_CHANNEL_SUCCESS;
                     ssh_wr32be(okp + 1, s->remote_chan);
-                    ssh_send_pkt(srv, okp, 5u);
+                    (void)ssh_send_pkt(srv, okp, 5u);
                     want = 0u;
                 }
                 char cbuf[160];
-                uint32_t n = (cmdl + 1u < sizeof(cbuf)) ? cmdl : (sizeof(cbuf) - 1u);
+                uint32_t n = (cmdl < sizeof(cbuf) - 1u) ? cmdl : (sizeof(cbuf) - 1u);
                 ssh_memcpy(cbuf, cmd, n); cbuf[n] = '\0';
                 ssh_exec_command(srv, cbuf, 0);
                 ssh_server_tick(srv);
@@ -915,6 +1144,7 @@ static void ssh_server_on_close(SshServer *srv, int32_t conn_id) {
 static void ssh_server_on_data(SshServer *srv, int32_t conn_id, const uint8_t *data, uint32_t len) {
     SshSession *s = &srv->sess;
     if (!s->active || s->conn_id != conn_id) return;
+    s->idle_ticks = 0u;
 
     while (len > 0u && s->active && s->state != SSH_ST_CLOSING) {
         uint32_t space = SSH_RX_BUF_CAP - s->rx_len;
@@ -938,7 +1168,8 @@ static void ssh_server_on_data(SshServer *srv, int32_t conn_id, const uint8_t *d
             if (!found) continue;
             uint32_t blen = lf;
             if (blen > 0u && s->rx_buf[blen - 1u] == '\r') blen--;
-            if (blen < 8u || blen >= sizeof(s->client_banner)) {
+            if (blen < 8u || blen >= sizeof(s->client_banner) ||
+                !ssh_streq_buf(s->rx_buf, 8u, "SSH-2.0-")) {
                 ssh_abort_session(srv);
                 return;
             }
@@ -947,7 +1178,7 @@ static void ssh_server_on_data(SshServer *srv, int32_t conn_id, const uint8_t *d
             s->client_banner_len = blen;
             uint32_t consumed = lf + 1u;
             uint32_t rem = s->rx_len - consumed;
-            if (rem > 0u) ssh_memcpy(s->rx_buf, s->rx_buf + consumed, rem);
+            if (rem > 0u) ssh_memmove(s->rx_buf, s->rx_buf + consumed, rem);
             s->rx_len = rem;
 
             s->state = SSH_ST_KEXINIT;
@@ -966,7 +1197,8 @@ static void ssh_server_on_data(SshServer *srv, int32_t conn_id, const uint8_t *d
                 pkt_len = ssh_rd32be(s->rx_buf);
             }
             uint32_t mac_len = s->rx_enc ? 16u : 0u;
-            if (pkt_len < 2u || 4u + pkt_len + mac_len > SSH_RX_BUF_CAP) {
+            /* Overflow-safe bounds check (prevents 32-bit wraparound on 0xFFFFFFFC!) */
+            if (pkt_len < 2u || pkt_len > SSH_RX_BUF_CAP - 4u - mac_len) {
                 ssh_abort_session(srv);
                 return;
             }
@@ -983,10 +1215,14 @@ static void ssh_server_on_data(SshServer *srv, int32_t conn_id, const uint8_t *d
                 }
                 ssh_chacha20_xor(s->rx_buf + 4, s->rx_buf + 4, pkt_len, s->rx_key, 1u, (uint64_t)s->rx_seq);
             }
+            if (s->rx_seq == 0xFFFFFFFFu) {
+                ssh_abort_session(srv);
+                return;
+            }
             s->rx_seq++;
 
             uint8_t pad_len = s->rx_buf[4];
-            if ((uint32_t)pad_len + 1u > pkt_len) {
+            if (pad_len < 4u || (uint32_t)pad_len + 1u > pkt_len) {
                 ssh_abort_session(srv);
                 return;
             }
@@ -996,7 +1232,7 @@ static void ssh_server_on_data(SshServer *srv, int32_t conn_id, const uint8_t *d
             ssh_memcpy(s_rx_pay, s->rx_buf + 5, pay_len);
 
             uint32_t rem = s->rx_len - total;
-            if (rem > 0u) ssh_memcpy(s->rx_buf, s->rx_buf + total, rem);
+            if (rem > 0u) ssh_memmove(s->rx_buf, s->rx_buf + total, rem);
             s->rx_len = rem;
 
             ssh_handle_packet(srv, s_rx_pay, pay_len);

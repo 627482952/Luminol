@@ -10,6 +10,7 @@
 | [docs/DEVKIT_ENGINEERING_GUIDE.md](docs/DEVKIT_ENGINEERING_GUIDE.md) | **核心工程开发手册**：15 条实机铁律、休眠/关机生命周期、视频/Open Gate、ISP LUT/CDU 直出 JPEG、NEON Opt-in 与 16 条历史踩坑总录 |
 | [docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md](docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md) | **DC-S5 硬件特性与原生固件架构参考**：SoC/多核/协处理器、MMU、外设 MMIO、UPD-v2 48 分区、启动链与原生子系统实现 |
 | [docs/TESTING_AND_QEMU_GUIDE.md](docs/TESTING_AND_QEMU_GUIDE.md) | **测试工作流与双层 QEMU 仿真指南（L0～L3）**：`doctor` / `check_docs`、L2 HLE vs L3 `pvc03v` 互补分工、命令速查与失败取证排障 |
+| [docs/NET_SSH_ARCHITECTURE_AND_SECURITY.md](docs/NET_SSH_ARCHITECTURE_AND_SECURITY.md) | **跨核 Wi-Fi 网络层（`s5_net`）与手写 SSH-2.0 白皮书**：3+1 核 ICC/共享双环设计、零 glibc `s5netd`、手写 SSH-2.0 密码学、五层安全保证与双独立审计闭环 |
 | [FIRMWARE_FEATURES.md](FIRMWARE_FEATURES.md) | DevKit 分层内存映射、Hook/插件/KV 基础设施功能定义 |
 | [qemu/README.md](qemu/README.md) | **L3 全启动链硬件级 QEMU (`pvc03v`)**：QEMU 8.2.2 编译补丁、零私有 dump 镜像构建与 VNC/QMP 交互手册 |
 | [safe-updater/docs/SPEC.md](safe-updater/docs/SPEC.md) | Safe-Updater v2 防变砖校验、23 硬锁分区与 47 保护区规范 |

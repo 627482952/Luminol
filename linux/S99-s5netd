@@ -7,7 +7,7 @@ case "$1" in
     fi
     ;;
   stop)
-    killall s5netd 2>/dev/null
+    pkill s5netd 2>/dev/null || true
     ;;
   *)
     ;;

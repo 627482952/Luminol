@@ -29,7 +29,8 @@ typedef struct {
 
 typedef struct {
     uint8_t       enabled;
-    uint8_t       pad[3];
+    uint8_t       pad;
+    uint16_t      enable_retry_ticks;
     S5NetListener listeners[S5_NET_MAX_LISTENERS];
     S5NetConn     conns[S5_NET_MAX_CONNS];
 } S5NetCoreState;
@@ -55,10 +56,12 @@ static inline void net_dmb(void) {
 #endif
 
 static uint32_t net_ring_used(uint32_t head, uint32_t tail, uint32_t cap) {
+    if (head >= cap || tail >= cap) return 0u;
     return (head >= tail) ? (head - tail) : (cap - tail + head);
 }
 
 static uint32_t net_ring_free(uint32_t head, uint32_t tail, uint32_t cap) {
+    if (cap == 0u || head >= cap || tail >= cap) return 0u;
     return (cap - 1u) - net_ring_used(head, tail, cap);
 }
 
@@ -105,10 +108,11 @@ static int net_tx_push(uint16_t type, int32_t handle, const void *payload, uint1
     uint32_t head = hdr->tx_head;
     uint32_t tail = hdr->tx_tail;
     net_dmb();
-    if (net_ring_free(head, tail, cap) < total) {
-        hdr->drops++;
+    if (head >= cap || tail >= cap || net_ring_free(head, tail, cap) < total) {
+        hdr->rtos_drops++;
         return S5_NET_ERR_FULL;
     }
+    int was_empty = (head == tail);
 
     S5NetFrameHdr fh;
     fh.type = type;
@@ -132,7 +136,8 @@ static int net_tx_push(uint16_t type, int32_t handle, const void *payload, uint1
     hdr->tx_frames++;
     hdr->tx_bytes += len;
     net_dmb();
-    net_icc_kick(S5_NET_ICC_KICK);
+    /* Coalesce ICC doorbells: only kick CPU3 when TX ring transitions from empty */
+    if (was_empty) net_icc_kick(S5_NET_ICC_KICK);
     return S5_NET_OK;
 }
 
@@ -148,6 +153,12 @@ static int net_rx_pop(S5NetFrameHdr *out_hdr, uint8_t *out_payload) {
     uint32_t head = hdr->rx_head;
     uint32_t tail = hdr->rx_tail;
     net_dmb();
+    if (head >= cap || tail >= cap) {
+        hdr->rx_tail = 0u;
+        hdr->rtos_drops++;
+        net_dmb();
+        return 0;
+    }
     uint32_t avail = net_ring_used(head, tail, cap);
     if (avail < (uint32_t)sizeof(S5NetFrameHdr)) return 0;
 
@@ -155,7 +166,7 @@ static int net_rx_pop(S5NetFrameHdr *out_hdr, uint8_t *out_payload) {
     net_ring_read(rx_buf, cap, tail, (uint8_t *)&fh, (uint32_t)sizeof(fh));
     if (fh.len > S5_NET_MAX_FRAME_PAYLOAD) {
         hdr->rx_tail = head;
-        hdr->drops++;
+        hdr->rtos_drops++;
         net_dmb();
         return 0;
     }
@@ -192,17 +203,25 @@ int s5_net_set_enabled(int enable) {
         for (uint32_t i = 0u; i < S5_NET_MAX_LISTENERS; ++i) s_net.listeners[i].used = 0u;
         for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i)     s_net.conns[i].used = 0u;
 
-        /* Initialize shared-memory control block cleanly */
+#ifndef S5_HOST_TEST
+        /* Defensive D-Cache clean+invalidate on the cached low-VA alias (0x07A00000)
+         * before writing via the uncached high-VA alias (0x87A00000). */
+        s5_dcache_clean_inv(S5_NET_SHM_PHYS_ADDR - 0x80000000u, S5_NET_SHM_SIZE);
+#endif
+
+        /* Initialize shared-memory control block cleanly; publish magic & enabled LAST */
         volatile uint8_t *hb = shm;
         for (uint32_t i = 0u; i < sizeof(S5NetShmHdr); ++i) hb[i] = 0u;
-        hdr->magic        = S5_NET_SHM_MAGIC;
-        hdr->version      = S5_NET_SHM_VERSION;
         hdr->tx_cap       = S5_NET_TX_RING_CAP;
         hdr->rx_cap       = S5_NET_RX_RING_CAP;
+        hdr->version      = S5_NET_SHM_VERSION;
+        net_dmb();
+        hdr->magic        = S5_NET_SHM_MAGIC;
         hdr->rtos_enabled = 1u;
         net_dmb();
 
         s_net.enabled = 1u;
+        s_net.enable_retry_ticks = 0u;
         net_icc_kick(S5_NET_ICC_ENABLE);
         s5_log_str("[net] enabled\n");
     } else {
@@ -293,7 +312,8 @@ int s5_net_tcp_connect(uint32_t ipv4_be, uint16_t port, s5_net_event_cb on_event
     if (port == 0u || !on_event) return S5_NET_ERR_INVAL;
 
     int32_t cid = -1;
-    for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
+    /* Outbound RTOS connects own slots S5_NET_OUTBOUND_BASE..S5_NET_MAX_CONNS-1 */
+    for (uint32_t i = S5_NET_OUTBOUND_BASE; i < S5_NET_MAX_CONNS; ++i) {
         if (!s_net.conns[i].used) { cid = (int32_t)i; break; }
     }
     if (cid < 0) return S5_NET_ERR_FULL;
@@ -319,6 +339,21 @@ int s5_net_tcp_send(int32_t conn_id, const void *data, uint32_t len) {
     if (conn_id < 0 || (uint32_t)conn_id >= S5_NET_MAX_CONNS || !s_net.conns[conn_id].used)
         return S5_NET_ERR_NOT_FOUND;
     if (!data && len > 0u) return S5_NET_ERR_INVAL;
+
+    /* Pre-check total TX ring headroom so encrypted SSH records never split partially */
+    volatile uint8_t *shm = net_shm_base();
+    if (!shm) return S5_NET_ERR_IO;
+    S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
+    uint32_t cap = hdr->tx_cap;
+    if (cap == 0u || cap > S5_NET_TX_RING_CAP) return S5_NET_ERR_IO;
+    uint32_t needed = 0u;
+    for (uint32_t rem = len; rem > 0u; ) {
+        uint32_t c = (rem > S5_NET_MAX_FRAME_PAYLOAD) ? S5_NET_MAX_FRAME_PAYLOAD : rem;
+        needed += (uint32_t)sizeof(S5NetFrameHdr) + ((c + 3u) & ~3u);
+        rem -= c;
+    }
+    if (net_ring_free(hdr->tx_head, hdr->tx_tail, cap) < needed)
+        return S5_NET_ERR_FULL;
 
     const uint8_t *p = (const uint8_t *)data;
     uint32_t sent = 0u;
@@ -347,6 +382,19 @@ int s5_net_poll(void) {
 
     volatile uint8_t *shm = net_shm_base();
     if (!shm) return 0;
+    S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
+
+    /* Cold-boot resilience: if enabled before CPU3 s5netd opened /dev/icc2,
+     * retry S5_NET_ICC_ENABLE roughly once per second until linux_ready == 1. */
+    if (hdr->linux_ready == 0u) {
+        if (++s_net.enable_retry_ticks >= 50u) {
+            s_net.enable_retry_ticks = 0u;
+            net_icc_kick(S5_NET_ICC_ENABLE);
+        }
+    } else {
+        s_net.enable_retry_ticks = 0u;
+    }
+
     uint8_t *rx_tmp = (uint8_t *)(void *)(shm + S5_NET_RTOS_SCRATCH_OFF);
 
     int processed = 0;
@@ -361,7 +409,7 @@ int s5_net_poll(void) {
 
             int32_t cid = fh.handle;
             int32_t lid = ev.listener_id;
-            if (cid >= 0 && (uint32_t)cid < S5_NET_MAX_CONNS &&
+            if (cid >= 0 && (uint32_t)cid < S5_NET_INBOUND_MAX &&
                 lid >= 0 && (uint32_t)lid < S5_NET_MAX_LISTENERS &&
                 s_net.listeners[lid].used) {
                 s_net.conns[cid].used     = 1u;
@@ -371,6 +419,9 @@ int s5_net_poll(void) {
                     s_net.listeners[lid].on_accept(s_net.listeners[lid].ctx, lid, cid,
                                                    ev.peer_ipv4_be, ev.peer_port);
                 }
+            } else if (cid >= 0 && (uint32_t)cid < S5_NET_MAX_CONNS) {
+                /* Listener already closed: tell Linux to close the orphaned socket */
+                (void)net_tx_push(S5_NET_MSG_CLOSE_CONN, cid, 0, 0u);
             }
         } else if (fh.type == S5_NET_MSG_CONNECT_ACK) {
             int32_t cid = fh.handle;

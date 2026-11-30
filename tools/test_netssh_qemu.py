@@ -32,6 +32,7 @@ Tests:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import select
@@ -401,9 +402,131 @@ def main() -> None:
             print(f"[PASS] QEMU Test 4 (FAT32 8.3 Reject over Live SSH): rc={rc3} cleanly rejected")
 
             # ------------------------------------------------------------------
+            # Test 4B: Extended Camera, Memory Read/Dump, Firewall-Guarded Patch/Undo, Log & SHA-256
+            # ------------------------------------------------------------------
+            # Seed realistic DC-S5 camera state in QEMU RAM
+            g.wmem(0x08AA047A, struct.pack("<HBBBBB", 2026, 11, 30, 12, 30, 45))
+            g.wmem(0x08CC1864, bytes([11]))   # V-Log
+            g.wmem(0x08CC576A, bytes([2, 1, 0]))  # lut_slot=2, va_lcd=1, va_hdmi=0
+            g.wmem(0x08CC59EC, bytes([0]))    # 59.94Hz NTSC
+            g.wmem(0x08E21132, struct.pack("<H", 670))  # Single drive dial
+            g.wmem(0x08A749BE, bytes([4]))    # update menu enabled
+            mem_fix = bytes((i * 29 + 7) & 0xFF for i in range(2048))
+            g.wmem(0x08D10000, mem_fix)
+
+            # 1) cam_info & cam_set
+            r_ci, o_ci, e_ci = run_ssh_with_qemu_bridge(g, pump_tick, ["cam_info"], ssh_env, cid=0)
+            assert r_ci == 0 and b"2026-11-30 12:30:45" in o_ci and b"V-Log" in o_ci and b"Single" in o_ci, f"cam_info: {r_ci} {o_ci!r} {e_ci!r}"
+            r_cs, o_cs, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["cam_set photo_style 7"], ssh_env, cid=1)
+            assert r_cs == 0 and b"11 -> 7" in o_cs and g.rmem(0x08CC1864, 1) == b"\x07", f"cam_set: {r_cs} {o_cs!r}"
+
+            # 2) mem_read, peek, raw binary mem_dump (2048 B bit-exact)
+            r_mr, o_mr, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["mem_read 0x08D10000 32"], ssh_env, cid=2)
+            assert r_mr == 0 and b"08D10000: 07 24 41" in o_mr, f"mem_read: {r_mr} {o_mr!r}"
+            r_pk, o_pk, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["peek 0x063B0000 16"], ssh_env, cid=3)
+            assert r_pk == 0 and b"0x0290" in o_pk, f"peek: {r_pk} {o_pk!r}"
+            r_md, o_md, e_md = run_ssh_with_qemu_bridge(g, pump_tick, ["mem_dump 0x08D10000 2048"], ssh_env, cid=0)
+            assert r_md == 0 and o_md == mem_fix, f"mem_dump mismatch: rc={r_md} len={len(o_md)} err={e_md!r}"
+
+            # 3) Firewall-guarded live patch, poke, patch_list, patch_undo + Redline rejection!
+            r_p1, o_p1, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["patch 0x08D10000 DEADBEEF"], ssh_env, cid=1)
+            assert r_p1 == 0 and b"OK patch #1" in o_p1 and g.rmem(0x08D10000, 4) == b"\xDE\xAD\xBE\xEF", f"patch: {r_p1} {o_p1!r}"
+            r_p2, o_p2, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["poke 0x08D10010 32 0x12345678"], ssh_env, cid=2)
+            assert r_p2 == 0 and b"OK patch #2" in o_p2 and g.rmem(0x08D10010, 4) == b"\x78\x56\x34\x12", f"poke: {r_p2} {o_p2!r}"
+            r_pl, o_pl, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["patch_list"], ssh_env, cid=3)
+            assert r_pl == 0 and b"#1 0x08D10000" in o_pl and b"#2 0x08D10010" in o_pl, f"patch_list: {r_pl} {o_pl!r}"
+            # Redline firewall checks: Safe-Updater gate Low-VA, High-VA alias bypass, and live s5_net SHM!
+            gate_orig = g.rmem(0x070F8000, 4)
+            r_blk1, _, e_blk1 = run_ssh_with_qemu_bridge(g, pump_tick, ["patch 0x070F8000 00BF"], ssh_env, cid=0)
+            assert r_blk1 != 0 and b"redline firewall" in e_blk1 and g.rmem(0x070F8000, 4) == gate_orig, f"Low-VA redline failed: {r_blk1} {e_blk1!r}"
+            r_blk2, _, e_blk2 = run_ssh_with_qemu_bridge(g, pump_tick, ["patch 0x870F8000 00BF"], ssh_env, cid=1)
+            assert r_blk2 != 0 and b"redline firewall" in e_blk2, f"High-VA alias redline failed: {r_blk2} {e_blk2!r}"
+            r_blk3, _, e_blk3 = run_ssh_with_qemu_bridge(g, pump_tick, ["patch 0x87A00000 0000"], ssh_env, cid=2)
+            assert r_blk3 != 0 and b"shared-memory" in e_blk3, f"SHM guard failed: {r_blk3} {e_blk3!r}"
+            # Undo all patches and verify byte-exact restoration
+            r_un, o_un, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["patch_undo all"], ssh_env, cid=3)
+            assert r_un == 0 and b"restored 2" in o_un and g.rmem(0x08D10000, 2048) == mem_fix, f"patch_undo: {r_un} {o_un!r}"
+
+            # 4) Persistent ring log (`log`), SD log (`log_file dk`), streaming `sha256`, `toast`, `ui`, `status`
+            r_lg, o_lg, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["log"], ssh_env, cid=0)
+            assert r_lg == 0 and b"[netssh] init ok" in o_lg, f"log: {r_lg} {o_lg!r}"
+            r_lf, o_lf, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["log_file dk"], ssh_env, cid=1)
+            assert r_lf == 0 and o_lf.startswith(b"S5_CORE_V3_UI_OK\n"), f"log_file: {r_lf} {o_lf!r}"
+            exp_sha = hashlib.sha256(dl_fixture).hexdigest().upper().encode()
+            r_sh, o_sh, _ = run_ssh_with_qemu_bridge(g, pump_tick, [r"sha256 A:\TESTDL.BIN"], ssh_env, cid=2)
+            assert r_sh == 0 and exp_sha in o_sh and b"size=4096" in o_sh, f"sha256: {r_sh} {o_sh!r}"
+            r_ts, o_ts, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["toast SSH_OK"], ssh_env, cid=3)
+            assert r_ts == 0 and b"OK toast" in o_ts, f"toast: {r_ts} {o_ts!r}"
+            r_st, o_st, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["status"], ssh_env, cid=0)
+            assert r_st == 0 and b"192.168.54.1" in o_st and b"devkit:" in o_st, f"status: {r_st} {o_st!r}"
+            print("[PASS] QEMU Test 4B (Extended SSH Commands): cam_info/cam_set + mem_read/peek/mem_dump(2KB) + patch/poke/undo + 49-Redline/Alias/SHM Firewall + log/log_file/sha256/toast/status ALL PASS!")
+
+            # ------------------------------------------------------------------
+            # Test 4C: Fast Remote Debug Suite (trace_add/read/del, mem_find, mem_snap/diff, watch, call, bootguard, mem_map)
+            # ------------------------------------------------------------------
+            # Seed a clean 8-byte Thumb-2 test function in non-redline 03_program cave @ 0x070E0000:
+            #   push.w {r4, lr}  (2d e9 10 40)
+            #   adds   r0, r0, r1 (40 18)
+            #   pop.w  {r4, pc}  (bd e8 10 80)
+            test_fn_addr = 0x070E0000
+            test_fn_code = bytes([0x2D, 0xE9, 0x10, 0x40, 0x40, 0x18, 0xBD, 0xE8, 0x10, 0x80])
+            g.wmem(test_fn_addr, test_fn_code)
+
+            # 1) Live Thumb-2 RPC (`call`) + blocked destructive addr guard
+            r_c1, o_c1, e_c1 = run_ssh_with_qemu_bridge(g, pump_tick, [f"call 0x{test_fn_addr:08X} 0x100 0x234"], ssh_env, cid=1)
+            assert r_c1 == 0 and b"r0=0x00000334 (820)" in o_c1, f"call failed: {r_c1} {o_c1!r} {e_c1!r}"
+            r_cb, _, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["call 0x06878F74"], ssh_env, cid=2)
+            assert r_cb != 0, "Expected destructive call 0x06878F74 to be blocked"
+
+            # 2) Dynamic zero-recompile function tracer (`trace_add` -> live call -> `trace_read` -> `trace_del`)
+            r_ta, o_ta, e_ta = run_ssh_with_qemu_bridge(g, pump_tick, [f"trace_add 0x{test_fn_addr:08X} inline"], ssh_env, cid=3)
+            assert r_ta == 0 and b"OK trace #1" in o_ta, f"trace_add failed: {r_ta} {o_ta!r} {e_ta!r}"
+            r_tb1, _, e_tb1 = run_ssh_with_qemu_bridge(g, pump_tick, ["trace_add 0x070F8000 inline"], ssh_env, cid=0)
+            assert r_tb1 != 0 and b"redline" in e_tb1, f"trace redline guard failed: {r_tb1} {e_tb1!r}"
+            r_tb2, _, e_tb2 = run_ssh_with_qemu_bridge(g, pump_tick, ["trace_add 0x07100000 inline"], ssh_env, cid=1)
+            assert r_tb2 != 0 and b"recursion" in e_tb2, f"trace recursion guard failed: {r_tb2} {e_tb2!r}"
+            # Invoke hooked function via `call` -> trampoline must capture r0, r1, ret AND return exact 0x334!
+            r_c2, o_c2, e_c2 = run_ssh_with_qemu_bridge(g, pump_tick, [f"call 0x{test_fn_addr:08X} 0x100 0x234"], ssh_env, cid=2)
+            assert r_c2 == 0 and b"r0=0x00000334 (820)" in o_c2, f"hooked call failed: {r_c2} {o_c2!r} {e_c2!r}"
+            r_tr, o_tr, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["trace_read --clear"], ssh_env, cid=3)
+            assert r_tr == 0 and b"r0=0x00000100, r1=0x00000234" in o_tr and b"-> 0x00000334" in o_tr, f"trace_read: {r_tr} {o_tr!r}"
+            r_td, o_td, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["trace_del all"], ssh_env, cid=0)
+            assert r_td == 0 and b"removed 1" in o_td and g.rmem(test_fn_addr, len(test_fn_code)) == test_fn_code, f"trace_del restore failed: {r_td} {o_td!r}"
+
+            # 3) On-camera pattern scanner (`mem_find` ASCII + hex)
+            g.wmem(0x08D10200, b"LUMIX_DBG_OK\xCA\xFE\xBA\xBE")
+            r_f1, o_f1, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["mem_find 0x08D10000 4096 str:LUMIX_DBG_OK"], ssh_env, cid=1)
+            assert r_f1 == 0 and b"0x08D10200" in o_f1, f"mem_find str: {r_f1} {o_f1!r}"
+            r_f2, o_f2, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["mem_find 0x08D10000 4096 CAFEBABE"], ssh_env, cid=2)
+            assert r_f2 == 0 and b"0x08D1020C" in o_f2, f"mem_find hex: {r_f2} {o_f2!r}"
+
+            # 4) Cheat-Engine RAM snapshot + iterative diff (`mem_snap` / `mem_diff --update`)
+            r_sn, o_sn, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["mem_snap 0x08CC1800 256"], ssh_env, cid=3)
+            assert r_sn == 0 and b"OK snapshot" in o_sn, f"mem_snap: {r_sn} {o_sn!r}"
+            g.wmem(0x08CC1864, bytes([14]))  # mutate photo_style 7 -> 14 (0x0E)
+            r_df1, o_df1, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["mem_diff --update"], ssh_env, cid=0)
+            assert r_df1 == 0 and b"0x08CC1864" in o_df1 and b"0x07 -> 0x0E" in o_df1 and b"diff bytes: 1" in o_df1, f"mem_diff1: {r_df1} {o_df1!r}"
+            r_df2, o_df2, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["mem_diff"], ssh_env, cid=1)
+            assert r_df2 == 0 and b"diff bytes: 0" in o_df2, f"mem_diff2: {r_df2} {o_df2!r}"
+
+            # 5) Memory watchpoint (`watch_add` / `watch_read` / `watch_del`) + `bootguard` + `mem_map`
+            r_wa, o_wa, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["watch_add 0x08CC1864 8"], ssh_env, cid=2)
+            assert r_wa == 0 and b"OK watch #1" in o_wa, f"watch_add: {r_wa} {o_wa!r}"
+            g.wmem(0x08CC1864, bytes([9]))
+            r_wr, o_wr, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["watch_read --clear"], ssh_env, cid=3)
+            assert r_wr == 0 and b"0x0000000E -> 0x00000009" in o_wr, f"watch_read: {r_wr} {o_wr!r}"
+            r_wd, o_wd, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["watch_del all"], ssh_env, cid=0)
+            assert r_wd == 0 and b"removed 1" in o_wd, f"watch_del: {r_wd} {o_wd!r}"
+            r_bg, o_bg, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["bootguard"], ssh_env, cid=1)
+            assert r_bg == 0 and b"0x47423553" in o_bg, f"bootguard: {r_bg} {o_bg!r}"
+            r_mm, o_mm, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["mem_map"], ssh_env, cid=2)
+            assert r_mm == 0 and b"0x87A00000" in o_mm, f"mem_map: {r_mm} {o_mm!r}"
+            print("[PASS] QEMU Test 4C (Fast Remote Debug): live trace_add/read/del + call RPC + mem_find(str/hex) + mem_snap/diff + watch + bootguard/mem_map ALL PASS!")
+
+            # ------------------------------------------------------------------
             # Test 5: Real ssh.exe `reboot` -> Safe KV Flush + ICC Disable + Warm Flag Clear + 0x06878F74!
             # ------------------------------------------------------------------
-            rc4, out4, err4 = run_ssh_with_qemu_bridge(g, pump_tick, ["reboot"], ssh_env, cid=4)
+            rc4, out4, err4 = run_ssh_with_qemu_bridge(g, pump_tick, ["reboot"], ssh_env, cid=3)
             assert rc4 == 0 and b"OK rebooting" in out4, f"reboot failed: rc={rc4} out={out4!r} err={err4!r}"
             assert reboot_hits[0] == 1, f"Expected s5_fw_hw_reboot (0x06878F74) hit once, got {reboot_hits[0]}"
             assert any(ch == 0xC002 and op == ICC_DISABLE for ch, op, _ in icc_ops), "Missing S5_NET_ICC_DISABLE before reboot!"

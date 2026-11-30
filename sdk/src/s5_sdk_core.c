@@ -209,15 +209,15 @@ static int is_fat83_char(char c) {
 
 int s5_file_validate_83(const char *path) {
     if (!path) return S5_ERR_INVAL;
-    if (!((path[0] == 'A' || path[0] == 'a' || path[0] == 'B' || path[0] == 'b') &&
-          path[1] == ':' && (path[2] == '\\' || path[2] == '/')))
+    if (!((path[0] == 'A' || path[0] == 'B') && path[1] == ':' && path[2] == '\\'))
         return S5_ERR_INVAL;
     const char *p = path + 3;
     if (*p == '\0') return S5_ERR_INVAL;
     while (*p) {
         uint32_t base_len = 0u, ext_len = 0u;
         int in_ext = 0;
-        while (*p && *p != '\\' && *p != '/') {
+        while (*p && *p != '\\') {
+            if (*p == '/') return S5_ERR_INVAL;
             if (*p == '.') {
                 if (in_ext || base_len == 0u) return S5_ERR_INVAL;
                 in_ext = 1;
@@ -232,7 +232,8 @@ int s5_file_validate_83(const char *path) {
             p++;
         }
         if (base_len == 0u) return S5_ERR_INVAL;
-        if (*p == '\\' || *p == '/') {
+        if (in_ext && ext_len == 0u) return S5_ERR_INVAL; /* Reject trailing dot (e.g. A:\FOO.) */
+        if (*p == '\\') {
             if (in_ext) return S5_ERR_INVAL; /* Directory segments must not have extension */
             p++;
             if (*p == '\0') return S5_ERR_INVAL;
@@ -283,12 +284,19 @@ int s5_file_read(uint32_t fd, void *dst, uint32_t len, uint32_t *out_read) {
         uint32_t chunk = (len - total > sizeof(s_dma_buf)) ? (uint32_t)sizeof(s_dma_buf) : (len - total);
         s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, chunk);
         uint32_t stat[2] = { 0u, 0u };
-        if (s5_fw_fs_read(fd, s_dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u)
-            break;
-        s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, stat[1]);
-        for (uint32_t i = 0u; i < stat[1]; ++i) out[total + i] = s_dma_buf[i];
-        total += stat[1];
-        if (stat[1] < chunk) break;
+        uint32_t rrc = s5_fw_fs_read(fd, s_dma_buf, 0u, chunk, 0u, stat);
+        if (rrc != 0u) {
+            fs_io_unlock();
+            if (out_read) *out_read = total;
+            return S5_ERR_IO;
+        }
+        uint32_t got = stat[1];
+        if (got == 0u) break;
+        if (got > chunk) got = chunk;
+        s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, got);
+        for (uint32_t i = 0u; i < got; ++i) out[total + i] = s_dma_buf[i];
+        total += got;
+        if (got < chunk) break;
     }
     fs_io_unlock();
     if (out_read) *out_read = total;

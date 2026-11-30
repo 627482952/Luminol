@@ -13,6 +13,7 @@
  */
 #include "s5_plugin_abi.h"
 #include "netssh_inc/s5_ssh_proto.h"
+#include "netssh_inc/s5_ssh_cmds.h"
 
 #define FOURCC_NETSSH     0x4853534Eu /* "NSSH" */
 #define SSH_DEFAULT_PORT  2222
@@ -38,7 +39,9 @@ static int32_t   s_net_enable   = 0; /* Default OFF -> strict 0 overhead! */
 static int32_t   s_ssh_enable   = 1; /* Auto-listen when net layer enabled */
 static int32_t   s_ssh_port     = SSH_DEFAULT_PORT;
 static int32_t   s_listener_id  = -1;
-static uint32_t  s_prng_state   = 0x53354E54u;
+static uint32_t  s_rng_counter  = 0u;
+static uint8_t   s_rng_state[32];
+static uint8_t   s_custom_pass  = 0u;
 static char      s_cfg_pass[32];
 static uint8_t   s_host_seed[32];
 static SshServer s_ssh_srv;
@@ -71,11 +74,12 @@ static void netssh_append_ipv4(char *buf, uint32_t *pos, uint32_t cap, uint32_t 
 }
 
 static void netssh_load_cfg_pass(void) {
-    /* Default password, optionally overridden by A:\SSH.CFG or B:\SSH.CFG ("pass=...") */
+    /* Default password, optionally overridden by A:\SSH.CFG or B:\SSH.CFG (line starting with "pass=") */
     const char *def = SSH_DEFAULT_PASS;
     uint32_t n = 0u;
     while (def[n] && n + 1u < sizeof(s_cfg_pass)) { s_cfg_pass[n] = def[n]; n++; }
     s_cfg_pass[n] = '\0';
+    s_custom_pass = 0u;
 
     static const char *const PATHS[2] = { "A:\\SSH.CFG", "B:\\SSH.CFG" };
     char buf[128];
@@ -83,16 +87,27 @@ static void netssh_load_cfg_pass(void) {
         uint32_t got = 0u;
         if (s_api->file_read_all(PATHS[d], buf, sizeof(buf) - 1u, &got) == 0 && got > 5u) {
             buf[got] = '\0';
-            for (uint32_t i = 0u; i + 5u < got; ++i) {
-                if (buf[i]=='p' && buf[i+1]=='a' && buf[i+2]=='s' && buf[i+3]=='s' && buf[i+4]=='=') {
+            uint32_t i = 0u;
+            while (i < got) {
+                while (i < got && (buf[i] == ' ' || buf[i] == '\t')) i++;
+                if (i < got && buf[i] != '#' && buf[i] != ';' &&
+                    i + 5u < got &&
+                    buf[i]=='p' && buf[i+1]=='a' && buf[i+2]=='s' && buf[i+3]=='s' && buf[i+4]=='=') {
                     uint32_t j = 0u;
                     const char *p = buf + i + 5u;
-                    while (p[j] && p[j] != '\r' && p[j] != '\n' && p[j] != ' ' && j + 1u < sizeof(s_cfg_pass)) {
+                    while (p[j] && p[j] != '\r' && p[j] != '\n' && p[j] != ' ' && p[j] != '\t' &&
+                           j + 1u < sizeof(s_cfg_pass)) {
                         s_cfg_pass[j] = p[j];
                         j++;
                     }
-                    if (j > 0u) { s_cfg_pass[j] = '\0'; return; }
+                    if (j > 0u) {
+                        s_cfg_pass[j] = '\0';
+                        s_custom_pass = 1u;
+                        return;
+                    }
                 }
+                while (i < got && buf[i] != '\n') i++;
+                if (i < got && buf[i] == '\n') i++;
             }
         }
     }
@@ -139,29 +154,67 @@ static void be_on_reboot(void *ctx) {
     s_api->hw_cold_reboot();
 }
 
+static void netssh_reseed_rng(void) {
+    /* Forward-secret SHA-256 sponge reseed combining:
+     *   - Previous 32B secret state
+     *   - Per-body unique factory calibration (eep_adj @ 0x062E0000, first 64 B)
+     *   - CPU3 Linux /dev/urandom 32B seed from SHM (only touched when net is enabled)
+     *   - Hardware 1ms RTOS tick @ 0x08AB6398 + monotonic counter */
+    uint8_t mix[136];
+    uint32_t tick = *(const volatile uint32_t *)(uintptr_t)0x08AB6398u;
+    s_rng_counter++;
+    ssh_memcpy(mix + 0, s_rng_state, 32u);
+    ssh_wr32le(mix + 32, tick);
+    ssh_wr32le(mix + 36, s_rng_counter);
+    const volatile uint8_t *eep = (const volatile uint8_t *)(uintptr_t)0x062E0000u;
+    for (uint32_t i = 0u; i < 64u; ++i) mix[40u + i] = eep[i];
+    if (s_api && s_api->net_is_enabled()) {
+        const volatile S5NetShmHdr *hdr = (const volatile S5NetShmHdr *)(uintptr_t)S5_NET_SHM_PHYS_ADDR;
+        if (hdr->magic == S5_NET_SHM_MAGIC && hdr->linux_ready) {
+            for (uint32_t i = 0u; i < 32u; ++i) mix[104u + i] = hdr->entropy[i];
+        } else {
+            ssh_memcpy(mix + 104, s_host_seed, 32u);
+        }
+    } else {
+        ssh_memcpy(mix + 104, s_host_seed, 32u);
+    }
+    s_api->fw_sha256(mix, sizeof(mix), s_rng_state);
+    ssh_memset(mix, 0u, sizeof(mix));
+}
+
 static void be_get_random(void *ctx, uint8_t *dst, uint32_t len) {
     (void)ctx;
-    /* Mix hardware 1ms RTOS tick @ 0x08AB6398 & PRNG via SHA-256 */
-    uint8_t mix[40];
-    uint32_t tick = *(const volatile uint32_t *)(uintptr_t)0x08AB6398u;
-    ssh_wr32le(mix + 0, s_prng_state);
-    ssh_wr32le(mix + 4, tick);
-    ssh_memcpy(mix + 8, s_host_seed, 32u);
+    /* Forward-secret SHA-256 CTR/sponge: each block derives output and immediately
+     * ratchets s_rng_state with domain separation so plaintext KEXINIT cookie can
+     * never invert or predict subsequent ephemeral X25519 keys. */
+    netssh_reseed_rng();
+    uint8_t blk_in[40], digest[32];
     uint32_t off = 0u;
     while (off < len) {
-        s_prng_state = s_prng_state * 1664525u + 1013904223u + tick;
-        ssh_wr32le(mix + 0, s_prng_state);
-        uint8_t digest[32];
-        s_api->fw_sha256(mix, sizeof(mix), digest);
+        s_rng_counter++;
+        ssh_memcpy(blk_in, s_rng_state, 32u);
+        ssh_wr32le(blk_in + 32, s_rng_counter);
+        ssh_wr32le(blk_in + 36, 0x4F555431u); /* "OUT1" */
+        s_api->fw_sha256(blk_in, sizeof(blk_in), digest);
         uint32_t take = (len - off > 32u) ? 32u : (len - off);
         ssh_memcpy(dst + off, digest, take);
         off += take;
+        /* Ratchet internal state so disclosed output cannot recover future outputs */
+        ssh_wr32le(blk_in + 36, 0x524B5931u); /* "RKY1" */
+        s_api->fw_sha256(blk_in, sizeof(blk_in), s_rng_state);
     }
+    ssh_memset(blk_in, 0u, sizeof(blk_in));
+    ssh_memset(digest, 0u, sizeof(digest));
 }
 
 static void be_log_str(void *ctx, const char *msg) {
     (void)ctx;
     s_api->log_str(msg);
+}
+
+static int be_exec_ext(void *ctx, SshServer *srv, const char *verb, const char *arg, int from_shell) {
+    (void)ctx;
+    return s5_ssh_exec_ext(s_api, srv, verb, arg, from_shell);
 }
 
 /* ============================================================================
@@ -182,6 +235,7 @@ static void netssh_on_event(void *ctx, int32_t cid, uint32_t ev, const uint8_t *
         ssh_server_on_close(&s_ssh_srv, cid);
         s_api->ui_invalidate();
     } else if (ev == S5_NET_EV_TICK) {
+        s5_ssh_watch_tick();
         ssh_server_tick(&s_ssh_srv);
     }
 }
@@ -202,6 +256,7 @@ static void netssh_stop_listener(void) {
 
 static void netssh_apply_state(void) {
     if (!s_net_enable) {
+        s5_ssh_debug_cleanup(s_api);
         netssh_stop_listener();
         (void)s_api->net_set_enabled(0);
         return;
@@ -211,7 +266,7 @@ static void netssh_apply_state(void) {
         SshBackend be = {
             0, be_tcp_send, be_tcp_close,
             be_file_open, be_file_read, be_file_write, be_file_close,
-            be_on_reboot, be_get_random, be_log_str
+            be_on_reboot, be_get_random, be_log_str, be_exec_ext
         };
         ssh_server_init(&s_ssh_srv, &be, s_host_seed, s_cfg_pass);
         (void)s_api->net_set_enabled(1);
@@ -289,8 +344,7 @@ static void ui_fmt_status(void *ctx, char *buf, uint32_t cap) {
 static void ui_fmt_stats(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     uint32_t pos = 0u;
-    netssh_append_str(buf, &pos, cap, "口令:");
-    netssh_append_str(buf, &pos, cap, s_cfg_pass[0] ? s_cfg_pass : SSH_DEFAULT_PASS);
+    netssh_append_str(buf, &pos, cap, s_custom_pass ? "自定义口令" : "默认口令");
     netssh_append_str(buf, &pos, cap, " 会话:");
     netssh_append_u32(buf, &pos, cap, s_ssh_srv.total_sessions);
     netssh_append_str(buf, &pos, cap, " 命令:");
@@ -341,14 +395,29 @@ int s5_plugin_init(const S5CoreApi *api) {
         if (api->kv_get_i32(s_kv, "port", &v) == S5_KV_OK && v >= 22 && v <= 9999) s_ssh_port = v;
         uint32_t slen = 0u;
         if (api->kv_get_blob(s_kv, "hseed", s_host_seed, 32u, &slen) != S5_KV_OK || slen != 32u) {
-            for (uint32_t i = 0u; i < 32u; ++i)
-                s_host_seed[i] = (uint8_t)(0x53u ^ (i * 19u + 7u));
+            /* Derive unique per-camera Ed25519 host key seed from factory unique eep_adj
+             * (0x062E0000, 128B) + RTOS tick, then persist in KV for stable SSH fingerprint. */
+            uint8_t seed_in[136];
+            const volatile uint8_t *eep = (const volatile uint8_t *)(uintptr_t)0x062E0000u;
+            for (uint32_t i = 0u; i < 128u; ++i) seed_in[i] = eep[i];
+            uint32_t tick = *(const volatile uint32_t *)(uintptr_t)0x08AB6398u;
+            ssh_wr32le(seed_in + 128, tick);
+            ssh_wr32le(seed_in + 132, 0x484B4559u); /* "HKEY" */
+            api->fw_sha256(seed_in, sizeof(seed_in), s_host_seed);
+            ssh_memset(seed_in, 0u, sizeof(seed_in));
             (void)api->kv_set_blob(s_kv, "hseed", s_host_seed, 32u);
         }
     } else {
-        for (uint32_t i = 0u; i < 32u; ++i)
-            s_host_seed[i] = (uint8_t)(0x53u ^ (i * 19u + 7u));
+        uint8_t seed_in[136];
+        const volatile uint8_t *eep = (const volatile uint8_t *)(uintptr_t)0x062E0000u;
+        for (uint32_t i = 0u; i < 128u; ++i) seed_in[i] = eep[i];
+        uint32_t tick = *(const volatile uint32_t *)(uintptr_t)0x08AB6398u;
+        ssh_wr32le(seed_in + 128, tick);
+        ssh_wr32le(seed_in + 132, 0x484B4559u);
+        api->fw_sha256(seed_in, sizeof(seed_in), s_host_seed);
+        ssh_memset(seed_in, 0u, sizeof(seed_in));
     }
+    netssh_reseed_rng();
 
     /* Register Luminol L1 Tab "网络SSH" */
     S5UiHandle tab = api->ui_add_l1_tab("网络SSH", FOURCC_NETSSH);

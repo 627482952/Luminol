@@ -27,7 +27,7 @@ import time
 import zlib
 from pathlib import Path
 
-from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
+from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
@@ -139,21 +139,48 @@ def make_bl(pc: int, target: int) -> bytes:
 
 def audit_binary(elf_path: Path, su_files: list[Path], label: str, allow_neon: bool = False) -> tuple[int, dict[str, int], int]:
     syms: dict[str, int] = {}
+    map_syms: list[tuple[int, str]] = []
     with elf_path.open("rb") as f:
         elf = ELFFile(f)
+        text_idx = None
+        for idx, sec in enumerate(elf.iter_sections()):
+            if sec.name == ".text":
+                text_idx = idx
+                break
+        text_sec = elf.get_section_by_name(".text")
+        text_bytes, text_addr = text_sec.data(), text_sec["sh_addr"]
+        text_end = text_addr + len(text_bytes)
         for s in elf.get_section_by_name(".symtab").iter_symbols():
             if s.name:
                 syms[s.name] = s["st_value"]
-        text_sec = elf.get_section_by_name(".text")
-        text_bytes, text_addr = text_sec.data(), text_sec["sh_addr"]
+                if s["st_shndx"] == text_idx and (
+                    s.name in ("$t", "$a", "$d") or s.name.startswith(("$t.", "$a.", "$d."))
+                ):
+                    map_syms.append((s["st_value"], s.name[:2]))
 
-    md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
-    for insn in md.disasm(text_bytes, text_addr):
-        m = insn.mnemonic.lower()
-        if not allow_neon and m.startswith(("v", "fld", "fst", "fcp", "fcv", "fmu", "fad", "fsu", "fdi")):
-            raise RuntimeError(f"[{label}] Zero-FPU Gate FAILED at 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str}")
-        if m == "blx" and insn.op_str.strip().startswith("#"):
-            raise RuntimeError(f"[{label}] Zero-ARM-BLX Gate FAILED at 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str}")
+    map_syms.sort(key=lambda x: x[0])
+    if not map_syms:
+        ranges = [(text_addr, text_end, "$t")]
+    else:
+        ranges = []
+        for i, (addr, kind) in enumerate(map_syms):
+            end = map_syms[i + 1][0] if i + 1 < len(map_syms) else text_end
+            if end > addr:
+                ranges.append((max(addr, text_addr), min(end, text_end), kind))
+
+    md_t = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
+    md_a = Cs(CS_ARCH_ARM, CS_MODE_ARM)
+    for start, end, kind in ranges:
+        if kind == "$d" or end <= start:
+            continue
+        md = md_a if kind == "$a" else md_t
+        chunk = text_bytes[start - text_addr : end - text_addr]
+        for insn in md.disasm(chunk, start):
+            m = insn.mnemonic.lower()
+            if not allow_neon and m.startswith(("v", "fld", "fst", "fcp", "fcv", "fmu", "fad", "fsu", "fdi")):
+                raise RuntimeError(f"[{label}] Zero-FPU Gate FAILED at 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str}")
+            if m == "blx" and insn.op_str.strip().startswith("#"):
+                raise RuntimeError(f"[{label}] Zero-ARM-BLX Gate FAILED at 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str}")
 
     max_stk = 0
     for p in su_files:
@@ -473,6 +500,7 @@ def main() -> None:
             "lut17.s5p\n"
             "v_patch.s5p\n"
             "# Optional plugins (uncomment to enable in Luminol):\n"
+            "# spktr.s5p   # SpektraFilm 81-wl engine (mutually exclusive with lut17.s5p; needs A:\\SPK\\)\n"
             "# sfx.s5p\n"
             "# netssh.s5p  # Wi-Fi SSH-2.0 (reboot/get_file/send_file; requires S5___V29_DEVKIT_NET.bin)\n"
             "# neontst.s5p\n"
