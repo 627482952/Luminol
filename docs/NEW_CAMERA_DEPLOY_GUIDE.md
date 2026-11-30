@@ -1,6 +1,7 @@
 # 全新 DC-S5 (MC801 V2.90) 新机部署与应急救砖指南
 
-> **适用对象**：拿到一台**全新原厂 V2.90** Panasonic Lumix DC-S5（`MC801`），从零完成 **EEPROM 校准备份 → SD 卡配卡与读回核验 → 纯 RAM 首次解锁刷入 DevKit 底座 → 日常免拔电池热更新 → 通道 4 应急救砖** 全流程。  
+> **定位（唯一权威来源）**：拿到一台**全新原厂 V2.90** Panasonic Lumix DC-S5（`MC801`），从零完成 **EEPROM 校准备份 → SD 卡配卡与读回核验 → 纯 RAM 首次解锁刷入 DevKit 底座 → 日常免拔电池热更新 → 通道 4 应急救砖** 全流程。  
+> **文档路由**：总览见 [`README.md`](../README.md)，AI Agent 速查见 [`AGENTS.md`](../AGENTS.md)，工程铁律与排障见 [`DEVKIT_ENGINEERING_GUIDE.md`](DEVKIT_ENGINEERING_GUIDE.md)。  
 > **核心理念**：
 > - **NAND 底座只刷一次（3.0 外壳 → 2.0 实装机身）**：
 >   - **刷入外壳版本 `0x0300` (Ver 3.0)**，SD 卡刷机名 **`S5___V30.BIN`**：原厂 V2.90 机身看到 `3.0 > 2.9` **原生通过版本递增检查**允许升级；

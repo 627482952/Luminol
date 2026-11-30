@@ -1,9 +1,9 @@
-# Lumix S5 (MC801) V2.9 Safe Updater & Anti-Brick Gate (v2)
+# Lumix S5 (MC801) V2.9 Safe Updater & Anti-Brick Gate (v2.1)
 
 一套面向 **Panasonic Lumix DC-S5 (`MC801`) 官方 V2.9 固件** 的**零外部依赖**防变砖、防机身校准破坏工具链（已同步集成至 `Lumix_Tool`）：
 
-1. **PC 端强安全核验器（[verify_s5_v29_flash_safety.mjs](tools/verify_s5_v29_flash_safety.mjs)）**：基于官方 V2.9 基线完成容器头全字段与校准标志硬锁（`hdr[0x20..0x23] === 0x00010004`、`fmt_ver === 0x200`、`count === 48`）、全 48 分区元数据硬锁（`name[12]` / `rel_off` / `size` / `flash_addr` / `enc` / `rsv`）、5 轮 AES-128-CBC 解密与 SHA-256、**23 个不可解锁硬锁分区**（含 `usbcharge` 外部 STM32 充电 MCU、`storage` 布局锚点、全部 EEPROM 校准与 6 个持久化数据库）、**24 个受限分区默认严格锁定**、9 项运行期头魔数强检、**47 个 `03_program.bin` 核心保护区（1.97 MB）**、以及机内硬门禁指纹与开关校验。
-2. **机内 Safe-To-Flash 硬门禁 v2 构建器（[build_s5_v29_safe_updater.mjs](tools/build_s5_v29_safe_updater.mjs)）**：严格从官方原厂 `S5___V29.bin` 出发，在 `0x070F8000` 保留槽植入 **5,144 B** 机内硬门禁 v2（其余 47/48 分区 0 字节差异）。**常规菜单/服务模式更新**由相机 CPU 亲自校验全部安全红线（允许移除或升级门禁，同时防误损共享钩子）；**通道 4 应急盲刷 (`MC801.upd`) 与附件 UPD v2 解包器自动直通跳过本门禁**，支持纯离线随时刷回 100% 官方原厂 `S5___V29.bin` 或应急救砖包。
+1. **PC 端强安全核验器（[verify_s5_v29_flash_safety.mjs](tools/verify_s5_v29_flash_safety.mjs)）**：基于官方 V2.9 基线完成容器头全字段与校准标志硬锁（`hdr[0x20..0x23] === 0x00010004`、`fmt_ver === 0x200`、`count === 48`）、全 48 分区元数据硬锁（`name[12]` / `rel_off` / `size` / `flash_addr` / `enc` / `rsv`）、5 轮 AES-128-CBC 解密与 SHA-256、**23 个不可解锁硬锁分区**（含 `usbcharge` 外部 STM32 充电 MCU、`storage` 布局锚点、全部 EEPROM 校准与 6 个持久化数据库）、**24 个受限分区默认严格锁定**、9 项运行期头魔数强检、**48 个 `03_program.bin` 核心保护区（`1,965,678 B`，在 `0x063B0000/02` 豁免 4 B 机身显示版本并强检 `<= 0x0290`）**、以及机内硬门禁指纹与开关校验。
+2. **机内 Safe-To-Flash 硬门禁 v2.1 构建器（[build_s5_v29_safe_updater.mjs](tools/build_s5_v29_safe_updater.mjs)）**：严格从官方原厂 `S5___V29.bin` 出发，在 `0x070F8000` 保留槽植入 **5,224 B** 机内硬门禁 v2.1（其余 47/48 分区 0 字节差异）。**常规菜单/服务模式更新**由相机 CPU 亲自校验全部安全红线（允许移除或升级门禁，同时防误损共享钩子）；**通道 4 应急盲刷 (`MC801.upd`) 与附件 UPD v2 解包器自动直通跳过本门禁**，支持纯离线随时刷回 100% 官方原厂 `S5___V29.bin` 或应急救砖包。
 3. **实机单 bit 拒刷验证包生成器（[make_1bit_reject_test.mjs](tools/make_1bit_reject_test.mjs)）**：生成一个仅在救砖保护区翻转 1 bit 且合法重算 CRC32/SHA-256 的无害测试包，用于**通过常规菜单更新（拔掉 USB 线）**实机验证机内门禁是否生效（注意：通道 4 已设计为无限制直通，切勿用通道 4 测试拦截）。
 
 ---
