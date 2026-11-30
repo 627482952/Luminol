@@ -295,28 +295,36 @@ def main() -> None:
             p_amber = fb_pixel(g, FB0_PA, 300, 125)
             p_blue = fb_pixel(g, FB0_PA, 500, 56)
             assert p_bg1 != 0x010101FF and p_bg2 != 0x010101FF, f"Official menu bg not blended: {hex(p_bg1)}, {hex(p_bg2)}"
+            assert (p_bg1 & 0xFF) == 0xFE and (p_bg2 & 0xFF) == 0xFE, f"Blended bg missing 0xFE sentinel tag: {hex(p_bg1)}, {hex(p_bg2)}"
             assert p_white == 0xFFFFFFFF, f"White text corrupted by smart blend: {hex(p_white)}"
             assert p_amber == 0xF0AD14FF, f"Amber highlight bar corrupted by smart blend: {hex(p_amber)}"
             assert p_blue == 0x1860D8FF, f"LUMIX blue header rule corrupted by smart blend: {hex(p_blue)}"
 
-            # Anti-double-tint + Translucent Frosted Zebra Stripe (0x111111FF) on partial redraw:
-            # Repaint a fresh official zebra-stripe row (y=160..210, x=450..850 = 0x111111FF)
-            # onto the already-blended FB0 -> fill_only=1 MUST blend 0x111111FF into frosted glass
-            # (brighter than pure-black row by gentle +12 lift, tinted by wallpaper) while leaving
-            # already-blended p_bg1 100% unchanged!
-            zebra_row = struct.pack("<I", 0x111111FF) * 32
-            g.wmem(FB0_PA + (170 * DMP_STRIDE + 500) * 4, zebra_row)
+            # Per-pixel 0xFE tag verification on partial redraws:
+            # 1) Fresh official zebra-stripe (0x111111FF) AND arbitrary dark panel (0x181818FF)
+            #    AND anti-aliased text halo (0x3C3C3CFF) MUST all blend cleanly & receive 0xFE tag!
+            # 2) Already-tagged 0xFE pixels (including pure-black 0x000000FE vignette corners!)
+            #    MUST remain 100% bit-exact untouched across repeated partial redraws!
+            g.wmem(FB0_PA + (170 * DMP_STRIDE + 500) * 4, struct.pack("<I", 0x111111FF) * 16)
+            g.wmem(FB0_PA + (172 * DMP_STRIDE + 500) * 4, struct.pack("<I", 0x181818FF) * 16)
+            g.wmem(FB0_PA + (174 * DMP_STRIDE + 500) * 4, struct.pack("<I", 0x3C3C3CFF) * 16)
+            # Simulate pure-black-corner vignette pixels tagged 0xFE at both old probe spots!
+            g.wmem(FB0_PA + (22 * DMP_STRIDE + 880) * 4, struct.pack("<I", 0x000000FE))
+            g.wmem(FB0_PA + (355 * DMP_STRIDE + 60) * 4, struct.pack("<I", 0x000000FE))
+            p_mid_before = fb_pixel(g, FB0_PA, 400, 400)
             vq.run_thumb(g, VA_PB1_COMP_0, 0x0A002FF0, {VA_PB1_COMP_0 + 4}, h, r0=VA_PAGE_STRUCT, r1=0, r2=0, r3=0)
-            assert fb_pixel(g, FB0_PA, 880, 22) == p_bg1, "Repeated partial redraw double-tinted background!"
-            p_zebra = fb_pixel(g, FB0_PA, 510, 170)
-            assert p_zebra != 0x111111FF, "Partial redraw left official zebra-stripe (0x111111FF) opaque unblended!"
-            zr, zg, zb = (p_zebra >> 24) & 0xFF, (p_zebra >> 16) & 0xFF, (p_zebra >> 8) & 0xFF
-            assert max(zr, zg, zb) > 17 and (max(zr, zg, zb) - min(zr, zg, zb) > 0), (
-                f"Zebra stripe not frosted-tinted by wallpaper: {hex(p_zebra)}"
-            )
-            # Repeating once more MUST NOT double-tint the frosted zebra stripe!
+            assert fb_pixel(g, FB0_PA, 400, 400) == p_mid_before, "Dark-corner 0xFE vignette caused double-tint on center!"
+            p_zebra = fb_pixel(g, FB0_PA, 504, 170)
+            p_panel = fb_pixel(g, FB0_PA, 504, 172)
+            p_halo  = fb_pixel(g, FB0_PA, 504, 174)
+            assert (p_zebra & 0xFF) == 0xFE and p_zebra != 0x111111FE, f"Zebra 0x111111FF not blended: {hex(p_zebra)}"
+            assert (p_panel & 0xFF) == 0xFE and p_panel != 0x181818FE, f"Dark panel 0x181818FF not blended: {hex(p_panel)}"
+            assert (p_halo & 0xFF)  == 0xFE and p_halo  != 0x3C3C3CFE, f"AA halo 0x3C3C3CFF not smoothly blended: {hex(p_halo)}"
+            # Repeating once more MUST NOT drift any of them!
             vq.run_thumb(g, VA_PB1_COMP_0, 0x0A002FF0, {VA_PB1_COMP_0 + 4}, h, r0=VA_PAGE_STRUCT, r1=0, r2=0, r3=0)
-            assert fb_pixel(g, FB0_PA, 510, 170) == p_zebra, "Frosted zebra stripe drifted on second partial redraw!"
+            assert fb_pixel(g, FB0_PA, 504, 170) == p_zebra
+            assert fb_pixel(g, FB0_PA, 504, 172) == p_panel
+            assert fb_pixel(g, FB0_PA, 504, 174) == p_halo
 
             # All official dark menus (e.g. dark submenu with NO LUMIX blue lines, still has 0xFF010101 marker)
             submenu_fb = np.full((BG_H, DMP_STRIDE), 0x010101FF, dtype=np.uint32)

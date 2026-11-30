@@ -242,52 +242,29 @@ static int bg_load_sd_slot(uint32_t slot_1_to_8) {
  * Fast Official Dark-Menu Detection & ARMv7 NEON Cached Smart-Blend Kernel
  * ============================================================================ */
 
-static inline int is_unblended_bg_px(uint32_t px) {
-    if ((px & 0xFFu) < 0xF8u) return 0;
-    uint32_t r = (px >> 24) & 0xFFu;
-    uint32_t g = (px >> 16) & 0xFFu;
-    uint32_t b = (px >> 8)  & 0xFFu;
-    if (r <= 2u && g <= 2u && b <= 2u) return 1;      /* 0x000000 / 0x010101 base black */
-    if (r == 17u && g == 17u && b == 17u) return 1;   /* 0x111111 official zebra stripe */
-    return 0;
-}
-
-/* Strict 4-corner full-screen opaque gate + 2-point fresh-frame probe (0xRRGGBBAA, stride 1024):
- *   - ALL 4 extreme corners (4,4), (955,4), (4,635), (955,635) MUST have alpha >= 0xF0!
- *     In LiveView / Video Recording, transparent corners fail immediately (even if an opaque
- *     AF box sits at center (480,320) or icons sit at edges -> 0% NEON/DDR false-positive drain!).
- *   - bit0: unblended official bg at (880, 22)  [header right]
- *   - bit1: unblended official bg at (60, 355)  [left rail lower]
- *   - bit2: confirmed full-screen opaque official dark menu */
-static uint32_t dark_menu_probe_mask(const volatile uint32_t *fb_nc) {
+static int is_fullscreen_opaque_menu(const volatile uint32_t *fb_nc) {
+    /* ALL 4 extreme corners (4,4), (955,4), (4,635), (955,635) MUST have alpha >= 0xF0
+     * (matches both fresh DMP 0xFF and menu_bg-tagged 0xFE, rejects transparent LiveView/HUD!). */
     uint32_t c0 = fb_nc[4u   * DMP_FB_STRIDE + 4u];
     uint32_t c1 = fb_nc[4u   * DMP_FB_STRIDE + 955u];
     uint32_t c2 = fb_nc[635u * DMP_FB_STRIDE + 4u];
     uint32_t c3 = fb_nc[635u * DMP_FB_STRIDE + 955u];
-    if (((c0 & c1 & c2 & c3) & 0xF0u) != 0xF0u)
-        return 0u; /* Transparent LiveView / HUD frame: skip 100%! */
-
-    uint32_t p1 = fb_nc[22u  * DMP_FB_STRIDE + 880u];
-    uint32_t p2 = fb_nc[355u * DMP_FB_STRIDE + 60u];
-    uint32_t m = 4u;
-
-    if (is_unblended_bg_px(p1)) m |= 1u;
-    if (is_unblended_bg_px(p2)) m |= 2u;
-    return m;
+    return (((c0 & c1 & c2 & c3) & 0xF0u) == 0xF0u) ? 1 : 0;
 }
 
 /* Blend one 960-pixel row in cached RAM using ARMv7 NEON (8 pixels/iter, 120 iters).
- * Returns 1 if any pixel in the row was modified (so caller skips DCCMVAC on clean rows!).
- * FB word layout in memory (little-endian 0xRRGGBBAA): bytes [A, B, G, R]. */
+ * Per-pixel alpha=0xFE sentinel eliminates heuristic probes & fill_only branching:
+ *   - da == 0xFF : freshly rendered opaque DMP pixel -> apply full smooth smart-blend, tag 0xFE
+ *   - da == 0xFE : already blended on a prior frame -> skip 100% (0 double-tint even on dark wallpapers!)
+ *   - da <  0xFE : transparent LiveView pixel -> skip 100%
+ * Returns 1 if any pixel in the row was modified (caller skips DCCMVAC on clean rows). */
 __attribute__((optimize("O3")))
 static uint32_t blend_row_neon(uint32_t *drow, const uint16_t *srow,
-                               uint8_t alpha, uint8_t slope_q7, uint32_t fill_only) {
-    const uint8x8_t v_f0    = vdup_n_u8(0xF0u);
+                               uint8_t alpha, uint8_t slope_q7) {
     const uint8x8_t v_ff    = vdup_n_u8(0xFFu);
+    const uint8x8_t v_fe    = vdup_n_u8(0xFEu);
     const uint8x8_t v_96    = vdup_n_u8(96u);
     const uint8x8_t v_28    = vdup_n_u8(28u);
-    const uint8x8_t v_2     = vdup_n_u8(2u);
-    const uint8x8_t v_17    = vdup_n_u8(17u);
     const uint8x8_t v_alpha = vdup_n_u8(alpha);
     const uint8x8_t v_slope = vdup_n_u8(slope_q7);
     const uint8x8_t v_f8    = vdup_n_u8(0xF8u);
@@ -303,36 +280,31 @@ static uint32_t blend_row_neon(uint32_t *drow, const uint16_t *srow,
 
         uint8x8x4_t d = vld4_u8((const uint8_t *)(drow + x));
         uint8x8_t da = d.val[0];
+
+        /* Fast exit when all 8 pixels are already tagged 0xFE or transparent */
+        uint8x8_t m_fresh = vceq_u8(da, v_ff);
+        if (vget_lane_u64(vreinterpret_u64_u8(m_fresh), 0) == 0ULL)
+            continue;
+
         uint8x8_t db = d.val[1];
         uint8x8_t dg = d.val[2];
         uint8x8_t dr = d.val[3];
-
         uint8x8_t mx = vmax_u8(vmax_u8(dr, dg), db);
-        uint8x8_t m_opaq = vcge_u8(da, v_f0);
 
-        uint8x8_t eff_a;
-        if (fill_only) {
-            /* Partial redraw: refill BOTH freshly cleared black rows (mx <= 2) AND
-             * official alternating zebra-stripe bars (0x111111: R==17 && G==17 && B==17)
-             * into translucent frosted glass stripes, while never double-tinting! */
-            uint8x8_t m_base  = vcle_u8(mx, v_2);
-            uint8x8_t m_zebra = vand_u8(vand_u8(vceq_u8(dr, v_17), vceq_u8(dg, v_17)), vceq_u8(db, v_17));
-            uint8x8_t m_fresh = vand_u8(m_opaq, vorr_u8(m_base, m_zebra));
-            eff_a = vand_u8(v_alpha, m_fresh);
-        } else {
-            /* Smart text protection: mx >= 96 -> 0; 28 < mx < 96 -> smooth ramp; mx <= 28 -> alpha */
-            uint8x8_t mx_c = vmax_u8(mx, v_28);
-            uint8x8_t rem  = vqsub_u8(v_96, mx_c);
-            uint8x8_t ramp = vqshrn_n_u16(vmull_u8(rem, v_slope), 7);
-            eff_a = vand_u8(vmin_u8(v_alpha, ramp), m_opaq);
-        }
+        /* Unified smooth smart text-protection (full & partial redraws alike):
+         *   mx >= 96     -> 0 (crisp white/gray text, blue icons, amber highlight untouched)
+         *   28 < mx < 96 -> smooth Q7 anti-aliased edge ramp
+         *   mx <= 28     -> full alpha (0x000000 black, 0x111111 frosted zebra, any dark panel) */
+        uint8x8_t mx_c  = vmax_u8(mx, v_28);
+        uint8x8_t rem   = vqsub_u8(v_96, mx_c);
+        uint8x8_t ramp  = vqshrn_n_u16(vmull_u8(rem, v_slope), 7);
+        uint8x8_t eff_a = vand_u8(vmin_u8(v_alpha, ramp), m_fresh);
 
-        /* Fast skip when all 8 pixels are bright text, transparent, or already tinted */
         if (vget_lane_u64(vreinterpret_u64_u8(eff_a), 0) == 0ULL)
             continue;
 
         /* Unpack 8 RGB565 wallpaper pixels -> 8-bit sr, sg, sb */
-        uint16x8_t p  = vld1q_u16(srow + x);
+        uint16x8_t p    = vld1q_u16(srow + x);
         uint8x8_t sr_hi = vand_u8(vshrn_n_u16(p, 8), v_f8);
         uint8x8_t sg6   = vand_u8(vshrn_n_u16(p, 5), v_3f);
         uint8x8_t sb5   = vand_u8(vmovn_u16(p), v_1f);
@@ -340,7 +312,7 @@ static uint32_t blend_row_neon(uint32_t *drow, const uint16_t *srow,
         uint8x8_t sg    = vorr_u8(vshl_n_u8(sg6, 2), vshr_n_u8(sg6, 4));
         uint8x8_t sb    = vorr_u8(vshl_n_u8(sb5, 3), vshr_n_u8(sb5, 2));
 
-        /* Exact (dst * (256 - eff_a) + src * eff_a) >> 8 with bit-exact bypass when eff_a == 0 */
+        /* Exact (dst * (256 - eff_a) + src * eff_a) >> 8; tag blended pixels alpha=0xFE */
         uint16x8_t a16   = vmovl_u8(eff_a);
         uint16x8_t inv16 = vsubq_u16(v_256, a16);
         uint8x8_t m_nz   = vtst_u8(eff_a, eff_a);
@@ -349,7 +321,7 @@ static uint32_t blend_row_neon(uint32_t *drow, const uint16_t *srow,
         uint8x8_t og_ = vshrn_n_u16(vmlaq_u16(vmull_u8(sg, eff_a), vmovl_u8(dg), inv16), 8);
         uint8x8_t ob_ = vshrn_n_u16(vmlaq_u16(vmull_u8(sb, eff_a), vmovl_u8(db), inv16), 8);
 
-        d.val[0] = vbsl_u8(m_nz, v_ff, da);
+        d.val[0] = vbsl_u8(m_nz, v_fe, da);
         d.val[1] = vbsl_u8(m_nz, ob_, db);
         d.val[2] = vbsl_u8(m_nz, og_, dg);
         d.val[3] = vbsl_u8(m_nz, or_, dr);
@@ -361,7 +333,7 @@ static uint32_t blend_row_neon(uint32_t *drow, const uint16_t *srow,
 }
 
 __attribute__((optimize("O3")))
-static void blend_official_menu_fb(uint32_t fb_low_va, uint32_t fill_only) {
+static void blend_official_menu_fb(uint32_t fb_low_va) {
     uint32_t *fb_cached = (uint32_t *)(uintptr_t)fb_low_va;
     const uint16_t *bg  = (const uint16_t *)(uintptr_t)S5_CAVE_MENUBG_POOL_ADDR;
 
@@ -387,7 +359,7 @@ static void blend_official_menu_fb(uint32_t fb_low_va, uint32_t fill_only) {
             uint32_t y = y0 + r;
             uint32_t *drow = fb_cached + y * DMP_FB_STRIDE;
             const uint16_t *srow = bg + y * BG_W;
-            if (blend_row_neon(drow, srow, alpha, slope_q7, fill_only)) {
+            if (blend_row_neon(drow, srow, alpha, slope_q7)) {
                 strip_dirty_mask |= (1u << r);
                 dirty_rows++;
             }
@@ -449,12 +421,10 @@ static void handle_page_compose(uint32_t page, uint32_t a1, uint32_t a2, uint32_
     uint32_t t1 = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
 
     uint32_t fb_nc = 0x80000000u | fb_low;
-    uint32_t mask = dark_menu_probe_mask((const volatile uint32_t *)(uintptr_t)fb_nc);
-    if ((mask & 0x07u) == 0u)
+    if (!is_fullscreen_opaque_menu((const volatile uint32_t *)(uintptr_t)fb_nc))
         return; /* Transparent frame (e.g. LiveView), never blend */
 
-    uint32_t fill_only = ((mask & 3u) == 3u) ? 0u : 1u;
-    blend_official_menu_fb(fb_low, fill_only);
+    blend_official_menu_fb(fb_low);
     uint32_t t2 = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
 
     s_last_finish_ms = t1 - t0;
