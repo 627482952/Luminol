@@ -10,6 +10,7 @@
 #include "s5_sdk.h"
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
+#include "s5_devlink.h"
 
 extern int s5_hook_test_thumb16_safe(uint16_t hw);
 extern int s5_hook_test_thumb32_safe(uint16_t hw1, uint16_t hw2);
@@ -557,10 +558,238 @@ static void test_kv_service(void) {
     assert(s5_kv_get_str(hb, "secret", v_str, sizeof(v_str), 0) == S5_KV_ERR_NOT_FOUND);
 }
 
+/* Mock Plugin Manager hooks for host DevLink transport tests (full ARMv7 .s5p hot-reload tested in L2 QEMU!) */
+static char     v_dl_last_push_name[32];
+static uint32_t v_dl_last_push_len = 0u;
+static uint8_t  v_dl_last_push_head[8];
+static char     v_dl_last_unload_name[32];
+static int      v_dl_push_rc = 0;
+
+int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_len,
+                       uint32_t *out_slot, uint32_t *out_load_base, int32_t *out_init_rc) {
+    strncpy(v_dl_last_push_name, name, sizeof(v_dl_last_push_name) - 1u);
+    v_dl_last_push_name[sizeof(v_dl_last_push_name) - 1u] = '\0';
+    v_dl_last_push_len = s5p_len;
+    uint32_t cpy = (s5p_len < sizeof(v_dl_last_push_head)) ? s5p_len : (uint32_t)sizeof(v_dl_last_push_head);
+    memcpy(v_dl_last_push_head, s5p_buf, cpy);
+    if (out_slot) *out_slot = 2u;
+    if (out_load_base) *out_load_base = 0x07140000u;
+    if (out_init_rc) *out_init_rc = 0;
+    return v_dl_push_rc;
+}
+
+int s5_plugin_unload(const char *name) {
+    strncpy(v_dl_last_unload_name, name, sizeof(v_dl_last_unload_name) - 1u);
+    v_dl_last_unload_name[sizeof(v_dl_last_unload_name) - 1u] = '\0';
+    return (strcmp(name, "missing.s5p") == 0) ? S5_ERR_INVAL : S5_OK;
+}
+
+uint32_t s5_plugin_arena_free_bytes(void) { return 524288u; }
+
+static S5PtpHdr v_ptp_cmd;
+static S5PtpHdr v_ptp_resp;
+static uint8_t  v_ptp_stage[4096];
+static uint8_t  v_ptp_tx_buf[4096];
+static uint32_t v_ptp_tx_len = 0u;
+static uint32_t v_ptp_resp_cnt = 0u;
+static uint32_t v_ptp_arm_cnt = 0u;
+static uint32_t v_ptp_fwd_cnt = 0u;
+
+static void *mock_get_tx(void) { return v_ptp_tx_buf; }
+static void  mock_send_data(void *buf, uint32_t len) { (void)buf; v_ptp_tx_len = len; }
+static void  mock_send_resp(void *buf) { (void)buf; v_ptp_resp_cnt++; }
+static void  mock_arm_out(void) { v_ptp_arm_cnt++; }
+static void  mock_fwd_stock(S5PtpMsg *m) { (void)m; v_ptp_fwd_cnt++; }
+
+static void dl_send_cmd(uint16_t op, uint32_t tid, uint32_t p0, uint32_t p1, uint32_t p2) {
+    memset(&v_ptp_cmd, 0, sizeof(v_ptp_cmd));
+    v_ptp_cmd.length   = 24u;
+    v_ptp_cmd.type     = 1u;
+    v_ptp_cmd.opcode   = op;
+    v_ptp_cmd.trans_id = tid;
+    v_ptp_cmd.param[0] = p0;
+    v_ptp_cmd.param[1] = p1;
+    v_ptp_cmd.param[2] = p2;
+    S5PtpMsg m = { 0u, 0u, S5_PTP_MSG_CMD, 0, 4u };
+    s5_devlink_handle_msg(&m);
+}
+
+static void dl_complete_data_in(void) {
+    S5PtpRxInfo done = { 1u, {0, 0, 0}, 0u, 0u };
+    S5PtpMsg m = { 0u, 0u, S5_PTP_MSG_DATA_DONE, &done, 4u };
+    s5_devlink_handle_msg(&m);
+}
+
+static void dl_complete_resp(void) {
+    S5PtpMsg m = { 0u, 0u, S5_PTP_MSG_RESP_DONE, 0, 4u };
+    s5_devlink_handle_msg(&m);
+}
+
+static void test_devlink_and_ownership(void) {
+    /* 1. Owner-tracked hook removal: slot 1 removed without touching core (-1) or slot 0 */
+    s5_hook_init();
+    S5HookId id_core = -1, id_p0 = -1, id_p1 = -1;
+    void *n_core = (void *)0x1111u, *n_p0 = (void *)0x2222u, *n_p1 = (void *)0x3333u;
+    s5_hook_set_loading_owner(-1);
+    assert(s5_hook_bl(0x064759C6u, (void *)0x07100101u, &id_core, &n_core) == S5_HOOK_OK);
+    s5_hook_set_loading_owner(0);
+    assert(s5_hook_bl(0x064759C6u, (void *)0x07100201u, &id_p0, &n_p0) == S5_HOOK_OK);
+    s5_hook_set_loading_owner(1);
+    assert(s5_hook_bl(0x064759C6u, (void *)0x07100301u, &id_p1, &n_p1) == S5_HOOK_OK);
+    s5_hook_set_loading_owner(-1);
+    assert(s5_hook_active_count() == 3u);
+    assert(s5_hook_remove_owner(1) == 1u);
+    assert(s5_hook_active_count() == 2u);
+    assert(s5_hook_remove_owner(0) == 1u);
+    assert(s5_hook_active_count() == 1u);
+    s5_hook_remove_all();
+
+    /* 2. Persistent ring log linearization */
+    s5_log_str("[test] line1\n");
+    s5_log_str("[test] line2\n");
+    char log_out[256];
+    uint32_t seq = 0u;
+    uint32_t ln = s5_log_read_linear(log_out, sizeof(log_out) - 1u, &seq);
+    log_out[ln] = '\0';
+    assert(seq >= 2u && strstr(log_out, "[test] line2") != 0);
+
+    /* 3. UI synthetic key injection */
+    s5_ui_init();
+    s5_ui_finalize_boot();
+    assert(!s5_ui_is_open());
+    s5_ui_inject_key(S5_UI_KEY_OPEN_PANEL);
+    assert(s5_ui_drain_injected_key() == 1 && s5_ui_is_open());
+    s5_ui_inject_key(S5_UI_KEY_CLOSE_PANEL);
+    assert(s5_ui_drain_injected_key() == 1 && !s5_ui_is_open());
+
+    /* 4. DevLink USB PTP state machine */
+    vsd_reset();
+    memset(&g_plugin_ledger, 0, sizeof(g_plugin_ledger));
+    g_plugin_ledger.magic = 0x474C5053u;
+    S5DevLinkTransport tr = {
+        .cmd_hdr      = &v_ptp_cmd,
+        .resp_hdr     = &v_ptp_resp,
+        .stage_buf    = v_ptp_stage,
+        .stage_cap    = (uint32_t)sizeof(v_ptp_stage),
+        .get_tx_buf   = mock_get_tx,
+        .send_data_in = mock_send_data,
+        .send_resp    = mock_send_resp,
+        .arm_data_out = mock_arm_out,
+        .fwd_stock    = mock_fwd_stock,
+    };
+    s5_devlink_init();
+    s5_devlink_set_transport(&tr);
+
+    /* Non-DevLink standard PTP opcode 0x1001 MUST pass directly to stock */
+    v_ptp_fwd_cnt = 0u;
+    dl_send_cmd(0x1001u, 1u, 0u, 0u, 0u);
+    assert(v_ptp_fwd_cnt == 1u);
+
+    /* PING (0x9D01) */
+    v_ptp_tx_len = 0u; v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_PING, 2u, 0u, 0u, 0u);
+    assert(v_ptp_tx_len == 12u + sizeof(S5DevLinkInfo));
+    S5DevLinkInfo info;
+    memcpy(&info, v_ptp_tx_buf + 12u, sizeof(info));
+    assert(info.magic == S5_DEVLINK_MAGIC && info.version == S5_DEVLINK_VERSION && info.arena_free_bytes == 524288u);
+    dl_complete_data_in();
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK && v_ptp_resp.trans_id == 2u);
+    dl_complete_resp();
+    assert(v_ptp_fwd_cnt == 2u); /* 0x0009C05B forwarded to stock for Bulk-OUT re-arm */
+
+    /* MEM_READ (0x9D04) MUST reject MMIO 0x70021000 */
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_MEM_READ, 3u, 0x70021000u, 64u, 0u);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_INVALID_PARAM);
+    dl_complete_resp();
+
+    /* PUSH_PLUGIN (0x9D05) across 2 USB Bulk-OUT chunks! */
+    v_ptp_arm_cnt = 0u; v_ptp_resp_cnt = 0u; v_dl_push_rc = 0;
+    dl_send_cmd(S5_PTP_OP_PUSH_PLUGIN, 4u, 0u, 44u, 0u);
+    assert(v_ptp_arm_cnt == 1u);
+    uint8_t chunk0[32];
+    memset(chunk0, 0, sizeof(chunk0));
+    uint32_t clen = 12u + 32u + 8u;
+    uint16_t ctype = 2u, cop = S5_PTP_OP_PUSH_PLUGIN;
+    uint32_t ctid = 4u;
+    memcpy(chunk0 + 0, &clen, 4u);
+    memcpy(chunk0 + 4, &ctype, 2u);
+    memcpy(chunk0 + 6, &cop, 2u);
+    memcpy(chunk0 + 8, &ctid, 4u);
+    memcpy(chunk0 + 12, "demo.s5p", 8u);
+    S5PtpRxInfo rx0 = { 0u, {0, 0, 0}, (uintptr_t)chunk0, 32u };
+    S5PtpMsg m0 = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx0, 4u };
+    s5_devlink_handle_msg(&m0);
+    assert(v_ptp_arm_cnt == 2u && v_ptp_resp_cnt == 0u);
+
+    uint8_t chunk1[20];
+    memset(chunk1, 0, sizeof(chunk1));
+    memcpy(chunk1 + 12, "S5P1DATA", 8u);
+    S5PtpRxInfo rx1 = { 1u, {0, 0, 0}, (uintptr_t)chunk1, 20u };
+    S5PtpMsg m1 = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx1, 4u };
+    s5_devlink_handle_msg(&m1);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK);
+    assert(strcmp(v_dl_last_push_name, "demo.s5p") == 0);
+    assert(v_dl_last_push_len == 8u && memcmp(v_dl_last_push_head, "S5P1DATA", 8u) == 0);
+    dl_complete_resp();
+
+    /* FILE_WRITE (0x9D09) MUST block MC801E.UPD, and allow A:\HELLO.TXT + FILE_READ roundtrip */
+    uint8_t fw_pkt[12 + 64 + 5];
+    memset(fw_pkt, 0, sizeof(fw_pkt));
+    clen = sizeof(fw_pkt); cop = S5_PTP_OP_FILE_WRITE; ctid = 5u;
+    memcpy(fw_pkt + 0, &clen, 4u); memcpy(fw_pkt + 4, &ctype, 2u);
+    memcpy(fw_pkt + 6, &cop, 2u);  memcpy(fw_pkt + 8, &ctid, 4u);
+    memcpy(fw_pkt + 12, "A:\\MC801E.UPD", 13u);
+    memcpy(fw_pkt + 12 + 64, "NOPE!", 5u);
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_FILE_WRITE, 5u, 69u, 0u, 0u);
+    S5PtpRxInfo rx_bad = { 1u, {0, 0, 0}, (uintptr_t)fw_pkt, (uint32_t)sizeof(fw_pkt) };
+    S5PtpMsg mb = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_bad, 4u };
+    s5_devlink_handle_msg(&mb);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_INVALID_PARAM);
+    dl_complete_resp();
+
+    memset(fw_pkt + 12, 0, 64u);
+    memcpy(fw_pkt + 12, "A:\\HELLO.TXT", 12u);
+    memcpy(fw_pkt + 12 + 64, "WORLD", 5u);
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_FILE_WRITE, 6u, 69u, 0u, 0u);
+    S5PtpRxInfo rx_ok = { 1u, {0, 0, 0}, (uintptr_t)fw_pkt, (uint32_t)sizeof(fw_pkt) };
+    S5PtpMsg mok = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_ok, 4u };
+    s5_devlink_handle_msg(&mok);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK);
+    dl_complete_resp();
+
+    /* SET_PATH + FILE_READ roundtrip */
+    uint8_t sp_pkt[12 + 64];
+    memset(sp_pkt, 0, sizeof(sp_pkt));
+    clen = sizeof(sp_pkt); cop = S5_PTP_OP_SET_PATH; ctid = 7u;
+    memcpy(sp_pkt + 0, &clen, 4u); memcpy(sp_pkt + 4, &ctype, 2u);
+    memcpy(sp_pkt + 6, &cop, 2u);  memcpy(sp_pkt + 8, &ctid, 4u);
+    memcpy(sp_pkt + 12, "A:\\HELLO.TXT", 12u);
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_SET_PATH, 7u, 0u, 0u, 0u);
+    S5PtpRxInfo rx_sp = { 1u, {0, 0, 0}, (uintptr_t)sp_pkt, (uint32_t)sizeof(sp_pkt) };
+    S5PtpMsg msp = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_sp, 4u };
+    s5_devlink_handle_msg(&msp);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK);
+    dl_complete_resp();
+
+    v_ptp_tx_len = 0u; v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_FILE_READ, 8u, 0u, 64u, 0u);
+    assert(v_ptp_tx_len == 12u + 5u && memcmp(v_ptp_tx_buf + 12u, "WORLD", 5u) == 0);
+    dl_complete_data_in();
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK && v_ptp_resp.param[0] == 5u);
+    dl_complete_resp();
+
+    s5_devlink_set_transport(0);
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
     test_kv_service();
-    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store & Prune\n");
+    test_devlink_and_ownership();
+    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + DevLink PTP\n");
     return 0;
 }

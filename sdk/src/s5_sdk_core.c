@@ -294,3 +294,32 @@ void s5_log_str(const char *msg) {
     }
 #endif
 }
+
+uint32_t s5_log_read_linear(char *dst, uint32_t cap, uint32_t *out_seq) {
+    if (out_seq) *out_seq = 0u;
+    if (!dst || cap == 0u) return 0u;
+#ifdef S5_HOST_TEST
+    const volatile S5RingLogHdr *hdr = (const volatile S5RingLogHdr *)s_host_ring;
+    const volatile uint8_t *body = (const volatile uint8_t *)(s_host_ring + sizeof(S5RingLogHdr));
+#else
+    const volatile S5RingLogHdr *hdr = (const volatile S5RingLogHdr *)(uintptr_t)S5_PERSIST_LOG_ADDR;
+    const volatile uint8_t *body = (const volatile uint8_t *)(uintptr_t)(S5_PERSIST_LOG_ADDR + sizeof(S5RingLogHdr));
+#endif
+    if (hdr->magic != S5_RING_LOG_MAGIC || hdr->capacity != S5_RING_LOG_CAP) {
+        dst[0] = '\0';
+        return 0u;
+    }
+    uint32_t head = hdr->head % S5_RING_LOG_CAP;
+    if (out_seq) *out_seq = hdr->seq;
+
+    /* Determine whether the ring has wrapped by checking if body[head] != 0 */
+    uint32_t start = (body[head] != 0u) ? head : 0u;
+    uint32_t avail = (body[head] != 0u) ? S5_RING_LOG_CAP : head;
+    uint32_t n = (avail < cap) ? avail : cap;
+    uint32_t skip = avail - n;
+    for (uint32_t i = 0u; i < n; ++i) {
+        uint8_t c = body[(start + skip + i) % S5_RING_LOG_CAP];
+        dst[i] = (c == 0u) ? ' ' : (char)c;
+    }
+    return n;
+}

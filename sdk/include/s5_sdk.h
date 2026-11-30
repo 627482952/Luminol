@@ -33,7 +33,8 @@ void s5_gfx_rect_rgba8(int32_t x, int32_t y, int32_t w, int32_t h,
                        uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 
 s5_key_t s5_decode_phys_key(const uint32_t *pkt);
-void s5_log_str(const char *msg);
+void     s5_log_str(const char *msg);
+uint32_t s5_log_read_linear(char *dst, uint32_t cap, uint32_t *out_seq);
 uint32_t s5_crc32_update(uint32_t crc, const uint8_t *buf, uint32_t len);
 uint32_t s5_crc32_fast(const uint8_t *buf, uint32_t len);
 

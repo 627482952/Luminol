@@ -470,6 +470,8 @@ void s5_ui_set_loading_owner(int32_t owner_slot) {
 
 void s5_ui_rollback_owner(int32_t owner_slot) {
     if (owner_slot < 0) return;
+    if (g_ui_state.dialog_open)
+        s5_ui_close_dialog();
     for (uint32_t i = 0u; i < S5_UI_MAX_ITEMS; ++i) {
         if (s_items[i].used && s_items[i].owner_slot == (int8_t)owner_slot) {
             s_items[i].used = 0u;
@@ -488,6 +490,24 @@ void s5_ui_rollback_owner(int32_t owner_slot) {
             s_huds[h].visible = 0u;
             if (g_ui_state.hud_count > 0u) g_ui_state.hud_count--;
         }
+    }
+    /* Ensure nav stack never references a removed plugin page */
+    int nav_broken = 0;
+    for (uint32_t d = 0u; d < g_ui_state.nav_depth && d < S5_UI_NAV_DEPTH; ++d) {
+        S5UiHandle pg = s_nav[d].page;
+        if (pg < 0 || (uint32_t)pg >= S5_UI_MAX_PAGES || !s_pages[pg].used) {
+            nav_broken = 1;
+            break;
+        }
+    }
+    if (nav_broken) {
+        g_ui_state.nav_depth = 1u;
+        s_nav[0].page = S5_UI_PAGE_ROOT;
+        s_nav[0].cursor = 0u;
+        s_nav[0].scroll_top = 0u;
+        s_l1_sel = 0u;
+        s_l2_sel = 0u;
+        s_focus_zone = S5_UI_FOCUS_L1;
     }
     ui_clamp_nav_top();
 }
@@ -1498,6 +1518,31 @@ void s5_ui_finalize_boot(void) {
     ui_sync_active_content_page(1);
 }
 
+/* ========================= SYNTHETIC KEY INJECTION (DEVLINK) ========================= */
+
+static volatile uint32_t s_injected_key = 0u;
+
+void s5_ui_inject_key(uint32_t key) {
+    s_injected_key = key;
+#ifndef S5_HOST_TEST
+    __asm__ volatile("dmb sy" ::: "memory");
+#endif
+}
+
+int s5_ui_drain_injected_key(void) {
+    uint32_t key = __sync_lock_test_and_set(&s_injected_key, 0u);
+    if (key == 0u) return 0;
+    if (key == S5_UI_KEY_OPEN_PANEL) {
+        s5_ui_open(S5_UI_PAGE_ROOT);
+        return 1;
+    }
+    if (key == S5_UI_KEY_CLOSE_PANEL) {
+        s5_ui_close(1);
+        return 1;
+    }
+    return s5_ui_handle_key(key);
+}
+
 /* ========================= PURE-C DYNAMIC HOOK CALLBACKS ========================= */
 
 #ifndef S5_HOST_TEST
@@ -1608,12 +1653,18 @@ static uint32_t ui_decode_phys_pkt(const uint32_t *pkt) {
     return 0u;
 }
 
+/* Weak hook for DevLink postboot5 self-healing (implemented in s5_devlink.c) */
+__attribute__((weak)) void s5_devlink_poll_heal(void) {}
+
 /* Entry #3: Physical key poll gate (0x06642F5C) — captures pkt=[sp+0x48] BEFORE 0x066BFD22/0x066ADCFC!
- * Drives L3 Live Ticker + postboot1 self-heal + hardware-proven direct button interception! */
+ * Drives L3 Live Ticker + postboot1/postboot5 self-heal + hardware-proven direct button interception! */
 static int __attribute__((used, noinline)) ui_hook_phys_gate_with_pkt(const uint32_t *pkt) {
     s_poll_seq++;
-    if ((s_poll_seq & 7u) == 0u)
+    if ((s_poll_seq & 7u) == 0u) {
         (void)ui_try_install_postboot1_hooks();
+        s5_devlink_poll_heal();
+    }
+    (void)s5_ui_drain_injected_key();
     s5_ui_on_poll_tick(S5_UI_POLL_TICK_MS);
 
     if ((g_ui_state.visible || g_ui_state.dialog_open) && pkt) {
