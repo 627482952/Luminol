@@ -52,12 +52,13 @@ SUITE_META = (
     ("lut17",  "L2", "~16s", "5 pixel-exact 17^3 LUT + Pass-2 dedup + date-stamp tests"),
     ("sfx",    "L2", " ~5s", "5 28-slot custom WAV SFX + DMA-safe focus mute + 3-plugin warm-reboot tests"),
     ("pvc03v", "L3", "~15s", "Full loader1->program->287-task RTOS->960x640 GUI + live DRAM/NAND audit"),
+    ("deploy", "L3", "~16s", "Offline SD staging/rescue/audit + live pvc03v SVC EEPROM backup & RAM unlock E2E"),
 )
 ALL_SUITES = tuple(s[0] for s in SUITE_META)
 TIER_MAP = {
     "all": ALL_SUITES,
     "l2": ("core", "neon", "vpatch", "lut17", "sfx"),
-    "l3": ("pvc03v",),
+    "l3": ("pvc03v", "deploy"),
 }
 
 
@@ -149,6 +150,17 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         cmd = [
             sys.executable, str(TOOLS_DIR / "test_pvc03v_fullchain.py"),
             "--firmware", str(args.firmware),
+            "--qemu", str(qemu_bin),
+        ]
+        if args.require_pvc03v:
+            cmd.append("--require-pvc03v")
+        return cmd
+    if suite == "deploy":
+        cmd = [
+            sys.executable, str(TOOLS_DIR / "test_deploy_e2e.py"),
+            "--firmware", str(args.firmware),
+            "--mod-bin", str(args.mod_bin),
+            "--mods-dir", str(args.mods_dir),
             "--qemu", str(qemu_bin),
         ]
         if args.require_pvc03v:

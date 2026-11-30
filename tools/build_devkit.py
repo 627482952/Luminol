@@ -313,7 +313,8 @@ def main() -> None:
     ap.add_argument("--arm-bin", type=Path, default=DEFAULT_ARM_BIN, help="Directory containing arm-none-eabi-gcc/objcopy (default: auto-detect PATH/S5_ARM_BIN)")
     ap.add_argument("--qemu", type=Path, default=DEFAULT_QEMU, help="Path to qemu-system-arm binary (default: auto-detect PATH/S5_QEMU)")
     ap.add_argument("--font", type=Path, default=None, help="Path to Source Han Sans SC / Noto Sans SC font (default: auto-detect or S5_FONT_PATH)")
-    ap.add_argument("--version-bcd", default="0x0300")
+    ap.add_argument("--version-bcd", default="0x0300", help="UPD container shell version BCD (default: 0x0300 = Ver 3.0 -> S5___V30.BIN)")
+    ap.add_argument("--body-ver-bcd", default="0x0200", help="Flashed 03_program.bin body display version BCD @ 0x063B0000/02 (default: 0x0200 = Ver 2.0 so stock V2.90 passes version gate)")
     ap.add_argument("--mod-only", action="store_true")
     ap.add_argument("--verify-only", action="store_true")
     ap.add_argument(
@@ -528,6 +529,18 @@ def main() -> None:
             prog[ldr_off:ldr_off + len(ldr_payload)] = ldr_payload
             prog[env_off:env_off + BOOT_ENV_CLEAR_SIZE] = b"\x00" * BOOT_ENV_CLEAR_SIZE
             prog[st_off:st_off + APP_STATE_CLEAR_SIZE] = b"\x00" * APP_STATE_CLEAR_SIZE
+            # Patch flashed body version @ 0x063B0000..0x063B0003 (default 0x0200 = Ver.2.0 so official S5___V29.bin natively passes version check)
+            body_ver = int(args.body_ver_bcd, 0)
+            if not (0 < body_ver <= 0x0290) or any(((body_ver >> s) & 0xF) > 9 for s in (0, 4, 8, 12)):
+                raise SystemExit(f"Invalid --body-ver-bcd '{args.body_ver_bcd}': must be non-zero legal BCD <= 0x0290")
+            body_ver_off = 0x063B0000 - PROG_BASE_LOW
+            cur_v0, cur_v1 = struct.unpack_from("<HH", prog, body_ver_off)
+            assert cur_v0 == 0x0290 and cur_v1 == 0x0290, (
+                f"Unexpected stock body version @ 0x063B0000: 0x{cur_v0:04X}/0x{cur_v1:04X}"
+            )
+            struct.pack_into("<HH", prog, body_ver_off, body_ver, body_ver)
+            print(f"[PASS] Patched 03_program.bin body display version @ 0x063B0000/02: 0x0290 -> 0x{body_ver:04X} (shell={args.version_bcd})")
+
             patched_prog = build_dir / "03_program_devkit.bin"
             patched_prog.write_bytes(prog)
 
@@ -568,7 +581,7 @@ def main() -> None:
     if args.with_plugin_tests or args.all_tests:
         extra_suites.extend(["neon", "vpatch", "lut17", "sfx"])
     if args.with_pvc03v or args.all_tests:
-        extra_suites.append("pvc03v")
+        extra_suites.extend(["pvc03v", "deploy"])
     if extra_suites:
         print(f"\n--- [Gate 5+] Extended Multi-Tier QEMU Suites ({', '.join(extra_suites)}) ---")
         subprocess.run([

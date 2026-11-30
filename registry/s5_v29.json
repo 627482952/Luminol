@@ -4,8 +4,8 @@
     "model": "MC801",
     "firmware_version": "2.90",
     "safe_updater_gate_va": "0x070F8000",
-    "safe_updater_gate_size": 5144,
-    "safe_updater_gate_sha256": "ef2559ce686d67843234b2c1ea8f4ebaf6a0fe452d1588df4466b4073b4951e1",
+    "safe_updater_gate_size": 5224,
+    "safe_updater_gate_sha256": "592421bf06e434da079623a1dba3c44259d3acd6ccdf3c3a1016778d7d9f5668",
     "domains": {
       "program":   { "low_va": "0x06280000", "high_va": "0x86280000", "size": "0x00FE7000", "component": "03_program.bin" },
       "postboot1": { "low_va": "0x07267000", "high_va": "0x87267000", "size": "0x00480000", "component": "05_postboot1.bin" },

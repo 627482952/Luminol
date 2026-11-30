@@ -19,11 +19,11 @@ node tools/build_s5_v29_safe_updater.mjs \
   --version-bcd 0x0300
 ```
 
-默认版（`--version-bcd 0x0300`）预期确定性校验值：
-- 机内门禁 v2 (`0x070F8000`, `5,144 B`) SHA-256：`ef2559ce686d67843234b2c1ea8f4ebaf6a0fe452d1588df4466b4073b4951e1`
-- 修改后 `03_program.bin` SHA-256：`c4ecc5ae8c0b70dc4de68f85e8323b6006cfad381d2ace29cf730d33eab14287`
-- 外层 CRC32：`0x3A39F700`
-- 整包 SHA-256：`c276590c4cba42de5b8e36a36313a8130924399df730ea20c8423e1d54729bd3`
+默认版（`--version-bcd 0x0300`，v2.1 门禁）预期确定性校验值：
+- 机内门禁 v2.1 (`0x070F8000`, `5,224 B`) SHA-256：`592421bf06e434da079623a1dba3c44259d3acd6ccdf3c3a1016778d7d9f5668`
+- 修改后 `03_program.bin` SHA-256：`72e4a3662907e2cbc751945ca952e7b39ce3448613cd3a6fc881e6b5ecc9e755`
+- 外层 CRC32：`0x3585E685`
+- 整包 SHA-256：`d54c3f20926f48d07a0ebc9d6f5655ae5722ac595bc90438032d81a826d3c0c9`
 
 ### 2. 校验任意待刷入固件包
 

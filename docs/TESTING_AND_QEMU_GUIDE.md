@@ -3,6 +3,7 @@
 > **定位**：`lumix-s5-devkit` 全链路自动化验证、双层 QEMU 仿真（L2 快速 HLE + L3 `pvc03v` 全启动链硬件模型）与失败取证排障的统一参考手册。  
 > **配套文档体系**：  
 > - **新手入门与构建流水线**：[PLUGIN_LIFECYCLE_GUIDE.md](PLUGIN_LIFECYCLE_GUIDE.md)  
+> - **全新 DC-S5 新机部署与应急救砖**：[NEW_CAMERA_DEPLOY_GUIDE.md](NEW_CAMERA_DEPLOY_GUIDE.md)  
 > - **核心工程与专项实战**：[DEVKIT_ENGINEERING_GUIDE.md](DEVKIT_ENGINEERING_GUIDE.md)  
 > - **硬件特性与原生固件架构**：[S5_HARDWARE_AND_FIRMWARE_ARCH.md](S5_HARDWARE_AND_FIRMWARE_ARCH.md)  
 > - **`pvc03v` 硬件模型构建与交互手册**：[qemu/README.md](../qemu/README.md)  
@@ -34,7 +35,8 @@ flowchart TB
 | **日常迭代单个 `.s5p` 插件** | `python3 tools/build_devkit.py --mod-only` | `~25s` |
 | **只复跑某 1～2 个 QEMU 套件** | `python3 tools/run_qemu_suite.py --only lut17,vpatch` | `~20s` |
 | **只跑 L2 快速 HLE 全套（5 套件 / 45 项）** | `python3 tools/run_qemu_suite.py --tier l2` | `~45s` |
-| **只跑 L3 `pvc03v` 全启动链冒烟** | `python3 tools/run_qemu_suite.py --tier l3 --require-pvc03v` | `~15s`（命中缓存） |
+| **只跑 L3 `pvc03v` 全启动链 + 部署 SVC 冒烟** | `python3 tools/run_qemu_suite.py --tier l3 --require-pvc03v` | `~30s`（命中缓存） |
+| **单独演练新机部署（离线 SD + 活体 `pvc03v` SVC）** | `python3 tools/run_qemu_suite.py --only deploy --require-pvc03v` | `~16s` |
 | **构建 + 顺带跑全部 L2 插件套件** | `python3 tools/build_devkit.py --mod-only --with-plugin-tests` | `~50s` |
 | **发版 / 提 PR 前四层全量闭环** | `python3 tools/build_devkit.py --all-tests` 或 `python3 tools/run_qemu_suite.py --require-pvc03v` | `~55s` |
 | **仅检查文档链接与事实防漂移** | `python3 tools/check_docs.py` | `< 1s` |
@@ -55,7 +57,7 @@ flowchart TB
 | **未装 `pvc03v` 时的行为** | 强制运行 | 自动输出 `[SKIP]` 并返回 `0`（不阻塞上游标准 QEMU 用户；传 `--require-pvc03v` 可设为强检） |
 
 > [!TIP]
-> 只要编译一次 `./qemu/build_qemu.sh`，生成的 `qemu/build/qemu-system-arm` 会被 `tools/qemu_common.py` **自动发现**，一套二进制即可同时驱动 L2 与 L3 全部 5 个套件。
+> 只要编译一次 `./qemu/build_qemu.sh`，生成的 `qemu/build/qemu-system-arm` 会被 `tools/qemu_common.py` **自动发现**，一套二进制即可同时驱动 L2 与 L3 全部 7 个套件。
 
 ---
 
