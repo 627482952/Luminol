@@ -51,6 +51,7 @@ VA_RTOS_SYSTIM_MS = 0x08AB6394
 VA_PB1_COMP_0 = 0x072895F8
 VA_PB1_COMP_1 = 0x0728962E
 VA_PB1_COMP_FN = 0x072890D8
+VA_DISP_ACTIVE_IDX = 0x0B14BFC0
 VA_PAGE_STRUCT = 0x0B352DE8
 VA_SURF_STRUCT = 0x0B352D38
 FB0_PA = 0x0DA0A800
@@ -266,8 +267,11 @@ def main() -> None:
             # Close Luminol UI so official menu compositor hook is active
             key(K_BACK)
 
-            # Set up real Panasonic page (0x0B352DE8) & surface (0x0B352D38) structs
+            # Set up real Panasonic page (0x0B352DE8) & surface (0x0B352D38) structs for Rear LCD (disp_idx=0, 960x640)
+            g.wmem(VA_DISP_ACTIVE_IDX, struct.pack("<I", 0))
             page_buf = bytearray(0x80)
+            struct.pack_into("<I", page_buf, 0x18, BG_W)
+            struct.pack_into("<I", page_buf, 0x1C, BG_H)
             struct.pack_into("<I", page_buf, 0x2C, VA_SURF_STRUCT)
             struct.pack_into("<I", page_buf, 0x74, 0xFF010101)
             struct.pack_into("<I", page_buf, 0x7C, 0xFF010101)
@@ -309,16 +313,36 @@ def main() -> None:
             assert p_sub_bg == p_bg1, f"Official dark submenu without blue lines was not blended: {hex(p_sub_bg)} != {hex(p_bg1)}"
             assert p_sub_txt == 0xFFFFFFFF, f"Submenu white text corrupted: {hex(p_sub_txt)}"
 
-            # LiveView zero-contamination: transparent FB1 + non-menu page marker (0) -> FB1 stays 100% 0
-            g.wmem(FB1_PA, b"\x00" * (BG_H * DMP_STRIDE * 4))
-            g.wmem(VA_SURF_STRUCT + 0x0E, struct.pack("<H", 1))
-            g.wmem(VA_PAGE_STRUCT + 0x74, struct.pack("<II", 0, 0))
-            g.wmem(VA_PAGE_STRUCT + 0x7C, struct.pack("<I", 0))
+            # LVF / EVF Auto-Disable: disp_idx=1 OR vis_w/vis_h=1024x768 MUST skip wallpaper cleanly!
+            g.wmem(FB0_PA, submenu_fb.tobytes())
+            g.wmem(VA_DISP_ACTIVE_IDX, struct.pack("<I", 1))  # Switch to LVF/EVF
             vq.run_thumb(g, VA_PB1_COMP_0, 0x0A002FF0, {VA_PB1_COMP_0 + 4}, h, r0=VA_PAGE_STRUCT, r1=0, r2=0, r3=0)
-            assert fb_pixel(g, FB1_PA, 480, 320) == 0, "LiveView FB1 was contaminated!"
+            assert fb_pixel(g, FB0_PA, 880, 22) == 0x010101FF, "Wallpaper did NOT auto-disable on LVF (disp_idx=1)!"
+
+            g.wmem(VA_DISP_ACTIVE_IDX, struct.pack("<I", 0))
+            g.wmem(VA_PAGE_STRUCT + 0x18, struct.pack("<II", 1024, 768))  # EVF 1024x768 viewport
+            vq.run_thumb(g, VA_PB1_COMP_0, 0x0A002FF0, {VA_PB1_COMP_0 + 4}, h, r0=VA_PAGE_STRUCT, r1=0, r2=0, r3=0)
+            assert fb_pixel(g, FB0_PA, 880, 22) == 0x010101FF, "Wallpaper did NOT auto-disable on 1024x768 viewport!"
+
+            # Return to Rear LCD (disp_idx=0, 960x640) -> wallpaper auto-resumes!
+            g.wmem(VA_PAGE_STRUCT + 0x18, struct.pack("<II", BG_W, BG_H))
+            vq.run_thumb(g, VA_PB1_COMP_0, 0x0A002FF0, {VA_PB1_COMP_0 + 4}, h, r0=VA_PAGE_STRUCT, r1=0, r2=0, r3=0)
+            assert fb_pixel(g, FB0_PA, 880, 22) == p_bg1, "Wallpaper failed to auto-resume on Rear LCD!"
+
+            # Hostile LiveView Power-Drain Test: stale 0xFF010101 marker + transparent FB1
+            # WITH opaque center AF box (480,320) & opaque top-right icon (880,22) -> 4-corner && gate MUST reject!
+            lv_fb = np.zeros((BG_H, DMP_STRIDE), dtype=np.uint32)
+            lv_fb[300:340, 460:500] = 0x010101FF  # Opaque dark center box
+            lv_fb[10:35, 860:900] = 0x010101FF    # Opaque dark top-right icon
+            g.wmem(FB1_PA, lv_fb.tobytes())
+            g.wmem(VA_SURF_STRUCT + 0x0E, struct.pack("<H", 1))
+            # Deliberately KEEP stale page+0x74 = 0xFF010101 just like real DC-S5 hardware in LiveView!
+            vq.run_thumb(g, VA_PB1_COMP_0, 0x0A002FF0, {VA_PB1_COMP_0 + 4}, h, r0=VA_PAGE_STRUCT, r1=0, r2=0, r3=0)
+            assert fb_pixel(g, FB1_PA, 480, 320) == 0x010101FF, "4-corner gate failed: LiveView opaque AF box was blended!"
+            assert fb_pixel(g, FB1_PA, 880, 22) == 0x010101FF, "4-corner gate failed: LiveView top-right icon was blended!"
             print(
-                f"[PASS] QEMU Test 3 (NEON Cached Smart-Blend @ 0x072895F8): bg tinted ({hex(p_bg1)}), "
-                f"white/amber/blue chrome 100% preserved, dark submenus enabled, anti-double-tint OK, LiveView 0 contamination!"
+                f"[PASS] QEMU Test 3 (NEON Cached Smart-Blend + LVF Auto-Disable + 4-Corner LiveView Guard): "
+                f"bg={hex(p_bg1)}, white/amber/blue preserved, LVF/1024x768 auto-off & LCD auto-resume OK, hostile LiveView 0% drain!"
             )
 
             # ------------------------------------------------------------------

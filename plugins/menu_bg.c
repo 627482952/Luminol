@@ -29,6 +29,7 @@
 #define DMP_FB_STRIDE          1024u
 #define DMP_FB0_PA             0x0DA0A800u
 #define DMP_FB1_PA             0x0DD0A800u
+#define VA_DISP_ACTIVE_IDX     0x0B14BFC0u /* 0=Rear LCD (960x640), 1=LVF/EVF (1024x768) */
 #define VA_RTOS_SYSTIM_MS      0x08AB6394u
 
 /* Verified MC801 V2.9 addresses (outside all 47 protected redlines) */
@@ -241,15 +242,24 @@ static int bg_load_sd_slot(uint32_t slot_1_to_8) {
  * Fast Official Dark-Menu Detection & ARMv7 NEON Cached Smart-Blend Kernel
  * ============================================================================ */
 
-/* Fast 2-pixel uncached probe on DMP framebuffer (0xRRGGBBAA words, stride 1024):
- *   bit0: opaque dark probe at (880, 22)   [header right]
- *   bit1: opaque dark probe at (60, 355)   [left rail lower]
- *   bit2: opaque probe at (480, 320)       [center opaque fallback for submenus] */
+/* Strict 4-corner full-screen opaque gate + 2-point fresh-frame probe (0xRRGGBBAA, stride 1024):
+ *   - ALL 4 extreme corners (4,4), (955,4), (4,635), (955,635) MUST have alpha >= 0xF0!
+ *     In LiveView / Video Recording, transparent corners fail immediately (even if an opaque
+ *     AF box sits at center (480,320) or icons sit at edges -> 0% NEON/DDR false-positive drain!).
+ *   - bit0: opaque dark probe at (880, 22)  [header right]
+ *   - bit1: opaque dark probe at (60, 355)  [left rail lower]
+ *   - bit2: confirmed full-screen opaque official dark menu */
 static uint32_t dark_menu_probe_mask(const volatile uint32_t *fb_nc) {
-    uint32_t p1 = fb_nc[22u * DMP_FB_STRIDE + 880u];
+    uint32_t c0 = fb_nc[4u   * DMP_FB_STRIDE + 4u];
+    uint32_t c1 = fb_nc[4u   * DMP_FB_STRIDE + 955u];
+    uint32_t c2 = fb_nc[635u * DMP_FB_STRIDE + 4u];
+    uint32_t c3 = fb_nc[635u * DMP_FB_STRIDE + 955u];
+    if (((c0 & c1 & c2 & c3) & 0xF0u) != 0xF0u)
+        return 0u; /* Transparent LiveView / HUD frame: skip 100%! */
+
+    uint32_t p1 = fb_nc[22u  * DMP_FB_STRIDE + 880u];
     uint32_t p2 = fb_nc[355u * DMP_FB_STRIDE + 60u];
-    uint32_t p3 = fb_nc[320u * DMP_FB_STRIDE + 480u];
-    uint32_t m = 0u;
+    uint32_t m = 4u;
 
     if ((p1 & 0xFFu) >= 0xF8u &&
         ((p1 >> 24) & 0xFFu) <= 32u &&
@@ -261,8 +271,6 @@ static uint32_t dark_menu_probe_mask(const volatile uint32_t *fb_nc) {
         ((p2 >> 16) & 0xFFu) <= 32u &&
         ((p2 >> 8) & 0xFFu) <= 32u)
         m |= 2u;
-    if ((p1 & 0xFFu) >= 0xF0u || (p2 & 0xFFu) >= 0xF0u || (p3 & 0xFFu) >= 0xF0u)
-        m |= 4u;
     return m;
 }
 
@@ -400,18 +408,24 @@ static void handle_page_compose(uint32_t page, uint32_t a1, uint32_t a2, uint32_
 
     if (s_bg_mode > 0 && s_bg_ready && page >= 0x06000000u && page < 0x40000000u &&
         (page & 3u) == 0u && !(s_api && s_api->ui_is_open && s_api->ui_is_open())) {
-        uint32_t surf = *(const volatile uint32_t *)(uintptr_t)(page + 0x2Cu);
-        if (surf >= 0x06000000u && surf < 0x40000000u && (surf & 3u) == 0u) {
-            uint32_t p74 = *(const volatile uint32_t *)(uintptr_t)(page + 0x74u);
-            uint32_t p7c = *(const volatile uint32_t *)(uintptr_t)(page + 0x7Cu);
-            if (is_dark_page_marker(p74) || is_dark_page_marker(p7c)) {
-                uint32_t idx = (uint32_t)*(const volatile uint16_t *)(uintptr_t)(surf + 0x0Eu);
-                uint32_t fb_pa = (idx != 0u)
-                    ? *(const volatile uint32_t *)(uintptr_t)(surf + 0x10u)
-                    : *(const volatile uint32_t *)(uintptr_t)(surf + 0x14u);
-                fb_low = fb_pa & 0x3FFFFFFFu;
-                if (fb_low == DMP_FB0_PA || fb_low == DMP_FB1_PA)
-                    eligible = 1;
+        /* Auto-disable when LVF/EVF (disp_idx != 0) or non-960x640 viewport (EVF 1024x768, HDMI) is active */
+        uint32_t disp_idx = *(const volatile uint32_t *)(uintptr_t)VA_DISP_ACTIVE_IDX;
+        uint32_t vis_w    = *(const volatile uint32_t *)(uintptr_t)(page + 0x18u);
+        uint32_t vis_h    = *(const volatile uint32_t *)(uintptr_t)(page + 0x1Cu);
+        if (disp_idx == 0u && vis_w == BG_W && vis_h == BG_H) {
+            uint32_t surf = *(const volatile uint32_t *)(uintptr_t)(page + 0x2Cu);
+            if (surf >= 0x06000000u && surf < 0x40000000u && (surf & 3u) == 0u) {
+                uint32_t p74 = *(const volatile uint32_t *)(uintptr_t)(page + 0x74u);
+                uint32_t p7c = *(const volatile uint32_t *)(uintptr_t)(page + 0x7Cu);
+                if (is_dark_page_marker(p74) || is_dark_page_marker(p7c)) {
+                    uint32_t idx = (uint32_t)*(const volatile uint16_t *)(uintptr_t)(surf + 0x0Eu);
+                    uint32_t fb_pa = (idx != 0u)
+                        ? *(const volatile uint32_t *)(uintptr_t)(surf + 0x10u)
+                        : *(const volatile uint32_t *)(uintptr_t)(surf + 0x14u);
+                    fb_low = fb_pa & 0x3FFFFFFFu;
+                    if (fb_low == DMP_FB0_PA || fb_low == DMP_FB1_PA)
+                        eligible = 1;
+                }
             }
         }
     }

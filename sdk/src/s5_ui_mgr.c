@@ -1616,7 +1616,10 @@ static void ui_hook_heartbeat(void) {
     if (hw != 0u) {
         if (!s_hw_ms_init || (hw - s_last_hb_ms) >= 50u) {
             s_last_hb_ms = hw;
-            s5_ui_on_poll_tick(0u);
+            if (g_ui_state.visible || g_ui_state.dialog_open ||
+                s_toast_msg[0] || g_ui_state.dirty || s5_ui_has_active_huds()) {
+                s5_ui_on_poll_tick(0u);
+            }
             if ((++s_hb_div & 7u) == 0u) {
                 (void)ui_try_install_postboot1_hooks();
                 s5_devlink_poll_heal();
