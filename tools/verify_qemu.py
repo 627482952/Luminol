@@ -1169,10 +1169,12 @@ def main() -> None:
             assert all(r["name"] != "neontst.s5p" for r in led["records"])
             print("[PASS] QEMU Test 5B (Explicit LIST.TXT + Unlisted Isolation): loaded=[lut17.s5p, v_patch.s5p], neontst.s5p untouched!")
 
-            # Verify all 3 lut17 hooks + 7 v_patch hooks are actively patched live!
-            for va, exp_b in {**stock_lut17_sites, **stock_vpatch_sites}.items():
-                assert g.rmem(va, 4) != exp_b, f"Expected live hook @ 0x{va:08X}!"
-            # Verify v_patch rec_time_limit hook returns 0 (unlimited)
+            # Verify all 3 lut17 hooks are live, while headless v_patch installs 0 video function hooks!
+            for va, exp_b in stock_lut17_sites.items():
+                assert g.rmem(va, 4) != exp_b, f"Expected live lut17 hook @ 0x{va:08X}!"
+            for va, exp_b in stock_vpatch_sites.items():
+                assert g.rmem(va, 4) == exp_b, f"Unexpected dynamic video hook @ 0x{va:08X}!"
+            # Verify headless v_patch runtime hot-patch @ 0x068261B6 makes 0x06826102 return 0 (unlimited)
             _, rtl_rv = run_thumb(g, 0x06826102, 0x0A002FF0, {RET_TRAP}, h, r0=0, lr=RET_TRAP)
             assert rtl_rv == 0, f"v_patch rec_time_limit expected 0, got {rtl_rv}"
 
@@ -1187,7 +1189,7 @@ def main() -> None:
             assert g.rmem(0x073636AC, 4) == stock_osdchr_bytes
             for va, exp_b in {**stock_lut17_sites, **stock_vpatch_sites}.items():
                 assert g.rmem(va, 4) == exp_b, f"core_shutdown failed to restore 0x{va:08X}!"
-            print("[PASS] QEMU Test 6 (Forward Load [lut17, v_patch] + 10 Live Hooks + Atomic Restore across program/pb1): 100% PASS!")
+            print("[PASS] QEMU Test 6 (Forward Load [lut17, v_patch] + 3 lut17 Hooks / 0 Video Hooks + Atomic Restore): 100% PASS!")
 
         # Test 7: Reversed LIST.TXT Order [v_patch.s5p, lut17.s5p]
         sd_7 = {
@@ -1321,19 +1323,13 @@ def main() -> None:
 
             # Phantom SET guard check + release tick
             def_gate(0x10); def_gate(0x00)
-            # Navigate L1: LEFT(LIST->L1) -> DOWN("LUT" -> "视频解锁") -> RIGHT(L1->L2) -> RIGHT(L2->LIST)
+            # Headless v_patch registers 0 UI tabs -> L1 has ["LUT", "全局设置"]!
+            # Navigate L1 -> "全局设置" -> L2 "插件列表" -> SET on row 0 (lut17.s5p) opens Plugin Detail Modal Dialog!
             def_gate(0x01); def_gate(0x08); def_gate(0x02); def_gate(0x02)
             paints_f1, imgs_f1 = len(canvas.paints), len(canvas.images)
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg_def_pre
             assert len(canvas.paints) == paints_f1 and len(canvas.images) == imgs_f1, "GPU handle leak!"
-            assert_inside_lcd_960x640("default_vpatch")
-            canvas.save_png(out_png_dir / "vpatch_ui.png", crop=(960, 640))
-
-            # Navigate L1 -> "全局设置" -> L2 "插件列表" -> SET on row 0 (lut17.s5p) opens Plugin Detail Modal Dialog!
-            def_gate(0x01); def_gate(0x01); def_gate(0x08); def_gate(0x02); def_gate(0x02)
-            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            assert canvas.snapshot_vg_state() == vg_def_pre
             assert_inside_lcd_960x640("default_global")
 
             def_gate(0x10)
@@ -1369,7 +1365,7 @@ def main() -> None:
                 g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
                 run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
 
-        # 11A: Fresh Boot #1 -> toggle lut17 row 0 & v_patch row 0 -> close (Slot A, gen=1), then re-open & toggle -> Slot B (gen=2)
+        # 11A: Fresh Boot #1 -> toggle lut17 row 0 -> close (Slot A, gen=1), then re-open & toggle -> Slot B (gen=2)
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t11a") as qb:
             g, h, _, _ = init_box(qb, sd_11)
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
@@ -1377,12 +1373,12 @@ def main() -> None:
             led11 = read_ledger(g, ledger_addr)
             assert led11["loaded_count"] == 2
 
-            # Open UI, release guard, toggle lut17 row 0 (启用直出LUT), go L1->"视频解锁"->L2->LIST, toggle v_patch row 0, Q -> flush Slot A (gen=1)
+            # Open UI, release guard, toggle lut17 row 0 (启用直出LUT), Q -> flush Slot A (gen=1)
             run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
-            press_phys(g, h, (0x00, 0x10, 0x01, 0x08, 0x02, 0x02, 0x10, 0x2000))
+            press_phys(g, h, (0x00, 0x10, 0x2000))
             kv11_a = read_kv_state(g, kv_state_addr)
             assert kv11_a["magic"] == 0x5453564B and kv11_a["generation"] == 1 and kv11_a["active_slot"] == 1
-            assert "A:\\S5_UD_A.BIN" in sd_11 and b"lut17" in sd_11["A:\\S5_UD_A.BIN"] and b"v_patch" in sd_11["A:\\S5_UD_A.BIN"]
+            assert "A:\\S5_UD_A.BIN" in sd_11 and b"lut17" in sd_11["A:\\S5_UD_A.BIN"]
 
             # Re-open UI, toggle again, Q -> flush Slot B (gen=2)
             run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
@@ -1398,7 +1394,7 @@ def main() -> None:
             kv11b = read_kv_state(g, kv_state_addr)
             ust11b = read_ui_state(g, ui_state_addr)
             assert kv11b["load_ok_slots"] == 3 and kv11b["generation"] == 2 and kv11b["active_slot"] == 2
-            assert ust11b["cfg_status"] == 1 and ust11b["cfg_loaded_records"] >= 2
+            assert ust11b["cfg_status"] == 1 and ust11b["cfg_loaded_records"] >= 1
 
         # 11C: Power-Loss Recovery -> corrupt newer Slot B (gen=2) by 1 bit -> MUST fall back to Slot A (gen=1)!
         bad_slot_b = bytearray(sd_11["A:\\S5_UD_B.BIN"])
@@ -1411,28 +1407,27 @@ def main() -> None:
             kv11c = read_kv_state(g, kv_state_addr)
             assert kv11c["load_ok_slots"] == 1 and kv11c["generation"] == 1 and kv11c["active_slot"] == 1
 
-        # 11D: Strategy A Prune -> remove v_patch.s5p from LIST.TXT -> ENTIRE v_patch namespace purged from RAM & BOTH A/B slots!
-        sd_11["A:\\MODS\\LIST.TXT"] = b"lut17.s5p\n"
+        # 11D: Strategy A Listed-But-Corrupt Retention -> corrupt lut17.s5p 1 bit while still listed -> data RETAINED!
+        sd_11["A:\\MODS\\lut17.s5p"] = bytes(bad_lut17)
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t11d") as qb:
             g, h, _, _ = init_box(qb, sd_11)
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            led11d = read_ledger(g, ledger_addr)
             kv11d = read_kv_state(g, kv_state_addr)
-            assert kv11d["pruned_mods"] == 1 and kv11d["pruned_entries"] >= 1, f"11D prune failed: {kv11d}"
-            assert b"v_patch" not in sd_11["A:\\S5_UD_A.BIN"], "11D stale v_patch leaked in Slot A!"
-            assert b"v_patch" not in sd_11["A:\\S5_UD_B.BIN"], "11D stale v_patch leaked in Slot B!"
-            assert b"lut17" in sd_11["A:\\S5_UD_A.BIN"] and b"lut17" in sd_11["A:\\S5_UD_B.BIN"]
+            assert led11d["failed_count"] == 1 and kv11d["pruned_mods"] == 0
+            assert b"lut17" in sd_11["A:\\S5_UD_A.BIN"]
 
-        # 11E: Strategy A Listed-But-Corrupt Retention -> corrupt lut17.s5p 1 bit while still listed -> data RETAINED!
-        sd_11["A:\\MODS\\lut17.s5p"] = bytes(bad_lut17)
+        # 11E: Strategy A Prune -> remove lut17.s5p from LIST.TXT -> ENTIRE lut17 namespace purged from RAM & BOTH A/B slots!
+        sd_11["A:\\MODS\\LIST.TXT"] = b"v_patch.s5p\n"
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t11e") as qb:
             g, h, _, _ = init_box(qb, sd_11)
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
-            led11e = read_ledger(g, ledger_addr)
             kv11e = read_kv_state(g, kv_state_addr)
-            assert led11e["failed_count"] == 1 and kv11e["pruned_mods"] == 0
-            assert b"lut17" in sd_11["A:\\S5_UD_A.BIN"]
+            assert kv11e["pruned_mods"] == 1 and kv11e["pruned_entries"] >= 1, f"11E prune failed: {kv11e}"
+            assert b"lut17" not in sd_11["A:\\S5_UD_A.BIN"], "11E stale lut17 leaked in Slot A!"
+            assert b"lut17" not in sd_11["A:\\S5_UD_B.BIN"], "11E stale lut17 leaked in Slot B!"
 
         print(
             "[PASS] QEMU Test 11 (KV User Data Service + lut17/v_patch): "
@@ -1587,18 +1582,28 @@ def main() -> None:
             g, h, c, _ = init_box(qb, sd_14)
 
             # Boot #1: Stage-1 loads S5_DK.BIN + [lut17, v_patch] via phys key poll (0x06642F5C)
+            assert struct.unpack("<H", g.rmem(0x068261B6, 2))[0] == 0x4628
+            assert struct.unpack("<HH", g.rmem(0x06F15E94, 4)) == (0x00D2, 0x80D2)
+            assert struct.unpack("<H", g.rmem(0x07089624, 2))[0] == 0x00D2
             run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
             assert g.rmem(0x070FC000 + 12, 1) == b"\x01", "Boot #1 failed to set env->loaded=1"
             assert g.rmem(0x0644F9BE, 4) != stock_power_off_bytes, "0x0644F9BE power-off hook not installed!"
+            assert struct.unpack("<H", g.rmem(0x068261B6, 2))[0] == 0x2000
+            assert struct.unpack("<HH", g.rmem(0x06F15E94, 4)) == (0x00ED, 0x80ED)
+            assert struct.unpack("<H", g.rmem(0x07089624, 2))[0] == 0x00ED
+            assert b"VPAT_OG anc=11/13 wr=9/19 g=11001" in sd_14.get("A:\\VPAT.LOG", b"")
             log1 = sd_14.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
             assert "bt=00000001 po=1" in log1, f"Boot #1 S5_DK.LOG missing bt/po: {log1!r}"
             led14a = read_ledger(g, ledger_addr)
             assert led14a["records"][0]["name"] == "lut17.s5p" and led14a["records"][1]["name"] == "v_patch.s5p"
 
-            # Power Switch OFF -> camera invokes 0x0644F9BE (s5_fw_power_off_dram_sleep)
+            # Power Switch OFF -> camera invokes 0x0644F9BE (v_patch restores OpenGate halfwords, then core restores hooks!)
             run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert c["power_off_dram_sleep"] == 1, "Stock 0x0644F9BE body did not run after teardown!"
             assert g.rmem(0x070FC000 + 12, 1) == b"\x00", "env->loaded was NOT cleared on power-off!"
+            assert struct.unpack("<H", g.rmem(0x068261B6, 2))[0] == 0x4628
+            assert struct.unpack("<HH", g.rmem(0x06F15E94, 4)) == (0x00D2, 0x80D2)
+            assert struct.unpack("<H", g.rmem(0x07089624, 2))[0] == 0x00D2
             assert g.rmem(0x0644F9BE, 4) == stock_power_off_bytes
             assert g.rmem(0x06642F5C, 4) == stock_phys_gate_bl
             assert g.rmem(0x064C111C, 4) == stock_egl_term_bytes

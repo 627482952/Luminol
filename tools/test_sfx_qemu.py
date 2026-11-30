@@ -329,7 +329,8 @@ def main() -> None:
             assert led["trace"] == "VS", f"Expected trace 'VS', got {led['trace']!r}"
             assert led["arena_used"] <= (ARENA_HI - ARENA_LO), f"Arena overflow: {led['arena_used']}"
 
-            # Open UI, navigate L1 down twice to "提示音", enable Focus Mute so sound table is dirty
+            # Open UI, navigate L1 down once to "提示音" (v_patch.s5p is headless with 0 UI tabs),
+            # and enable Focus Mute so the sound table is dirty
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
 
             def key_m(b0: int = 0) -> None:
@@ -341,9 +342,8 @@ def main() -> None:
 
             key_m(0)
             key_m(K_LEFT)   # List -> L2
-            key_m(K_LEFT)   # L2 -> L1 (tab 0 = lut17)
-            key_m(K_DOWN)   # L1 tab 1 = v_patch
-            key_m(K_DOWN)   # L1 tab 2 = sfx ("提示音")
+            key_m(K_LEFT)   # L2 -> L1 (tab 0 = lut17; v_patch is headless)
+            key_m(K_DOWN)   # L1 tab 1 = sfx ("提示音")
             key_m(K_RIGHT)  # L1 -> L2
             key_m(K_RIGHT)  # L2 -> List Row 0 ("对焦提示音静音")
             key_m(K_SET)    # Mute ON
