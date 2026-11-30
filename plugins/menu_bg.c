@@ -1,26 +1,21 @@
-/* Official Panasonic Menu Wallpaper Plugin: menu_bg.s5p (strict FAT32 8.3, Zero-FPU)
+/* S5_ALLOW_NEON */
+/* Official Panasonic Menu Wallpaper Plugin: menu_bg.s5p (strict FAT32 8.3)
  *
- * Beautifies the OFFICIAL Panasonic Lumix DC-S5 camera menu (NOT Luminol's own menu!)
+ * Beautifies ALL OFFICIAL Panasonic Lumix DC-S5 dark menus (NOT Luminol's own menu!)
  * using the real-HW verified 1.42 MiB 07_postboot3 tail cave:
  *   S5_CAVE_MENUBG_POOL_ADDR = 0x07D7C000, size = 1,486,848 B (1.42 MiB)
  *
- * Native 1:1 960x640 RGB565 wallpaper layout:
- *   - 960 x 640 x 2 B = 1,228,800 B (1.17 MiB <= 1.42 MiB cave, 0 B pixel storage in Arena!)
- *   - Top-down row-major RGB565 matching DMP OSD framebuffer directly (zero scaling blur!)
- *   - Built-in procedural dark LUMIX studio wallpaper + up to 8 SD wallpapers:
- *       A:\BG\01.S5B .. A:\BG\08.S5B  (fallback B:\BG\01.S5B .. B:\BG\08.S5B)
- *       Generated from any JPG/PNG/WebP via: python3 tools/make_bg.py photo.jpg 01.S5B
- *
- * Official Menu Compositor Architecture (05_postboot1.bin):
- *   - Chains BL hooks at 0x072895F8 & 0x0728962E (both call official page compositor 0x072890D8)
- *   - Entry latches surf=[page+0x2C], target index=[surf+0x0E], FB A/B (0x0DA0A800/0x0DD0A800)
- *   - Calls orig() -> vgFinish(0x065D92CA) -> validates official dark page marker (0xFF010101)
- *     + LUMIX dual blue chrome rules (header x=500 y=48..64 & sidebar x=108..126 y=100)
- *   - Performs smart text-preserving alpha blend into uncached FB (0xRRGGBBAA, stride 1024)
- *     with anti-double-tint partial-redraw protection and zero LiveView/Luminol contamination
- *   - Clean hot-unload & warm-reboot teardown via api->register_deinit() + hook_remove()
+ * High-Speed Graphics Pipeline (Zero-Stutter Menu Switching):
+ *   - Native 1:1 960x640 top-down RGB565 wallpaper (1,228,800 B = 1.17 MiB <= 1.42 MiB)
+ *   - Cached Low-VA framebuffer access (0x0DA0A800 / 0x0DD0A800) instead of uncached
+ *     0x8DA0A800 single-word stalls, streamed in 4-row L1-resident strips (15 KiB << 32 KiB L1):
+ *       DCIMVAC (invalidate stale lines) -> NEON 8-pixel SIMD -> conditional DCCMVAC (clean only dirty rows!)
+ *   - ARMv7-A NEON 8-pixel branchless Smart Text-Protection kernel (zero divisions, zero dly_tsk sleeps)
+ *   - Preserves crisp white text, blue icons, amber highlight bars; skips transparent LiveView & Luminol UI
+ *   - Built-in real-time 1 ms SYSTIM (0x08AB6394) frame-time profiler shown live in UI
  */
 #include <stddef.h>
+#include <arm_neon.h>
 #include "s5_plugin_abi.h"
 
 #define FOURCC_MNBG            0x47424E4Du /* "MNBG" */
@@ -34,11 +29,7 @@
 #define DMP_FB_STRIDE          1024u
 #define DMP_FB0_PA             0x0DA0A800u
 #define DMP_FB1_PA             0x0DD0A800u
-
-static inline int is_dark_page_marker(uint32_t v) {
-    /* 0xFF010101 split cleanly so literal pool never emits 0xFFxx NEON-aliased halfwords */
-    return (v >> 24) == 0xFFu && (v & 0x00FFFFFFu) == 0x010101u;
-}
+#define VA_RTOS_SYSTIM_MS      0x08AB6394u
 
 /* Verified MC801 V2.9 addresses (outside all 47 protected redlines) */
 #define VA_PB1_PAGE_COMPOSE_0  0x072895F8u /* BL 0x072890D8 in 05_postboot1.bin */
@@ -53,8 +44,6 @@ static inline int is_dark_page_marker(uint32_t v) {
 #define BG_IO_CHUNK_BYTES      4096u
 #define BG_MODE_COUNT          10u /* 0=Off, 1=Built-in, 2..9 = 01.S5B..08.S5B */
 #define BG_OPACITY_COUNT       4u
-#define BG_BLEND_COUNT         2u
-#define BG_SCOPE_COUNT         2u
 
 typedef void     (*page_compose_fn)(uint32_t page, uint32_t a1, uint32_t a2, uint32_t a3);
 typedef void     (*vg_finish_fn)(void);
@@ -63,7 +52,7 @@ typedef uint32_t (*fs_open_fn)(uint32_t drv, uint32_t *out_fd, const char *rel, 
 typedef uint32_t (*fs_read_fn)(uint32_t fd, void *buf, uint32_t flags, uint32_t len, uint32_t z, uint32_t *out_stat);
 typedef uint32_t (*fs_close_fn)(uint32_t fd, uint32_t flags);
 
-/* Compact relocatable state (~4.2 KiB .bss total — Zero-FPU, Zero-libc) */
+/* Compact relocatable state (~4.2 KiB .bss total — Zero-libc) */
 static const S5CoreApi *s_api = 0;
 static uint8_t          s_io_buf[BG_IO_CHUNK_BYTES] __attribute__((aligned(32)));
 
@@ -75,10 +64,13 @@ static page_compose_fn  s_next_comp1 = 0;
 /* User-configurable settings (persisted in A:\S5_UD_A/B.BIN via S5_UI_FLAG_PERSIST) */
 static int32_t          s_bg_mode     = 0; /* 0=Off, 1=Built-in, 2..9=SD 01..08 */
 static int32_t          s_opacity_idx = 1; /* 0=15%, 1=25%, 2=35%, 3=50% */
-static int32_t          s_blend_mode  = 0; /* 0=Smart text-protect, 1=Uniform tint */
-static int32_t          s_scope_mode  = 0; /* 0=Official Main Menu only, 1=All official dark pages */
 static uint8_t          s_bg_ready    = 0u;
-static uint32_t         s_blend_hits  = 0u;
+
+/* Live frame-time & hit telemetry (observable in UI + DevLink MEM_READ) */
+static uint32_t         s_blend_hits      = 0u;
+static uint32_t         s_last_blend_ms   = 0u;
+static uint32_t         s_last_finish_ms  = 0u;
+static uint32_t         s_last_dirty_rows = 0u;
 
 static const uint8_t OPACITY_ALPHA[BG_OPACITY_COUNT] = { 38u, 64u, 90u, 128u }; /* 15%, 25%, 35%, 50% */
 
@@ -92,13 +84,9 @@ static const char *const BG_OPACITY_LABELS[BG_OPACITY_COUNT] = {
     "15% (极淡)", "25% (标准)", "35% (清晰)", "50% (浓郁)",
 };
 
-static const char *const BG_BLEND_LABELS[BG_BLEND_COUNT] = {
-    "智能护字", "全局叠色",
-};
-
-static const char *const BG_SCOPE_LABELS[BG_SCOPE_COUNT] = {
-    "仅官方主菜单", "全部深色菜单",
-};
+static inline int is_dark_page_marker(uint32_t v) {
+    return (v >> 24) == 0xFFu && (v & 0x00FFFFFFu) == 0x010101u;
+}
 
 static void str_append(char *dst, uint32_t *pos, uint32_t cap, const char *s) {
     while (*s && *pos + 1u < cap) dst[(*pos)++] = *s++;
@@ -137,6 +125,20 @@ static inline uint16_t pack_rgb565(uint32_t r, uint32_t g, uint32_t b) {
     return (uint16_t)(((r & 0xF8u) << 8) | ((g & 0xFCu) << 3) | (b >> 3));
 }
 
+static inline void dcache_inv_row(uint32_t addr, uint32_t bytes) {
+    uint32_t p = addr & ~63u;
+    uint32_t end = (addr + bytes + 63u) & ~63u;
+    for (; p < end; p += 64u)
+        __asm__ volatile("mcr p15, 0, %0, c7, c6, 1" :: "r"(p) : "memory");
+}
+
+static inline void dcache_clean_row(uint32_t addr, uint32_t bytes) {
+    uint32_t p = addr & ~63u;
+    uint32_t end = (addr + bytes + 63u) & ~63u;
+    for (; p < end; p += 64u)
+        __asm__ volatile("mcr p15, 0, %0, c7, c10, 1" :: "r"(p) : "memory");
+}
+
 /* ============================================================================
  * 1.42 MiB PB3 Cave Wallpaper Storage (0x07D7C000: 960x640 RGB565 = 1.17 MiB)
  * ============================================================================ */
@@ -145,7 +147,6 @@ static void bg_render_builtin(void) {
     uint16_t *dst = (uint16_t *)(uintptr_t)S5_CAVE_MENUBG_POOL_ADDR;
     uint32_t idx = 0u;
     for (uint32_t y = 0u; y < BG_H; ++y) {
-        /* Top-down studio gradient: deep LUMIX slate-blue upper-left -> warm amber glow lower-right */
         uint32_t gy = (y * 255u) / (BG_H - 1u);
         for (uint32_t x = 0u; x < BG_W; ++x) {
             uint32_t gx = (x * 255u) / (BG_W - 1u);
@@ -237,17 +238,17 @@ static int bg_load_sd_slot(uint32_t slot_1_to_8) {
 }
 
 /* ============================================================================
- * Official Menu Detection & Post-DMP Smart Framebuffer Blending
+ * Fast Official Dark-Menu Detection & ARMv7 NEON Cached Smart-Blend Kernel
  * ============================================================================ */
 
-/* Inspect uncached DMP framebuffer (0xRRGGBBAA words, stride 1024):
+/* Fast 2-pixel uncached probe on DMP framebuffer (0xRRGGBBAA words, stride 1024):
  *   bit0: opaque dark probe at (880, 22)   [header right]
  *   bit1: opaque dark probe at (60, 355)   [left rail lower]
- *   bit2: official LUMIX blue header rule  [x=500, y=48..64]
- *   bit3: official LUMIX blue sidebar rule [x=108..126, y=100] */
-static uint32_t menu_frame_mask(const volatile uint32_t *fb_nc) {
+ *   bit2: opaque probe at (480, 320)       [center opaque fallback for submenus] */
+static uint32_t dark_menu_probe_mask(const volatile uint32_t *fb_nc) {
     uint32_t p1 = fb_nc[22u * DMP_FB_STRIDE + 880u];
     uint32_t p2 = fb_nc[355u * DMP_FB_STRIDE + 60u];
+    uint32_t p3 = fb_nc[320u * DMP_FB_STRIDE + 480u];
     uint32_t m = 0u;
 
     if ((p1 & 0xFFu) >= 0xF8u &&
@@ -260,89 +261,141 @@ static uint32_t menu_frame_mask(const volatile uint32_t *fb_nc) {
         ((p2 >> 16) & 0xFFu) <= 32u &&
         ((p2 >> 8) & 0xFFu) <= 32u)
         m |= 2u;
-
-    for (uint32_t y = 48u; y <= 64u; ++y) {
-        uint32_t c = fb_nc[y * DMP_FB_STRIDE + 500u];
-        uint32_t r = (c >> 24) & 0xFFu;
-        uint32_t b = (c >> 8) & 0xFFu;
-        if ((c & 0xFFu) >= 0xF0u && b >= 120u && r <= 48u) {
-            m |= 4u;
-            break;
-        }
-    }
-    for (uint32_t x = 108u; x <= 126u; ++x) {
-        uint32_t c = fb_nc[100u * DMP_FB_STRIDE + x];
-        uint32_t r = (c >> 24) & 0xFFu;
-        uint32_t b = (c >> 8) & 0xFFu;
-        if ((c & 0xFFu) >= 0xF0u && b >= 120u && r <= 48u) {
-            m |= 8u;
-            break;
-        }
-    }
+    if ((p1 & 0xFFu) >= 0xF0u || (p2 & 0xFFu) >= 0xF0u || (p3 & 0xFFu) >= 0xF0u)
+        m |= 4u;
     return m;
 }
 
-static void blend_official_menu_fb(uint32_t fb_nc_addr, uint32_t fill_only) {
-    volatile uint32_t *fb_nc = (volatile uint32_t *)(uintptr_t)fb_nc_addr;
-    const uint16_t *bg = (const uint16_t *)(uintptr_t)S5_CAVE_MENUBG_POOL_ADDR;
+/* Blend one 960-pixel row in cached RAM using ARMv7 NEON (8 pixels/iter, 120 iters).
+ * Returns 1 if any pixel in the row was modified (so caller skips DCCMVAC on clean rows!).
+ * FB word layout in memory (little-endian 0xRRGGBBAA): bytes [A, B, G, R]. */
+__attribute__((optimize("O3")))
+static uint32_t blend_row_neon(uint32_t *drow, const uint16_t *srow,
+                               uint8_t alpha, uint8_t slope_q7, uint32_t fill_only) {
+    const uint8x8_t v_f0    = vdup_n_u8(0xF0u);
+    const uint8x8_t v_ff    = vdup_n_u8(0xFFu);
+    const uint8x8_t v_96    = vdup_n_u8(96u);
+    const uint8x8_t v_28    = vdup_n_u8(28u);
+    const uint8x8_t v_8     = vdup_n_u8(8u);
+    const uint8x8_t v_alpha = vdup_n_u8(alpha);
+    const uint8x8_t v_slope = vdup_n_u8(slope_q7);
+    const uint8x8_t v_f8    = vdup_n_u8(0xF8u);
+    const uint8x8_t v_3f    = vdup_n_u8(0x3Fu);
+    const uint8x8_t v_1f    = vdup_n_u8(0x1Fu);
+    const uint16x8_t v_256  = vdupq_n_u16(256u);
+
+    uint32_t dirty = 0u;
+
+    for (uint32_t x = 0u; x < BG_W; x += 8u) {
+        __builtin_prefetch(drow + x + 32u, 1, 1);
+        __builtin_prefetch(srow + x + 32u, 0, 1);
+
+        uint8x8x4_t d = vld4_u8((const uint8_t *)(drow + x));
+        uint8x8_t da = d.val[0];
+        uint8x8_t db = d.val[1];
+        uint8x8_t dg = d.val[2];
+        uint8x8_t dr = d.val[3];
+
+        uint8x8_t mx = vmax_u8(vmax_u8(dr, dg), db);
+        uint8x8_t m_opaq = vcge_u8(da, v_f0);
+
+        uint8x8_t eff_a;
+        if (fill_only) {
+            /* Partial redraw: only refill freshly cleared black pixels (mx <= 8) */
+            uint8x8_t m_blk = vand_u8(m_opaq, vcle_u8(mx, v_8));
+            eff_a = vand_u8(v_alpha, m_blk);
+        } else {
+            /* Smart text protection: mx >= 96 -> 0; 28 < mx < 96 -> smooth ramp; mx <= 28 -> alpha */
+            uint8x8_t mx_c = vmax_u8(mx, v_28);
+            uint8x8_t rem  = vqsub_u8(v_96, mx_c);
+            uint8x8_t ramp = vqshrn_n_u16(vmull_u8(rem, v_slope), 7);
+            eff_a = vand_u8(vmin_u8(v_alpha, ramp), m_opaq);
+        }
+
+        /* Fast skip when all 8 pixels are bright text, transparent, or already tinted */
+        if (vget_lane_u64(vreinterpret_u64_u8(eff_a), 0) == 0ULL)
+            continue;
+
+        /* Unpack 8 RGB565 wallpaper pixels -> 8-bit sr, sg, sb */
+        uint16x8_t p  = vld1q_u16(srow + x);
+        uint8x8_t sr_hi = vand_u8(vshrn_n_u16(p, 8), v_f8);
+        uint8x8_t sg6   = vand_u8(vshrn_n_u16(p, 5), v_3f);
+        uint8x8_t sb5   = vand_u8(vmovn_u16(p), v_1f);
+        uint8x8_t sr    = vorr_u8(sr_hi, vshr_n_u8(sr_hi, 5));
+        uint8x8_t sg    = vorr_u8(vshl_n_u8(sg6, 2), vshr_n_u8(sg6, 4));
+        uint8x8_t sb    = vorr_u8(vshl_n_u8(sb5, 3), vshr_n_u8(sb5, 2));
+
+        /* Exact (dst * (256 - eff_a) + src * eff_a) >> 8 with bit-exact bypass when eff_a == 0 */
+        uint16x8_t a16   = vmovl_u8(eff_a);
+        uint16x8_t inv16 = vsubq_u16(v_256, a16);
+        uint8x8_t m_nz   = vtst_u8(eff_a, eff_a);
+
+        uint8x8_t or_ = vshrn_n_u16(vmlaq_u16(vmull_u8(sr, eff_a), vmovl_u8(dr), inv16), 8);
+        uint8x8_t og_ = vshrn_n_u16(vmlaq_u16(vmull_u8(sg, eff_a), vmovl_u8(dg), inv16), 8);
+        uint8x8_t ob_ = vshrn_n_u16(vmlaq_u16(vmull_u8(sb, eff_a), vmovl_u8(db), inv16), 8);
+
+        d.val[0] = vbsl_u8(m_nz, v_ff, da);
+        d.val[1] = vbsl_u8(m_nz, ob_, db);
+        d.val[2] = vbsl_u8(m_nz, og_, dg);
+        d.val[3] = vbsl_u8(m_nz, or_, dr);
+        vst4_u8((uint8_t *)(drow + x), d);
+        dirty = 1u;
+    }
+
+    return dirty;
+}
+
+__attribute__((optimize("O3")))
+static void blend_official_menu_fb(uint32_t fb_low_va, uint32_t fill_only) {
+    uint32_t *fb_cached = (uint32_t *)(uintptr_t)fb_low_va;
+    const uint16_t *bg  = (const uint16_t *)(uintptr_t)S5_CAVE_MENUBG_POOL_ADDR;
+
     int32_t op_i = s_opacity_idx;
     if (op_i < 0) op_i = 0;
     if (op_i >= (int32_t)BG_OPACITY_COUNT) op_i = (int32_t)(BG_OPACITY_COUNT - 1u);
-    uint32_t alpha = OPACITY_ALPHA[op_i];
-    int32_t mode = s_blend_mode;
+    uint8_t alpha    = OPACITY_ALPHA[op_i];
+    uint8_t slope_q7 = (uint8_t)(((uint32_t)alpha * 128u + 67u) / 68u);
 
-    for (uint32_t y = 0u; y < BG_H; ++y) {
-        volatile uint32_t *drow = fb_nc + y * DMP_FB_STRIDE;
-        const uint16_t *srow = bg + y * BG_W;
-        for (uint32_t x = 0u; x < BG_W; ++x) {
-            uint32_t dst = drow[x];
-            uint32_t da = dst & 0xFFu;
-            if (da < 0xF0u)
-                continue; /* Never touch transparent LiveView pixels */
+    uint32_t dirty_rows = 0u;
 
-            uint32_t dr = (dst >> 24) & 0xFFu;
-            uint32_t dg = (dst >> 16) & 0xFFu;
-            uint32_t db = (dst >> 8) & 0xFFu;
-            uint32_t mx = dr;
-            if (dg > mx) mx = dg;
-            if (db > mx) mx = db;
-
-            uint32_t eff_a;
-            if (fill_only) {
-                if (mx > 8u)
-                    continue; /* Partial redraw: only refill freshly cleared black bg */
-                eff_a = alpha;
-            } else if (mode == 0) {
-                /* Smart text-protection: keep white text, blue icons, amber highlight crisp */
-                if (mx >= 96u)
-                    continue;
-                eff_a = (mx > 28u) ? ((alpha * (96u - mx)) / 68u) : alpha;
-            } else {
-                eff_a = alpha;
-            }
-
-            uint32_t p = (uint32_t)srow[x];
-            uint32_t sr = ((p >> 8) & 0xF8u) | (p >> 13);
-            uint32_t sg = ((p >> 3) & 0xFCu) | ((p >> 9) & 0x03u);
-            uint32_t sb = ((p << 3) & 0xF8u) | ((p >> 2) & 0x07u);
-            uint32_t inv = 256u - eff_a;
-            uint32_t or_ = (dr * inv + sr * eff_a) >> 8;
-            uint32_t og_ = (dg * inv + sg * eff_a) >> 8;
-            uint32_t ob_ = (db * inv + sb * eff_a) >> 8;
-            drow[x] = (or_ << 24) | (og_ << 16) | (ob_ << 8) | 0xFFu;
+    /* Stream in 4-row strips (4 x 3,840 B = 15 KiB << 32 KiB L1 D-cache):
+     * keeps every pixel 100% hot in L1 across inv -> NEON blend -> conditional clean! */
+    for (uint32_t y0 = 0u; y0 < BG_H; y0 += 4u) {
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            uint32_t row_va = fb_low_va + (y0 + r) * DMP_FB_STRIDE * 4u;
+            dcache_inv_row(row_va, BG_W * 4u);
         }
-        if ((y & 63u) == 63u) {
-            __asm__ volatile("dsb sy" ::: "memory");
-            if (s_api && s_api->yield_ms) s_api->yield_ms(1u);
+        __asm__ volatile("dsb sy" ::: "memory");
+
+        uint32_t strip_dirty_mask = 0u;
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            uint32_t y = y0 + r;
+            uint32_t *drow = fb_cached + y * DMP_FB_STRIDE;
+            const uint16_t *srow = bg + y * BG_W;
+            if (blend_row_neon(drow, srow, alpha, slope_q7, fill_only)) {
+                strip_dirty_mask |= (1u << r);
+                dirty_rows++;
+            }
+        }
+
+        if (strip_dirty_mask != 0u) {
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                if (strip_dirty_mask & (1u << r)) {
+                    uint32_t row_va = fb_low_va + (y0 + r) * DMP_FB_STRIDE * 4u;
+                    dcache_clean_row(row_va, BG_W * 4u);
+                }
+            }
         }
     }
+
     __asm__ volatile("dsb sy" ::: "memory");
+    s_last_dirty_rows = dirty_rows;
     s_blend_hits++;
 }
 
 static void handle_page_compose(uint32_t page, uint32_t a1, uint32_t a2, uint32_t a3,
                                 page_compose_fn next_fn) {
-    uint32_t fb_pa = 0u;
+    uint32_t fb_low = 0u;
     int eligible = 0;
 
     if (s_bg_mode > 0 && s_bg_ready && page >= 0x06000000u && page < 0x40000000u &&
@@ -353,10 +406,10 @@ static void handle_page_compose(uint32_t page, uint32_t a1, uint32_t a2, uint32_
             uint32_t p7c = *(const volatile uint32_t *)(uintptr_t)(page + 0x7Cu);
             if (is_dark_page_marker(p74) || is_dark_page_marker(p7c)) {
                 uint32_t idx = (uint32_t)*(const volatile uint16_t *)(uintptr_t)(surf + 0x0Eu);
-                fb_pa = (idx != 0u)
+                uint32_t fb_pa = (idx != 0u)
                     ? *(const volatile uint32_t *)(uintptr_t)(surf + 0x10u)
                     : *(const volatile uint32_t *)(uintptr_t)(surf + 0x14u);
-                uint32_t fb_low = fb_pa & 0x3FFFFFFFu;
+                fb_low = fb_pa & 0x3FFFFFFFu;
                 if (fb_low == DMP_FB0_PA || fb_low == DMP_FB1_PA)
                     eligible = 1;
             }
@@ -369,21 +422,22 @@ static void handle_page_compose(uint32_t page, uint32_t a1, uint32_t a2, uint32_
     if (!eligible)
         return;
 
+    uint32_t t0 = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
     vg_finish_fn f_finish = (vg_finish_fn)(uintptr_t)(VA_VG_FINISH | 1u);
     f_finish();
+    uint32_t t1 = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
 
-    uint32_t fb_nc = 0x80000000u | (fb_pa & 0x3FFFFFFFu);
-    uint32_t mask = menu_frame_mask((const volatile uint32_t *)(uintptr_t)fb_nc);
-    if (s_scope_mode == 0) {
-        if ((mask & 0x0Cu) != 0x0Cu)
-            return; /* Not official LUMIX main menu chrome */
-    } else {
-        if ((mask & 0x03u) == 0u && (mask & 0x0Cu) != 0x0Cu)
-            return;
-    }
+    uint32_t fb_nc = 0x80000000u | fb_low;
+    uint32_t mask = dark_menu_probe_mask((const volatile uint32_t *)(uintptr_t)fb_nc);
+    if ((mask & 0x07u) == 0u)
+        return; /* Transparent frame (e.g. LiveView), never blend */
 
     uint32_t fill_only = ((mask & 3u) == 3u) ? 0u : 1u;
-    blend_official_menu_fb(fb_nc, fill_only);
+    blend_official_menu_fb(fb_low, fill_only);
+    uint32_t t2 = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
+
+    s_last_finish_ms = t1 - t0;
+    s_last_blend_ms  = t2 - t1;
 }
 
 static void hook_page_compose_0(uint32_t page, uint32_t a1, uint32_t a2, uint32_t a3) {
@@ -437,7 +491,7 @@ static void menubg_on_deinit(void) {
 }
 
 /* ============================================================================
- * Luminol Declarative UI Callbacks (Controls Official Menu Wallpaper!)
+ * Luminol Declarative UI Callbacks (Simplified: Smart Text-Protect + All Dark Menus)
  * ============================================================================ */
 
 static int32_t bg_get_i32(void *ctx) {
@@ -464,20 +518,6 @@ static void bg_set_opacity(void *ctx, int32_t v) {
     if (s_api) s_api->ui_invalidate();
 }
 
-static void bg_set_blend(void *ctx, int32_t v) {
-    if (v < 0) v = 0;
-    if (v >= (int32_t)BG_BLEND_COUNT) v = (int32_t)(BG_BLEND_COUNT - 1u);
-    *(int32_t *)ctx = v;
-    if (s_api) s_api->ui_invalidate();
-}
-
-static void bg_set_scope(void *ctx, int32_t v) {
-    if (v < 0) v = 0;
-    if (v >= (int32_t)BG_SCOPE_COUNT) v = (int32_t)(BG_SCOPE_COUNT - 1u);
-    *(int32_t *)ctx = v;
-    if (s_api) s_api->ui_invalidate();
-}
-
 static void bg_act_reload(void *ctx) {
     (void)ctx;
     int rc = bg_apply_current();
@@ -498,8 +538,11 @@ static void bg_fmt_status(void *ctx, char *buf, uint32_t cap) {
         str_append(buf, &pos, cap, "未启用 (0KB)");
         return;
     }
-    str_append(buf, &pos, cap, "960x640 (1.17M) #");
+    str_append(buf, &pos, cap, "1.17M #");
     str_append_u32(buf, &pos, cap, s_blend_hits);
+    str_append(buf, &pos, cap, " ");
+    str_append_u32(buf, &pos, cap, s_last_blend_ms);
+    str_append(buf, &pos, cap, "ms");
 }
 
 __attribute__((section(".text.s5_plugin_init")))
@@ -518,7 +561,7 @@ int s5_plugin_init(const S5CoreApi *api) {
     S5UiHandle l1 = api->ui_add_l1_tab("菜单美化", FOURCC_MNBG);
     if (l1 < 0) return -10;
 
-    static const S5UiItemSpec items[6] = {
+    static const S5UiItemSpec items[4] = {
         {
             .plugin_fourcc = FOURCC_MNBG, .item_id = 1u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
@@ -534,24 +577,10 @@ int s5_plugin_init(const S5CoreApi *api) {
             .ctx = &s_opacity_idx, .get_val = bg_get_i32, .set_val = bg_set_opacity,
         },
         {
-            .plugin_fourcc = FOURCC_MNBG, .item_id = 3u, .kind = S5_UI_ENUM,
-            .flags = S5_UI_FLAG_PERSIST,
-            .label = "混合模式",
-            .enum_labels = BG_BLEND_LABELS, .enum_count = BG_BLEND_COUNT,
-            .ctx = &s_blend_mode, .get_val = bg_get_i32, .set_val = bg_set_blend,
-        },
-        {
-            .plugin_fourcc = FOURCC_MNBG, .item_id = 4u, .kind = S5_UI_ENUM,
-            .flags = S5_UI_FLAG_PERSIST,
-            .label = "生效范围",
-            .enum_labels = BG_SCOPE_LABELS, .enum_count = BG_SCOPE_COUNT,
-            .ctx = &s_scope_mode, .get_val = bg_get_i32, .set_val = bg_set_scope,
-        },
-        {
             .plugin_fourcc = FOURCC_MNBG, .item_id = 5u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 500u,
-            .label = "1.42M空洞占用",
+            .label = "1.42M空洞/耗时",
             .format_val = bg_fmt_status,
         },
         {
@@ -560,12 +589,12 @@ int s5_plugin_init(const S5CoreApi *api) {
             .on_action = bg_act_reload,
         },
     };
-    for (uint32_t i = 0u; i < 6u; ++i) {
+    for (uint32_t i = 0u; i < 4u; ++i) {
         if (api->ui_register_item(l1, &items[i]) < 0)
             return -11;
     }
 
     api->trace_push('B');
-    api->log_str("[menu_bg] official menu wallpaper ready (1.42 MiB PB3 cave @ 0x07D7C000)\n");
+    api->log_str("[menu_bg] NEON cached official dark-menu wallpaper ready (1.42 MiB PB3 cave)\n");
     return 0;
 }

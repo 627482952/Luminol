@@ -299,6 +299,16 @@ def main() -> None:
             vq.run_thumb(g, VA_PB1_COMP_0, 0x0A002FF0, {VA_PB1_COMP_0 + 4}, h, r0=VA_PAGE_STRUCT, r1=0, r2=0, r3=0)
             assert fb_pixel(g, FB0_PA, 880, 22) == p_bg1, "Repeated partial redraw double-tinted background!"
 
+            # All official dark menus (e.g. dark submenu with NO LUMIX blue lines, still has 0xFF010101 marker)
+            submenu_fb = np.full((BG_H, DMP_STRIDE), 0x010101FF, dtype=np.uint32)
+            submenu_fb[200:240, 200:400] = 0xFFFFFFFF  # White submenu text
+            g.wmem(FB0_PA, submenu_fb.tobytes())
+            vq.run_thumb(g, VA_PB1_COMP_0, 0x0A002FF0, {VA_PB1_COMP_0 + 4}, h, r0=VA_PAGE_STRUCT, r1=0, r2=0, r3=0)
+            p_sub_bg = fb_pixel(g, FB0_PA, 880, 22)
+            p_sub_txt = fb_pixel(g, FB0_PA, 250, 220)
+            assert p_sub_bg == p_bg1, f"Official dark submenu without blue lines was not blended: {hex(p_sub_bg)} != {hex(p_bg1)}"
+            assert p_sub_txt == 0xFFFFFFFF, f"Submenu white text corrupted: {hex(p_sub_txt)}"
+
             # LiveView zero-contamination: transparent FB1 + non-menu page marker (0) -> FB1 stays 100% 0
             g.wmem(FB1_PA, b"\x00" * (BG_H * DMP_STRIDE * 4))
             g.wmem(VA_SURF_STRUCT + 0x0E, struct.pack("<H", 1))
@@ -307,8 +317,8 @@ def main() -> None:
             vq.run_thumb(g, VA_PB1_COMP_0, 0x0A002FF0, {VA_PB1_COMP_0 + 4}, h, r0=VA_PAGE_STRUCT, r1=0, r2=0, r3=0)
             assert fb_pixel(g, FB1_PA, 480, 320) == 0, "LiveView FB1 was contaminated!"
             print(
-                f"[PASS] QEMU Test 3 (Official Menu Smart Blend @ 0x072895F8): bg tinted ({hex(p_bg1)}), "
-                f"white/amber/blue chrome 100% preserved, anti-double-tint OK, LiveView 0 contamination!"
+                f"[PASS] QEMU Test 3 (NEON Cached Smart-Blend @ 0x072895F8): bg tinted ({hex(p_bg1)}), "
+                f"white/amber/blue chrome 100% preserved, dark submenus enabled, anti-double-tint OK, LiveView 0 contamination!"
             )
 
             # ------------------------------------------------------------------
