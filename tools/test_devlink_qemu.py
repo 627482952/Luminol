@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+r"""Real Cortex-A7 QEMU End-to-End Verification for Luminol DevLink (USB-C PTP Hot-Reload).
+
+Tests the REAL compiled ARMv7 Thumb-2 S5_DK.BIN (s5_devlink.c + s5_plugin_mgr.c + s5_hook.c)
+against real stock MC801 V2.9 03_program.bin & 09_postboot5.bin hook bytes:
+
+  1. Self-healing 09_postboot5.bin hook @ 0x07F6943E (bl 0x07F81578 -> BL S5_DK.BIN)
+     and byte-for-byte stock restoration on core_shutdown().
+  2. Wire-format ABI compatibility between ARMv7 S5_DK.BIN and PC CLI tools/s5_dev.py:
+     - 0x9D01 PING parsed via s5_dev.parse_devlink_info()
+     - 0x9D02 LEDGER parsed via s5_dev.parse_ledger()
+     - 0x9D04 MEM_READ (valid DRAM 0x079FC000 cave succeeds; MMIO 0x70021000 rejected 0x201D)
+  3. Multi-chunk USB Bulk-OUT 0x9D05 PUSH_PLUGIN (real v_patch.s5p split into 3 chunks):
+     - Relocates, CRC32-verifies, executes s5_plugin_init, installs 7 live hooks!
+     - Live 0x06826102 (rec_time_limit) returns 0 (unlocked).
+  4. Corrupt CRC32 fault isolation:
+     - Pushing 1-bit-tampered v_patch.s5p returns ERR_CRC (3) WITHOUT breaking active v_patch!
+  5. Repeated Hot-Reload slot reuse (0 B arena leak):
+     - Pushing v_patch.s5p 2nd & 3rd time reuses EXACT same load_base with 0 arena growth
+       and exact same active hook count (no duplicate hooks!), plus --persist SD write!
+  6. Clean Hot-Unload (0x9D06 UNLOAD_PLUGIN):
+     - Removes all 7 plugin-owned hooks, restores ALL 7 03_program.bin sites byte-for-byte
+       to stock, leaves core hooks untouched, reclaims tail arena, and marks ledger UNLOADED!
+  7. 0x9D07 KEY_INJECT (open/close panel) + 0x9D09 FILE_WRITE (blocks A:\MC801E.UPD,
+     writes A:\DLTEST.TXT) + 0x9D0A/0x9D0B SET_PATH/FILE_READ + 0x9D03 LOG_READ!
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+TOOLS_DIR = Path(__file__).resolve().parent
+DEVKIT_ROOT = TOOLS_DIR.parent
+sys.path.insert(0, str(TOOLS_DIR))
+
+import s5_dev  # noqa: E402
+import verify_qemu as vq  # noqa: E402
+
+RET_TRAP = 0x0A003F00
+
+# Mock transport control block placed in unused scratch DRAM @ 0x0A100000
+MOCK_BASE       = 0x0A100000
+MOCK_CMD_HDR    = MOCK_BASE + 0x0000  # 32 B
+MOCK_RESP_HDR   = MOCK_BASE + 0x0020  # 32 B
+MOCK_TR_STRUCT  = MOCK_BASE + 0x0040  # 36 B (S5DevLinkTransport)
+MOCK_MSG_STRUCT = MOCK_BASE + 0x0080  # 20 B (S5PtpMsg)
+MOCK_RX_STRUCT  = MOCK_BASE + 0x00A0  # 12 B (S5PtpRxInfo)
+MOCK_RX_CHUNK   = MOCK_BASE + 0x0100  # 16 KiB RX chunk buffer
+MOCK_TX_BUF     = MOCK_BASE + 0x4000  # 64 KiB TX buffer
+MOCK_STAGE_BUF  = 0x071C0000          # Real hardware 256 KiB DevLink staging buffer!
+
+# Trap addresses for mock transport callbacks (intercepted cleanly by GDB HLE!)
+TR_GET_TX_BUF   = 0x0A003E10
+TR_SEND_DATA_IN = 0x0A003E20
+TR_SEND_RESP    = 0x0A003E30
+TR_ARM_DATA_OUT = 0x0A003E40
+TR_FWD_STOCK    = 0x0A003E50
+
+# Real 09_postboot5.bin hook site
+VA_PTP_CALLSITE = 0x07F6943E
+STOCK_PTP_BL    = bytes([0x18, 0xF0, 0x9B, 0xF8])  # bl 0x07F81578
+
+# v_patch.s5p 7 hooked sites in 03_program.bin
+VPATCH_SITES = {
+    "rec_time_limit":         (0x06826102, 4),
+    "qid_to_format":          (0x067E6DA4, 6),
+    "menu_qid_allowed_inner": (0x0646287E, 4),
+    "menu_copy_list_bl":      (0x06693104, 4),
+    "rcp_get_profile":        (0x065AF25C, 4),
+    "rcp_get_rc12":           (0x065A6742, 4),
+    "rec_mode_get_bps":       (0x0656DDAA, 4),
+}
+
+DATA_ROM_VA = 0x070879B8
+DATA_RAM_VA = 0x08A67000
+DATA_LEN    = 0x00054FA4
+
+
+class MockPtpDriver:
+    def __init__(self, g: vq.GDB, hle_handlers: dict, handle_msg_addr: int):
+        self.g = g
+        self.hle_handlers = hle_handlers
+        self.handle_msg_addr = handle_msg_addr
+        self.tx_data: bytes = b""
+        self.resp_sent: int = 0
+        self.arm_out_cnt: int = 0
+        self.fwd_stock_cnt: int = 0
+        self.tid = 1
+
+        # Write Thumb NOPs & install GDB breakpoints at each callback trap address
+        self.tr_handlers = {
+            TR_GET_TX_BUF:   self._on_get_tx,
+            TR_SEND_DATA_IN: self._on_send_data_in,
+            TR_SEND_RESP:    self._on_send_resp,
+            TR_ARM_DATA_OUT: self._on_arm_out,
+            TR_FWD_STOCK:    self._on_fwd_stock,
+        }
+        for addr in self.tr_handlers:
+            g.wmem(addr, b"\x00\xbf\x00\xbf")
+            g.bp(addr)
+
+        tr_bytes = struct.pack(
+            "<9I",
+            MOCK_CMD_HDR,
+            MOCK_RESP_HDR,
+            MOCK_STAGE_BUF,
+            0x40000,
+            TR_GET_TX_BUF | 1,
+            TR_SEND_DATA_IN | 1,
+            TR_SEND_RESP | 1,
+            TR_ARM_DATA_OUT | 1,
+            TR_FWD_STOCK | 1,
+        )
+        g.wmem(MOCK_TR_STRUCT, tr_bytes)
+
+    def _on_get_tx(self, g: vq.GDB) -> None:
+        g.wreg(0, MOCK_TX_BUF)
+
+    def _on_send_data_in(self, g: vq.GDB) -> None:
+        buf_va = g.rreg(0)
+        total_len = g.rreg(1)
+        self.tx_data = g.rmem(buf_va, total_len)
+
+    def _on_send_resp(self, _g: vq.GDB) -> None:
+        self.resp_sent += 1
+
+    def _on_arm_out(self, _g: vq.GDB) -> None:
+        self.arm_out_cnt += 1
+
+    def _on_fwd_stock(self, _g: vq.GDB) -> None:
+        self.fwd_stock_cnt += 1
+
+    def call_handle_msg(self, msg_id: int, param_va: int = 0, mtype: int = 4) -> None:
+        self.g.wmem(MOCK_MSG_STRUCT, struct.pack("<5I", 0, 0, msg_id, param_va, mtype))
+        handlers = {**self.hle_handlers, **self.tr_handlers}
+        vq.run_thumb(self.g, self.handle_msg_addr, 0x0A002FF0, {RET_TRAP}, handlers,
+                     r0=MOCK_MSG_STRUCT, lr=RET_TRAP)
+
+    def read_resp(self) -> tuple[int, tuple[int, ...]]:
+        raw = self.g.rmem(MOCK_RESP_HDR, 32)
+        rlen, rtype, rcode, _rtid = struct.unpack_from("<IHHI", raw, 0)
+        assert rtype == 3, f"Expected PTP Resp type 3, got {rtype}"
+        npar = max(0, (rlen - 12) // 4)
+        pars = struct.unpack_from(f"<{npar}I", raw, 12) if npar else ()
+        return rcode, pars
+
+    def transact(
+        self,
+        opcode: int,
+        params: tuple[int, ...] = (),
+        data_out: bytes | None = None,
+        out_chunk_size: int = 2048,
+    ) -> tuple[int, tuple[int, ...], bytes]:
+        tid = self.tid
+        self.tid += 1
+        self.tx_data = b""
+        self.resp_sent = 0
+        self.arm_out_cnt = 0
+
+        padded_p = list(params) + [0] * (5 - len(params))
+        cmd_bytes = struct.pack(
+            "<IHHI5I", 12 + len(params) * 4, 1, opcode, tid, *padded_p[:5]
+        )
+        self.g.wmem(MOCK_CMD_HDR, cmd_bytes)
+        self.call_handle_msg(0x0009C037)
+
+        if data_out is not None:
+            assert self.arm_out_cnt == 1, f"Expected arm_data_out after cmd 0x{opcode:04X}, got {self.arm_out_cnt}"
+            container = struct.pack("<IHHI", 12 + len(data_out), 2, opcode, tid) + data_out
+            off = 0
+            while off < len(container):
+                chunk = container[off : off + out_chunk_size]
+                is_last = 1 if (off + len(chunk) >= len(container)) else 0
+                self.g.wmem(MOCK_RX_CHUNK, chunk)
+                self.g.wmem(MOCK_RX_STRUCT, struct.pack("<B3xII", is_last, MOCK_RX_CHUNK, len(chunk)))
+                self.call_handle_msg(0x0009C038, MOCK_RX_STRUCT)
+                off += len(chunk)
+        elif self.tx_data:
+            self.g.wmem(MOCK_RX_STRUCT, struct.pack("<B3xII", 1, 0, 0))
+            self.call_handle_msg(0x0009C05A, MOCK_RX_STRUCT)
+
+        assert self.resp_sent == 1, f"Expected 1 response for op 0x{opcode:04X}, got {self.resp_sent}"
+        rc, rpars = self.read_resp()
+        payload = self.tx_data[12:] if len(self.tx_data) >= 12 else b""
+
+        fwd_before = self.fwd_stock_cnt
+        self.call_handle_msg(0x0009C05B)
+        assert self.fwd_stock_cnt == fwd_before + 1, "0x0009C05B must forward to stock re-arm"
+        return rc, rpars, payload
+
+
+def main() -> None:
+    ap = vq.add_common_qemu_args(argparse.ArgumentParser(description="Real Cortex-A7 QEMU E2E test for DevLink"))
+    args = ap.parse_args()
+    t0 = time.perf_counter()
+    qemu_bin = vq.resolve_qemu_bin(args.qemu)
+    mod_man = json.loads(args.mod_manifest.read_text(encoding="utf-8"))
+    exp = mod_man["exported_symbols"]
+    vpatch_bytes = (args.mods_dir / "v_patch.s5p").read_bytes()
+
+    with tempfile.TemporaryDirectory(prefix="s5-devlink-qemu-") as td:
+        td_path = Path(td)
+        unpack_dir = td_path / "unpacked"
+        subprocess.run([
+            "node", str(DEVKIT_ROOT / "tools" / "pack_from_safe_updater.mjs"),
+            "--unpack", "--in", str(args.firmware), "--out-dir", str(unpack_dir), "--indices", "3,5,7",
+        ], check=True)
+        prog_bin = unpack_dir / "03_program.bin"
+        pb1_bin = unpack_dir / "05_postboot1.bin"
+        pb3_bin = unpack_dir / "07_postboot3.bin"
+        prog_bytes = prog_bin.read_bytes()
+
+        stock_vpatch = {
+            name: prog_bytes[va - 0x06280000 : va - 0x06280000 + ln]
+            for name, (va, ln) in VPATCH_SITES.items()
+        }
+        data_bin = td_path / "dram_data.bin"
+        data_bin.write_bytes(prog_bytes[DATA_ROM_VA - 0x06280000 : DATA_ROM_VA - 0x06280000 + DATA_LEN])
+
+        sd = {
+            "A:\\S5_DK.BIN": args.mod_bin.read_bytes(),
+            "A:\\MODS\\LIST.TXT": b"# Empty at boot; plugins pushed over USB DevLink\n",
+        }
+        loads = [
+            (prog_bin, 0x06280000),
+            (pb1_bin, 0x07267000),
+            (pb3_bin, 0x07707000),
+            (data_bin, DATA_RAM_VA),
+        ]
+
+        with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_devlink") as qb:
+            g = qb.gdb
+            g.wmem(RET_TRAP, b"\x00\xbf\x00\xbf")
+            g.wmem(0x064C3CDE, bytes.fromhex("0120bde8f081"))
+            g.bp(RET_TRAP)
+            vq.enable_normal_mmu(g, trap=RET_TRAP)
+
+            vg = vq.OpenVGCanvas(960, 640)
+            h, counts, _canvas = vq.make_hle(sd, vg)
+            for a in list(h) + [0x064759CA, 0x06475E66, 0x06642F60, 0x0685942E]:
+                g.bp(a)
+
+            # Boot S5_DK.BIN cleanly via Stage-1 soft-key trigger
+            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
+            vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+
+            # --- Test 1: Self-healing 09_postboot5.bin BL hook @ 0x07F6943E ---
+            g.wmem(VA_PTP_CALLSITE, STOCK_PTP_BL)
+            vq.run_thumb(g, int(exp["s5_devlink_poll_heal"], 16), 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            patched_bl = g.rmem(VA_PTP_CALLSITE, 4)
+            assert patched_bl != STOCK_PTP_BL, "0x07F6943E was not hooked by s5_devlink_poll_heal"
+            hw1, hw2 = struct.unpack("<HH", patched_bl)
+            assert (hw1 & 0xF800) == 0xF000 and (hw2 & 0xD000) == 0xD000, f"Not a Thumb-2 BL: {patched_bl.hex()}"
+            print("[PASS] DevLink Test 1 (09_postboot5 Self-Heal Hook @ 0x07F6943E): valid Thumb-2 BL installed")
+
+            # Install mock transport to drive s5_devlink_handle_msg directly
+            drv = MockPtpDriver(g, h, int(exp["s5_devlink_handle_msg"], 16))
+            vq.run_thumb(g, int(exp["s5_devlink_set_transport"], 16), 0x0A002FF0,
+                         {RET_TRAP}, h, r0=MOCK_TR_STRUCT, lr=RET_TRAP)
+
+            # --- Test 2: PING + LEDGER + MEM_READ (DRAM OK, MMIO blocked) ---
+            rc, _, ping_data = drv.transact(s5_dev.OP_PING)
+            assert rc == s5_dev.PTP_RC_OK
+            info = s5_dev.parse_devlink_info(ping_data)
+            assert info["version"] == 1 and info["core_abi"] == 3 and info["plugin_abi"] == 2
+            assert info["plugins_loaded"] == 0 and info["ptp_hook_heals"] == 1
+            base_hooks = info["hooks_active"]
+
+            rc, _, led_data = drv.transact(s5_dev.OP_LEDGER)
+            assert rc == s5_dev.PTP_RC_OK
+            led = s5_dev.parse_ledger(led_data)
+            assert led["loaded_count"] == 0 and led["listed_count"] == 0
+
+            g.wmem(0x079FC000, b"\xFF" * 64)
+            rc, _, mem_ok = drv.transact(s5_dev.OP_MEM_READ, (0x079FC000, 64))
+            assert rc == s5_dev.PTP_RC_OK and mem_ok == b"\xFF" * 64
+
+            rc, _, _ = drv.transact(s5_dev.OP_MEM_READ, (0x70021000, 64))
+            assert rc == 0x201D, f"Expected MMIO reject 0x201D, got 0x{rc:04X}"
+            print(
+                f"[PASS] DevLink Test 2 (PING/LEDGER/MEM_READ): ABI v{info['core_abi']}/{info['plugin_abi']}, "
+                f"arena_free={info['arena_free_bytes']:,} B, MMIO rejected=0x201D"
+            )
+
+            # --- Test 3: Multi-chunk USB Bulk-OUT PUSH_PLUGIN (real v_patch.s5p in 3 chunks!) ---
+            push_payload = b"v_patch.s5p".ljust(32, b"\x00") + vpatch_bytes
+            rc, pars, _ = drv.transact(
+                s5_dev.OP_PUSH_PLUGIN, (0, len(push_payload)),
+                data_out=push_payload, out_chunk_size=1500,
+            )
+            assert rc == s5_dev.PTP_RC_OK and pars[0] == 0, f"PUSH v_patch failed: rc=0x{rc:X} pars={pars}"
+            load_base_1 = pars[1]
+            slot_1 = pars[2]
+            assert load_base_1 != 0 and (load_base_1 & 127) == 0, f"Unaligned load_base 0x{load_base_1:08X}"
+
+            g.wmem(0x08CC2048, struct.pack("<H", 0x0707))
+            _, limit_unlocked = vq.run_thumb(g, 0x06826102, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert limit_unlocked == 0, f"Expected unlocked rec_time_limit=0, got {limit_unlocked}"
+
+            _, _, ping2 = drv.transact(s5_dev.OP_PING)
+            info2 = s5_dev.parse_devlink_info(ping2)
+            assert info2["plugins_loaded"] == 1
+            assert info2["hooks_active"] == base_hooks + 7, (
+                f"Expected {base_hooks + 7} active hooks, got {info2['hooks_active']}"
+            )
+            arena_used_1 = info2["arena_used_bytes"]
+            print(
+                f"[PASS] DevLink Test 3 (3-Chunk USB PUSH v_patch.s5p): slot={slot_1}, "
+                f"base=0x{load_base_1:08X}, +7 live hooks active, rec_time_limit=0"
+            )
+
+            # --- Test 4: Corrupt CRC32 push MUST fail WITHOUT harming live v_patch.s5p ---
+            bad_vpatch = bytearray(vpatch_bytes)
+            bad_vpatch[40] ^= 0xFF
+            bad_payload = b"v_patch.s5p".ljust(32, b"\x00") + bytes(bad_vpatch)
+            rc, pars, _ = drv.transact(
+                s5_dev.OP_PUSH_PLUGIN, (0, len(bad_payload)),
+                data_out=bad_payload, out_chunk_size=1500,
+            )
+            assert rc == 0x2002 and pars[0] == 3, f"Expected ERR_CRC(3), got rc=0x{rc:X} pars={pars}"
+            _, limit_still = vq.run_thumb(g, 0x06826102, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert limit_still == 0, "Corrupt push damaged already-running plugin!"
+            print("[PASS] DevLink Test 4 (Corrupt CRC32 Isolation): rejected ERR_CRC(3), live plugin untouched")
+
+            # --- Test 5: Repeated Hot-Reload reuses EXACT load_base (0 B leaked, 0 dup hooks!) ---
+            for rep in (2, 3):
+                rc, pars, _ = drv.transact(
+                    s5_dev.OP_PUSH_PLUGIN, (1, len(push_payload)),
+                    data_out=push_payload, out_chunk_size=1500,
+                )
+                assert rc == s5_dev.PTP_RC_OK and pars[0] == 0 and pars[4] == 1, f"Hot-reload #{rep} failed: {pars}"
+                assert pars[1] == load_base_1, f"Expected slot reuse 0x{load_base_1:08X}, got 0x{pars[1]:08X}"
+                assert pars[2] == slot_1
+            _, _, ping3 = drv.transact(s5_dev.OP_PING)
+            info3 = s5_dev.parse_devlink_info(ping3)
+            assert info3["arena_used_bytes"] == arena_used_1, (
+                f"Arena leaked on hot-reload: {arena_used_1} -> {info3['arena_used_bytes']}"
+            )
+            assert info3["hooks_active"] == base_hooks + 7
+            persisted_key = next((k for k in sd if k.upper() == "A:\\MODS\\V_PATCH.S5P"), None)
+            assert persisted_key and sd[persisted_key] == vpatch_bytes, "--persist did not write A:\\MODS\\v_patch.s5p"
+            print(
+                f"[PASS] DevLink Test 5 (Hot-Reload x3 + --persist): reused exact base=0x{load_base_1:08X}, "
+                f"0 B leaked, 0 duplicate hooks, SD persisted"
+            )
+
+            # --- Test 6: Clean Hot-Unload restores ALL 7 03_program.bin sites byte-for-byte ---
+            rc, pars, _ = drv.transact(
+                s5_dev.OP_UNLOAD_PLUGIN, (), data_out=b"v_patch.s5p".ljust(32, b"\x00")
+            )
+            assert rc == s5_dev.PTP_RC_OK and pars[0] == 0
+            for name, (va, ln) in VPATCH_SITES.items():
+                cur = g.rmem(va, ln)
+                assert cur == stock_vpatch[name], (
+                    f"Site {name} @ 0x{va:08X} not restored: {cur.hex()} != {stock_vpatch[name].hex()}"
+                )
+            _, _, ping4 = drv.transact(s5_dev.OP_PING)
+            info4 = s5_dev.parse_devlink_info(ping4)
+            assert info4["plugins_loaded"] == 0 and info4["hooks_active"] == base_hooks
+            assert info4["arena_used_bytes"] == 0, f"Expected tail arena reclaimed to 0, got {info4['arena_used_bytes']}"
+            print("[PASS] DevLink Test 6 (Hot-Unload v_patch.s5p): all 7 sites 100% restored to stock, arena reclaimed!")
+
+            # --- Test 7: Thread-safe KEY_INJECT via 0x06475E62 uiTSK heartbeat + FILE_WRITE/READ + LOG_READ ---
+            hb_before = counts["orig_ui_heartbeat"]
+            rc, _, _ = drv.transact(s5_dev.OP_KEY_INJECT, (0x100,))
+            assert rc == s5_dev.PTP_RC_OK
+            # Execute the REAL hooked uiTSK heartbeat BL @ 0x06475E62 (BL ui_hook_heartbeat -> stock 0x06832C1C)!
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            assert counts["orig_ui_heartbeat"] == hb_before + 1, "ui_hook_heartbeat did not chain to 0x06832C1C!"
+            _, _, ping5 = drv.transact(s5_dev.OP_PING)
+            assert s5_dev.parse_devlink_info(ping5)["ui_visible"] == 1
+
+            rc, _, _ = drv.transact(s5_dev.OP_KEY_INJECT, (0x101,))
+            assert rc == s5_dev.PTP_RC_OK
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            _, _, ping6 = drv.transact(s5_dev.OP_PING)
+            assert s5_dev.parse_devlink_info(ping6)["ui_visible"] == 0
+
+            bad_fw = b"A:\\MC801E.UPD".ljust(64, b"\x00") + b"BAD"
+            rc, _, _ = drv.transact(s5_dev.OP_FILE_WRITE, (len(bad_fw),), data_out=bad_fw)
+            assert rc == 0x201D, "MC801E.UPD write was not blocked!"
+
+            good_fw = b"A:\\DLTEST.TXT".ljust(64, b"\x00") + b"DEVLINK_OK_12345"
+            rc, _, _ = drv.transact(s5_dev.OP_FILE_WRITE, (len(good_fw),), data_out=good_fw)
+            assert rc == s5_dev.PTP_RC_OK
+            rc, _, _ = drv.transact(s5_dev.OP_SET_PATH, (), data_out=b"A:\\DLTEST.TXT".ljust(64, b"\x00"))
+            assert rc == s5_dev.PTP_RC_OK
+            rc, rpars, rdata = drv.transact(s5_dev.OP_FILE_READ, (0, 64))
+            assert rc == s5_dev.PTP_RC_OK and rpars == (16, 1) and rdata == b"DEVLINK_OK_12345"
+
+            rc, _, log_bytes = drv.transact(s5_dev.OP_LOG_READ, (0,))
+            assert rc == s5_dev.PTP_RC_OK and b"[devlink] hot_load OK" in log_bytes
+            print("[PASS] DevLink Test 7 (uiTSK Heartbeat KEY_INJECT + UPD Block + Legacy FILE_WRITE/READ + LOG_READ): PASS!")
+
+            # --- Test 8: Unlimited-size (>256 KiB) streaming FILE_WRITE + auto-mkdir + FILE_READ + 1024-stride SCREEN_GRAB ---
+            big_size = 300 * 1024  # 307,200 B (> 256 KiB staging buffer!)
+            big_src = bytes(((i * 73 + 19) & 0xFF) for i in range(big_size))
+            split_at = 180 * 1024
+            mkdir_before = counts["fs_mkdir"]
+            c1_payload = b"A:\\BG\\BIG.S5B".ljust(64, b"\x00") + big_src[:split_at]
+            rc, pars, _ = drv.transact(
+                s5_dev.OP_FILE_WRITE,
+                (len(c1_payload), s5_dev.FWR_OPEN | s5_dev.FWR_MKDIR),
+                data_out=c1_payload,
+                out_chunk_size=12288,
+            )
+            assert rc == s5_dev.PTP_RC_OK and pars == (0, split_at), f"Stream chunk 1 failed: rc=0x{rc:X} pars={pars}"
+            assert counts["fs_mkdir"] == mkdir_before + 1, "Auto-mkdir did not create parent A:\\BG!"
+
+            c2_payload = big_src[split_at:]
+            rc, pars, _ = drv.transact(
+                s5_dev.OP_FILE_WRITE,
+                (len(c2_payload), s5_dev.FWR_CONT | s5_dev.FWR_CLOSE),
+                data_out=c2_payload,
+                out_chunk_size=12288,
+            )
+            assert rc == s5_dev.PTP_RC_OK and pars == (0, len(c2_payload)), f"Stream chunk 2 failed: rc=0x{rc:X} pars={pars}"
+            assert sd.get("A:\\BG\\BIG.S5B") == big_src, "Streamed 300 KiB file content mismatch on SD!"
+
+            # Unlimited-size FILE_READ back in 48 KiB chunks (fits 64 KiB MOCK_TX_BUF)
+            rc, _, _ = drv.transact(s5_dev.OP_SET_PATH, (), data_out=b"A:\\BG\\BIG.S5B".ljust(64, b"\x00"))
+            assert rc == s5_dev.PTP_RC_OK
+            got_buf = bytearray()
+            off = 0
+            while True:
+                rc, rpars, rchunk = drv.transact(s5_dev.OP_FILE_READ, (off, 49152))
+                assert rc == s5_dev.PTP_RC_OK and rpars[0] == len(rchunk)
+                got_buf.extend(rchunk)
+                off += len(rchunk)
+                if not rchunk or rpars[1] == 1:
+                    break
+            assert bytes(got_buf) == big_src, f"Streamed FILE_READ mismatch ({len(got_buf)} != {big_size})"
+
+            # Full 1024-stride SCREEN_GRAB tail check + Pillow ABGR pixel decode verification
+            tail_off = s5_dev.OSD_FB_BYTES - 16
+            amber_px = bytes([0xFF, 0x14, 0xAD, 0xF0]) * 4  # [A,B,G,R] -> RGBA(240,173,20,255)
+            g.wmem(0x0DA0A800 + tail_off, amber_px)
+            rc, spars, sdata = drv.transact(s5_dev.OP_SCREEN_GRAB, (tail_off, 16, 0))
+            assert rc == s5_dev.PTP_RC_OK and spars == (tail_off, 16) and sdata == amber_px
+            from PIL import Image
+            px_rgba = Image.frombytes("RGBA", (4, 1), sdata, "raw", "ABGR").getpixel((0, 0))
+            assert px_rgba == (240, 173, 20, 255), f"ABGR decode mismatch: {px_rgba}"
+
+            # core_shutdown() MUST restore 0x07F6943E byte-for-byte to stock!
+            vq.run_thumb(g, int(exp["core_shutdown"], 16), 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert g.rmem(VA_PTP_CALLSITE, 4) == STOCK_PTP_BL, "0x07F6943E not restored by core_shutdown!"
+            print(
+                "[PASS] DevLink Test 8 (300 KiB Streaming Put/Get + Auto-mkdir + 1024-Stride ABGR Screen + core_shutdown): PASS!"
+            )
+
+    dt = time.perf_counter() - t0
+    print(f"\n[PASS] ALL 8/8 LUMINOL DEVLINK CORTEX-A7 QEMU E2E TESTS PASSED in {dt:.2f}s!")
+
+
+if __name__ == "__main__":
+    main()

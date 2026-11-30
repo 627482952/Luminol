@@ -393,6 +393,7 @@ def main() -> None:
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_hook.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_kv.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c"),
         str(DEVKIT_ROOT / "tests" / "host_mock_test.c"),
         "-o", str(host_exe),
     ], check=True)
@@ -417,10 +418,16 @@ def main() -> None:
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_render.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_plugin_mgr.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c",
                 DEVKIT_ROOT / "core" / "core_main.c",
             ],
             syms_obj, gen_dir / "s5_mod.ld", build_dir, "s5_devkit_core",
-            extra_ld=["-Wl,-u,core_shutdown", "-Wl,-u,s5_plugin_trace_clear", "-Wl,-u,s5_ui_on_poll_tick"],
+            extra_ld=[
+                "-Wl,-u,core_shutdown",
+                "-Wl,-u,s5_plugin_trace_clear",
+                "-Wl,-u,s5_ui_on_poll_tick",
+                "-Wl,-u,s5_devlink_set_transport",
+            ],
         )
         bss_off = mod_syms["__s5_bss_start"] - MOD_LOAD_VA
         assert len(mod_payload) <= bss_off
@@ -485,6 +492,8 @@ def main() -> None:
                 for k in (
                     "s5_devkit_main", "g_core_state", "g_plugin_ledger", "g_ui_state", "g_kv_state",
                     "core_shutdown", "s5_plugin_trace_clear", "s5_ui_on_poll_tick",
+                    "s5_ui_drain_injected_key", "s5_devlink_poll_heal", "s5_devlink_set_transport",
+                    "s5_devlink_handle_msg", "s5_plugin_hot_load", "s5_plugin_unload",
                 )
                 if k in mod_syms
             },

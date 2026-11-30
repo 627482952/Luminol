@@ -19,11 +19,12 @@
       "loader_code":       { "addr": "0x070FA000", "size": "0x00002000", "owner": "lumix-s5-devkit",       "desc": "Stage-1 minimal bootstrapper (8KB RWX, zero hardcoded feature hooks)" },
       "abi_region":        { "addr": "0x070FC000", "size": "0x00004000", "owner": "shared",                "desc": "S5BootstrapEnv (+0x0000), lock (+0x0100), 4KB DMA (+0x0400)" },
       "mod_code":          { "addr": "0x07100000", "size": "0x00040000", "owner": "sd_module",             "desc": "Hot-pluggable SD module S5_DK.BIN (256KB RWX; ~32KB payload + ~85KB bss using official FDL vector font, <= Stage-1 1MB cap)" },
-      "plugin_arena_1":    { "addr": "0x07140000", "size": "0x000C0000", "owner": "sd_module",             "desc": "Plugin Arena 1 (768KB contiguous RWX reclaimed from 1MB Core slot tail — 0 NAND reflash!)" },
+      "plugin_arena_1":    { "addr": "0x07140000", "size": "0x00080000", "owner": "sd_module",             "desc": "Plugin Arena 1 (512KB contiguous RWX reclaimed from 1MB Core slot tail — 0 NAND reflash!)" },
+      "devlink_stage":     { "addr": "0x071C0000", "size": "0x00040000", "owner": "sd_module",             "desc": "DevLink USB-C PTP RX/IO staging buffer (256KB RW; zero impact on plugin execution arenas)" },
       "app_state":         { "addr": "0x07200000", "size": "0x00002000", "owner": "sd_module",             "desc": "Core/UI shared runtime state (8KB)" },
       "persist_scratch":   { "addr": "0x07202000", "size": "0x00002000", "owner": "shared",                "desc": "Boot-loop breaker (+0x00) & 4KB ring log (+0x40) safely inside 03_program cave (avoids 20_osdover @ 0x0F000000!)" },
       "low_tramp_pool":    { "addr": "0x07204000", "size": "0x00001000", "owner": "sd_module",             "desc": "Low-VA Dynamic Hook Trampoline Pool (128 x 32B RWX = 2x S5_HOOK_MAX_NODES)" },
-      "plugin_arena":      { "addr": "0x07205000", "size": "0x00062000", "owner": "sd_module",             "desc": "Plugin Arena 0 primary (392KB RWX; total 3-segment arena = 1,268KB)" },
+      "plugin_arena":      { "addr": "0x07205000", "size": "0x00062000", "owner": "sd_module",             "desc": "Plugin Arena 0 primary (392KB RWX; total 3-segment arena = 1,012KB)" },
       "high_tramp_pool":   { "addr": "0x879F7900", "size": "0x00004000", "owner": "sd_module",             "desc": "High-VA Dynamic Hook Trampoline Pool in 07_postboot3 RWX RAM (0B NAND patch!)" }
     }
   },
@@ -158,6 +159,7 @@
   ],
   "hooks": [
     { "id": "key_dispatch_call",    "domain": "program",   "addr": "0x064759C6", "kind": "bl_callsite",     "expected_target": "0x06643680" },
+    { "id": "ui_heartbeat_call",    "domain": "program",   "addr": "0x06475E62", "kind": "bl_callsite",     "expected_target": "0x06832C1C" },
     { "id": "phys_key_gate_call",   "domain": "program",   "addr": "0x06642F5C", "kind": "bl_callsite",     "expected_target": "0x066BFD22" },
     { "id": "online_manual_call",         "domain": "program",   "addr": "0x0685942A", "kind": "bl_callsite",     "expected_target": "0x068A35A6" },
     { "id": "setup_pixel_ref_call",       "domain": "program",   "addr": "0x068596AE", "kind": "bl_callsite",     "expected_target": "0x06825F18" },

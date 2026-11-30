@@ -7,24 +7,24 @@
 ## 1. Repository Layout & SSOT Architecture
 
 - **Target Hardware**: Panasonic LUMIX DC-S5 (`MC801`, firmware V2.90, 4-core ARMv7-A **Cortex-A7** — CPU0–CPU2 μITRON RTOS + CPU3 Linux 3.18.18).
-- **Single Source of Truth (SSOT)**: [`registry/s5_v29.json`](registry/s5_v29.json) (`65` verified Thumb-2 functions, `8` RAM vars/arrays, `17` hook fingerprints, `47` firmware redline ranges, memory map).
+- **Single Source of Truth (SSOT)**: [`registry/s5_v29.json`](registry/s5_v29.json) (`65` verified Thumb-2 functions, `8` RAM vars/arrays, `18` hook fingerprints, `47` firmware redline ranges, memory map).
 - **Never hand-edit** `sdk/include/generated/*`. Always edit `registry/s5_v29.json` and regenerate via `python3 tools/sdkgen.py`.
 - **3-Layer Architecture**:
   1. **Base ROM (`S5___V29_DEVKIT_BASE.bin`)**: Flashed once (UPD shell `0x0300` Ver 3.0 → `S5___V30.BIN`; flashed body `0x0200` Ver 2.0 @ `0x063B0000/02`). Contains Safe-Updater v2.1 (`5,224 B` @ `0x070F8000`) + Stage-1 Loader (`0x070FA000`). **47/48 partitions 0-byte diff vs official V2.90.**
-  2. **Hot-Pluggable Core (`A:\S5_DK.BIN`, ~31 KB payload / ~123 KB total)**: Loaded from SD at boot into `0x07100000` (`256 KiB` slot). Runs Chained Hook Engine, Native FDL Vector-Font UI (`Luminol` menu), KV Store, and `S5P1` Plugin Loader. **Zero NAND reflash for Core/UI/Plugin updates.**
+  2. **Hot-Pluggable Core (`A:\S5_DK.BIN`, ~37 KB payload / ~129 KB total)**: Loaded from SD at boot into `0x07100000` (`256 KiB` slot). Runs Chained Hook Engine, Native FDL Vector-Font UI (`Luminol` menu), KV Store, USB-C PTP DevLink (`0x07F6943E`), and `S5P1` Plugin Loader. **Zero NAND reflash for Core/UI/Plugin updates.**
   3. **Relocatable Plugins (`A:\MODS\*.s5p`, `S5P1` ABI v2)**: Explicitly listed in `A:\MODS\LIST.TXT` (line order = init = hook chain = UI order). Built-in: `lut17.s5p`, `v_patch.s5p`, `sfx.s5p` (optional), `neontst.s5p` (self-test).
 
 ```text
 Luminol/
-├── registry/s5_v29.json      # SSOT: 65 funcs + 8 RAM vars + 17 hooks + 47 redlines + memory map
+├── registry/s5_v29.json      # SSOT: 65 funcs + 8 RAM vars + 18 hooks + 47 redlines + memory map
 ├── loader/                   # Layer 0 Stage-1 bootstrapper (0x070FA000)
-├── core/                     # Layer 1 S5_DK.BIN runtime (Hook Engine / UI / FDL / KV / Plugin Mgr)
+├── core/                     # Layer 1 S5_DK.BIN runtime (Hook Engine / UI / FDL / KV / DevLink / Plugin Mgr)
 ├── plugins/                  # Layer 2 built-in plugins (lut17 / v_patch / sfx / neontst)
-├── sdk/include/              # ABI headers (s5_sdk.h, s5_hook.h, s5_plugin_abi.h, s5_ui_abi.h, s5_kv_abi.h + generated/)
-├── tools/                    # build_devkit, sdkgen, doctor, check_docs, QEMU suites, deploy_sd, s5_usb_deploy, bake_s5l
+├── sdk/include/              # ABI headers (s5_sdk.h, s5_hook.h, s5_plugin_abi.h, s5_ui_abi.h, s5_kv_abi.h, s5_devlink.h + generated/)
+├── tools/                    # build_devkit, sdkgen, doctor, check_docs, QEMU suites, s5_dev, deploy_sd, s5_usb_deploy, bake_s5l
 ├── safe-updater/             # Safe-Updater v2.1 PC verifier & in-camera gate builder (zero npm deps)
 ├── qemu/                     # QEMU-S5 (pvc03v) full-chain machine & VNC/key harness
-└── docs/                     # 5 single-owner deep engineering/deploy/testing/hardware guides
+└── docs/                     # 6 single-owner deep engineering/devlink/deploy/testing/hardware guides
 ```
 
 ## 2. Compact Runtime Memory Map (`03_program` RWX Cave + `07_postboot3`)
@@ -35,10 +35,11 @@ Luminol/
 | `safe_updater_gate` | `0x070F8000` | `8 KiB` | **LOCKED** In-camera Safe-To-Flash Gate v2.1 (`5,224 B`) |
 | `loader_code` | `0x070FA000` | `8 KiB` | **LOCKED** Stage-1 Loader (`0x070FA000`) |
 | `abi_region` | `0x070FC000` | `16 KiB` | `S5BootstrapEnv` (`+0x0000`), lock (`+0x0100`), `2 KiB` Stage-1 DMA (`+0x0400`) |
-| `mod_code` | `0x07100000` | `256 KiB` | `S5_DK.BIN` Core Runtime (~31 KB payload + ~92 KB BSS) |
-| `plugin_arena_1` | `0x07140000` | `768 KiB` | 3-Seg Plugin Arena Seg 1 (contiguous Core-tail reclaim) |
+| `mod_code` | `0x07100000` | `256 KiB` | `S5_DK.BIN` Core Runtime (~37 KB payload + ~92 KB BSS) |
+| `plugin_arena_1` | `0x07140000` | `512 KiB` | 3-Seg Plugin Arena Seg 1 (contiguous Core-tail reclaim) |
+| `devlink_stage` | `0x071C0000` | `256 KiB` | Dedicated USB-C PTP DevLink staging buffer (`.s5p` / streaming SD chunks) |
 | `app_state` / `persist` / `low_tramp` | `0x07200000` | `20 KiB` | UI state (`8K`) + breaker/log (`8K`) + Low-VA trampolines (`4K`) |
-| `plugin_arena` (0) | `0x07205000` | `392 KiB` | 3-Seg Plugin Arena Seg 0 (**Total Arena = `1,268 KiB` / `1.24 MiB`**) |
+| `plugin_arena` (0) | `0x07205000` | `392 KiB` | 3-Seg Plugin Arena Seg 0 (**Total Plugin Arena = `1,012 KiB`**) |
 | `high_tramp_pool` | `0x879F7900` | `16 KiB` | High-VA Trampoline Pool in `07_postboot3` RAM (0B NAND patch) |
 
 ## 3. Non-Negotiable Red Lines (Violating Any = Crash or Brick)
@@ -67,7 +68,7 @@ python3 tools/build_devkit.py --official /path/to/S5___V29.bin --verify-qemu
 # 4. Run full pre-flight doctor (12 checks: toolchain, registry, docs, QEMU, static gates)
 python3 tools/doctor.py
 
-# 5. Run full QEMU test matrix (L2: core 14 + neon 15 + vpatch 6 + lut17 6 + sfx 5; L3: pvc03v + deploy)
+# 5. Run full QEMU test matrix (L2: core 14 + neon 15 + vpatch 6 + lut17 6 + sfx 5 + devlink 8; L3: pvc03v + deploy)
 python3 tools/build_devkit.py --mod-only --all-tests
 
 # 6. Documentation link & anti-drift check alone
@@ -79,6 +80,7 @@ python3 tools/check_docs.py
 | If your task is... | Read ONLY this doc |
 | :--- | :--- |
 | Writing or debugging a `.s5p` plugin / UI / KV / `LIST.TXT` | [`docs/PLUGIN_LIFECYCLE_GUIDE.md`](docs/PLUGIN_LIFECYCLE_GUIDE.md) |
+| Hot-loading `.s5p`, live OSD screenshot, streaming SD put/get, or debugging over USB-C PTP (`s5_dev.py`) | [`docs/DEVLINK_USB_PTP.md`](docs/DEVLINK_USB_PTP.md) |
 | Modifying Core runtime, Hook Engine, OpenVG/FDL UI, `v_patch`, `lut17`, or checking hardware iron rules & pitfalls | [`docs/DEVKIT_ENGINEERING_GUIDE.md`](docs/DEVKIT_ENGINEERING_GUIDE.md) |
 | Checking exact `S5DK` / `S5P1` / `S5CoreApi` ABI structs, error codes, or built-in plugin specs | [`FIRMWARE_FEATURES.md`](FIRMWARE_FEATURES.md) |
 | Flashing a new DC-S5, hot-syncing SD card, or Ch4 emergency rescue | [`docs/NEW_CAMERA_DEPLOY_GUIDE.md`](docs/NEW_CAMERA_DEPLOY_GUIDE.md) |

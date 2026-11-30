@@ -9,13 +9,13 @@
 
 | 组件 | 关键量化指标（已实机 + QEMU 验证） |
 | :--- | :--- |
-| **SSOT 注册表** (`registry/s5_v29.json`) | `65` Thumb-2 函数符号 + `8` RAM 变量/数组 + `17` Hook 指纹 + `47` 固件保护区间 |
+| **SSOT 注册表** (`registry/s5_v29.json`) | `65` Thumb-2 函数符号 + `8` RAM 变量/数组 + `18` Hook 指纹（含 `ui_heartbeat_call` `0x06475E62`）+ `47` 固件保护区间 |
 | **底座固件** (`S5___V29_DEVKIT_BASE.bin`) | `90,238,464 B`；UPD 外壳 `0x0300` (Ver 3.0 → `S5___V30.BIN`) / 机身显示 `0x0200` (Ver 2.0 @ `0x063B0000/02`)；外层 CRC32 `0x6FCC4855`；47/48 分区与官方 0 字节差异 |
 | **机内硬门禁** (Safe-Updater v2.1) | `0x070F8000` (`5,224 B`，SHA-256 `592421bf...`)；**48 个核心保护区（`1,965,678 B`）** + 23 不可解锁硬锁分区；通道 4 与附件 UPD v2 自动直通 |
-| **核心运行时** (`A:\S5_DK.BIN`) | `payload ≈ 30,944 B` + `bss ≈ 91,940 B` = `122,884 / 262,144 B`（余量 `139 KiB`）；官方原生 FDL 矢量字库（0 TTF 依赖）；`Zero-FPU` / `Zero-ARM-BLX` / `max_stack <= 1,024 B` |
-| **插件竞技场** (3-Segment Best-Fit) | 总容量 **`1,268 KiB` (`1.24 MiB`)** = Arena 0 `0x07205000` (`392K`) + Arena 1 `0x07140000` (`768K`) + Arena 2 `0x070DD000` (`108K`)；最多 `16` 个并发插件 |
+| **核心运行时** (`A:\S5_DK.BIN`) | `payload ≈ 36,672 B` + `bss ≈ 92,416 B` = `129,088 / 262,144 B`（含 USB-C PTP DevLink 运行时，余量 `~130 KiB`）；官方原生 FDL 矢量字库（0 TTF 依赖）；`Zero-FPU` / `Zero-ARM-BLX` / `max_stack <= 1,024 B` |
+| **插件竞技场与 DevLink 暂存** | 3 段 Best-Fit 插件竞技场总容量 **`1,012 KiB`** = Arena 0 `0x07205000` (`392K`) + Arena 1 `0x07140000` (`512K`) + Arena 2 `0x070DD000` (`108K`)；另独立划出 **`256 KiB` DevLink 暂存区**（`0x071C0000`，详见 [`docs/DEVLINK_USB_PTP.md`](docs/DEVLINK_USB_PTP.md)）；最多 `16` 个并发插件 |
 | **运行时防火墙** (`s5_redlines.h`) | **`49` 个不可 Hook 红线区间**（47 固件红线 + `0x070F8000` 门禁 + `0x070FA000` Loader）；动态 Hook 上限 `32` 站 / `64` 节点 |
-| **自动化验证矩阵** | `doctor.py` 12 项体检 + 7 大 QEMU 套件（L2: `core` 14 / `neon` 15 / `vpatch` 6 / `lut17` 6 / `sfx` 5；L3: `pvc03v` 6 实机锚点 + `deploy`） |
+| **自动化验证矩阵** | `doctor.py` 12 项体检 + 8 大 QEMU 套件（L2: `core` 14 / `neon` 15 / `vpatch` 6 / `lut17` 6 / `sfx` 5 / `devlink` 8；L3: `pvc03v` 6 实机锚点 + `deploy`） |
 
 ---
 
@@ -97,9 +97,10 @@ Offset  Size  Field          说明
 | `S5_PLG_ERR_OPEN` | `1` | 打开 `.s5p` 文件失败（优先检查 FAT32 8.3 文件名与路径） |
 | `S5_PLG_ERR_HDR` | `2` | 魔数不是 `"S5P1"` 或 `abi_major != 2` |
 | `S5_PLG_ERR_CRC` | `3` | CRC32 校验失败（文件损坏或未完整同步） |
-| `S5_PLG_ERR_OOM` | `4` | 3 段 Best-Fit 竞技场（`1,268 KiB`）剩余连续块不足 |
+| `S5_PLG_ERR_OOM` | `4` | 3 段 Best-Fit 竞技场（`1,012 KiB`）剩余连续块不足 |
 | `S5_PLG_ERR_RELOC` | `5` | 重定位偏移越界或未 4 字节对齐 |
 | `S5_PLG_ERR_INIT` | `6` | `s5_plugin_init()` 返回非 0（具体返回值见 `record.init_rc`） |
+| `S5_PLG_UNLOADED` | `7` | 已通过 DevLink 热卸载并回收全部 Hook 与 UI |
 
 ---
 
@@ -117,7 +118,7 @@ Offset  Size  Field          说明
 ## 6. 5 道 PC 端静态防变砖红线门禁
 
 每次执行 `build_devkit.py` 自动串行通过以下 5 关，任一失败即中止构建：
-1. **Gate 1 — 注册表指纹核验**：17 处 Hook 位点原厂字节与官方 `S5___V29.bin` 100% 匹配。
+1. **Gate 1 — 注册表指纹核验**：18 处 Hook 位点原厂字节与官方 `S5___V29.bin` 100% 匹配。
 2. **Gate 2 — 保护区越界审计**：全部 ROM 补丁严格避开 48/49 个核心保护区（含通道 4、校准、RTOS 内核）。
 3. **Gate 3 — 二进制代码卫生审计**：强制校验 `Zero-FPU`（Core/Loader 零浮点指令）、`Zero-ARM-BLX`、`max_stack <= 1,024 B` 及槽位体积上限。
 4. **Gate 4 — Safe-Updater v2.1 全量审计**：调用 `safe-updater/tools/verify_s5_v29_flash_safety.mjs --strict` 校验全部 48 分区、23 硬锁分区、外层 CRC32 与 `0x070F8000` 门禁哈希。
