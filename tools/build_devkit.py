@@ -479,6 +479,8 @@ def main() -> None:
             "v_patch.s5p\n"
             "# Optional plugins (uncomment to enable in Luminol):\n"
             "# sfx.s5p\n"
+            "# menu_bg.s5p\n"
+            "# lidareye.s5p\n"
             "# neontst.s5p\n"
         )
         (mods_out_dir / "LIST.TXT").write_text(default_list, encoding="utf-8")

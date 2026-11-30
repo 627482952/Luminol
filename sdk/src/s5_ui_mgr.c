@@ -1175,7 +1175,7 @@ int s5_ui_cfg_load(void) {
 /* ========================= BOOT FINALIZATION & GLOBAL SETTINGS ========================= */
 
 static void ui_append_hex8(char *dst, uint32_t max_len, uint32_t v) {
-    static const char HEX[16] = "0123456789ABCDEF";
+    static const char HEX[] = "0123456789ABCDEF";
     char tmp[11];
     tmp[0] = '0';
     tmp[1] = 'x';

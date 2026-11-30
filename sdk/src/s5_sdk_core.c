@@ -400,6 +400,9 @@ void s5_log_str(const char *msg) {
             s5_dcache_clean(body_base, written - first);
         }
     }
+#else
+    (void)h0;
+    (void)written;
 #endif
     log_lock_release();
 }

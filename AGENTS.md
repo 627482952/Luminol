@@ -12,14 +12,14 @@
 - **3-Layer Architecture**:
   1. **Base ROM (`S5___V29_DEVKIT_BASE.bin`)**: Flashed once (UPD shell `0x0300` Ver 3.0 → `S5___V30.BIN`; flashed body `0x0200` Ver 2.0 @ `0x063B0000/02`). Contains Safe-Updater v2.1 (`5,224 B` @ `0x070F8000`) + Stage-1 Loader (`0x070FA000`). **47/48 partitions 0-byte diff vs official V2.90.**
   2. **Hot-Pluggable Core (`A:\S5_DK.BIN`, ~39 KB payload / ~127 KB total)**: Loaded from SD at boot into `0x07100000` (`256 KiB` slot). Runs Chained Hook Engine, Native FDL Vector-Font UI (`Luminol` menu), KV Store, **Core Managed `16 MiB` DRAM Heap (`s5_heap` via official `0x067E2E80` + `4.92 MiB` PB3 fallback)**, USB-C PTP DevLink (`0x07F6943E`), and `S5P1` Coalescing Plugin Loader. **Zero NAND reflash for Core/UI/Plugin updates.**
-  3. **Relocatable Plugins (`A:\MODS\*.s5p`, `S5P1` ABI v2)**: Explicitly listed in `A:\MODS\LIST.TXT` (line order = init = hook chain = UI order). Built-in: `lut17.s5p`, `v_patch.s5p`, `sfx.s5p` (optional), `menu_bg.s5p` (optional), `neontst.s5p` (self-test).
+  3. **Relocatable Plugins (`A:\MODS\*.s5p`, `S5P1` ABI v2)**: Explicitly listed in `A:\MODS\LIST.TXT` (line order = init = hook chain = UI order). Built-in: `lut17.s5p`, `v_patch.s5p`, `sfx.s5p` (optional), `menu_bg.s5p` (optional), `lidareye.s5p` (optional), `neontst.s5p` (self-test).
 
 ```text
 Luminol/
 ├── registry/s5_v29.json      # SSOT: 69 funcs + 8 RAM vars + 20 hooks + 47 redlines + memory map
 ├── loader/                   # Layer 0 Stage-1 bootstrapper (0x070FA000)
 ├── core/                     # Layer 1 S5_DK.BIN runtime (Hook Engine / UI / FDL / KV / Heap / DevLink / Plugin Mgr)
-├── plugins/                  # Layer 2 built-in plugins (lut17 / v_patch / sfx / menu_bg / neontst)
+├── plugins/                  # Layer 2 built-in plugins (lut17 / v_patch / sfx / menu_bg / lidareye / neontst)
 ├── sdk/include/              # ABI headers (s5_sdk.h, s5_hook.h, s5_heap_abi.h, s5_plugin_abi.h, s5_ui_abi.h, s5_kv_abi.h, s5_devlink.h + generated/)
 ├── tools/                    # build_devkit, sdkgen, doctor, check_docs, QEMU suites, s5_dev, deploy_sd, s5_usb_deploy, bake_s5l, make_bg
 ├── safe-updater/             # Safe-Updater v2.1 PC verifier & in-camera gate builder (zero npm deps)
