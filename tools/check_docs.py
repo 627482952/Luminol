@@ -26,6 +26,7 @@ DEVKIT_ROOT = Path(__file__).resolve().parent.parent
 
 SCOPE_GLOBS = (
     "README.md",
+    "AGENTS.md",
     "FIRMWARE_FEATURES.md",
     "docs/*.md",
     "qemu/*.md",
@@ -81,6 +82,7 @@ def check_orphans() -> list[str]:
 
 def check_facts() -> list[str]:
     problems: list[str] = []
+    docs = active_docs()
 
     # 1. Verify QEMU scenario count consistency against tools/verify_qemu.py
     vq_path = DEVKIT_ROOT / "tools" / "verify_qemu.py"
@@ -89,12 +91,7 @@ def check_facts() -> list[str]:
         nums = [int(n) for n in TEST_CASE_RE.findall(vq_txt[:3000])]
         expected_scenarios = max(nums) if nums else 14
         if expected_scenarios >= 14:
-            stale_targets = (
-                DEVKIT_ROOT / "README.md",
-                DEVKIT_ROOT / "docs" / "PLUGIN_LIFECYCLE_GUIDE.md",
-                DEVKIT_ROOT / "docs" / "DEVKIT_ENGINEERING_GUIDE.md",
-                DEVKIT_ROOT / "tools" / "build_devkit.py",
-            )
+            stale_targets = list(docs) + [DEVKIT_ROOT / "tools" / "build_devkit.py"]
             for p in stale_targets:
                 if not p.is_file():
                     continue
@@ -105,7 +102,20 @@ def check_facts() -> list[str]:
                         f"(verify_qemu.py runs {expected_scenarios} scenarios)"
                     )
 
-    # 2. Ensure core build/sdkgen comments do not instruct stale non-8.3 S5_DEVKIT.BIN
+    # 2. Anti-drift checks for retired facts across all active docs
+    retired_patterns = (
+        (r"5,144\s*B", "stale Safe-Updater v2.0 gate size 5,144 B (current v2.1 is 5,224 B)"),
+        (r"1,965,682\s*B", "stale Safe-Updater v2.0 protected size 1,965,682 B (current v2.1 is 48 regions / 1,965,678 B)"),
+        (r"gen_font_pack\.py|3,755\+", "stale 2-bit TTF font pack reference (Core now uses native official FDL vector font)"),
+        (r"自定义控制面板", "stale UI menu entry name '自定义控制面板' (current entry name is 'Luminol')"),
+    )
+    for p in docs:
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        for pat, desc in retired_patterns:
+            if re.search(pat, txt):
+                problems.append(f"{p.relative_to(DEVKIT_ROOT)} contains {desc}")
+
+    # 3. Ensure core build/sdkgen comments do not instruct stale non-8.3 S5_DEVKIT.BIN
     for rel in ("tools/build_devkit.py", "tools/sdkgen.py"):
         p = DEVKIT_ROOT / rel
         if p.is_file() and "S5_DEVKIT.BIN" in p.read_text(encoding="utf-8", errors="replace"):

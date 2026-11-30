@@ -58,6 +58,19 @@ DEVLINK_MAGIC = 0x4B4E4C44  # "DLNK"
 LEDGER_MAGIC = 0x474C5053   # "SPLG"
 MAX_TX_CHUNK = 262144       # 256 KiB
 
+# Real DC-S5 OSD framebuffer geometry (physical 1024 px stride, visible top-left 960x640, [A,B,G,R])
+OSD_FB_WIDTH = 960
+OSD_FB_HEIGHT = 640
+OSD_FB_STRIDE = 1024
+OSD_FB_BYTES = OSD_FB_STRIDE * OSD_FB_HEIGHT * 4  # 2,621,440 B
+
+# Multi-chunk streaming FILE_WRITE flags (p1)
+FWR_OPEN = 0x01
+FWR_CONT = 0x02
+FWR_CLOSE = 0x04
+FWR_MKDIR = 0x08
+FILE_WRITE_CHUNK = 240 * 1024  # 240 KiB per chunk (comfortably fits in 256 KiB staging buffer)
+
 PLG_STATUS_NAMES = {
     0: "OK",
     1: "ERR_OPEN",
@@ -429,6 +442,12 @@ def cmd_push(ptp: S5PtpClient, args: argparse.Namespace) -> None:
     s5p_bytes = target.read_bytes()
     if len(s5p_bytes) < 32 or s5p_bytes[:4] != b"S5P1":
         raise SystemExit(f"Not a valid S5P1 plugin binary: {target}")
+    max_s5p = MAX_TX_CHUNK - 32
+    if len(s5p_bytes) > max_s5p:
+        raise SystemExit(
+            f"Plugin binary too large for 256 KiB DevLink staging buffer: "
+            f"{len(s5p_bytes):,} B > {max_s5p:,} B ({target})"
+        )
 
     name = args.name or target.name
     name_raw = name.encode("ascii")
@@ -453,6 +472,12 @@ def cmd_push(ptp: S5PtpClient, args: argparse.Namespace) -> None:
         raise SystemExit(
             f"[FAIL] PUSH {name} ({len(s5p_bytes)} B) -> rc=0x{rc:04X}, status={st_name}, "
             f"slot={slot}, init_rc={init_rc} ({dt_ms:.1f} ms)"
+        )
+    if args.persist and persisted == 0:
+        raise SystemExit(
+            f"[FAIL] Hot-loaded {name} into RAM (slot={slot}, base=0x{load_base:08X}), "
+            f"but --persist failed to write A:\\MODS\\{name} to SD card "
+            f"(check SD card insertion and FAT32 8.3 filename)."
         )
     print(
         f"[OK] Hot-loaded {name} ({len(s5p_bytes):,} B) -> slot={slot}, base=0x{load_base:08X}, "
@@ -561,7 +586,7 @@ def cmd_screen(ptp: S5PtpClient, args: argparse.Namespace) -> None:
     except ImportError as exc:
         raise SystemExit("Pillow is required for screen PNG export (pip install pillow)") from exc
 
-    fb_bytes = 960 * 640 * 4
+    fb_bytes = OSD_FB_BYTES
     t0 = time.perf_counter()
     raw = bytearray()
     off = 0
@@ -574,12 +599,18 @@ def cmd_screen(ptp: S5PtpClient, args: argparse.Namespace) -> None:
             break
     dt_ms = (time.perf_counter() - t0) * 1000.0
     if len(raw) < fb_bytes:
-        raise SystemExit(f"Short framebuffer read: {len(raw)} / {fb_bytes} B")
+        raise SystemExit(
+            f"Short framebuffer read: {len(raw)} / {fb_bytes} B "
+            f"(ensure camera runs DevLink with 1024-stride S5_OSD_FB_BYTES)"
+        )
 
-    img = Image.frombytes("RGBA", (960, 640), bytes(raw))
+    # Hardware layout: 1024 px physical stride, visible 960x640 top-left, little-endian [A,B,G,R]
+    img = Image.frombytes(
+        "RGBA", (OSD_FB_STRIDE, OSD_FB_HEIGHT), bytes(raw), "raw", "ABGR"
+    ).crop((0, 0, OSD_FB_WIDTH, OSD_FB_HEIGHT))
     out_path = Path(args.out)
     img.save(out_path)
-    print(f"[OK] Saved 960x640 OSD screenshot (FB{args.fb}) -> {out_path} ({dt_ms:.1f} ms)")
+    print(f"[OK] Saved {OSD_FB_WIDTH}x{OSD_FB_HEIGHT} OSD screenshot (FB{args.fb}) -> {out_path} ({dt_ms:.1f} ms)")
 
 
 def cmd_put(ptp: S5PtpClient, args: argparse.Namespace) -> None:
@@ -590,14 +621,59 @@ def cmd_put(ptp: S5PtpClient, args: argparse.Namespace) -> None:
     remote_raw = args.remote.encode("ascii")
     if len(remote_raw) == 0 or len(remote_raw) >= 64:
         raise SystemExit(f"Remote SD path must be 1..63 ASCII chars: {args.remote!r}")
-    payload = remote_raw.ljust(64, b"\x00") + data
+    path_hdr = remote_raw.ljust(64, b"\x00")
 
     t0 = time.perf_counter()
-    rc, params, _ = ptp.transact(OP_FILE_WRITE, (len(payload),), data_out=payload)
-    dt_ms = (time.perf_counter() - t0) * 1000.0
-    if rc != PTP_RC_OK:
-        raise SystemExit(f"[FAIL] PUT {src} -> {args.remote}: rc=0x{rc:04X} params={params}")
-    print(f"[OK] Uploaded {src} ({len(data):,} B) -> {args.remote} ({dt_ms:.1f} ms)")
+    chunks_sent = 0
+    if len(data) <= MAX_TX_CHUNK - 64:
+        payload = path_hdr + data
+        flags = FWR_OPEN | FWR_CLOSE | FWR_MKDIR
+        rc, params, _ = ptp.transact(OP_FILE_WRITE, (len(payload), flags), data_out=payload)
+        if rc != PTP_RC_OK:
+            raise SystemExit(f"[FAIL] PUT {src} -> {args.remote}: rc=0x{rc:04X} params={params}")
+        chunks_sent = 1
+    else:
+        off = 0
+        opened = False
+        try:
+            while off < len(data):
+                if not opened:
+                    take = min(FILE_WRITE_CHUNK - 64, len(data) - off)
+                    is_last = (off + take) >= len(data)
+                    flags = FWR_OPEN | FWR_MKDIR | (FWR_CLOSE if is_last else 0)
+                    payload = path_hdr + data[off : off + take]
+                    opened = True
+                else:
+                    take = min(FILE_WRITE_CHUNK, len(data) - off)
+                    is_last = (off + take) >= len(data)
+                    flags = FWR_CONT | (FWR_CLOSE if is_last else 0)
+                    payload = data[off : off + take]
+                rc, params, _ = ptp.transact(OP_FILE_WRITE, (len(payload), flags), data_out=payload)
+                if rc != PTP_RC_OK:
+                    raise SystemExit(
+                        f"[FAIL] PUT {src} -> {args.remote} @ offset {off:,}: rc=0x{rc:04X} params={params}"
+                    )
+                off += take
+                chunks_sent += 1
+                if is_last:
+                    opened = False
+        except BaseException:
+            if opened:
+                try:
+                    ptp.transact(OP_FILE_WRITE, (0, FWR_CLOSE), data_out=b"")
+                except Exception:
+                    pass
+            raise
+
+    dt = time.perf_counter() - t0
+    if chunks_sent > 1:
+        mbps = (len(data) / (1024 * 1024)) / max(dt, 1e-6)
+        print(
+            f"[OK] Uploaded {src} ({len(data):,} B, {chunks_sent} chunks) -> "
+            f"{args.remote} ({dt*1000:.1f} ms, {mbps:.2f} MiB/s)"
+        )
+    else:
+        print(f"[OK] Uploaded {src} ({len(data):,} B) -> {args.remote} ({dt*1000:.1f} ms)")
 
 
 def cmd_get(ptp: S5PtpClient, args: argparse.Namespace) -> None:
@@ -611,19 +687,26 @@ def cmd_get(ptp: S5PtpClient, args: argparse.Namespace) -> None:
     t0 = time.perf_counter()
     out = bytearray()
     off = 0
-    total = None
+    chunks = 0
     while True:
         rc, params, data = ptp.transact(OP_FILE_READ, (off, MAX_TX_CHUNK), expect_data_in=True)
-        if total is None and len(params) >= 1:
-            total = params[0]
         out.extend(data)
         off += len(data)
-        if not data or (total is not None and off >= total):
+        chunks += 1
+        eof = params[1] if len(params) >= 2 else (1 if len(data) < MAX_TX_CHUNK else 0)
+        if not data or eof == 1:
             break
-    dt_ms = (time.perf_counter() - t0) * 1000.0
+    dt = time.perf_counter() - t0
     dst = Path(args.local)
     dst.write_bytes(bytes(out))
-    print(f"[OK] Downloaded {args.remote} ({len(out):,} B) -> {dst} ({dt_ms:.1f} ms)")
+    if chunks > 1:
+        mbps = (len(out) / (1024 * 1024)) / max(dt, 1e-6)
+        print(
+            f"[OK] Downloaded {args.remote} ({len(out):,} B, {chunks} chunks) -> "
+            f"{dst} ({dt*1000:.1f} ms, {mbps:.2f} MiB/s)"
+        )
+    else:
+        print(f"[OK] Downloaded {args.remote} ({len(out):,} B) -> {dst} ({dt*1000:.1f} ms)")
 
 
 def build_parser() -> argparse.ArgumentParser:

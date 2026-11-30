@@ -646,8 +646,8 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         "orig_key": 0, "orig_phys": 0, "vg_clears": 0, "pb3_get_desc": 0,
         "pb3_get_desc_low": 0, "pb3_get_desc_high": 0,
         "commit_ui": 0, "orig_online_manual": 0, "orig_phys_disp": 0,
-        "dly_tsk": 0, "dly_ms": 0, "fs_seek": 0, "lv_lut_apply": 0, "audio_play": 0,
-        "power_off_dram_sleep": 0,
+        "dly_tsk": 0, "dly_ms": 0, "fs_seek": 0, "fs_mkdir": 0, "lv_lut_apply": 0, "audio_play": 0,
+        "power_off_dram_sleep": 0, "orig_ui_heartbeat": 0,
     }
     canvas = vg if vg is not None else OpenVGCanvas(960, 640)
 
@@ -938,6 +938,7 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         0x06432F00: fs_read,
         0x067302D4: fs_write,
         0x067DA160: fs_close,
+        0x065C6CFC: inc("fs_mkdir", 0),
         0x066C23E8: rtos_dly_tsk,
         0x066AE6BC: lv_lut_apply,
         0x06479B38: inc("audio_play", 0),
@@ -975,6 +976,7 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         0x072A09BE: text_release_path,
         0x072A09F0: text_draw_path,
         0x0683291C: inc("commit_ui", None),
+        0x06832C1C: inc("orig_ui_heartbeat", None),
         0x068A35A6: inc("orig_online_manual", None),
         0x066C1B4C: lambda g: None,     # OSD cache addr passthrough (returns r0 unchanged)
         0x06643680: inc("orig_key", None),

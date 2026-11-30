@@ -27,9 +27,9 @@
 #define S5_PTP_OP_UNLOAD_PLUGIN       0x9D06u /* Data-OUT: [name[32]] */
 #define S5_PTP_OP_KEY_INJECT          0x9D07u /* Cmd-only: p0=S5_UI_KEY_* (0x100=open, 0x101=close) */
 #define S5_PTP_OP_SCREEN_GRAB         0x9D08u /* Data-IN:  p0=byte_off, p1=len, p2=fb_idx(0/1) */
-#define S5_PTP_OP_FILE_WRITE          0x9D09u /* Data-OUT: [path[64]|raw_bytes] (strict FAT32 8.3) */
+#define S5_PTP_OP_FILE_WRITE          0x9D09u /* Data-OUT: p0=len, p1=stream_flags (0=single, OPEN/CONT/CLOSE/MKDIR), [path[64]|data] or [data] */
 #define S5_PTP_OP_SET_PATH            0x9D0Au /* Data-OUT: [path[64]] for subsequent FILE_READ */
-#define S5_PTP_OP_FILE_READ           0x9D0Bu /* Data-IN:  p0=offset, p1=len from staged path */
+#define S5_PTP_OP_FILE_READ           0x9D0Bu /* Data-IN:  p0=offset, p1=len from staged path (unlimited size via FS_SEEK) */
 #define S5_PTP_OP_DEVLINK_MAX         0x9D0Bu
 
 /* Standard PTP Response Codes */
@@ -65,15 +65,22 @@
 #define S5_PTP_MSG_DATA_DONE          0x0009C05Au
 #define S5_PTP_MSG_RESP_DONE          0x0009C05Bu
 
-/* Live OSD 960x640 RGBA8888 Framebuffers */
+/* Live OSD Framebuffers (physical 1024-pixel stride, visible 960x640 top-left, [A,B,G,R] byte order) */
 #define S5_VA_OSD_FB0                 0x0DA0A800u
 #define S5_VA_OSD_FB1                 0x0DD0A800u
 #define S5_OSD_FB_WIDTH               960u
 #define S5_OSD_FB_HEIGHT              640u
-#define S5_OSD_FB_BYTES               (S5_OSD_FB_WIDTH * S5_OSD_FB_HEIGHT * 4u)
+#define S5_OSD_FB_STRIDE              1024u
+#define S5_OSD_FB_BYTES               (S5_OSD_FB_STRIDE * S5_OSD_FB_HEIGHT * 4u)
 
 #define S5_DEVLINK_MAX_TX_CHUNK       262144u /* 256 KiB (safely fits in 512 KiB USB work buf) */
 #define S5_DEVLINK_PUSH_FLAG_PERSIST  0x00000001u
+
+/* Multi-chunk streaming FILE_WRITE flags (p1 == 0 preserves legacy single-shot OPEN|CLOSE|MKDIR) */
+#define S5_DEVLINK_FWR_OPEN           0x00000001u
+#define S5_DEVLINK_FWR_CONT           0x00000002u
+#define S5_DEVLINK_FWR_CLOSE          0x00000004u
+#define S5_DEVLINK_FWR_MKDIR          0x00000008u
 
 /* Hardware-exact PTP container header @ 0x0C2232C0 (cmd) / 0x0C2232E0 (resp) */
 typedef struct {

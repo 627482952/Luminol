@@ -1563,6 +1563,7 @@ void s5_ui_inject_key(uint32_t key) {
 }
 
 int s5_ui_drain_injected_key(void) {
+    if (s_injected_key == 0u) return 0; /* Lock-free fast-path for ~100 Hz idle uiTSK heartbeat */
     uint32_t key = __sync_lock_test_and_set(&s_injected_key, 0u);
     if (key == 0u) return 0;
     if (key == S5_UI_KEY_OPEN_PANEL) {
@@ -1608,10 +1609,13 @@ static int  ui_try_install_postboot1_hooks(void);
 extern void s5_devlink_poll_heal(void);
 
 /* Entry #2B: uiTSK Periodic Heartbeat (0x06475E62: BL 0x06832C1C)
- * Runs continuously inside uiTSK (~100 Hz even when idle with zero key presses!).
- * Advances real 1 ms SYSTIM clock (0x08AB6394) every 50 ms so Toasts auto-dismiss
- * right on time and S5_UI_FLAG_LIVE items auto-refresh without pressing any button! */
+ * Runs continuously inside native uiTSK (~100 Hz even when idle with zero key presses!).
+ *   1. Drains synthetic DevLink keys on EVERY beat (<=10 ms latency, 100% thread-safe on uiTSK).
+ *   2. Advances real 1 ms SYSTIM clock (0x08AB6394) every 50 ms so Toasts auto-dismiss right
+ *      on time and S5_UI_FLAG_LIVE items auto-refresh without pressing any button.
+ *   3. Periodically self-heals 05_postboot1 & 09_postboot5 hooks even when idle. */
 static void ui_hook_heartbeat(void) {
+    (void)s5_ui_drain_injected_key();
     uint32_t hw = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
     if (hw != 0u) {
         if (!s_hw_ms_init || (hw - s_last_hb_ms) >= 50u) {
