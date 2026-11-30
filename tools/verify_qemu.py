@@ -1585,25 +1585,28 @@ def main() -> None:
             assert struct.unpack("<H", g.rmem(0x068261B6, 2))[0] == 0x4628
             assert struct.unpack("<HH", g.rmem(0x06F15E94, 4)) == (0x00D2, 0x80D2)
             assert struct.unpack("<H", g.rmem(0x07089624, 2))[0] == 0x00D2
+            assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FA
             run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
             assert g.rmem(0x070FC000 + 12, 1) == b"\x01", "Boot #1 failed to set env->loaded=1"
             assert g.rmem(0x0644F9BE, 4) != stock_power_off_bytes, "0x0644F9BE power-off hook not installed!"
             assert struct.unpack("<H", g.rmem(0x068261B6, 2))[0] == 0x2000
             assert struct.unpack("<HH", g.rmem(0x06F15E94, 4)) == (0x00ED, 0x80ED)
             assert struct.unpack("<H", g.rmem(0x07089624, 2))[0] == 0x00ED
-            assert b"VPAT_OG anc=11/13 wr=9/19 g=11001" in sd_14.get("A:\\VPAT.LOG", b"")
+            assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FC
+            assert b"VPAT_OG anc=11/13 wr=39/79 g=110011" in sd_14.get("A:\\VPAT.LOG", b"")
             log1 = sd_14.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
             assert "bt=00000001 po=1" in log1, f"Boot #1 S5_DK.LOG missing bt/po: {log1!r}"
             led14a = read_ledger(g, ledger_addr)
             assert led14a["records"][0]["name"] == "lut17.s5p" and led14a["records"][1]["name"] == "v_patch.s5p"
 
-            # Power Switch OFF -> camera invokes 0x0644F9BE (v_patch restores OpenGate halfwords, then core restores hooks!)
+            # Power Switch OFF -> camera invokes 0x0644F9BE (v_patch restores OpenGate+ALL-I writes, then core restores hooks!)
             run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert c["power_off_dram_sleep"] == 1, "Stock 0x0644F9BE body did not run after teardown!"
             assert g.rmem(0x070FC000 + 12, 1) == b"\x00", "env->loaded was NOT cleared on power-off!"
             assert struct.unpack("<H", g.rmem(0x068261B6, 2))[0] == 0x4628
             assert struct.unpack("<HH", g.rmem(0x06F15E94, 4)) == (0x00D2, 0x80D2)
             assert struct.unpack("<H", g.rmem(0x07089624, 2))[0] == 0x00D2
+            assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FA
             assert g.rmem(0x0644F9BE, 4) == stock_power_off_bytes
             assert g.rmem(0x06642F5C, 4) == stock_phys_gate_bl
             assert g.rmem(0x064C111C, 4) == stock_egl_term_bytes
