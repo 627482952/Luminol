@@ -471,6 +471,7 @@ def main() -> None:
             "lut17.s5p\n"
             "v_patch.s5p\n"
             "# Optional plugins (uncomment to enable in Luminol):\n"
+            "# spktr.s5p   # SpektraFilm 81-wl engine (mutually exclusive with lut17.s5p; needs A:\\SPK\\)\n"
             "# sfx.s5p\n"
             "# neontst.s5p\n"
         )
