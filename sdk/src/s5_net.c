@@ -9,6 +9,7 @@
  *   - Zero ICC writes, zero SHM touches, zero sockets while disabled.
  */
 #include "s5_net_abi.h"
+#include "s5_bt_abi.h"
 #include "s5_sdk.h"
 
 typedef struct {
@@ -28,11 +29,29 @@ typedef struct {
 } S5NetConn;
 
 typedef struct {
+    uint8_t       used;
+    uint8_t       pad[3];
+    s5_net_udp_cb on_event;
+    void         *ctx;
+} S5NetUdp;
+
+typedef struct {
+    uint8_t        used;
+    uint8_t        pad[3];
+    s5_bt_event_cb on_event;
+    void          *ctx;
+} S5BtListener;
+
+typedef struct {
     uint8_t       enabled;
-    uint8_t       pad;
+    uint8_t       zc_tx_cursor;
     uint16_t      enable_retry_ticks;
+    uint64_t      zc_rx_retained_mask;
     S5NetListener listeners[S5_NET_MAX_LISTENERS];
     S5NetConn     conns[S5_NET_MAX_CONNS];
+    S5NetUdp      udps[S5_NET_MAX_UDP];
+    S5BtListener  bt_listeners[S5_BT_MAX_LISTENERS];
+    S5BtStatus    bt_status;
 } S5NetCoreState;
 
 static S5NetCoreState s_net;
@@ -92,9 +111,12 @@ static void net_icc_kick(uint32_t op) {
     (void)s5_fw_icc_write(S5_NET_ICC_CH_LINUX, &db, (uint32_t)sizeof(db), 50);
 }
 
-static int net_tx_push(uint16_t type, int32_t handle, const void *payload, uint16_t len) {
+static int net_tx_push2(uint16_t type, int32_t handle,
+                        const void *p1, uint16_t l1,
+                        const void *p2, uint16_t l2) {
     volatile uint8_t *shm = net_shm_base();
     if (!s_net.enabled || !shm) return S5_NET_ERR_DISABLED;
+    uint32_t len = (uint32_t)l1 + (uint32_t)l2;
     if (len > S5_NET_MAX_FRAME_PAYLOAD) return S5_NET_ERR_INVAL;
 
     S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
@@ -116,15 +138,19 @@ static int net_tx_push(uint16_t type, int32_t handle, const void *payload, uint1
 
     S5NetFrameHdr fh;
     fh.type = type;
-    fh.len = len;
+    fh.len = (uint16_t)len;
     fh.handle = handle;
 
     uint32_t pos = head;
     net_ring_write(tx_buf, cap, pos, (const uint8_t *)&fh, (uint32_t)sizeof(fh));
     pos = (pos + (uint32_t)sizeof(fh)) % cap;
-    if (len > 0u && payload) {
-        net_ring_write(tx_buf, cap, pos, (const uint8_t *)payload, len);
-        pos = (pos + len) % cap;
+    if (l1 > 0u && p1) {
+        net_ring_write(tx_buf, cap, pos, (const uint8_t *)p1, l1);
+        pos = (pos + l1) % cap;
+    }
+    if (l2 > 0u && p2) {
+        net_ring_write(tx_buf, cap, pos, (const uint8_t *)p2, l2);
+        pos = (pos + l2) % cap;
     }
     if (pad_len > len) {
         uint8_t zeros[4] = { 0u, 0u, 0u, 0u };
@@ -139,6 +165,10 @@ static int net_tx_push(uint16_t type, int32_t handle, const void *payload, uint1
     /* Coalesce ICC doorbells: only kick CPU3 when TX ring transitions from empty */
     if (was_empty) net_icc_kick(S5_NET_ICC_KICK);
     return S5_NET_OK;
+}
+
+static int net_tx_push(uint16_t type, int32_t handle, const void *payload, uint16_t len) {
+    return net_tx_push2(type, handle, payload, len, 0, 0u);
 }
 
 static int net_rx_pop(S5NetFrameHdr *out_hdr, uint8_t *out_payload) {
@@ -202,6 +232,7 @@ int s5_net_set_enabled(int enable) {
     if (want) {
         for (uint32_t i = 0u; i < S5_NET_MAX_LISTENERS; ++i) s_net.listeners[i].used = 0u;
         for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i)     s_net.conns[i].used = 0u;
+        for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i)       s_net.udps[i].used = 0u;
 
 #ifndef S5_HOST_TEST
         /* Defensive D-Cache clean+invalidate on the cached low-VA alias (0x07A00000)
@@ -221,12 +252,18 @@ int s5_net_set_enabled(int enable) {
         net_dmb();
 
         s_net.enabled = 1u;
+        s_net.zc_tx_cursor = 0u;
+        s_net.zc_rx_retained_mask = 0u;
         s_net.enable_retry_ticks = 0u;
         net_icc_kick(S5_NET_ICC_ENABLE);
         s5_log_str("[net] enabled\n");
     } else {
         for (uint32_t i = 0u; i < S5_NET_MAX_LISTENERS; ++i) s_net.listeners[i].used = 0u;
         for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i)     s_net.conns[i].used = 0u;
+        for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i)       s_net.udps[i].used = 0u;
+        s_net.zc_rx_retained_mask = 0u;
+        uint8_t *bp = (uint8_t *)&s_net.bt_status;
+        for (uint32_t i = 0u; i < sizeof(s_net.bt_status); ++i) bp[i] = 0u;
         hdr->rtos_enabled = 0u;
         net_dmb();
         net_icc_kick(S5_NET_ICC_DISABLE);
@@ -376,6 +413,303 @@ int s5_net_tcp_close(int32_t conn_id) {
     return net_tx_push(S5_NET_MSG_CLOSE_CONN, conn_id, 0, 0u);
 }
 
+int s5_net_udp_open(uint16_t local_port, uint32_t flags, s5_net_udp_cb on_event, void *ctx) {
+    if (!s_net.enabled) return S5_NET_ERR_DISABLED;
+    if (!on_event) return S5_NET_ERR_INVAL;
+
+    int32_t uid = -1;
+    for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i) {
+        if (!s_net.udps[i].used) { uid = (int32_t)i; break; }
+    }
+    if (uid < 0) return S5_NET_ERR_FULL;
+
+    s_net.udps[uid].used     = 1u;
+    s_net.udps[uid].on_event = on_event;
+    s_net.udps[uid].ctx      = ctx;
+
+    S5NetUdpOpenReq req;
+    req.local_port = local_port;
+    req.flags      = (uint16_t)(flags & 0xFFFFu);
+    int rc = net_tx_push(S5_NET_MSG_UDP_OPEN, uid, &req, (uint16_t)sizeof(req));
+    if (rc != S5_NET_OK) {
+        s_net.udps[uid].used = 0u;
+        return rc;
+    }
+    return uid;
+}
+
+int s5_net_udp_sendto(int32_t udp_id, uint32_t peer_ipv4_be, uint16_t peer_port,
+                      const void *data, uint32_t len) {
+    if (!s_net.enabled) return S5_NET_ERR_DISABLED;
+    if (udp_id < 0 || (uint32_t)udp_id >= S5_NET_MAX_UDP || !s_net.udps[udp_id].used)
+        return S5_NET_ERR_NOT_FOUND;
+    if (peer_port == 0u || len > S5_NET_MAX_UDP_PAYLOAD || (!data && len > 0u))
+        return S5_NET_ERR_INVAL;
+
+    S5NetUdpDgramHdr dh;
+    dh.peer_ipv4_be = peer_ipv4_be;
+    dh.peer_port    = peer_port;
+    dh.flags        = 0u;
+    int rc = net_tx_push2(S5_NET_MSG_UDP_SEND, udp_id, &dh, (uint16_t)sizeof(dh), data, (uint16_t)len);
+    return (rc == S5_NET_OK) ? (int)len : rc;
+}
+
+int s5_net_udp_close(int32_t udp_id) {
+    if (!s_net.enabled) return S5_NET_ERR_DISABLED;
+    if (udp_id < 0 || (uint32_t)udp_id >= S5_NET_MAX_UDP || !s_net.udps[udp_id].used)
+        return S5_NET_ERR_NOT_FOUND;
+    s_net.udps[udp_id].used = 0u;
+    return net_tx_push(S5_NET_MSG_UDP_CLOSE, udp_id, 0, 0u);
+}
+
+/* ========================= PLAN A: ZERO-COPY POOL ======================== */
+
+static inline uint8_t *net_zc_tx_ptr(uint32_t slot_id) {
+#ifdef S5_HOST_TEST
+    return s_host_shm + S5_NET_ZC_TX_POOL_OFF + slot_id * S5_NET_ZC_SLOT_SIZE;
+#else
+    /* Cached Low-VA Bank-0 alias (0x07A20000+): full L1/L2 WBWA speed for RTOS plugins */
+    return (uint8_t *)(uintptr_t)((S5_NET_SHM_PHYS_ADDR - 0x80000000u) +
+                                  S5_NET_ZC_TX_POOL_OFF + slot_id * S5_NET_ZC_SLOT_SIZE);
+#endif
+}
+
+static inline uint8_t *net_zc_rx_ptr(uint32_t slot_id) {
+#ifdef S5_HOST_TEST
+    return s_host_shm + S5_NET_ZC_RX_POOL_OFF + slot_id * S5_NET_ZC_SLOT_SIZE;
+#else
+    return (uint8_t *)(uintptr_t)((S5_NET_SHM_PHYS_ADDR - 0x80000000u) +
+                                  S5_NET_ZC_RX_POOL_OFF + slot_id * S5_NET_ZC_SLOT_SIZE);
+#endif
+}
+
+void *s5_net_zc_tx_alloc(int32_t *out_slot) {
+    if (out_slot) *out_slot = -1;
+    if (!s_net.enabled) return 0;
+    volatile uint8_t *shm = net_shm_base();
+    if (!shm) return 0;
+    S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
+    net_dmb();
+    for (uint32_t n = 0u; n < S5_NET_ZC_TX_SLOTS; ++n) {
+        uint32_t s = ((uint32_t)s_net.zc_tx_cursor + n) & (S5_NET_ZC_TX_SLOTS - 1u);
+        if (hdr->zc_tx_owner[s] == S5_NET_ZC_FREE) {
+            hdr->zc_tx_owner[s] = S5_NET_ZC_PRODUCER;
+            s_net.zc_tx_cursor = (uint8_t)((s + 1u) & (S5_NET_ZC_TX_SLOTS - 1u));
+            if (out_slot) *out_slot = (int32_t)s;
+            return (void *)net_zc_tx_ptr(s);
+        }
+    }
+    return 0;
+}
+
+void s5_net_zc_tx_free(int32_t slot_id) {
+    if (!s_net.enabled || slot_id < 0 || (uint32_t)slot_id >= S5_NET_ZC_TX_SLOTS) return;
+    volatile uint8_t *shm = net_shm_base();
+    if (!shm) return;
+    S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
+    if (hdr->zc_tx_owner[slot_id] == S5_NET_ZC_PRODUCER) {
+        hdr->zc_tx_owner[slot_id] = S5_NET_ZC_FREE;
+        net_dmb();
+    }
+}
+
+static int net_zc_tx_submit(int32_t slot_id, uint8_t proto, int32_t handle,
+                            uint32_t peer_ipv4_be, uint16_t peer_port, uint32_t len) {
+    if (!s_net.enabled) return S5_NET_ERR_DISABLED;
+    if (slot_id < 0 || (uint32_t)slot_id >= S5_NET_ZC_TX_SLOTS || len > S5_NET_ZC_SLOT_SIZE)
+        return S5_NET_ERR_INVAL;
+    volatile uint8_t *shm = net_shm_base();
+    if (!shm) return S5_NET_ERR_IO;
+    S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
+    if (hdr->zc_tx_owner[slot_id] != S5_NET_ZC_PRODUCER)
+        return S5_NET_ERR_INVAL;
+
+#ifndef S5_HOST_TEST
+    if (len > 0u)
+        s5_dcache_clean((uint32_t)(uintptr_t)net_zc_tx_ptr((uint32_t)slot_id), len);
+#endif
+    net_dmb();
+    hdr->zc_tx_owner[slot_id] = S5_NET_ZC_INFLIGHT;
+    net_dmb();
+
+    S5NetZcDesc desc;
+    desc.slot_id      = (uint16_t)slot_id;
+    desc.len          = (uint16_t)len;
+    desc.proto        = proto;
+    desc.flags        = 0u;
+    desc.peer_port    = peer_port;
+    desc.peer_ipv4_be = peer_ipv4_be;
+    desc.reserved     = 0u;
+    int rc = net_tx_push(S5_NET_MSG_ZC_TX, handle, &desc, (uint16_t)sizeof(desc));
+    if (rc != S5_NET_OK) {
+        hdr->zc_tx_owner[slot_id] = S5_NET_ZC_PRODUCER;
+        net_dmb();
+        return rc;
+    }
+    hdr->zc_tx_pkts++;
+    return (int)len;
+}
+
+int s5_net_zc_tx_send_tcp(int32_t slot_id, int32_t conn_id, uint32_t len) {
+    if (!s_net.enabled) return S5_NET_ERR_DISABLED;
+    if (conn_id < 0 || (uint32_t)conn_id >= S5_NET_MAX_CONNS || !s_net.conns[conn_id].used)
+        return S5_NET_ERR_NOT_FOUND;
+    return net_zc_tx_submit(slot_id, S5_NET_ZC_PROTO_TCP, conn_id, 0u, 0u, len);
+}
+
+int s5_net_zc_tx_send_udp(int32_t slot_id, int32_t udp_id, uint32_t peer_ipv4_be,
+                          uint16_t peer_port, uint32_t len) {
+    if (!s_net.enabled) return S5_NET_ERR_DISABLED;
+    if (udp_id < 0 || (uint32_t)udp_id >= S5_NET_MAX_UDP || !s_net.udps[udp_id].used)
+        return S5_NET_ERR_NOT_FOUND;
+    if (peer_port == 0u) return S5_NET_ERR_INVAL;
+    return net_zc_tx_submit(slot_id, S5_NET_ZC_PROTO_UDP, udp_id, peer_ipv4_be, peer_port, len);
+}
+
+int s5_net_zc_rx_retain(const void *buf) {
+    if (!s_net.enabled || !buf) return S5_NET_ERR_INVAL;
+    uintptr_t p    = (uintptr_t)buf;
+    uintptr_t base = (uintptr_t)net_zc_rx_ptr(0u);
+    if (p < base) return S5_NET_ERR_INVAL;
+    uintptr_t diff = p - base;
+    if ((diff & (S5_NET_ZC_SLOT_SIZE - 1u)) != 0u) return S5_NET_ERR_INVAL;
+    uint32_t sid = (uint32_t)(diff / S5_NET_ZC_SLOT_SIZE);
+    if (sid >= S5_NET_ZC_RX_SLOTS) return S5_NET_ERR_INVAL;
+    volatile uint8_t *shm = net_shm_base();
+    if (!shm) return S5_NET_ERR_IO;
+    S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
+    if (hdr->zc_rx_owner[sid] != S5_NET_ZC_INFLIGHT) return S5_NET_ERR_INVAL;
+    s_net.zc_rx_retained_mask |= (1ULL << sid);
+    return (int)sid;
+}
+
+void s5_net_zc_rx_release(int32_t slot_id) {
+    if (!s_net.enabled || slot_id < 0 || (uint32_t)slot_id >= S5_NET_ZC_RX_SLOTS) return;
+    volatile uint8_t *shm = net_shm_base();
+    if (!shm) return;
+    S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
+    s_net.zc_rx_retained_mask &= ~(1ULL << (uint32_t)slot_id);
+#ifndef S5_HOST_TEST
+    s5_dcache_clean_inv((uint32_t)(uintptr_t)net_zc_rx_ptr((uint32_t)slot_id), S5_NET_ZC_SLOT_SIZE);
+#endif
+    net_dmb();
+    hdr->zc_rx_owner[slot_id] = S5_NET_ZC_FREE;
+    net_dmb();
+}
+
+/* ========================= FIRST-CLASS BLUETOOTH API ===================== */
+
+static void bt_dispatch_event(uint32_t ev_type, const void *data, uint32_t len) {
+    for (uint32_t i = 0u; i < S5_BT_MAX_LISTENERS; ++i) {
+        if (s_net.bt_listeners[i].used && s_net.bt_listeners[i].on_event) {
+            s_net.bt_listeners[i].on_event(s_net.bt_listeners[i].ctx, ev_type, data, len);
+        }
+    }
+}
+
+int s5_bt_set_enabled(int enable, uint32_t flags) {
+    if (!s_net.enabled) return S5_NET_ERR_DISABLED;
+    S5BtCtrlReq req;
+    req.enable   = enable ? 1u : 0u;
+    req.flags    = (uint8_t)(flags & 0xFFu);
+    req.reserved = 0u;
+    int rc = net_tx_push(S5_NET_MSG_BT_CTRL, 0, &req, (uint16_t)sizeof(req));
+    if (rc == S5_NET_OK) {
+        s_net.bt_status.enabled = req.enable;
+        if (!req.enable) {
+            s_net.bt_status.ready       = 0u;
+            s_net.bt_status.scanning    = 0u;
+            s_net.bt_status.advertising = 0u;
+        }
+    }
+    return rc;
+}
+
+int s5_bt_get_status(S5BtStatus *out) {
+    if (!out) return S5_NET_ERR_INVAL;
+    const uint8_t *s = (const uint8_t *)&s_net.bt_status;
+    uint8_t *d = (uint8_t *)out;
+    for (uint32_t i = 0u; i < sizeof(*out); ++i) d[i] = s[i];
+    return S5_NET_OK;
+}
+
+int s5_bt_register_cb(s5_bt_event_cb on_event, void *ctx) {
+    if (!on_event) return S5_NET_ERR_INVAL;
+    for (uint32_t i = 0u; i < S5_BT_MAX_LISTENERS; ++i) {
+        if (!s_net.bt_listeners[i].used) {
+            s_net.bt_listeners[i].used     = 1u;
+            s_net.bt_listeners[i].on_event = on_event;
+            s_net.bt_listeners[i].ctx      = ctx;
+            return (int)i;
+        }
+    }
+    return S5_NET_ERR_FULL;
+}
+
+int s5_bt_unregister_cb(int32_t handle) {
+    if (handle < 0 || (uint32_t)handle >= S5_BT_MAX_LISTENERS || !s_net.bt_listeners[handle].used)
+        return S5_NET_ERR_NOT_FOUND;
+    s_net.bt_listeners[handle].used     = 0u;
+    s_net.bt_listeners[handle].on_event = 0;
+    s_net.bt_listeners[handle].ctx      = 0;
+    return S5_NET_OK;
+}
+
+int s5_bt_hci_send(const uint8_t *h4_pkt, uint32_t len) {
+    if (!s_net.enabled) return S5_NET_ERR_DISABLED;
+    if (!h4_pkt || len == 0u || len > S5_BT_MAX_HCI_PKT) return S5_NET_ERR_INVAL;
+    return net_tx_push(S5_NET_MSG_BT_HCI_TX, 0, h4_pkt, (uint16_t)len);
+}
+
+int s5_bt_scan_start(uint8_t active, uint16_t interval_ms, uint16_t window_ms, uint8_t mode) {
+    if (!s_net.enabled) return S5_NET_ERR_DISABLED;
+    S5BtScanCfg cfg;
+    cfg.enable      = 1u;
+    cfg.active      = active ? 1u : 0u;
+    cfg.mode        = mode;
+    cfg.filter_dup  = 0u;
+    cfg.interval_ms = interval_ms ? interval_ms : 60u;
+    cfg.window_ms   = window_ms ? window_ms : 30u;
+    return net_tx_push(S5_NET_MSG_BT_SCAN_CFG, 0, &cfg, (uint16_t)sizeof(cfg));
+}
+
+int s5_bt_scan_stop(void) {
+    if (!s_net.enabled) return S5_NET_ERR_DISABLED;
+    S5BtScanCfg cfg;
+    uint8_t *p = (uint8_t *)&cfg;
+    for (uint32_t i = 0u; i < sizeof(cfg); ++i) p[i] = 0u;
+    return net_tx_push(S5_NET_MSG_BT_SCAN_CFG, 0, &cfg, (uint16_t)sizeof(cfg));
+}
+
+int s5_bt_adv_start(const char *name, const uint8_t *mfg_data, uint8_t mfg_len, uint16_t interval_ms) {
+    if (!s_net.enabled) return S5_NET_ERR_DISABLED;
+    S5BtAdvCfg cfg;
+    uint8_t *p = (uint8_t *)&cfg;
+    for (uint32_t i = 0u; i < sizeof(cfg); ++i) p[i] = 0u;
+    cfg.enable      = 1u;
+    cfg.connectable = 0u;
+    cfg.interval_ms = interval_ms ? interval_ms : 200u;
+    if (name) {
+        uint8_t n = 0u;
+        while (name[n] && n < S5_BT_ADV_NAME_MAX) { cfg.name[n] = name[n]; n++; }
+        cfg.name_len = n;
+    }
+    if (mfg_data && mfg_len > 0u) {
+        if (mfg_len > S5_BT_ADV_MFG_MAX) mfg_len = S5_BT_ADV_MFG_MAX;
+        for (uint8_t i = 0u; i < mfg_len; ++i) cfg.mfg_data[i] = mfg_data[i];
+        cfg.mfg_len = mfg_len;
+    }
+    return net_tx_push(S5_NET_MSG_BT_ADV_CFG, 0, &cfg, (uint16_t)sizeof(cfg));
+}
+
+int s5_bt_adv_stop(void) {
+    if (!s_net.enabled) return S5_NET_ERR_DISABLED;
+    S5BtAdvCfg cfg;
+    uint8_t *p = (uint8_t *)&cfg;
+    for (uint32_t i = 0u; i < sizeof(cfg); ++i) p[i] = 0u;
+    return net_tx_push(S5_NET_MSG_BT_ADV_CFG, 0, &cfg, (uint16_t)sizeof(cfg));
+}
+
 int s5_net_poll(void) {
     /* Strict zero-overhead early exit when disabled */
     if (!s_net.enabled) return 0;
@@ -456,12 +790,88 @@ int s5_net_poll(void) {
                 s_net.conns[cid].used = 0u;
                 if (cb) cb(ctx, cid, S5_NET_EV_CLOSED, 0, 0u);
             }
+        } else if (fh.type == S5_NET_MSG_UDP_ACK) {
+            int32_t uid = fh.handle;
+            if (uid >= 0 && (uint32_t)uid < S5_NET_MAX_UDP && s_net.udps[uid].used) {
+                int32_t rc = 0;
+                if (fh.len >= 4u) {
+                    const uint8_t *s = rx_tmp;
+                    uint8_t *d = (uint8_t *)&rc;
+                    for (uint32_t i = 0u; i < 4u; ++i) d[i] = s[i];
+                }
+                if (rc != 0) {
+                    s5_net_udp_cb cb = s_net.udps[uid].on_event;
+                    void *ctx = s_net.udps[uid].ctx;
+                    s_net.udps[uid].used = 0u;
+                    if (cb) cb(ctx, uid, S5_NET_EV_CLOSED, 0u, 0u, 0, 0u);
+                }
+            }
+        } else if (fh.type == S5_NET_MSG_UDP_RECV && fh.len >= sizeof(S5NetUdpDgramHdr)) {
+            int32_t uid = fh.handle;
+            if (uid >= 0 && (uint32_t)uid < S5_NET_MAX_UDP && s_net.udps[uid].used) {
+                S5NetUdpDgramHdr dh;
+                const uint8_t *s = rx_tmp;
+                uint8_t *d = (uint8_t *)&dh;
+                for (uint32_t i = 0u; i < sizeof(dh); ++i) d[i] = s[i];
+                if (s_net.udps[uid].on_event) {
+                    s_net.udps[uid].on_event(s_net.udps[uid].ctx, uid, S5_NET_EV_UDP_RECV,
+                                             dh.peer_ipv4_be, dh.peer_port,
+                                             rx_tmp + sizeof(dh),
+                                             (uint32_t)fh.len - (uint32_t)sizeof(dh));
+                }
+            }
+        } else if (fh.type == S5_NET_MSG_ZC_RX && fh.len >= sizeof(S5NetZcDesc)) {
+            S5NetZcDesc desc;
+            const uint8_t *s = rx_tmp;
+            uint8_t *d = (uint8_t *)&desc;
+            for (uint32_t i = 0u; i < sizeof(desc); ++i) d[i] = s[i];
+            if (desc.slot_id < S5_NET_ZC_RX_SLOTS && desc.len <= S5_NET_ZC_SLOT_SIZE) {
+                uint8_t *buf = net_zc_rx_ptr(desc.slot_id);
+#ifndef S5_HOST_TEST
+                if (desc.len > 0u)
+                    s5_dcache_clean_inv((uint32_t)(uintptr_t)buf, desc.len);
+#endif
+                s_net.zc_rx_retained_mask &= ~(1ULL << desc.slot_id);
+                if (desc.proto == S5_NET_ZC_PROTO_TCP) {
+                    int32_t cid = fh.handle;
+                    if (cid >= 0 && (uint32_t)cid < S5_NET_MAX_CONNS &&
+                        s_net.conns[cid].used && s_net.conns[cid].on_event) {
+                        s_net.conns[cid].on_event(s_net.conns[cid].ctx, cid,
+                                                  S5_NET_EV_DATA, buf, desc.len);
+                    }
+                } else if (desc.proto == S5_NET_ZC_PROTO_UDP) {
+                    int32_t uid = fh.handle;
+                    if (uid >= 0 && (uint32_t)uid < S5_NET_MAX_UDP &&
+                        s_net.udps[uid].used && s_net.udps[uid].on_event) {
+                        s_net.udps[uid].on_event(s_net.udps[uid].ctx, uid, S5_NET_EV_UDP_RECV,
+                                                 desc.peer_ipv4_be, desc.peer_port,
+                                                 buf, desc.len);
+                    }
+                }
+                if ((s_net.zc_rx_retained_mask & (1ULL << desc.slot_id)) == 0ULL) {
+                    s5_net_zc_rx_release((int32_t)desc.slot_id);
+                }
+            }
+        } else if (fh.type == S5_NET_MSG_BT_STATUS && fh.len >= sizeof(S5BtStatus)) {
+            uint8_t *d = (uint8_t *)&s_net.bt_status;
+            for (uint32_t i = 0u; i < sizeof(S5BtStatus); ++i) d[i] = rx_tmp[i];
+            bt_dispatch_event(S5_BT_EV_STATUS, &s_net.bt_status, (uint32_t)sizeof(S5BtStatus));
+        } else if (fh.type == S5_NET_MSG_BT_ADV_EV && fh.len >= sizeof(S5BtAdvReport)) {
+            bt_dispatch_event(S5_BT_EV_ADV_REPORT, rx_tmp, (uint32_t)sizeof(S5BtAdvReport));
+        } else if (fh.type == S5_NET_MSG_BT_HCI_RX && fh.len > 0u) {
+            bt_dispatch_event(S5_BT_EV_HCI_RX, rx_tmp, (uint32_t)fh.len);
         }
     }
-    /* Deliver periodic tick ONLY to currently active connections (0 overhead when idle) */
+    /* Deliver periodic tick ONLY to currently active TCP/UDP sockets (0 overhead when idle;
+     * drives KCP ikcp_update() timers on UDP sockets automatically!) */
     for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
         if (s_net.conns[i].used && s_net.conns[i].on_event) {
             s_net.conns[i].on_event(s_net.conns[i].ctx, (int32_t)i, S5_NET_EV_TICK, 0, 0u);
+        }
+    }
+    for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i) {
+        if (s_net.udps[i].used && s_net.udps[i].on_event) {
+            s_net.udps[i].on_event(s_net.udps[i].ctx, (int32_t)i, S5_NET_EV_TICK, 0u, 0u, 0, 0u);
         }
     }
     return processed;

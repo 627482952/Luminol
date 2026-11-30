@@ -14,12 +14,15 @@
 
 /* ARM EABI syscall numbers (Linux 3.18) */
 #define __NR_exit         1
+#define __NR_fork         2
 #define __NR_read         3
 #define __NR_write        4
 #define __NR_open         5
 #define __NR_close        6
+#define __NR_execve       11
 #define __NR_ioctl        54
 #define __NR_munmap       91
+#define __NR_wait4        114
 #define __NR_nanosleep    162
 #define __NR_poll         168
 #define __NR_mmap2        192
@@ -30,6 +33,8 @@
 #define __NR_listen       284
 #define __NR_accept       285
 #define __NR_send         289
+#define __NR_sendto       290
+#define __NR_recvfrom     292
 #define __NR_setsockopt   294
 #define __NR_getsockopt   295
 
@@ -37,6 +42,7 @@
 #define O_RDONLY          0
 #define O_WRONLY          1
 #define O_RDWR            2
+#define O_NOCTTY          0x100
 #define O_NONBLOCK        0x800
 #define O_SYNC            0x101000
 
@@ -54,8 +60,10 @@
 #define SOL_SOCKET        1
 #define SO_REUSEADDR      2
 #define SO_ERROR          4
+#define SO_BROADCAST      6
 #define IPPROTO_TCP       6
 #define TCP_NODELAY       1
+#define MSG_DONTWAIT      0x0040
 #define MSG_NOSIGNAL      0x4000
 
 #define POLLIN            0x0001
@@ -65,6 +73,9 @@
 
 #define EAGAIN            11
 #define EINTR             4
+#define ENXIO             6
+#define EBUSY             16
+#define ENODEV            19
 #define EINPROGRESS       115
 
 #define SIOCGIFADDR       0x8915
@@ -119,6 +130,16 @@ static inline int32_t sys3(int nr, int32_t a1, int32_t a2, int32_t a3) {
     return r0;
 }
 
+static inline int32_t sys4(int nr, int32_t a1, int32_t a2, int32_t a3, int32_t a4) {
+    register int32_t r0 __asm__("r0") = a1;
+    register int32_t r1 __asm__("r1") = a2;
+    register int32_t r2 __asm__("r2") = a3;
+    register int32_t r3 __asm__("r3") = a4;
+    register int32_t r7 __asm__("r7") = nr;
+    __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3), "r"(r7) : "memory");
+    return r0;
+}
+
 static inline int32_t sys5(int nr, int32_t a1, int32_t a2, int32_t a3, int32_t a4, int32_t a5) {
     register int32_t r0 __asm__("r0") = a1;
     register int32_t r1 __asm__("r1") = a2;
@@ -143,6 +164,13 @@ static inline int32_t sys6(int nr, int32_t a1, int32_t a2, int32_t a3, int32_t a
 }
 
 static inline void sys_exit(int code) { (void)sys1(__NR_exit, code); for (;;) {} }
+static inline int32_t sys_fork(void) { return sys1(__NR_fork, 0); }
+static inline int32_t sys_execve(const char *path, char *const argv[], char *const envp[]) {
+    return sys3(__NR_execve, (int32_t)(uintptr_t)path, (int32_t)(uintptr_t)argv, (int32_t)(uintptr_t)envp);
+}
+static inline int32_t sys_wait4(int32_t pid, int32_t *status, int32_t opts, void *rusage) {
+    return sys4(__NR_wait4, pid, (int32_t)(uintptr_t)status, opts, (int32_t)(uintptr_t)rusage);
+}
 static inline int32_t sys_open(const char *path, int flags, int mode) { return sys3(__NR_open, (int32_t)(uintptr_t)path, flags, mode); }
 static inline int32_t sys_close(int fd) { return sys1(__NR_close, fd); }
 static inline int32_t sys_read(int fd, void *buf, uint32_t n) { return sys3(__NR_read, fd, (int32_t)(uintptr_t)buf, (int32_t)n); }
@@ -169,6 +197,16 @@ static inline int32_t sys_getsockopt(int fd, int lvl, int opt, void *val, uint32
 }
 static inline int32_t sys_send(int fd, const void *buf, uint32_t n, int flags) {
     return sys5(__NR_send, fd, (int32_t)(uintptr_t)buf, (int32_t)n, flags, 0);
+}
+static inline int32_t sys_sendto(int fd, const void *buf, uint32_t n, int flags,
+                                 const void *dest_addr, uint32_t addrlen) {
+    return sys6(__NR_sendto, fd, (int32_t)(uintptr_t)buf, (int32_t)n, flags,
+                (int32_t)(uintptr_t)dest_addr, (int32_t)addrlen);
+}
+static inline int32_t sys_recvfrom(int fd, void *buf, uint32_t n, int flags,
+                                   void *src_addr, uint32_t *addrlen) {
+    return sys6(__NR_recvfrom, fd, (int32_t)(uintptr_t)buf, (int32_t)n, flags,
+                (int32_t)(uintptr_t)src_addr, (int32_t)(uintptr_t)addrlen);
 }
 static inline void sys_sleep_ms(uint32_t ms) {
     struct linux_timespec ts;

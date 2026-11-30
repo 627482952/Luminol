@@ -577,7 +577,32 @@ static uint8_t s_mock_net_shm[S5_NET_SHM_SIZE];
 static int32_t s_net_test_cid = -1;
 static char    s_net_test_rx[64];
 static uint32_t s_net_test_rx_len = 0u;
-static int     s_net_test_closed = 0;
+static int      s_net_test_closed = 0;
+static uint32_t s_udp_test_ip     = 0u;
+static uint16_t s_udp_test_port   = 0u;
+static uint32_t s_udp_test_ticks  = 0u;
+static uint32_t s_udp_test_rx_len = 0u;
+static uint8_t  s_udp_test_rx[64];
+static const uint8_t *s_udp_test_last_ptr = 0;
+static int      s_udp_test_do_retain = 0;
+static int32_t  s_udp_test_retained_slot = -1;
+
+static void net_test_udp_cb(void *ctx, int32_t uid, uint32_t ev,
+                            uint32_t ip, uint16_t port, const uint8_t *d, uint32_t len) {
+    (void)ctx; (void)uid;
+    if (ev == S5_NET_EV_UDP_RECV && len <= sizeof(s_udp_test_rx)) {
+        s_udp_test_ip = ip;
+        s_udp_test_port = port;
+        s_udp_test_last_ptr = d;
+        s_udp_test_rx_len = len;
+        memcpy(s_udp_test_rx, d, len);
+        if (s_udp_test_do_retain) {
+            s_udp_test_retained_slot = s5_net_zc_rx_retain(d);
+        }
+    } else if (ev == S5_NET_EV_TICK) {
+        s_udp_test_ticks++;
+    }
+}
 
 static void net_test_accept(void *ctx, int32_t lid, int32_t cid, uint32_t ip, uint16_t port) {
     (void)ctx; (void)lid; (void)ip; (void)port;
@@ -591,6 +616,21 @@ static void net_test_event(void *ctx, int32_t cid, uint32_t ev, const uint8_t *d
         s_net_test_rx[s_net_test_rx_len] = '\0';
     } else if (ev == S5_NET_EV_CLOSED) {
         s_net_test_closed = 1;
+    }
+}
+
+static uint32_t s_bt_test_st_cnt = 0u, s_bt_test_adv_cnt = 0u, s_bt_test_hci_cnt = 0u;
+static char     s_bt_test_name[32];
+static void bt_test_cb(void *ctx, uint32_t ev, const void *data, uint32_t len) {
+    (void)ctx;
+    if (ev == S5_BT_EV_STATUS && len >= sizeof(S5BtStatus)) {
+        s_bt_test_st_cnt++;
+    } else if (ev == S5_BT_EV_ADV_REPORT && len >= sizeof(S5BtAdvReport)) {
+        const S5BtAdvReport *r = (const S5BtAdvReport *)data;
+        s_bt_test_adv_cnt++;
+        memcpy(s_bt_test_name, r->name, sizeof(s_bt_test_name));
+    } else if (ev == S5_BT_EV_HCI_RX && len > 0u) {
+        s_bt_test_hci_cnt++;
     }
 }
 
@@ -622,6 +662,9 @@ static void test_net_and_stream_fs(void) {
     assert(v_icc_kicks == 0u);
     assert(s_mock_net_shm[0] == 0xA5u); /* SHM completely untouched when disabled! */
     assert(s5_net_tcp_listen(2222u, net_test_accept, net_test_event, 0) == S5_NET_ERR_DISABLED);
+    assert(s5_net_udp_open(2223u, 0u, net_test_udp_cb, 0) == S5_NET_ERR_DISABLED);
+    int32_t ztmp = -1;
+    assert(s5_net_zc_tx_alloc(&ztmp) == NULL && ztmp == -1);
 
     /* 3. Enable -> ICC ENABLE kick, listen -> TX frame, simulated Linux accept/data/close -> callbacks */
     assert(s5_net_set_enabled(1) == S5_NET_OK);
@@ -664,6 +707,121 @@ static void test_net_and_stream_fs(void) {
     assert(s5_net_poll() == 3);
     assert(s_net_test_cid == 3 && s_net_test_rx_len == 7u && memcmp(s_net_test_rx, "SSH-2.0", 7u) == 0);
     assert(s_net_test_closed == 1);
+
+    /* 3B. UDP open -> sendto -> simulated Linux UDP_RECV + EV_TICK (KCP timer) -> close */
+    s_udp_test_ip = 0u; s_udp_test_port = 0u; s_udp_test_rx_len = 0u; s_udp_test_ticks = 0u;
+    int uid = s5_net_udp_open(2223u, S5_NET_UDP_FLAG_REUSEADDR | S5_NET_UDP_FLAG_BROADCAST, net_test_udp_cb, 0);
+    assert(uid == 0);
+    assert(s5_net_udp_sendto(uid, 0x0236A8C0u, 9000u, "KCP_PKT", 7u) == 7);
+
+    S5NetUdpDgramHdr udh = { 0x0536A8C0u, 45678u, 0u };
+    const char *upay = "KCP_ECHO";
+    uint32_t ulen = (uint32_t)sizeof(udh) + 8u;
+    uint32_t upos = hdr->rx_head;
+    fh.type = S5_NET_MSG_UDP_RECV; fh.len = (uint16_t)ulen; fh.handle = uid;
+    memcpy(rx + upos, &fh, sizeof(fh)); upos += (uint32_t)sizeof(fh);
+    memcpy(rx + upos, &udh, sizeof(udh)); upos += (uint32_t)sizeof(udh);
+    memcpy(rx + upos, upay, 8u); upos += (8u + 3u) & ~3u;
+    hdr->rx_head = upos;
+
+    assert(s5_net_poll() == 1);
+    assert(s_udp_test_ip == 0x0536A8C0u && s_udp_test_port == 45678u);
+    assert(s_udp_test_rx_len == 8u && memcmp(s_udp_test_rx, "KCP_ECHO", 8u) == 0);
+    assert(s_udp_test_ticks == 1u);
+    assert(s5_net_udp_close(uid) == S5_NET_OK);
+
+    /* 3C. First-class Bluetooth layer (multi-listener, scan, adv, raw HCI) */
+    s_bt_test_st_cnt = 0u; s_bt_test_adv_cnt = 0u; s_bt_test_hci_cnt = 0u;
+    int btl1 = s5_bt_register_cb(bt_test_cb, 0);
+    int btl2 = s5_bt_register_cb(bt_test_cb, 0);
+    assert(btl1 >= 0 && btl2 >= 0 && btl1 != btl2);
+    assert(s5_bt_set_enabled(1, S5_BT_FLAG_NONE) == S5_NET_OK);
+    assert(s5_bt_scan_start(1u, 60u, 30u, S5_BT_SCAN_MODE_BLE) == S5_NET_OK);
+    assert(s5_bt_adv_start("LumiMod-S5", (const uint8_t *)"\xFF\xFF", 2u, 200u) == S5_NET_OK);
+    const uint8_t hci_rst[4] = { 0x01u, 0x03u, 0x0Cu, 0x00u };
+    assert(s5_bt_hci_send(hci_rst, 4u) == S5_NET_OK);
+
+    /* Simulate Linux pushing BT_STATUS + BT_ADV_EV + BT_HCI_RX -> BOTH listeners receive! */
+    S5BtStatus btst;
+    memset(&btst, 0, sizeof(btst));
+    btst.enabled = 1u; btst.ready = 1u; btst.scanning = 1u;
+    btst.local_addr[0] = 0xAAu; btst.local_addr[5] = 0x55u;
+    uint32_t bpos = hdr->rx_head;
+    fh.type = S5_NET_MSG_BT_STATUS; fh.len = (uint16_t)sizeof(btst); fh.handle = 0;
+    memcpy(rx + bpos, &fh, sizeof(fh)); bpos += (uint32_t)sizeof(fh);
+    memcpy(rx + bpos, &btst, sizeof(btst)); bpos += ((uint32_t)sizeof(btst) + 3u) & ~3u;
+
+    S5BtAdvReport adv;
+    memset(&adv, 0, sizeof(adv));
+    adv.addr[0] = 0x11u; adv.addr[5] = 0x66u; adv.rssi = -54;
+    strcpy(adv.name, "Phone-BLE");
+    fh.type = S5_NET_MSG_BT_ADV_EV; fh.len = (uint16_t)sizeof(adv); fh.handle = 0;
+    memcpy(rx + bpos, &fh, sizeof(fh)); bpos += (uint32_t)sizeof(fh);
+    memcpy(rx + bpos, &adv, sizeof(adv)); bpos += ((uint32_t)sizeof(adv) + 3u) & ~3u;
+
+    const uint8_t hci_ev[7] = { 0x04u, 0x0Eu, 0x04u, 0x01u, 0x03u, 0x0Cu, 0x00u };
+    fh.type = S5_NET_MSG_BT_HCI_RX; fh.len = (uint16_t)sizeof(hci_ev); fh.handle = 0;
+    memcpy(rx + bpos, &fh, sizeof(fh)); bpos += (uint32_t)sizeof(fh);
+    memcpy(rx + bpos, hci_ev, sizeof(hci_ev)); bpos += ((uint32_t)sizeof(hci_ev) + 3u) & ~3u;
+    hdr->rx_head = bpos;
+
+    assert(s5_net_poll() == 3);
+    assert(s_bt_test_st_cnt == 2u && s_bt_test_adv_cnt == 2u && s_bt_test_hci_cnt == 2u);
+    assert(strcmp(s_bt_test_name, "Phone-BLE") == 0);
+    S5BtStatus got_bt;
+    assert(s5_bt_get_status(&got_bt) == S5_NET_OK && got_bt.ready == 1u && got_bt.local_addr[0] == 0xAAu);
+    assert(s5_bt_scan_stop() == S5_NET_OK && s5_bt_adv_stop() == S5_NET_OK);
+    assert(s5_bt_set_enabled(0, 0u) == S5_NET_OK);
+
+    /* 3D. Plan A Zero-Copy Pool (TX alloc/send/free + RX direct pointer + async retain/release) */
+    int zuid = s5_net_udp_open(2224u, S5_NET_UDP_FLAG_REUSEADDR, net_test_udp_cb, 0);
+    assert(zuid >= 0);
+    int32_t ts0 = -1, ts1 = -1;
+    uint8_t *tb0 = (uint8_t *)s5_net_zc_tx_alloc(&ts0);
+    uint8_t *tb1 = (uint8_t *)s5_net_zc_tx_alloc(&ts1);
+    assert(tb0 != NULL && tb1 != NULL && ts0 >= 0 && ts1 >= 0 && ts0 != ts1);
+    assert(hdr->zc_tx_owner[ts0] == S5_NET_ZC_PRODUCER && hdr->zc_tx_owner[ts1] == S5_NET_ZC_PRODUCER);
+    s5_net_zc_tx_free(ts1);
+    assert(hdr->zc_tx_owner[ts1] == S5_NET_ZC_FREE);
+    memcpy(tb0, "ZC_UDP_TX_OK", 12u);
+    assert(s5_net_zc_tx_send_udp(ts0, zuid, 0x0936A8C0u, 9999u, 12u) == 12);
+    assert(hdr->zc_tx_owner[ts0] == S5_NET_ZC_INFLIGHT && hdr->zc_tx_pkts == 1u);
+    assert(memcmp(s_mock_net_shm + S5_NET_ZC_TX_POOL_OFF + (uint32_t)ts0 * S5_NET_ZC_SLOT_SIZE, "ZC_UDP_TX_OK", 12u) == 0);
+
+    /* Simulate Linux Zero-Copy RX slot #7 (auto-release) & slot #8 (async retain/release) */
+    uint8_t *rx_slot7 = s_mock_net_shm + S5_NET_ZC_RX_POOL_OFF + 7u * S5_NET_ZC_SLOT_SIZE;
+    memcpy(rx_slot7, "ZC_RX_AUTO", 10u);
+    hdr->zc_rx_owner[7] = S5_NET_ZC_INFLIGHT;
+    S5NetZcDesc zrd = { 7u, 10u, S5_NET_ZC_PROTO_UDP, 0u, 12345u, 0x0A36A8C0u, 0u };
+    uint32_t zpos = hdr->rx_head;
+    fh.type = S5_NET_MSG_ZC_RX; fh.len = (uint16_t)sizeof(zrd); fh.handle = zuid;
+    memcpy(rx + zpos, &fh, sizeof(fh)); zpos += (uint32_t)sizeof(fh);
+    memcpy(rx + zpos, &zrd, sizeof(zrd)); zpos += (uint32_t)sizeof(zrd);
+    hdr->rx_head = zpos;
+    s_udp_test_do_retain = 0;
+    s_udp_test_last_ptr = 0;
+    assert(s5_net_poll() == 1);
+    assert(s_udp_test_last_ptr == rx_slot7); /* Exact direct Zero-Copy pointer! */
+    assert(s_udp_test_rx_len == 10u && memcmp(s_udp_test_rx, "ZC_RX_AUTO", 10u) == 0);
+    assert(hdr->zc_rx_owner[7] == S5_NET_ZC_FREE); /* Auto-released on callback return */
+
+    uint8_t *rx_slot8 = s_mock_net_shm + S5_NET_ZC_RX_POOL_OFF + 8u * S5_NET_ZC_SLOT_SIZE;
+    memcpy(rx_slot8, "ZC_RETAIN!", 10u);
+    hdr->zc_rx_owner[8] = S5_NET_ZC_INFLIGHT;
+    S5NetZcDesc zrd8 = { 8u, 10u, S5_NET_ZC_PROTO_UDP, 0u, 12346u, 0x0A36A8C0u, 0u };
+    zpos = hdr->rx_head;
+    fh.type = S5_NET_MSG_ZC_RX; fh.len = (uint16_t)sizeof(zrd8); fh.handle = zuid;
+    memcpy(rx + zpos, &fh, sizeof(fh)); zpos += (uint32_t)sizeof(fh);
+    memcpy(rx + zpos, &zrd8, sizeof(zrd8)); zpos += (uint32_t)sizeof(zrd8);
+    hdr->rx_head = zpos;
+    s_udp_test_do_retain = 1;
+    s_udp_test_retained_slot = -1;
+    assert(s5_net_poll() == 1);
+    assert(s_udp_test_retained_slot == 8 && hdr->zc_rx_owner[8] == S5_NET_ZC_INFLIGHT);
+    s5_net_zc_rx_release(8);
+    assert(hdr->zc_rx_owner[8] == S5_NET_ZC_FREE);
+    assert(s5_net_udp_close(zuid) == S5_NET_OK);
+    assert(s5_bt_unregister_cb(btl1) == S5_NET_OK && s5_bt_unregister_cb(btl2) == S5_NET_OK);
 
     /* 4. Disable -> ICC DISABLE kick & back to 0 overhead */
     assert(s5_net_set_enabled(0) == S5_NET_OK);

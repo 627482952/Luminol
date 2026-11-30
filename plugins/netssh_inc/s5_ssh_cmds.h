@@ -258,13 +258,13 @@ static void cmd_finish(SshServer *srv, int from_shell, uint32_t rc) {
 __attribute__((noinline))
 static void cmd_handle_help(SshServer *srv, int from_shell) {
     ssh_send_chan_str(srv,
-        "LumiMod DC-S5 SSH v1.1 Commands:\n"
+        "LumiMod DC-S5 Direct Wire v2.0 Commands (Zero-Crypto Fast Debug):\n"
         " [System & Files (strict FAT32 8.3)]\n"
-        "  status                       - SSH, DevKit, Wi-Fi & s5_net ring stats\n"
+        "  status                       - Wire, DevKit, Wi-Fi & s5_net ring stats\n"
         "  reboot                       - Safe KV flush + cold hardware reboot\n"
-        "  get_file <A:\\FILE.EXT>       - Stream SD file bytes to stdout (exec)\n"
-        "  send_file <A:\\FILE.EXT>      - Write stdin stream to SD file (exec)\n"
-        "  sha256 <A:\\FILE.EXT>         - Compute SHA-256, CRC32 & size of SD file\n"
+        "  get_file <A:\\FILE.EXT>       - Stream SD file bytes to stdout\n"
+        "  send_file <A:\\FILE.EXT>      - Write stdin stream to SD file\n"
+        "  crc32 <A:\\FILE.EXT>          - Compute IEEE CRC32 & size of SD file\n"
         " [Camera Telemetry & Controls]\n"
         "  cam_info                     - FW ver, RTC, PhotoStyle, LUT, Freq, Dial ADC\n"
         "  cam_set <param> <val>        - Set photo_style|lut_slot|va_lcd|va_hdmi|sys_freq\n"
@@ -291,7 +291,13 @@ static void cmd_handle_help(SshServer *srv, int from_shell) {
         "  mem_snap <0xADDR> [len] / mem_diff [--update] - 16KB Cheat-Engine RAM diff\n"
         "  watch_add <0xADDR> [8|16|32] / watch_list / watch_read / watch_del <id|all>\n"
         "  call <0xTHUMB> [r0..r3]      - Live firmware Thumb-2 RPC\n"
+        "  udp_echo <port|off|status>   - Live UDP echo server (RTT/MTU/KCP test)\n"
         "  bootguard [status|reset] / mem_map - BootGuard & DC-S5 address cheat sheet\n"
+        " [Bluetooth (MT6630 Direct HCI & Discovery)]\n"
+        "  bt_on [wmt] / bt_off / bt_status - Power on/off /dev/stpbt & inspect BD_ADDR\n"
+        "  bt_scan <start|stop|list|clear> [ble|classic|dual] - BLE/Classic discovery\n"
+        "  bt_adv <start [name]|stop>   - Broadcast custom BLE advertising packet\n"
+        "  bt_hci <hex> / bt_hci_log    - Send raw HCI H4 cmd & view raw HCI events\n"
         "  exit                         - Close interactive shell\n", 0);
     cmd_finish(srv, from_shell, 0u);
 }
@@ -310,7 +316,7 @@ static void cmd_handle_status(const S5CoreApi *api, SshServer *srv, int from_she
         if (s_ssh_patches[i].active) active_patches++;
 
     uint32_t p = 0u;
-    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "LumiMod S5 SSH v1.1 sessions=");
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "LumiMod S5 Wire v2.0 sessions=");
     sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), srv->total_sessions);
     sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " cmds=");
     sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), srv->cmd_count);
@@ -347,6 +353,10 @@ static void cmd_handle_status(const S5CoreApi *api, SshServer *srv, int from_she
         sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), shm->rtos_drops);
         sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '/');
         sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), shm->linux_drops);
+        sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " zc(t/r)=");
+        sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), shm->zc_tx_pkts);
+        sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '/');
+        sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), shm->zc_rx_pkts);
     } else {
         sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "0/0");
     }
@@ -918,11 +928,11 @@ static void cmd_handle_log_file(const S5CoreApi *api, SshServer *srv, const char
 }
 
 __attribute__((noinline))
-static void cmd_handle_sha256(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
+static void cmd_handle_crc32(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
     char path[96];
     const char *ap = arg;
     if (!cmd_next_tok(&ap, path, sizeof(path))) {
-        ssh_send_chan_str(srv, "ERR usage: sha256 <A:\\FILE.EXT>\n", 1);
+        ssh_send_chan_str(srv, "ERR usage: crc32 <A:\\FILE.EXT>\n", 1);
         cmd_finish(srv, from_shell, 1u);
         return;
     }
@@ -932,15 +942,12 @@ static void cmd_handle_sha256(const S5CoreApi *api, SshServer *srv, const char *
         cmd_finish(srv, from_shell, 1u);
         return;
     }
-    SshSha256 sha;
-    ssh_sha256_init(&sha);
     uint32_t total = 0u, crc = 0u;
     int io_err = 0;
     for (;;) {
         uint32_t got = 0u;
         if (api->file_read(fd, s_cmd_out, 512u, &got) != 0) { io_err = 1; break; }
         if (got == 0u) break;
-        ssh_sha256_update(&sha, (const uint8_t *)s_cmd_out, got);
         crc = ssh_crc32_update(crc, (const uint8_t *)s_cmd_out, got);
         total += got;
         if (got < 512u) break;
@@ -951,15 +958,11 @@ static void cmd_handle_sha256(const S5CoreApi *api, SshServer *srv, const char *
         cmd_finish(srv, from_shell, 1u);
         return;
     }
-    uint8_t dig[32];
-    ssh_sha256_final(&sha, dig);
-
     uint32_t p = 0u;
-    for (uint32_t i = 0u; i < 32u; ++i) sb_hex2(s_cmd_out, &p, sizeof(s_cmd_out), dig[i]);
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "crc32=0x");
+    sb_hex8(s_cmd_out, &p, sizeof(s_cmd_out), crc);
     sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "  size=");
     sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), total);
-    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "  crc32=0x");
-    sb_hex8(s_cmd_out, &p, sizeof(s_cmd_out), crc);
     sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "  ");
     sb_str(s_cmd_out, &p, sizeof(s_cmd_out), path);
     sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
@@ -1040,6 +1043,7 @@ static void cmd_handle_beep(SshServer *srv, const char *arg, int from_shell) {
 /* ========================= MAIN EXTENDED DISPATCHER ====================== */
 
 #include "s5_ssh_debug.h"
+#include "s5_ssh_bt.h"
 
 __attribute__((noinline))
 static int s5_ssh_exec_ext(const S5CoreApi *api, SshServer *srv,
@@ -1062,7 +1066,7 @@ static int s5_ssh_exec_ext(const S5CoreApi *api, SshServer *srv,
     }
     if (cmd_streq(verb, "log_clear"))  { cmd_handle_log_clear(api, srv, from_shell); return 1; }
     if (cmd_streq(verb, "log_file"))   { cmd_handle_log_file(api, srv, arg, from_shell); return 1; }
-    if (cmd_streq(verb, "sha256"))     { cmd_handle_sha256(api, srv, arg, from_shell); return 1; }
+    if (cmd_streq(verb, "crc32"))      { cmd_handle_crc32(api, srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "toast"))      { cmd_handle_toast(api, srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "ui"))         { cmd_handle_ui(api, srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "kv_flush"))   {
@@ -1073,6 +1077,7 @@ static int s5_ssh_exec_ext(const S5CoreApi *api, SshServer *srv,
     }
     if (cmd_streq(verb, "beep"))       { cmd_handle_beep(srv, arg, from_shell); return 1; }
     if (s5_ssh_exec_debug(api, srv, verb, arg, from_shell)) return 1;
+    if (s5_ssh_exec_bt(api, srv, verb, arg, from_shell)) return 1;
     return 0;
 }
 

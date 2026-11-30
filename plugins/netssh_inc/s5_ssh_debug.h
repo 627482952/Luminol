@@ -87,6 +87,12 @@ static SshWatchEvent s_watch_ring[SSH_WATCH_RING_CAP];
 static uint32_t      s_watch_seq     = 0u;
 static uint32_t      s_watch_next_id = 1u;
 
+static int32_t       s_udp_echo_id    = -1;
+static uint16_t      s_udp_echo_port  = 0u;
+static uint32_t      s_udp_echo_pkts  = 0u;
+static uint32_t      s_udp_echo_bytes = 0u;
+static const S5CoreApi *s_udp_echo_api = 0;
+
 /* ========================= DYNAMIC HOOK TRAMPOLINES ====================== */
 
 __attribute__((noinline))
@@ -182,6 +188,11 @@ static void s5_ssh_debug_cleanup(const S5CoreApi *api) {
     }
     for (uint32_t i = 0u; i < SSH_WATCH_MAX_SLOTS; ++i)
         s_watch_slots[i].active = 0u;
+    if (s_udp_echo_id >= 0) {
+        (void)api->net_udp_close(s_udp_echo_id);
+        s_udp_echo_id = -1;
+        s_udp_echo_port = 0u;
+    }
 }
 
 /* ========================= TRACE COMMAND HANDLERS ======================== */
@@ -808,7 +819,98 @@ static void dbg_handle_mem_map(SshServer *srv, int from_shell) {
         "  0x08CC1864 / 0x08CC576A: PhotoStyle / LUT slot, va_lcd, va_hdmi\n"
         "  0x70028000..0x7002BFFF : Low-power SRAM (warm flag @ 0x70029CF4)\n"
         "  0x80200000..0x83DFFFFF : CPU3 Linux RAM (47M) + rootfs1/2 (13M)\n"
-        "  0x87A00000..0x87A1FFFF : [LOCKED] s5_net 128 KiB Shared-Memory Ring\n", 0);
+        "  0x87A00000..0x87A5FFFF : [LOCKED] s5_net 384 KiB SHM (128K Ring + 256K ZC Pool)\n", 0);
+    cmd_finish(srv, from_shell, 0u);
+}
+
+static void dbg_udp_echo_cb(void *ctx, int32_t udp_id, uint32_t ev_type,
+                            uint32_t peer_ipv4_be, uint16_t peer_port,
+                            const uint8_t *data, uint32_t len) {
+    (void)ctx;
+    if (ev_type == S5_NET_EV_UDP_RECV && s_udp_echo_api) {
+        s_udp_echo_pkts++;
+        s_udp_echo_bytes += len;
+        /* Prefer Plan A Zero-Copy TX slot (Cached Low-VA write -> single dcache_clean -> 16B desc) */
+        if (len <= S5_NET_ZC_SLOT_SIZE && s_udp_echo_api->net_zc_tx_alloc) {
+            int32_t slot = -1;
+            uint8_t *dst = (uint8_t *)s_udp_echo_api->net_zc_tx_alloc(&slot);
+            if (dst && slot >= 0) {
+                for (uint32_t i = 0u; i < len; ++i) dst[i] = data[i];
+                if (s_udp_echo_api->net_zc_tx_send_udp(slot, udp_id, peer_ipv4_be, peer_port, len) >= 0)
+                    return;
+                s_udp_echo_api->net_zc_tx_free(slot);
+            }
+        }
+        (void)s_udp_echo_api->net_udp_sendto(udp_id, peer_ipv4_be, peer_port, data, len);
+    } else if (ev_type == S5_NET_EV_CLOSED && udp_id == s_udp_echo_id) {
+        s_udp_echo_id = -1;
+        s_udp_echo_port = 0u;
+    }
+}
+
+__attribute__((noinline))
+static void dbg_handle_udp_echo(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
+    char tok[16];
+    const char *ap = arg;
+    if (!cmd_next_tok(&ap, tok, sizeof(tok)) || cmd_streq(tok, "status")) {
+        uint32_t p = 0u;
+        if (s_udp_echo_id >= 0) {
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "udp_echo: active id=");
+            sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), (uint32_t)s_udp_echo_id);
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " port=");
+            sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), s_udp_echo_port);
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " pkts=");
+            sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), s_udp_echo_pkts);
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " bytes=");
+            sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), s_udp_echo_bytes);
+            sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
+        } else {
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "udp_echo: off (usage: udp_echo <port|off|status>)\n");
+        }
+        ssh_send_chan_str(srv, s_cmd_out, 0);
+        cmd_finish(srv, from_shell, 0u);
+        return;
+    }
+    if (cmd_streq(tok, "off")) {
+        if (s_udp_echo_id >= 0) {
+            (void)api->net_udp_close(s_udp_echo_id);
+            s_udp_echo_id = -1;
+            s_udp_echo_port = 0u;
+        }
+        ssh_send_chan_str(srv, "OK udp_echo stopped\n", 0);
+        cmd_finish(srv, from_shell, 0u);
+        return;
+    }
+    uint32_t port = 0u;
+    if (!cmd_parse_u32(tok, &port) || port == 0u || port > 65535u) {
+        ssh_send_chan_str(srv, "ERR usage: udp_echo <port 1..65535|off|status>\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
+    if (s_udp_echo_id >= 0) {
+        (void)api->net_udp_close(s_udp_echo_id);
+        s_udp_echo_id = -1;
+    }
+    s_udp_echo_api   = api;
+    s_udp_echo_pkts  = 0u;
+    s_udp_echo_bytes = 0u;
+    int32_t uid = api->net_udp_open((uint16_t)port,
+                                    S5_NET_UDP_FLAG_REUSEADDR | S5_NET_UDP_FLAG_BROADCAST,
+                                    dbg_udp_echo_cb, 0);
+    if (uid < 0) {
+        ssh_send_chan_str(srv, "ERR net_udp_open failed\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
+    s_udp_echo_id   = uid;
+    s_udp_echo_port = (uint16_t)port;
+    uint32_t p = 0u;
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "OK udp_echo listening on port ");
+    sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), port);
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " (id=");
+    sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), (uint32_t)uid);
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), ")\n");
+    ssh_send_chan_str(srv, s_cmd_out, 0);
     cmd_finish(srv, from_shell, 0u);
 }
 
@@ -828,6 +930,7 @@ static int s5_ssh_exec_debug(const S5CoreApi *api, SshServer *srv,
     if (cmd_streq(verb, "call"))       { dbg_handle_call(srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "bootguard"))  { dbg_handle_bootguard(api, srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "mem_map"))    { dbg_handle_mem_map(srv, from_shell); return 1; }
+    if (cmd_streq(verb, "udp_echo"))   { dbg_handle_udp_echo(api, srv, arg, from_shell); return 1; }
     return 0;
 }
 

@@ -6,6 +6,7 @@
 #include "s5_ui_abi.h"
 #include "s5_kv_abi.h"
 #include "s5_net_abi.h"
+#include "s5_bt_abi.h"
 
 /* ============================================================================
  * Lumix DC-S5 Relocatable Plugin ABI ("S5P1" / Core API v2) — Strictly Explicit LIST.TXT Only
@@ -132,6 +133,29 @@ typedef struct {
     int         (*net_tcp_send)(int32_t conn_id, const void *data, uint32_t len);
     int         (*net_tcp_close)(int32_t conn_id);
     int         (*net_poll)(void);
+    /* UDP Datagram Socket API (for KCP, live telemetry, LAN discovery, NTP, etc.) */
+    int         (*net_udp_open)(uint16_t local_port, uint32_t flags, s5_net_udp_cb on_event, void *ctx);
+    int         (*net_udp_sendto)(int32_t udp_id, uint32_t peer_ipv4_be, uint16_t peer_port,
+                                  const void *data, uint32_t len);
+    int         (*net_udp_close)(int32_t udp_id);
+    /* First-Class Cross-CPU Bluetooth Layer API (MT6630 /dev/stpbt HCI + BLE/Classic Discovery) */
+    int         (*bt_set_enabled)(int enable, uint32_t flags);
+    int         (*bt_get_status)(S5BtStatus *out);
+    int         (*bt_register_cb)(s5_bt_event_cb on_event, void *ctx);
+    int         (*bt_unregister_cb)(int32_t handle);
+    int         (*bt_hci_send)(const uint8_t *h4_pkt, uint32_t len);
+    int         (*bt_scan_start)(uint8_t active, uint16_t interval_ms, uint16_t window_ms, uint8_t mode);
+    int         (*bt_scan_stop)(void);
+    int         (*bt_adv_start)(const char *name, const uint8_t *mfg_data, uint8_t mfg_len, uint16_t interval_ms);
+    int         (*bt_adv_stop)(void);
+    /* Plan A: Fixed-Slot Zero-Copy Packet Pool API (64 x 2 KiB TX + 64 x 2 KiB RX) */
+    void       *(*net_zc_tx_alloc)(int32_t *out_slot);
+    void        (*net_zc_tx_free)(int32_t slot_id);
+    int         (*net_zc_tx_send_tcp)(int32_t slot_id, int32_t conn_id, uint32_t len);
+    int         (*net_zc_tx_send_udp)(int32_t slot_id, int32_t udp_id, uint32_t peer_ipv4_be,
+                                      uint16_t peer_port, uint32_t len);
+    int         (*net_zc_rx_retain)(const void *buf);
+    void        (*net_zc_rx_release)(int32_t slot_id);
 } S5CoreApi;
 
 typedef int (*s5_plugin_init_fn)(const S5CoreApi *api); /* return 0=ok */

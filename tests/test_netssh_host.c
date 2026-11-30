@@ -26,7 +26,6 @@ static VfsSlot   g_vfs[VFS_MAX];
 static SshServer g_srv;
 static SOCKET    g_cli = INVALID_SOCKET;
 static int       g_reboot_called = 0;
-static uint32_t  g_prng = 0x12345678u;
 
 static int validate_83(const char *path) {
     if (!path) return -1;
@@ -119,13 +118,6 @@ static int be_file_write(void *ctx, uint32_t fd, const void *src, uint32_t len, 
 
 static int be_file_close(void *ctx, uint32_t fd) { (void)ctx; (void)fd; return 0; }
 static void be_on_reboot(void *ctx) { (void)ctx; g_reboot_called++; printf("EVENT:REBOOT_CALLED\n"); fflush(stdout); }
-static void be_get_random(void *ctx, uint8_t *dst, uint32_t len) {
-    (void)ctx;
-    for (uint32_t i = 0; i < len; ++i) {
-        g_prng ^= g_prng << 13; g_prng ^= g_prng >> 17; g_prng ^= g_prng << 5;
-        dst[i] = (uint8_t)(g_prng & 0xFFu);
-    }
-}
 static void be_log(void *ctx, const char *m) { (void)ctx; printf("LOG:%s", m); fflush(stdout); }
 
 int main(int argc, char **argv) {
@@ -158,11 +150,9 @@ int main(int argc, char **argv) {
     SshBackend be = {
         NULL, be_tcp_send, be_tcp_close,
         be_file_open, be_file_read, be_file_write, be_file_close,
-        be_on_reboot, be_get_random, be_log, NULL
+        be_on_reboot, be_log, NULL
     };
-    uint8_t seed[32];
-    for (int i = 0; i < 32; ++i) seed[i] = (uint8_t)(0x42 + i);
-    ssh_server_init(&g_srv, &be, seed, "lumixs5");
+    ssh_server_init(&g_srv, &be, "lumixs5");
 
     printf("READY:%d\n", port);
     fflush(stdout);

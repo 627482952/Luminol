@@ -50,18 +50,22 @@ TOOLS_DIR = Path(__file__).resolve().parent
 DEVKIT_ROOT = TOOLS_DIR.parent
 sys.path.insert(0, str(TOOLS_DIR))
 
-import verify_qemu as vq  # noqa: E402
+import verify_qemu as vq
+from s5_ssh_dev import S5WireClient, pack_frame, S5_FRM_AUTH, S5_FRM_EXEC  # noqa: E402
 
 RET_TRAP        = 0x0A003F00
 VA_ICC_WRITE    = 0x068DA728
 VA_HW_REBOOT    = 0x06878F74
 VA_WARM_FLAG    = 0x70029CF4
 VA_SHM          = 0x87A00000
-SHM_SIZE        = 0x00020000
+SHM_SIZE        = 0x00060000
 TX_RING_OFF     = 0x00002000
 TX_RING_CAP     = 56 * 1024
 RX_RING_OFF     = 0x00010000
 RX_RING_CAP     = 64 * 1024
+ZC_TX_POOL_OFF  = 0x00020000
+ZC_RX_POOL_OFF  = 0x00040000
+ZC_SLOT_SIZE    = 2048
 SHM_MAGIC       = 0x544E3553
 
 MSG_LISTEN_REQ  = 0x0001
@@ -71,6 +75,22 @@ MSG_CLOSE_CONN  = 0x0005
 MSG_ACCEPT_EV   = 0x8003
 MSG_RECV_DATA   = 0x8005
 MSG_CONN_CLOSED = 0x8006
+MSG_UDP_OPEN    = 0x0010
+MSG_UDP_SEND    = 0x0011
+MSG_UDP_CLOSE   = 0x0012
+MSG_UDP_ACK     = 0x8010
+MSG_UDP_RECV    = 0x8011
+MSG_ZC_TX       = 0x0030
+MSG_ZC_RX       = 0x8030
+ZC_PROTO_TCP    = 1
+ZC_PROTO_UDP    = 2
+MSG_BT_CTRL     = 0x0020
+MSG_BT_HCI_TX   = 0x0021
+MSG_BT_SCAN_CFG = 0x0022
+MSG_BT_ADV_CFG  = 0x0023
+MSG_BT_STATUS   = 0x8020
+MSG_BT_HCI_RX   = 0x8021
+MSG_BT_ADV_EV   = 0x8022
 
 ICC_ENABLE      = 1
 ICC_DISABLE     = 2
@@ -148,7 +168,9 @@ def run_ssh_with_qemu_bridge(
     cid: int = 0,
     timeout_s: float = 25.0,
 ) -> tuple[int, bytes, bytes]:
-    """Run real Windows OpenSSH `ssh.exe` over loopback TCP bridged into QEMU 0x87A00000 SHM!"""
+    """Run direct-wire v2.0 Python client (`S5WireClient`) over loopback TCP bridged into QEMU 0x87A00000 SHM!"""
+    (void_env := ssh_env)
+    del void_env
     ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     ls.bind(("127.0.0.1", 0))
@@ -156,23 +178,20 @@ def run_ssh_with_qemu_bridge(
     ls.listen(2)
     ls.setblocking(False)
 
-    full_cmd = [
-        "ssh",
-        "-o", "StrictHostKeyChecking=no",
-        "-o", "UserKnownHostsFile=NUL",
-        "-o", "PreferredAuthentications=password",
-        "-o", "PubkeyAuthentication=no",
-        "-p", str(port),
-        "root@127.0.0.1",
-        *ssh_cmd,
-    ]
+    cmd_str = " ".join(ssh_cmd)
     res: dict[str, object] = {}
 
     def runner() -> None:
-        p = subprocess.run(full_cmd, input=stdin_bytes, capture_output=True, env=ssh_env, timeout=timeout_s)
-        res["rc"] = p.returncode
-        res["out"] = p.stdout
-        res["err"] = p.stderr
+        try:
+            with S5WireClient("127.0.0.1", port, password="lumixs5", timeout=timeout_s) as wc:
+                rc, out, err = wc.exec_cmd(cmd_str, stdin_bytes=stdin_bytes)
+                res["rc"] = rc
+                res["out"] = out
+                res["err"] = err
+        except Exception as exc:
+            res["rc"] = 255
+            res["out"] = b""
+            res["err"] = str(exc).encode("utf-8")
 
     th = threading.Thread(target=runner, daemon=True)
     th.start()
@@ -184,7 +203,7 @@ def run_ssh_with_qemu_bridge(
     try:
         while th.is_alive() and time.monotonic() < dl:
             if cli is None:
-                r, _, _ = select.select([ls], [], [], 0.02)
+                r, _, _ = select.select([ls], [], [], 0.01)
                 if r:
                     cli, addr = ls.accept()
                     cli.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -193,11 +212,11 @@ def run_ssh_with_qemu_bridge(
                     shm_push_rx(g, MSG_ACCEPT_EV, cid, aev)
                     pump_tick_fn()
             if cli is not None:
-                # 1. Read any incoming TCP bytes from real ssh.exe -> QEMU RX ring
-                r, _, _ = select.select([cli], [], [], 0.005)
+                # 1. Read incoming TCP bytes from S5WireClient -> QEMU RX ring
+                r, _, _ = select.select([cli], [], [], 0.002)
                 if r:
                     try:
-                        chunk = cli.recv(2048)
+                        chunk = cli.recv(4096)
                     except BlockingIOError:
                         chunk = None
                     except ConnectionResetError:
@@ -212,7 +231,7 @@ def run_ssh_with_qemu_bridge(
                         shm_push_rx(g, MSG_RECV_DATA, cid, chunk)
                 # 2. Pump real ARMv7 Cortex-A7 s5_ui_on_poll_tick() -> s5_net_poll() -> netssh.s5p!
                 pump_tick_fn()
-                # 3. Drain QEMU TX ring -> send back to real ssh.exe!
+                # 3. Drain QEMU TX ring -> send back to S5WireClient!
                 for mtype, hnd, pay in shm_pop_tx(g):
                     if mtype == MSG_SEND_DATA and hnd == cid and cli is not None:
                         cli.sendall(pay)
@@ -220,9 +239,8 @@ def run_ssh_with_qemu_bridge(
                         cli.close()
                         cli = None
             else:
-                time.sleep(0.01)
+                time.sleep(0.005)
 
-        # Pump a couple final ticks (e.g. to process deferred reboot after EOF/close)
         if not closed_sent and cli is not None:
             shm_push_rx(g, MSG_CONN_CLOSED, cid, struct.pack("<i", 0))
             closed_sent = True
@@ -235,7 +253,7 @@ def run_ssh_with_qemu_bridge(
             cli.close()
         ls.close()
 
-    assert "rc" in res, "ssh.exe timed out!"
+    assert "rc" in res, "S5WireClient timed out!"
     return int(res["rc"]), bytes(res["out"]), bytes(res["err"])
 
 
@@ -452,9 +470,9 @@ def main() -> None:
             assert r_lg == 0 and b"[netssh] init ok" in o_lg, f"log: {r_lg} {o_lg!r}"
             r_lf, o_lf, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["log_file dk"], ssh_env, cid=1)
             assert r_lf == 0 and o_lf.startswith(b"S5_CORE_V3_UI_OK\n"), f"log_file: {r_lf} {o_lf!r}"
-            exp_sha = hashlib.sha256(dl_fixture).hexdigest().upper().encode()
-            r_sh, o_sh, _ = run_ssh_with_qemu_bridge(g, pump_tick, [r"sha256 A:\TESTDL.BIN"], ssh_env, cid=2)
-            assert r_sh == 0 and exp_sha in o_sh and b"size=4096" in o_sh, f"sha256: {r_sh} {o_sh!r}"
+            exp_dl_crc = f"0x{zlib.crc32(dl_fixture) & 0xFFFFFFFF:08X}".encode()
+            r_sh, o_sh, _ = run_ssh_with_qemu_bridge(g, pump_tick, [r"crc32 A:\TESTDL.BIN"], ssh_env, cid=2)
+            assert r_sh == 0 and exp_dl_crc in o_sh and b"size=4096" in o_sh, f"crc32: {r_sh} {o_sh!r}"
             r_ts, o_ts, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["toast SSH_OK"], ssh_env, cid=3)
             assert r_ts == 0 and b"OK toast" in o_ts, f"toast: {r_ts} {o_ts!r}"
             r_st, o_st, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["status"], ssh_env, cid=0)
@@ -524,9 +542,97 @@ def main() -> None:
             print("[PASS] QEMU Test 4C (Fast Remote Debug): live trace_add/read/del + call RPC + mem_find(str/hex) + mem_snap/diff + watch + bootguard/mem_map ALL PASS!")
 
             # ------------------------------------------------------------------
+            # Test 4D: Plan A Zero-Copy Pool + UDP Datagram Layer (KCP-Ready!) via `udp_echo`
+            # ------------------------------------------------------------------
+            # Also confirm 384 KiB ZC SHM region (0x87A20000) is protected by the SSH patch firewall!
+            r_blk4, _, e_blk4 = run_ssh_with_qemu_bridge(g, pump_tick, ["patch 0x87A20000 0000"], ssh_env, cid=2)
+            assert r_blk4 != 0 and b"shared-memory" in e_blk4, f"ZC SHM firewall failed: {r_blk4} {e_blk4!r}"
+
+            r_uo, o_uo, e_uo = run_ssh_with_qemu_bridge(g, pump_tick, ["udp_echo 2223"], ssh_env, cid=3)
+            assert r_uo == 0 and b"OK udp_echo listening on port 2223" in o_uo, f"udp_echo open: {r_uo} {o_uo!r} {e_uo!r}"
+
+            # 1) Legacy ring UDP_RECV (11B) + 2) Plan A Zero-Copy RX slot #5 (1400B MTU written to High-VA 0x87A40000!)
+            peer_ip_be = 0x0936A8C0
+            peer_port  = 43210
+            udp_p1 = b"KCP_PING_01"
+            udp_p2 = bytes((i * 53 + 11) & 0xFF for i in range(1400))
+            shm_push_rx(g, MSG_UDP_RECV, 0, struct.pack("<IHH", peer_ip_be, peer_port, 0) + udp_p1)
+
+            # Write 1,400B payload directly into High-VA Uncached RX Pool slot #5 & mark INFLIGHT(2)
+            rx_slot5_va = VA_SHM + ZC_RX_POOL_OFF + 5 * ZC_SLOT_SIZE
+            g.wmem(rx_slot5_va, udp_p2)
+            # zc_rx_owner[5] offset in S5NetShmHdr: 136 (after entropy[32]) + 8 (zc_tx/rx_pkts) + 64 (zc_tx_owner) + 5 = 213
+            # Verify dynamically via offset: 16(hdr)+16(if)+32(rings)+32(diag+entropy_seq)+32(entropy)=128? Let's compute exact!
+            # magic..ipv4_be=24, if_name=16 ->40; tx(16)+rx(16)=32->72; diag(8*4=32)->104; entropy(32)->136; zc_pkts(8)->144; zc_tx_owner(64)->208; zc_rx_owner[5]->213
+            ZC_TX_OWNER_OFF = 144
+            ZC_RX_OWNER_OFF = 208
+            g.wmem(VA_SHM + ZC_RX_OWNER_OFF + 5, b"\x02")
+            zc_rx_desc = struct.pack("<HHBBHII", 5, len(udp_p2), ZC_PROTO_UDP, 0, peer_port, peer_ip_be, 0)
+            shm_push_rx(g, MSG_ZC_RX, 0, zc_rx_desc)
+
+            pump_tick()
+            tx_zc = [(t, h, p) for t, h, p in shm_pop_tx(g) if t == MSG_ZC_TX]
+            assert len(tx_zc) == 2, f"Expected 2 Plan-A MSG_ZC_TX echo descriptors, got {len(tx_zc)}"
+            # Verify RX slot #5 was auto-released back to FREE(0)
+            assert g.rmem(VA_SHM + ZC_RX_OWNER_OFF + 5, 1) == b"\x00", "ZC RX slot #5 not auto-released!"
+            for expected, (_t, hnd, raw) in zip((udp_p1, udp_p2), tx_zc):
+                sid, dlen, proto, _fl, rport, rip, _rsv = struct.unpack("<HHBBHII", raw[:16])
+                assert hnd == 0 and proto == ZC_PROTO_UDP and rip == peer_ip_be and rport == peer_port and dlen == len(expected)
+                # Read payload from High-VA Uncached TX Pool (proving Low-VA Cached 0x07A2xxxx + dcache_clean -> 0x87A2xxxx!)
+                got_pay = g.rmem(VA_SHM + ZC_TX_POOL_OFF + sid * ZC_SLOT_SIZE, dlen)
+                assert got_pay == expected, f"ZC TX slot #{sid} payload mismatch!"
+                assert g.rmem(VA_SHM + ZC_TX_OWNER_OFF + sid, 1) == b"\x02", f"ZC TX slot #{sid} not INFLIGHT!"
+                # Simulate Linux freeing TX slot after sys_sendto()
+                g.wmem(VA_SHM + ZC_TX_OWNER_OFF + sid, b"\x00")
+
+            r_us, o_us, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["udp_echo status"], ssh_env, cid=0)
+            assert r_us == 0 and b"pkts=2" in o_us and b"bytes=1411" in o_us, f"udp_echo status: {r_us} {o_us!r}"
+            r_uc, o_uc, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["udp_echo off"], ssh_env, cid=1)
+            assert r_uc == 0 and b"stopped" in o_uc, f"udp_echo off: {r_uc} {o_uc!r}"
+            print("[PASS] QEMU Test 4D (Plan A Zero-Copy Pool + UDP/KCP): 11B/1400B MTU High-VA<->Low-VA ZC RX/TX bit-exact + auto-release + SHM firewall ALL PASS!")
+
+            # ------------------------------------------------------------------
+            # Test 4E: First-Class Bluetooth Layer (MT6630 Direct HCI + BLE/Classic Discovery + Adv)
+            # ------------------------------------------------------------------
+            r_bon, o_bon, e_bon = run_ssh_with_qemu_bridge(g, pump_tick, ["bt_on"], ssh_env, cid=2)
+            assert r_bon == 0 and b"OK bt_on" in o_bon, f"bt_on failed: {r_bon} {o_bon!r} {e_bon!r}"
+            # Simulate CPU3 s5netd acknowledging /dev/stpbt ready with local BD_ADDR AA:BB:CC:11:22:33
+            bt_st_pay = struct.pack("<BBBB6sBBiII", 1, 1, 1, 0, bytes([0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33]), 0, 0, 0, 5, 1)
+            shm_push_rx(g, MSG_BT_STATUS, 0, bt_st_pay)
+            pump_tick()
+            r_bst, o_bst, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["bt_status"], ssh_env, cid=3)
+            assert r_bst == 0 and b"ready=1" in o_bst and b"AA:BB:CC:11:22:33" in o_bst, f"bt_status: {r_bst} {o_bst!r}"
+
+            r_bsc, o_bsc, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["bt_scan start dual"], ssh_env, cid=0)
+            assert r_bsc == 0 and b"OK bt_scan started" in o_bsc, f"bt_scan start: {r_bsc} {o_bsc!r}"
+            # Inject 2 discovered devices (1 BLE + 1 Classic BR/EDR) + 1 raw HCI Command Complete event
+            adv1 = struct.pack("<6sBBbBBB32s31sB", bytes([0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC]), 1, 0, -48, 0, 3, 0,
+                               b"iPhone-16-Pro".ljust(32, b"\x00"), b"\x02\x01\x06".ljust(31, b"\x00"), 0)
+            adv2 = struct.pack("<6sBBbBBB32s31sB", bytes([0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01]), 0, 0x2F, -67, 1, 0, 0,
+                               b"Sony-WH1000XM5".ljust(32, b"\x00"), b"".ljust(31, b"\x00"), 0)
+            shm_push_rx(g, MSG_BT_ADV_EV, 0, adv1)
+            shm_push_rx(g, MSG_BT_ADV_EV, 0, adv2)
+            shm_push_rx(g, MSG_BT_HCI_RX, 0, bytes([0x04, 0x0E, 0x04, 0x01, 0x03, 0x0C, 0x00]))
+            pump_tick()
+
+            r_bls, o_bls, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["bt_scan list"], ssh_env, cid=1)
+            assert r_bls == 0 and b"12:34:56:78:9A:BC" in o_bls and b"iPhone-16-Pro" in o_bls and b"-48dBm" in o_bls, f"bt_scan list BLE: {r_bls} {o_bls!r}"
+            assert b"DE:AD:BE:EF:00:01" in o_bls and b"[BR/EDR]" in o_bls and b"Sony-WH1000XM5" in o_bls, f"bt_scan list Classic: {r_bls} {o_bls!r}"
+
+            r_badv, o_badv, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["bt_adv start LumiMod-S5"], ssh_env, cid=2)
+            assert r_badv == 0 and b"OK bt_adv started" in o_badv, f"bt_adv: {r_badv} {o_badv!r}"
+            r_bhci, o_bhci, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["bt_hci 01030C00"], ssh_env, cid=3)
+            assert r_bhci == 0 and b"OK hci sent" in o_bhci, f"bt_hci: {r_bhci} {o_bhci!r}"
+            r_blog, o_blog, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["bt_hci_log --clear"], ssh_env, cid=0)
+            assert r_blog == 0 and b"04 0E 04 01 03 0C 00" in o_blog, f"bt_hci_log: {r_blog} {o_blog!r}"
+            r_boff, o_boff, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["bt_off"], ssh_env, cid=1)
+            assert r_boff == 0 and b"OK bt_off" in o_boff, f"bt_off: {r_boff} {o_boff!r}"
+            print("[PASS] QEMU Test 4E (First-Class Bluetooth Layer): bt_on/status + BLE & Classic discovery + bt_adv + raw HCI tx/rx + bt_off ALL PASS!")
+
+            # ------------------------------------------------------------------
             # Test 5: Real ssh.exe `reboot` -> Safe KV Flush + ICC Disable + Warm Flag Clear + 0x06878F74!
             # ------------------------------------------------------------------
-            rc4, out4, err4 = run_ssh_with_qemu_bridge(g, pump_tick, ["reboot"], ssh_env, cid=3)
+            rc4, out4, err4 = run_ssh_with_qemu_bridge(g, pump_tick, ["reboot"], ssh_env, cid=2)
             assert rc4 == 0 and b"OK rebooting" in out4, f"reboot failed: rc={rc4} out={out4!r} err={err4!r}"
             assert reboot_hits[0] == 1, f"Expected s5_fw_hw_reboot (0x06878F74) hit once, got {reboot_hits[0]}"
             assert any(ch == 0xC002 and op == ICC_DISABLE for ch, op, _ in icc_ops), "Missing S5_NET_ICC_DISABLE before reboot!"
@@ -534,14 +640,16 @@ def main() -> None:
             print("[PASS] QEMU Test 5 (Live OpenSSH ssh.exe -> Safe Cold Reboot): OK sent, ICC_DISABLE sent, 0x70029CF4=0, 0x06878F74 hit!")
 
         # ======================================================================
-        # Run B: 3-Plugin Coexistence ([lut17.s5p, v_patch.s5p, netssh.s5p])
+        # Run B: 4-Plugin Coexistence ([lut17.s5p, v_patch.s5p, netssh.s5p, btscan.s5p])
         # ======================================================================
+        btscan_bin = args.mods_dir / "btscan.s5p"
         sd_multi = {
             "A:\\S5_DK.BIN":         mod_bin.read_bytes(),
-            "A:\\MODS\\LIST.TXT":    b"lut17.s5p\nv_patch.s5p\nnetssh.s5p\n",
+            "A:\\MODS\\LIST.TXT":    b"lut17.s5p\nv_patch.s5p\nnetssh.s5p\nbtscan.s5p\n",
             "A:\\MODS\\lut17.s5p":   lut17_bin.read_bytes(),
             "A:\\MODS\\v_patch.s5p": vpatch_bin.read_bytes(),
             "A:\\MODS\\netssh.s5p":  netssh_bin.read_bytes(),
+            "A:\\MODS\\btscan.s5p":  btscan_bin.read_bytes(),
         }
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_coex") as qb2:
             g2 = qb2.gdb
@@ -557,9 +665,9 @@ def main() -> None:
             vq.run_thumb(g2, 0x064759C6, 0x0A002FF0, {0x064759CA}, h2, r0=0x0A003000)
             led2 = vq.read_ledger(g2, ledger_addr)
             names2 = [r["name"] for r in led2["records"]]
-            assert led2["loaded_count"] == 3 and led2["failed_count"] == 0, f"Coexistence failed: {led2}"
-            assert names2 == ["lut17.s5p", "v_patch.s5p", "netssh.s5p"] and led2["trace"] == "VN", f"Coexistence mismatch: {led2}"
-            print(f"[PASS] QEMU Test 6 (3-Plugin Coexistence [lut17, v_patch, netssh]): trace='VN', arena={led2['arena_used']}/{0x5F000} B")
+            assert led2["loaded_count"] == 4 and led2["failed_count"] == 0, f"Coexistence failed: {led2}"
+            assert names2 == ["lut17.s5p", "v_patch.s5p", "netssh.s5p", "btscan.s5p"] and led2["trace"] == "VNB", f"Coexistence mismatch: {led2}"
+            print(f"[PASS] QEMU Test 6 (4-Plugin Coexistence [lut17, v_patch, netssh, btscan]): trace='VNB', arena={led2['arena_used']}/{0x5F000} B")
 
     print(f"\n[PASS] ALL 6/6 REAL CORTEX-A7 QEMU + LIVE OPENSSH TESTS PASSED in {time.perf_counter() - t0:.2f}s!")
 

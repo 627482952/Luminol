@@ -39,11 +39,8 @@ static int32_t   s_net_enable   = 0; /* Default OFF -> strict 0 overhead! */
 static int32_t   s_ssh_enable   = 1; /* Auto-listen when net layer enabled */
 static int32_t   s_ssh_port     = SSH_DEFAULT_PORT;
 static int32_t   s_listener_id  = -1;
-static uint32_t  s_rng_counter  = 0u;
-static uint8_t   s_rng_state[32];
 static uint8_t   s_custom_pass  = 0u;
 static char      s_cfg_pass[32];
-static uint8_t   s_host_seed[32];
 static SshServer s_ssh_srv;
 
 /* ============================================================================
@@ -154,59 +151,6 @@ static void be_on_reboot(void *ctx) {
     s_api->hw_cold_reboot();
 }
 
-static void netssh_reseed_rng(void) {
-    /* Forward-secret SHA-256 sponge reseed combining:
-     *   - Previous 32B secret state
-     *   - Per-body unique factory calibration (eep_adj @ 0x062E0000, first 64 B)
-     *   - CPU3 Linux /dev/urandom 32B seed from SHM (only touched when net is enabled)
-     *   - Hardware 1ms RTOS tick @ 0x08AB6398 + monotonic counter */
-    uint8_t mix[136];
-    uint32_t tick = *(const volatile uint32_t *)(uintptr_t)0x08AB6398u;
-    s_rng_counter++;
-    ssh_memcpy(mix + 0, s_rng_state, 32u);
-    ssh_wr32le(mix + 32, tick);
-    ssh_wr32le(mix + 36, s_rng_counter);
-    const volatile uint8_t *eep = (const volatile uint8_t *)(uintptr_t)0x062E0000u;
-    for (uint32_t i = 0u; i < 64u; ++i) mix[40u + i] = eep[i];
-    if (s_api && s_api->net_is_enabled()) {
-        const volatile S5NetShmHdr *hdr = (const volatile S5NetShmHdr *)(uintptr_t)S5_NET_SHM_PHYS_ADDR;
-        if (hdr->magic == S5_NET_SHM_MAGIC && hdr->linux_ready) {
-            for (uint32_t i = 0u; i < 32u; ++i) mix[104u + i] = hdr->entropy[i];
-        } else {
-            ssh_memcpy(mix + 104, s_host_seed, 32u);
-        }
-    } else {
-        ssh_memcpy(mix + 104, s_host_seed, 32u);
-    }
-    s_api->fw_sha256(mix, sizeof(mix), s_rng_state);
-    ssh_memset(mix, 0u, sizeof(mix));
-}
-
-static void be_get_random(void *ctx, uint8_t *dst, uint32_t len) {
-    (void)ctx;
-    /* Forward-secret SHA-256 CTR/sponge: each block derives output and immediately
-     * ratchets s_rng_state with domain separation so plaintext KEXINIT cookie can
-     * never invert or predict subsequent ephemeral X25519 keys. */
-    netssh_reseed_rng();
-    uint8_t blk_in[40], digest[32];
-    uint32_t off = 0u;
-    while (off < len) {
-        s_rng_counter++;
-        ssh_memcpy(blk_in, s_rng_state, 32u);
-        ssh_wr32le(blk_in + 32, s_rng_counter);
-        ssh_wr32le(blk_in + 36, 0x4F555431u); /* "OUT1" */
-        s_api->fw_sha256(blk_in, sizeof(blk_in), digest);
-        uint32_t take = (len - off > 32u) ? 32u : (len - off);
-        ssh_memcpy(dst + off, digest, take);
-        off += take;
-        /* Ratchet internal state so disclosed output cannot recover future outputs */
-        ssh_wr32le(blk_in + 36, 0x524B5931u); /* "RKY1" */
-        s_api->fw_sha256(blk_in, sizeof(blk_in), s_rng_state);
-    }
-    ssh_memset(blk_in, 0u, sizeof(blk_in));
-    ssh_memset(digest, 0u, sizeof(digest));
-}
-
 static void be_log_str(void *ctx, const char *msg) {
     (void)ctx;
     s_api->log_str(msg);
@@ -266,9 +210,9 @@ static void netssh_apply_state(void) {
         SshBackend be = {
             0, be_tcp_send, be_tcp_close,
             be_file_open, be_file_read, be_file_write, be_file_close,
-            be_on_reboot, be_get_random, be_log_str, be_exec_ext
+            be_on_reboot, be_log_str, be_exec_ext
         };
-        ssh_server_init(&s_ssh_srv, &be, s_host_seed, s_cfg_pass);
+        ssh_server_init(&s_ssh_srv, &be, s_cfg_pass);
         (void)s_api->net_set_enabled(1);
     }
     if (s_ssh_enable) {
@@ -386,41 +330,17 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_ssh_enable  = 1;
     s_ssh_port    = SSH_DEFAULT_PORT;
 
-    /* Load persisted settings & deterministic Ed25519 host key seed from KV */
+    /* Load persisted settings from KV (zero crypto/hostkey overhead) */
     s_kv = api->kv_open_self();
     int32_t v = 0;
     if (s_kv != S5_KV_INVALID_HANDLE) {
         if (api->kv_get_i32(s_kv, "net_en", &v) == S5_KV_OK) s_net_enable = v ? 1 : 0;
         if (api->kv_get_i32(s_kv, "ssh_en", &v) == S5_KV_OK) s_ssh_enable = v ? 1 : 0;
         if (api->kv_get_i32(s_kv, "port", &v) == S5_KV_OK && v >= 22 && v <= 9999) s_ssh_port = v;
-        uint32_t slen = 0u;
-        if (api->kv_get_blob(s_kv, "hseed", s_host_seed, 32u, &slen) != S5_KV_OK || slen != 32u) {
-            /* Derive unique per-camera Ed25519 host key seed from factory unique eep_adj
-             * (0x062E0000, 128B) + RTOS tick, then persist in KV for stable SSH fingerprint. */
-            uint8_t seed_in[136];
-            const volatile uint8_t *eep = (const volatile uint8_t *)(uintptr_t)0x062E0000u;
-            for (uint32_t i = 0u; i < 128u; ++i) seed_in[i] = eep[i];
-            uint32_t tick = *(const volatile uint32_t *)(uintptr_t)0x08AB6398u;
-            ssh_wr32le(seed_in + 128, tick);
-            ssh_wr32le(seed_in + 132, 0x484B4559u); /* "HKEY" */
-            api->fw_sha256(seed_in, sizeof(seed_in), s_host_seed);
-            ssh_memset(seed_in, 0u, sizeof(seed_in));
-            (void)api->kv_set_blob(s_kv, "hseed", s_host_seed, 32u);
-        }
-    } else {
-        uint8_t seed_in[136];
-        const volatile uint8_t *eep = (const volatile uint8_t *)(uintptr_t)0x062E0000u;
-        for (uint32_t i = 0u; i < 128u; ++i) seed_in[i] = eep[i];
-        uint32_t tick = *(const volatile uint32_t *)(uintptr_t)0x08AB6398u;
-        ssh_wr32le(seed_in + 128, tick);
-        ssh_wr32le(seed_in + 132, 0x484B4559u);
-        api->fw_sha256(seed_in, sizeof(seed_in), s_host_seed);
-        ssh_memset(seed_in, 0u, sizeof(seed_in));
     }
-    netssh_reseed_rng();
 
-    /* Register Luminol L1 Tab "网络SSH" */
-    S5UiHandle tab = api->ui_add_l1_tab("网络SSH", FOURCC_NETSSH);
+    /* Register Luminol L1 Tab "网络调试" (GB2312 L1 only -> 0B font bloat) */
+    S5UiHandle tab = api->ui_add_l1_tab("网络调试", FOURCC_NETSSH);
     if (tab != S5_UI_INVALID_HANDLE) {
         S5UiItemSpec it_net = {
             .plugin_fourcc = FOURCC_NETSSH, .item_id = 1u,
@@ -431,13 +351,13 @@ int s5_plugin_init(const S5CoreApi *api) {
         S5UiItemSpec it_ssh = {
             .plugin_fourcc = FOURCC_NETSSH, .item_id = 2u,
             .kind = S5_UI_TOGGLE, .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "SSH 服务",
+            .label = "调试服务",
             .get_val = ui_get_ssh_en, .set_val = ui_set_ssh_en,
         };
         S5UiItemSpec it_port = {
             .plugin_fourcc = FOURCC_NETSSH, .item_id = 3u,
             .kind = S5_UI_INT, .flags = S5_UI_FLAG_NONE,
-            .label = "SSH 端口",
+            .label = "监听端口",
             .int_min = 22, .int_max = 9999, .int_step = 1, .int_fast_step = 100,
             .get_val = ui_get_port, .set_val = ui_set_port,
         };
@@ -468,6 +388,7 @@ int s5_plugin_init(const S5CoreApi *api) {
     }
 
     /* Strictly zero overhead on boot when s_net_enable == 0! */
+    s5_ssh_bt_init(api);
     if (s_net_enable) netssh_apply_state();
 
     api->trace_push('N');

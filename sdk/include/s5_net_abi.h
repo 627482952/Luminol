@@ -25,24 +25,50 @@
 #define S5_NET_ICC_DEV_PATH       "/dev/icc2"
 #define S5_NET_ICC_IOCTL_TIMEOUT  0x5C01u     /* libicc.so verified ioctl cmd */
 
-/* 128 KiB uncached Bank-0 RAM right after high_tramp_pool (0x879F7900..0x879FB8FF) */
+/* 384 KiB Bank-0 RAM right after high_tramp_pool (0x879F7900..0x879FB8FF):
+ *   +0x00000..0x00FFF (  4 KiB) : S5NetShmHdr (control + ring indices + ZC slot ownership)
+ *   +0x01000..0x01FFF (  4 KiB) : RTOS RX control/legacy scratch (saves 4 KiB S5_DK.BIN .bss)
+ *   +0x02000..0x0FFFF ( 56 KiB) : TX Ring (RTOS -> Linux: control + 16B ZC descriptors)
+ *   +0x10000..0x1FFFF ( 64 KiB) : RX Ring (Linux -> RTOS: control + 16B ZC descriptors)
+ *   +0x20000..0x3FFFF (128 KiB) : Plan A Zero-Copy TX Pool (64 x 2048 B slots)
+ *   +0x40000..0x5FFFF (128 KiB) : Plan A Zero-Copy RX Pool (64 x 2048 B slots)
+ * Low-VA Cached alias (0x07A20000..0x07A5FFFF) allows full L1/L2 cached RTOS R/W + DMA cache sync! */
 #define S5_NET_SHM_PHYS_ADDR      0x87A00000u
-#define S5_NET_SHM_SIZE           0x00020000u /* 128 KiB */
+#define S5_NET_SHM_SIZE           0x00060000u /* 384 KiB */
 #define S5_NET_SHM_HDR_SIZE       0x00001000u /*   4 KiB header */
-#define S5_NET_RTOS_SCRATCH_OFF   0x00001000u /*   4 KiB RTOS RX staging (saves 4 KiB S5_DK.BIN .bss!) */
+#define S5_NET_RTOS_SCRATCH_OFF   0x00001000u /*   4 KiB RTOS RX staging */
 #define S5_NET_TX_RING_OFF        0x00002000u /* RTOS -> Linux (56 KiB) */
 #define S5_NET_TX_RING_CAP        (56u * 1024u)
 #define S5_NET_RX_RING_OFF        0x00010000u /* Linux -> RTOS (64 KiB) */
 #define S5_NET_RX_RING_CAP        (64u * 1024u)
+#define S5_NET_ZC_TX_POOL_OFF     0x00020000u /* 128 KiB (64 x 2 KiB TX slots) */
+#define S5_NET_ZC_RX_POOL_OFF     0x00040000u /* 128 KiB (64 x 2 KiB RX slots) */
+#define S5_NET_ZC_SLOT_SIZE       2048u
+#define S5_NET_ZC_TX_SLOTS        64u
+#define S5_NET_ZC_RX_SLOTS        64u
+
+/* Zero-copy slot ownership states (strict SPSC: producer 0->1->2, consumer 2->0) */
+#define S5_NET_ZC_FREE            0u
+#define S5_NET_ZC_PRODUCER        1u
+#define S5_NET_ZC_INFLIGHT        2u
+
+#define S5_NET_ZC_PROTO_TCP       1u
+#define S5_NET_ZC_PROTO_UDP       2u
 
 #define S5_NET_MAX_LISTENERS      4u
 #define S5_NET_MAX_CONNS          8u
+#define S5_NET_MAX_UDP            4u
 /* Partition conn_id ownership to eliminate cross-CPU split-brain collisions:
  *   - Inbound (Linux accept)  : 0 .. S5_NET_INBOUND_MAX - 1 (0..3)
  *   - Outbound (RTOS connect) : S5_NET_OUTBOUND_BASE .. S5_NET_MAX_CONNS - 1 (4..7) */
 #define S5_NET_INBOUND_MAX        4u
 #define S5_NET_OUTBOUND_BASE      4u
 #define S5_NET_MAX_FRAME_PAYLOAD  4096u
+#define S5_NET_MAX_UDP_PAYLOAD    (S5_NET_MAX_FRAME_PAYLOAD - 8u) /* 4088 B (covers 1472 B MTU & KCP) */
+
+/* UDP open flags */
+#define S5_NET_UDP_FLAG_REUSEADDR (1u << 0)
+#define S5_NET_UDP_FLAG_BROADCAST (1u << 1)
 
 /* Error codes */
 #define S5_NET_OK                 (0)
@@ -98,6 +124,12 @@ typedef struct {
     volatile uint32_t linux_ticks;
     volatile uint32_t entropy_seq;  /* Incremented by Linux after populating entropy[32] */
     uint8_t           entropy[32];  /* Hardware /dev/urandom seed from CPU3 Linux */
+
+    /* Plan A: Fixed-Slot Zero-Copy Packet Pool state (still well inside 4 KiB header) */
+    volatile uint32_t zc_tx_pkts;
+    volatile uint32_t zc_rx_pkts;
+    volatile uint8_t  zc_tx_owner[S5_NET_ZC_TX_SLOTS]; /* RTOS: 0->1->2, Linux: 2->0 */
+    volatile uint8_t  zc_rx_owner[S5_NET_ZC_RX_SLOTS]; /* Linux: 0->1->2, RTOS: 2->0 */
 } S5NetShmHdr;
 
 /* Ring frame header (8 bytes; followed by `len` payload bytes, padded to 4B boundary) */
@@ -115,6 +147,11 @@ typedef struct {
 #define S5_NET_MSG_CLOSE_CONN     0x0005u /* payload: empty */
 #define S5_NET_MSG_QUERY_WIFI     0x0006u /* payload: empty */
 #define S5_NET_MSG_WIFI_CTRL      0x0007u /* reserved for Phase 2 background Wi-Fi */
+#define S5_NET_MSG_UDP_OPEN       0x0010u /* payload: S5NetUdpOpenReq */
+#define S5_NET_MSG_UDP_SEND       0x0011u /* payload: S5NetUdpDgramHdr + raw datagram */
+#define S5_NET_MSG_UDP_CLOSE      0x0012u /* payload: empty */
+/* 0x0020..0x002F reserved for s5_bt_abi.h (Bluetooth HCI/Scan/Adv) */
+#define S5_NET_MSG_ZC_TX          0x0030u /* payload: S5NetZcDesc (16B zero-copy TX descriptor) */
 
 /* Linux -> RTOS ring message types */
 #define S5_NET_MSG_WIFI_STATUS    0x8001u /* payload: S5NetWifiStatusPayload */
@@ -123,6 +160,31 @@ typedef struct {
 #define S5_NET_MSG_CONNECT_ACK    0x8004u /* payload: int32_t rc */
 #define S5_NET_MSG_RECV_DATA      0x8005u /* payload: raw bytes */
 #define S5_NET_MSG_CONN_CLOSED    0x8006u /* payload: int32_t reason */
+#define S5_NET_MSG_UDP_ACK        0x8010u /* payload: int32_t rc */
+#define S5_NET_MSG_UDP_RECV       0x8011u /* payload: S5NetUdpDgramHdr + raw datagram */
+/* 0x8020..0x802F reserved for s5_bt_abi.h */
+#define S5_NET_MSG_ZC_RX          0x8030u /* payload: S5NetZcDesc (16B zero-copy RX descriptor) */
+
+typedef struct {
+    uint16_t slot_id;      /* 0..63 index into TX or RX zero-copy pool */
+    uint16_t len;          /* 0..S5_NET_ZC_SLOT_SIZE (2048) */
+    uint8_t  proto;        /* S5_NET_ZC_PROTO_TCP or S5_NET_ZC_PROTO_UDP */
+    uint8_t  flags;        /* reserved, 0 */
+    uint16_t peer_port;    /* UDP peer port (host byte order; 0 for TCP) */
+    uint32_t peer_ipv4_be; /* UDP peer IPv4 (network byte order; 0 for TCP) */
+    uint32_t reserved;     /* reserved, 0 (16-byte aligned descriptor) */
+} S5NetZcDesc;
+
+typedef struct {
+    uint16_t local_port; /* 0 = ephemeral OS port */
+    uint16_t flags;      /* S5_NET_UDP_FLAG_* */
+} S5NetUdpOpenReq;
+
+typedef struct {
+    uint32_t peer_ipv4_be; /* network byte order */
+    uint16_t peer_port;    /* host byte order */
+    uint16_t flags;        /* reserved, 0 */
+} S5NetUdpDgramHdr;
 
 typedef struct {
     uint16_t port;
@@ -165,12 +227,16 @@ typedef struct {
 #define S5_NET_EV_CONNECTED       1u
 #define S5_NET_EV_DATA            2u
 #define S5_NET_EV_CLOSED          3u
-#define S5_NET_EV_TICK            4u /* Fired per poll tick ONLY for active conns when enabled */
+#define S5_NET_EV_TICK            4u /* Fired per poll tick ONLY for active TCP/UDP sockets when enabled */
+#define S5_NET_EV_UDP_RECV        5u /* Datagram received on UDP socket with sender IP & port */
 
 typedef void (*s5_net_accept_cb)(void *ctx, int32_t listener_id, int32_t conn_id,
                                  uint32_t peer_ipv4_be, uint16_t peer_port);
 typedef void (*s5_net_event_cb)(void *ctx, int32_t conn_id, uint32_t ev_type,
                                 const uint8_t *data, uint32_t len);
+typedef void (*s5_net_udp_cb)(void *ctx, int32_t udp_id, uint32_t ev_type,
+                              uint32_t peer_ipv4_be, uint16_t peer_port,
+                              const uint8_t *data, uint32_t len);
 
 /* Core runtime API (implemented in sdk/src/s5_net.c) */
 void s5_net_init(void);
@@ -183,7 +249,19 @@ int  s5_net_tcp_unlisten(int32_t listener_id);
 int  s5_net_tcp_connect(uint32_t ipv4_be, uint16_t port, s5_net_event_cb on_event, void *ctx);
 int  s5_net_tcp_send(int32_t conn_id, const void *data, uint32_t len);
 int  s5_net_tcp_close(int32_t conn_id);
-int  s5_net_poll(void);
+int  s5_net_udp_open(uint16_t local_port, uint32_t flags, s5_net_udp_cb on_event, void *ctx);
+int  s5_net_udp_sendto(int32_t udp_id, uint32_t peer_ipv4_be, uint16_t peer_port,
+                       const void *data, uint32_t len);
+int   s5_net_udp_close(int32_t udp_id);
+/* Plan A: Fixed-Slot Zero-Copy Packet Pool API (64 x 2 KiB TX + 64 x 2 KiB RX) */
+void *s5_net_zc_tx_alloc(int32_t *out_slot);
+void  s5_net_zc_tx_free(int32_t slot_id);
+int   s5_net_zc_tx_send_tcp(int32_t slot_id, int32_t conn_id, uint32_t len);
+int   s5_net_zc_tx_send_udp(int32_t slot_id, int32_t udp_id, uint32_t peer_ipv4_be,
+                            uint16_t peer_port, uint32_t len);
+int   s5_net_zc_rx_retain(const void *buf);
+void  s5_net_zc_rx_release(int32_t slot_id);
+int   s5_net_poll(void);
 
 #ifdef S5_HOST_TEST
 void s5_net_host_set_shm(void *shm_base);

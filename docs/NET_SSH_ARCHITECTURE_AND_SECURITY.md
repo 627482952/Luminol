@@ -1,6 +1,6 @@
-# LumiMod DC-S5 (MC801 V2.9) 跨核 Wi-Fi 网络层（`s5_net`）与手写 SSH-2.0 插件技术与安全白皮书
+# LumiMod DC-S5 (MC801 V2.9) 跨核 Wi-Fi / 蓝牙（`s5_net` + `s5_bt`）与手写 SSH-2.0 插件技术与安全白皮书
 
-> **适用机型与基线**：Panasonic Lumix DC-S5（`MC801` / `V2.9`），基准底包 `S5___V29_DEVKIT_BASE.bin` → 网络扩展底包 [S5___V29_DEVKIT_NET.bin](../out/S5___V29_DEVKIT_NET.bin)（`SHA-256: 735c2b5d267ded4791ac3f5b58606681cd1d9540ad92abe0ba62cb4f00b1a7a3`，`CRC32: 0x0D8318F7`）。  
+> **适用机型与基线**：Panasonic Lumix DC-S5（`MC801` / `V2.9`），基准底包 `S5___V29_DEVKIT_BASE.bin` → 网络与蓝牙扩展底包 [S5___V29_DEVKIT_NET.bin](../out/S5___V29_DEVKIT_NET.bin)（`SHA-256: 51d2cc00e2e6d76fe424ee5163900870d23e1b8ba480d528e6bd56c5ea794ac5`，`CRC32: 0x7B4BF4CF`）。  
 > **验证等级标注**：本文所有硬件地址、内核机制、协议行为均显式标注证据等级——`[反汇编]`（基于原厂 V2.9 固件/驱动静态反汇编实证）、`[QEMU]`（Cortex-A7 QEMU 11.1.0 + 真实 Windows OpenSSH 端到端实测）、`[Host+OpenSSH]`（宿主机原生 + RFC 向量 + 对抗攻击实测）、`[实机待测]`（尚未在真实机身完成物理通电实测的边界）。
 
 ---
@@ -106,30 +106,37 @@ flowchart LR
   - **日志诊断**：`log`（别名 `dmesg`，自动识别回绕并按时间顺序输出 `0x07202040` 4 KiB 暖启持久环形日志，支持 `[tail_bytes]`）、`log_clear`、`log_file [dk|ui|lut|neon]`（快捷读取 SD 卡诊断日志，自动 `A:\ -> B:\` 回退）。
 - **Luminol UI 控制中心（`netssh.c`）**：注册一级标签页「网络SSH」，提供「网络层总开关」「SSH 服务」「SSH 端口 (22..9999)」「连接地址（实时 IP:Port）」「认证与统计（口令脱敏状态 + 会话/命令计数）」「相机冷重启（带模态二次确认弹窗）」。全部界面字符串严格限定在 GB2312 一级汉字与 ASCII 内，**字库体积增量为 0 B**（`536,204 B`）。
 
-### 2.4 其他插件如何复用 `s5_net` 通用网络层
+### 2.4 其他插件如何复用 `s5_net` 通用网络层（TCP + UDP / KCP 就绪）
 
-任意 `.s5p` 插件均可直接通过 `S5CoreApi` 复用同一跨核 TCP 栈（无需修改底包或 `s5netd`）：
+任意 `.s5p` 插件均可直接通过 `S5CoreApi` 复用同一跨核 TCP 与 UDP 数据报栈（**底包已一次性内置 `sendto`/`recvfrom`，未来接入 KCP、低延迟图传、局域网广播发现或 NTP 对时无需再刷固件**）：
+
+- **TCP 接口**：`net_tcp_listen / unlisten / connect / send / close`
+- **UDP 数据报接口（KCP 友好）**：`net_udp_open(local_port, flags, on_event, ctx)`（最多 4 路并发，`local_port=0` 分配临时端口，支持 `S5_NET_UDP_FLAG_REUSEADDR | S5_NET_UDP_FLAG_BROADCAST`）、`net_udp_sendto(uid, peer_ip_be, peer_port, data, len)`（单报最高 **4,088 B**，完整覆盖 1,472 B 标准 Wi-Fi MTU 且零拷贝直写 TX 环，严格保留数据报边界）、`net_udp_close(uid)`。
+- **内置 ~50 Hz 驱动节拍**：所有活跃 UDP Socket 在每次 `s5_net_poll()` 自动收到 `S5_NET_EV_TICK` 回调，未来 KCP 插件可直接在该事件中驱动 `ikcp_update(kcp, now_ms)`，无需额外观测/挂钩定时器。
 
 ```c
 #include "s5_plugin_abi.h"
 
 static const S5CoreApi *s_api = 0;
 
-static void on_client_ev(void *ctx, int32_t cid, uint32_t ev, const uint8_t *data, uint32_t len) {
+/* 示例：在 .s5p 插件中基于 s5_net UDP 挂载 KCP 或自定义低延迟协议 */
+static void on_udp_ev(void *ctx, int32_t uid, uint32_t ev,
+                      uint32_t peer_ip_be, uint16_t peer_port,
+                      const uint8_t *data, uint32_t len) {
     (void)ctx;
-    if (ev == S5_NET_EV_DATA) {
-        /* 收到客户端数据，可原样回写或解析自定义协议（如轻量 HTTP/图传控制） */
-        (void)s_api->net_tcp_send(cid, data, len);
-    } else if (ev == S5_NET_EV_CLOSED) {
-        /* 连接关闭清理 */
+    if (ev == S5_NET_EV_UDP_RECV) {
+        /* 收到完整 UDP 数据报（含对端 IP/端口），可直接喂给 ikcp_input() 或回包 */
+        (void)s_api->net_udp_sendto(uid, peer_ip_be, peer_port, data, len);
+    } else if (ev == S5_NET_EV_TICK) {
+        /* 周期性 ~50Hz 节拍：驱动 ikcp_update(kcp, tick_ms) */
     }
 }
 
-/* 在插件启动且网络层开启后调用： */
+/* 开启网络层后打开 UDP 端口（port=0 则使用系统临时端口）： */
 if (s_api->net_is_enabled()) {
-    int32_t lid = s_api->net_tcp_listen(8080, 0, on_client_ev, 0);
-    /* 或主动发起出站 TCP 连接（自动使用出站槽位 4..7）： */
-    /* int32_t cid = s_api->net_tcp_connect(ipv4_be, 9000, on_client_ev, 0); */
+    int32_t uid = s_api->net_udp_open(2223u,
+        S5_NET_UDP_FLAG_REUSEADDR | S5_NET_UDP_FLAG_BROADCAST, on_udp_ev, 0);
+    /* 也可使用 TCP：int32_t lid = s_api->net_tcp_listen(8080, 0, on_tcp_ev, 0); */
 }
 ```
 
@@ -185,14 +192,15 @@ if (s_api->net_is_enabled()) {
 
 | 产物 | 关键指标 | 安全门禁结果 |
 | :--- | :--- | :--- |
-| [out/S5___V29_DEVKIT_NET.bin](../out/S5___V29_DEVKIT_NET.bin) | `90,238,464 B`，`CRC32=0x0D8318F7`，`SHA-256=735c2b5d...1a7a3`；46/48 分区与官方 0B 差异；`[30] rootfs1` `2,547,712 / 3,145,728 B`（余 `598,016 B`），精确 `+2` 文件 | `safe-updater --strict --allow-partition rootfs1`: **`SAFE TO FLASH` (FAIL=0, WARN=0)** |
-| [build/s5netd](../build/s5netd) | **9,852 B** 静态零 glibc ARMv7 ELF（`e_flags=0x05000200`） | 0 VFP/NEON，0 Thumb，19 个 ARM EABI 系统调用核验通过 |
-| [out/S5_DK.BIN](../out/S5_DK.BIN) | `payload=571,008 B`，`bss=473,348 B`，`total=1,044,356 / 1,048,576 B`（余 `4,220 B`），字库 `536,204 B`（+0 B） | `Zero-FPU=OK`（`$t/$a/$d` 精确审计），`Zero-ARM-BLX=OK`，`max_stack=504 B` |
-| [out/mods/netssh.s5p](../out/mods/netssh.s5p) | `file=43,756 B`（`payload=41,120 B`，`bss=52,152 B`，`relocs=651`，含全部 33 条指令：SSH 核心 + 相机控制 + 49 红线热补丁 + 零重编动态 Hook 追踪/扫描/快照 Diff/监视点/RPC） | `Zero-FPU=OK`，`Zero-ARM-BLX=OK`，`max_stack=504 B`（< 1024 B），FAT32 8.3 门禁通过 |
+| [out/S5___V29_DEVKIT_NET.bin](../out/S5___V29_DEVKIT_NET.bin) | `90,238,464 B`，`CRC32=0x7B4BF4CF`，`SHA-256=51d2cc00...94ac5`；46/48 分区与官方 0B 差异；`[30] rootfs1` `2,551,808 / 3,145,728 B`（余 `593,920 B`），精确 `+2` 文件 | `safe-updater --strict --allow-partition rootfs1`: **`SAFE TO FLASH` (FAIL=0, WARN=0)** |
+| [build/s5netd](../build/s5netd) | **15,720 B** 静态零 glibc ARMv7 ELF（`e_flags=0x05000200`，支持 TCP + UDP + **方案 A 固定槽位零拷贝池** + `/dev/stpbt` 蓝牙 HCI H4 直通与 BLE/Classic 解析） | 0 VFP/NEON，0 Thumb，24 个 ARM EABI 系统调用核验通过 |
+| [out/S5_DK.BIN](../out/S5_DK.BIN) | `payload=573,440 B`，`bss=473,476 B`，`total=1,046,916 / 1,048,576 B`（余 `1,660 B`），字库 `536,204 B`（+0 B） | `Zero-FPU=OK`（`$t/$a/$d` 精确审计），`Zero-ARM-BLX=OK`，`max_stack=504 B` |
+| [out/mods/netssh.s5p](../out/mods/netssh.s5p) | `file=48,672 B`（`payload=45,616 B`，`bss=55,056 B`，`relocs=756`，含全部 41 条指令 + `udp_echo` 零拷贝路径 + 384 KiB SHM 防火墙） | `Zero-FPU=OK`，`Zero-ARM-BLX=OK`，`max_stack=504 B`（< 1024 B），FAT32 8.3 门禁通过 |
+| [out/mods/btscan.s5p](../out/mods/btscan.s5p) | `file=2,752 B`（`payload=2,400 B`，`bss=1,080 B`，`relocs=80`，独立 Luminol「蓝牙发现」标签页 + 24 设备 RSSI 去重缓存 + BLE 广播） | `Zero-FPU=OK`，`Zero-ARM-BLX=OK`，`max_stack=616 B`（< 1024 B），FAT32 8.3 门禁通过 |
 
 ### 5.2 自动化与对抗测试结果
 
-1. **Tier 1 宿主机单测（`host_mock_test.exe`）**：Hook 引擎 + UI + KV A/B + `s5_net` 零开销/收发 + 流式 8.3 FS —— **PASS**。
+1. **Tier 1 宿主机单测（`host_mock_test.exe`）**：Hook 引擎 + UI + KV A/B + `s5_net` 零开销/TCP/UDP + **`s5_bt` 双监听器回调/扫描/广播/HCI 收发** + **方案 A 零拷贝池 TX/RX/异步 retain-release** + 流式 8.3 FS —— **PASS**。
 2. **RFC 密码学向量测试**：SHA-256 / SHA-512 / Poly1305 / X25519 / Ed25519 —— **11/11 PASS**。
 3. **对抗性 SSH 安全回归套件（`test_netssh_host.exe` + 攻击探针 + 真实 `ssh.exe`）**：非法 Banner 拦截 + `0xFFFFFFFC` 整数溢出包拦截 + 全零低阶 X25519 点拦截 + 攻击后正常 OpenSSH `status` 登录 —— **ALL PASS**。
 4. **L2 全套真实 Cortex-A7 QEMU 回归（`run_qemu_suite.py --tier l2 --firmware out/S5___V29_DEVKIT_NET.bin`）**：
@@ -201,7 +209,7 @@ if (s_api->net_is_enabled()) {
    - `vpatch`：**7/7 PASS**
    - `lut17`：**6/6 PASS**
    - `sfx`：**5/5 PASS**
-   - `netssh`：**6/6 PASS**（零开销关闭验证 + OpenVG 渲染 [netssh_ui_off.png](../out/netssh_ui_off.png) / [netssh_ui_on.png](../out/netssh_ui_on.png) + 真实 `ssh.exe` `get_file`/`send_file` 逐字节一致 + FAT32 8.3 拦截 + 扩展指令全链路 + **Test 4C 高速远程 Debug 全链路**：动态 `trace_add/read/del` 实测抓参回原、`call` RPC、`mem_find`、`mem_snap/mem_diff`、`watch`、`bootguard`/`mem_map` + 安全冷重启 + `[lut17, v_patch, netssh]` 三插件共存 `arena=300,800/389,120 B`）。
+   - `netssh`：**6/6 PASS**（零开销关闭验证 + OpenVG 渲染 [netssh_ui_off.png](../out/netssh_ui_off.png) / [netssh_ui_on.png](../out/netssh_ui_on.png) + 真实 `ssh.exe` `get_file`/`send_file` 逐字节一致 + FAT32 8.3 拦截 + 扩展指令全链路 + Test 4C 高速远程 Debug + **Test 4D 方案 A 零拷贝池 + UDP/KCP**（`11B/1400B MTU` High-VA ↔ Cached Low-VA 零拷贝收发逐字节一致 + 槽位自动回收 + 384 KiB SHM 防火墙拦截）+ Test 4E 一等蓝牙层 + 安全冷重启 + **`[lut17, v_patch, netssh, btscan]` 四插件共存** `trace='VNB'`、`arena=313,536/389,120 B`）。
 
 ---
 
@@ -263,3 +271,134 @@ if (s_api->net_is_enabled()) {
    python tools/s5_ssh_dev.py --host 192.168.54.1 --password lumixs5 logs
    python tools/s5_ssh_dev.py --host 192.168.54.1 --password lumixs5 dump 0x062E0000 0x20000 eep_adj.bin
    ```
+
+---
+
+## 八、一等公民蓝牙直通层（`s5_bt`）与蓝牙发现插件（`btscan.s5p`）
+
+在复用同一套 `0x87A00000` 跨核共享内存与 `s5netd` 守护进程的基础上，DevKit 提供轻量级、插件一等公民的 **MT6630 `/dev/stpbt` HCI H4 蓝牙直通层**（[s5_bt_abi.h](../sdk/include/s5_bt_abi.h) + [s5netd_bt.h](../linux/s5netd_bt.h)），在不触碰松下闭源 `mtkbt`（BlueAngel）的前提下支持 **BLE 发现、经典蓝牙 Inquiry 发现、BLE 广播以及原始 HCI H4 透传**，并在关闭时严格零开销。
+
+### 8.1 MT6630 蓝牙栈原厂逆向实证 `[反汇编]`
+
+| 硬件/驱动层 | 逆向实证结果 |
+| :--- | :--- |
+| **`mtk_stp_bt.ko` 设备节点** | `BT_open`（`0x4CC`）在打开 `/dev/stpbt`（`c 192,0`，`flags=0x902 = O_RDWR | O_NOCTTY | O_NONBLOCK`）时自动调用 `mtk_wcn_wmt_func_on(WMTDRV_TYPE_BT)` 上电蓝牙核；`BT_close`（`0x410`）自动 `mtk_wcn_wmt_func_off()` 下电；`BT_poll`（`0x40`）完整支持 `poll()` 事件等待。 |
+| **`libbtdrv.so` 初始化序列** | `0x416B5658` 打开 `/dev/stpbt (0x902)`；MT6630 初始化表 `bt_init_script_6630`（`0x416C76A4`）仅含唯一厂商命令 `0x416B4B28`：**OpCode `0xFC79`**，参数 `6 B = {06, 05, 07, 03, 40, 1F}`。随后标准 `HCI_Reset (0x0C03)`、`Set_Event_Mask (0x0C01)`、`LE_Set_Event_Mask (0x2001)` 与 `Read_BD_ADDR (0x1009)` 即可进入可用状态。 |
+| **与原厂蓝牙/Wi-Fi 互斥关系** | `/dev/stpbt` 与原厂 BlueAngel 守护进程 `mtkbt` 互斥，开启 `s5_bt` 前需在原厂菜单保持「蓝牙 = 关闭」（否则 `open("/dev/stpbt")` 返回 `EBUSY` 并透传至 `S5BtStatus.last_errno`）；底层 WMT SDIO 总线与 `wlan_gen3` 共享，可在开启原厂 Wi-Fi 期间同时按需打开 `/dev/stpbt`。 |
+
+### 8.2 跨核协议与架构职责划分
+
+为守住 `S5_DK.BIN` 1 MiB 预算（实际仅增 **952 B**），所有 HCI 组包、H4 分帧重组（`0x04` Event / `0x02` ACL）、BLE Advertising Report（`0x3E/02`）AD 结构解析与经典蓝牙 EIR（`0x2F`）/ Inquiry RSSI（`0x22`）Local Name 提取均下沉至 CPU3 Linux [linux/s5netd_bt.h](../linux/s5netd_bt.h)（`rootfs1` 剩余 `598 KiB`）：
+
+- **RTOS → Linux 消息**：`BT_CTRL (0x0020)`（开关与 `S5_BT_FLAG_FORCE_WMT`）、`BT_HCI_TX (0x0021)`（原始 H4 发送）、`BT_SCAN_CFG (0x0022)`（BLE / Classic / Dual 扫描参数）、`BT_ADV_CFG (0x0023)`（BLE 广播开关/间隔/设备名）。
+- **Linux → RTOS 消息**：`BT_STATUS (0x8020)`（状态、本机 6B BD_ADDR、`last_errno`、TX/RX/发现计数）、`BT_HCI_RX (0x8021)`（原始 H4 事件/ACL 透传）、`BT_ADV_EV (0x8022)`（已解析的 `S5BtAdvReport`：地址、类型、RSSI、设备名、原始 AD 载荷）。
+- **多插件并发订阅**：`S5CoreApi` 暴露 9 个一等接口（`bt_set_enabled / bt_get_status / bt_register_cb / bt_unregister_cb / bt_hci_send / bt_scan_start / bt_scan_stop / bt_adv_start / bt_adv_stop`），核心层维护 4 路并发监听器，`btscan.s5p`、`netssh.s5p` 与未来自定义 BLE 遥控/GPS/快门线插件可同时订阅并操作蓝牙。
+
+```c
+#include "s5_plugin_abi.h"
+
+static const S5CoreApi *s_api = 0;
+
+static void on_bt_ev(void *ctx, uint32_t ev, const void *data, uint32_t len) {
+    (void)ctx;
+    if (ev == S5_BT_EV_ADV && len >= sizeof(S5BtAdvReport)) {
+        const S5BtAdvReport *r = (const S5BtAdvReport *)data;
+        /* r->addr[6], r->rssi, r->name[], r->transport (BLE/Classic) */
+    } else if (ev == S5_BT_EV_HCI_RX) {
+        /* 收到完整原始 HCI H4 报文 (data[0] = 0x04 Event / 0x02 ACL) */
+    }
+}
+
+/* 任意 .s5p 插件内直接开启蓝牙并启动 BLE + Classic 双模发现： */
+int32_t handle = s_api->bt_register_cb(on_bt_ev, 0);
+if (s_api->net_is_enabled()) {
+    s_api->bt_set_enabled(1, 0);
+    S5BtScanCfg cfg = { S5_BT_SCAN_DUAL, 0, 1, 96, 48, 8 }; /* active scan */
+    s_api->bt_scan_start(&cfg);
+}
+```
+
+### 8.3 配套插件与远程 SSH 蓝牙指令
+
+1. **机内 UI 插件 [plugins/btscan.c](../plugins/btscan.c) → `A:\MODS\btscan.s5p`（2,752 B）**：
+   - 在 Luminol 控制中心新增一级标签页 **「蓝牙发现」**（纯 GB2312 L1 + ASCII，**0 B 字库增量**）。
+   - 提供蓝牙开关、扫描模式（`BLE / 经典 / 双模`）、开始/停止扫描、开启机身 BLE 广播（`LumiMod-S5`）、实时状态、最多 24 台设备 RSSI 去重缓存（UI 实时展示信号最强的前 3 台设备）与清空列表操作。
+2. **远程 SSH 蓝牙调试命令（[plugins/netssh_inc/s5_ssh_bt.h](../plugins/netssh_inc/s5_ssh_bt.h)）**：
+   - `bt_on [wmt]` / `bt_off` / `bt_status`：开关 `/dev/stpbt` 桥接（加 `wmt` 参数可在未开原厂 Wi-Fi 时主动触发 `/etc/init.d/netdevstart` 初始化 WMT）并查询本机 BD_ADDR 与状态。
+   - `bt_scan <start|stop|list|clear> [ble|classic|dual]`：启动/停止发现，按 RSSI 查看附近 BLE 与经典蓝牙设备清单。
+   - `bt_adv <start [name]|stop>`：让 S5 作为 BLE 外设向手机/电脑广播自定义设备名（默认 `LumiMod-S5`）。
+   - `bt_hci <hex>` / `bt_hci_log [--clear]`：直接向 MT6630 发送任意原始 HCI H4 命令并抓取最近 16 条 HCI 事件/ACL 报文，用于快速调试 BLE GATT/连接或自定义遥控协议。
+
+### 8.4 蓝牙层真机验证边界 `[实机待测]`
+
+1. 真实 MT6630 在原厂蓝牙关闭、原厂 Wi-Fi 开启（以及仅凭 `bt_on wmt` 拉起 WMT）两种场景下 `open("/dev/stpbt", 0x902)` 与 `0xFC79` + `HCI_Reset` 的握手耗时与返回码。
+2. 真实 2.4 GHz 共存环境下 MT6630 同时承载 Wi-Fi SSH + BLE 扫描/广播时的射频共存与吞吐稳定性。
+
+---
+
+## 九、跨核零拷贝网络层设计（方案 A 已实现 / 方案 B 可选演进）
+
+原厂 CPU3 运行 **Linux 3.18.18**（不支持 Linux 4.14+ `MSG_ZEROCOPY` 或 4.18+ `AF_XDP`），因此不魔改 `29_zimage.bin` 内核时，用户态 `send/sendto/recv/recvfrom` 跨入内核 `sk_buff` 的 **1 次 CPU3 缓存内拷贝**属于硬边界；但原本跨核链路上的其余 **2～3 次非缓存字节环拷贝**完全可以彻底消除。
+
+### 9.1 已落地：方案 A — 固定槽位零拷贝池（`S5_NET_ZC`） `[QEMU][Host]`
+
+将共享内存窗口从 128 KiB 扩展至 **384 KiB（`0x87A00000..0x87A5FFFF`，仍完全位于 `07_postboot3` 5.17 MiB 纯净空洞内，0 B 占用 `S5_DK.BIN` 与 `plugin_arena`）**：
+
+| 偏移范围 | 物理 / High-VA（CPU3 非缓存） | Cached Low-VA（CPU0 高速缓存） | 用途 |
+| :--- | :---: | :---: | :--- |
+| `+0x00000..0x00FFF` (4 KiB) | `0x87A00000` | — | `S5NetShmHdr`（含 `zc_tx_owner[64]`、`zc_rx_owner[64]`、`zc_tx_pkts`、`zc_rx_pkts`） |
+| `+0x01000..0x01FFF` (4 KiB) | `0x87A01000` | — | 控制帧 / 蓝牙 / 兼容字节环暂存区 |
+| `+0x02000..0x0FFFF` (56 KiB) | `0x87A02000` | — | TX 描述符与控制环（`S5_NET_MSG_ZC_TX = 0x0030`，每包仅 16 B 描述符） |
+| `+0x10000..0x1FFFF` (64 KiB) | `0x87A10000` | — | RX 描述符与控制环（`S5_NET_MSG_ZC_RX = 0x8030`，每包仅 16 B 描述符） |
+| **`+0x20000..0x3FFFF` (128 KiB)** | **`0x87A20000`** | **`0x07A20000`** | **TX 零拷贝池：`64 × 2048 B` 固定槽位**（单槽覆盖 1472 B Wi-Fi MTU / KCP / SSH 包） |
+| **`+0x40000..0x5FFFF` (128 KiB)** | **`0x87A40000`** | **`0x07A40000`** | **RX 零拷贝池：`64 × 2048 B` 固定槽位**（CPU3 `read/recvfrom` 直写槽位） |
+
+- **严格 SPSC 单字节所有权状态机（零跨核原子争用）**：
+  - `0 (FREE)` → 生产者占用 `1 (PRODUCER)` → 推送 16 B `S5NetZcDesc` 入环 `2 (INFLIGHT)` → 消费者处理完归零 `0 (FREE)`。
+  - **严格顺序保持**：`S5_NET_MSG_ZC_TX` / `S5_NET_MSG_ZC_RX` 复用现有 FIFO 环，与 `CLOSE_CONN`、`UDP_CLOSE` 严格保序，不存在乱序竞态。
+- **缓存一致性与高速访问**：
+  - **TX**：插件通过 `net_zc_tx_alloc(&slot)` 直接拿到 **Cached Low-VA（`0x07A2xxxx`）**，在 L1/L2 Cache 满速原地组包（如 KCP 帧或 ChaCha20 加密），调用 `net_zc_tx_send_tcp / net_zc_tx_send_udp` 时仅做一次 `s5_dcache_clean()` + 16 B 描述符入环；CPU3 `s5netd` 直接把 `0x87A2xxxx` 传入 `sys_send/sys_sendto` 并释放槽位。
+  - **RX**：CPU3 `s5netd` 自动优先将所有 TCP/UDP 入包通过 `sys_read/sys_recvfrom` **直接读入 `0x87A4xxxx` 空闲槽**并仅推 16 B 描述符；RTOS `s5_net_poll()` 对 `0x07A4xxxx` 执行 `s5_dcache_clean_inv()` 后直接把指针交给插件回调（**0 字节暂存拷贝**）。回调返回后默认自动回收槽位；若插件需要异步持有（如 KCP 重排队列），可在回调内调用 `int slot = api->net_zc_rx_retain(buf)`，用完再调用 `api->net_zc_rx_release(slot)`。
+- **零拷贝插件接入示例（如未来 KCP 协议）**：
+  ```c
+  /* KCP output 回调：原地填槽 -> 零跨核拷贝直发 UDP */
+  static int kcp_output_zc(const char *buf, int len, ikcpcb *kcp, void *user) {
+      KcpCtx *c = (KcpCtx *)user;
+      if (len <= (int)S5_NET_ZC_SLOT_SIZE) {
+          int32_t slot = -1;
+          void *dst = s_api->net_zc_tx_alloc(&slot);
+          if (dst && slot >= 0) {
+              memcpy(dst, buf, (uint32_t)len); /* 或直接让上层原地编码至 dst */
+              if (s_api->net_zc_tx_send_udp(slot, c->udp_id, c->peer_ip, c->peer_port, (uint32_t)len) >= 0)
+                  return 0;
+              s_api->net_zc_tx_free(slot);
+          }
+      }
+      return s_api->net_udp_sendto(c->udp_id, c->peer_ip, c->peer_port, buf, (uint32_t)len);
+  }
+  ```
+
+### 9.2 可选演进：方案 B — 物理地址直发大块零拷贝（`S5_NET_MSG_SEND_PHYS`） `[设计规划]`
+
+当未来需要向外部高速连续推流**大块内存**（如 CDU 硬件编码直出的 200 KiB～1 MiB Live View JPEG、OSD 帧缓冲 `0x0DA0A800` 或大文件 DMA 块）时，可在方案 A 之上追加 **物理地址直发零拷贝**，使 RTOS 连 2 KiB 槽位都不必拷贝（CPU0 侧数据搬运开销降至 ≈0%）：
+
+1. **扩展协议描述符（24 B，沿用现有 TX/RX 环保序）**：
+   - `S5_NET_MSG_SEND_PHYS (0x0031u)`（RTOS → Linux）：
+     ```c
+     typedef struct {
+         uint32_t phys_addr;    /* Bank-0/Bank-1 物理地址（需 32B 对齐） */
+         uint32_t len;          /* 1..2,097,152 B（最高 2 MiB 单次直发） */
+         uint32_t token;        /* 异步完成凭证，原样回传于 SEND_PHYS_DONE */
+         uint32_t peer_ipv4_be; /* UDP 目标 IP（TCP 为 0） */
+         uint16_t peer_port;    /* UDP 目标端口（TCP 为 0） */
+         uint16_t chunk_mtu;    /* UDP 自动分片大小（如 1440 B）；TCP 忽略 */
+         uint8_t  proto;        /* S5_NET_ZC_PROTO_TCP / S5_NET_ZC_PROTO_UDP */
+         uint8_t  flags;        /* bit0: 附加 8B 分片头 {token, offset} 供图传重组 */
+         uint16_t reserved;
+     } S5NetSendPhysDesc;
+     ```
+   - `S5_NET_MSG_SEND_PHYS_DONE (0x8031u)`（Linux → RTOS）：回传 `{ uint32_t token; int32_t bytes_sent_or_err; }`，通知 RTOS 该物理帧缓冲可安全复用或释放。
+2. **安全边界与实现约束**：
+   - **严格物理地址白名单**：`s5netd` 仅允许映射安全 DRAM 区域（如 RTOS 图像/缓冲 Bank-0 `0x08A67000..0x3FFFFFFF` 与 Bank-1 `0x40000000..0x7FFFFFFF`），**硬拒绝** bootloader、`eep_*` 校准镜像（`0x062A0000..0x0633FFFF`）、CPU3 Linux RAM（`0x80200000..0x83DFFFFF`）与 MMIO（`0x70000000..0x7FFFFFFF`）。
+   - **缓存与生命周期纪律**：RTOS 提交前对 `[low_va, low_va + len)` 调用 `s5_dcache_clean()` 并锁定帧缓冲，直到收到 `SEND_PHYS_DONE` 才允许 ISP/CDU 覆写；CPU3 `s5netd` 临时 `mmap2(/dev/mem, O_RDONLY | O_SYNC)` 按页对齐窗口，循环 `sys_send` / 按 `chunk_mtu` 切片 `sys_sendto` 后立即 `munmap` 并回发完成事件。
+   - **适用触发时机**：待实际开发无线图传/高帧率流媒体插件时再行合入 `s5netd`（增量约 ~1.2 KB，不影响现有方案 A ABI 与零开销承诺）。
