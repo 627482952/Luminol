@@ -104,8 +104,9 @@
    - **`VG_SCISSORING (0x1131)`**（注意 `0x1102` 是 `VG_IMAGE_QUALITY`，历史曾写错！）；
    - **`VG_COLOR_TRANSFORM (0x1170)`**、`VG_CLEAR_COLOR (0x1121)`、`VG_BLEND_MODE (0x1104)`、`VG_IMAGE_MODE (0x1105)`、`VG_RENDERING_QUALITY (0x1103)`、`VG_IMAGE_QUALITY (0x1102)`、`VG_FILL_RULE (0x1101)`、`VG_STROKE_LINE_WIDTH (0x1110)`、**`VG_STROKE_JOIN_STYLE (0x1112)`**；
    - 原厂 Fill / Stroke 两个 `VGPaint` 句柄（注意 FDL 绘制可能临时切换 Paint，出帧前必须恢复原厂 Paint）。
-3. **官方原生 FDL 矢量字库与文本防越界**：
+3. **官方原生 FDL 矢量字库、海外非简中机身自动回退与文本防越界**：
    - 文本渲染直接调用松下官方 `05_postboot1` FDL 矢量字体引擎（`0x072A09B7` 创建路径 / `0x072A09F1` 绘制 / `0x072A09BF` 释放，运行期先守卫 `*(void **)0x0B14BF4C != NULL`），原生复用 `05_postboot1 @ 0x170BA4`（`2,411` 个基础/ASCII/全角标点字形）+ `20_osdover @ 0x12B4EC`（`21,107` 个简中字形，含 `20,902/20,902` 完整 Unicode 基本汉字 `U+4E00..U+9FA5` 与 100% GB2312 一二级汉字，主文字 `26px` / 辅文字 `20px`），**0 字节内嵌字库 `.rodata`、0 字节位图缓存 `.bss`、0 TTF 构建依赖**，且与圆角矩形同属一次 `eglSwapBuffers` OpenVG 命令流。
+   - **非简中语言/海外机身（英/欧/美/日/繁/韩等）自动补全简体中文 FDL 字库** `[反汇编][QEMU]`：当原厂激活字库号 `*(uint32_t *)0x0B14BF50 != 2`（例如英版/欧版机身默认英文仅加载 Bank 0 基础字库导致汉字呈 `■` 方块）时，Core 在 `eglSwapBuffers` 外（`s5_ui_open()` / `uiTSK` 心跳 `s5_ui_ensure_cjk_font()`）通过官方 NAND 读取接口 `0x068099B6` 按 512B 扇区对齐从 `[20] osdover`（`0x4138B400`，`0x000FDC00` B，字库头偏移 `+0xEC`）一次性读入 `s5_heap` 64B 对齐缓冲，在官方 FDL 信号量 `0x06F4968C` 保护下调用 `0x072A50BA` + `0x072A38A8` 打开独立 Mode-1 简中上下文（主字库 `SC` + 回退 `0x073D7BA4` 基础字库，不碰原厂 `0x0D180800` 暂存区、不改 `0x0B14BF50`、不影响原厂 UTF-16 OSD）；仅在绘制含非 ASCII 字符的 UTF-8 文本瞬间临时切换 `0x0B14BF4C` 并立即还原；休眠 `eglTerminate` 通过 `0x072A5206` 关闭旧上下文且保留 RAM 字库实现唤醒 `< 0.1 ms` 零 NAND 重开，`dram_sleep` 则执行纯内存零阻塞清理；原厂已设简体中文（`bank == 2`）时零内存分配、零 NAND 读取。
    - 右对齐文字绘制必须使用带右字形边界计算的截断函数（保留左右最小间距 `16 px`，按 UTF-8 字符边界安全截断 `...`），且绝不越出 `vp_w = 960`。
 4. **实机物理按键真值表与四路防穿透**（`03_program @ 0x06F10054` + 真机日志验证）：
 

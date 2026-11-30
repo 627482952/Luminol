@@ -364,6 +364,8 @@ int        s5_ui_cfg_save(void);
 void       s5_ui_reset_defaults(void);
 
 /* Renderer entrypoints (implemented in s5_ui_render.c) */
+void       s5_ui_ensure_cjk_font(void);
+void       s5_ui_render_shutdown(void);
 void       s5_ui_render_overlay(uint32_t dpy, uint32_t surf);
 void       s5_ui_gfx_fill_rrect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t r, uint32_t rgba8);
 void       s5_ui_gfx_draw_text(int32_t x, int32_t y, uint8_t style, uint8_t color_id, const char *utf8);

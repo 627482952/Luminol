@@ -47,6 +47,7 @@ from qemu_common import (  # noqa: E402
 
 SUITE_META = (
     ("core",   "L2", "~18s", "14 core/UI/KV/EGL/Safe-Gate/warm-reboot scenarios"),
+    ("fdl_cjk","L2", " ~6s", "5 real-stock 05_postboot1 FDL CJK non-CN auto-loader & sleep/wake tests"),
     ("neon",   "L2", " ~3s", "15 NEON/VFPv4-D32 tests (UI + postboot3 + single-step)"),
     ("vpatch", "L2", " ~3s", "6 video spec/bitrate/6K-guard/0x066B777E sanitizer tests"),
     ("lut17",  "L2", "~16s", "5 pixel-exact 17^3 LUT + Pass-2 dedup + date-stamp tests"),
@@ -60,7 +61,7 @@ SUITE_META = (
 ALL_SUITES = tuple(s[0] for s in SUITE_META)
 TIER_MAP = {
     "all": ALL_SUITES,
-    "l2": ("core", "neon", "vpatch", "lut17", "sfx", "menubg", "lidareye", "devlink"),
+    "l2": ("core", "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "menubg", "lidareye", "devlink"),
     "l3": ("pvc03v", "deploy"),
 }
 
@@ -141,6 +142,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
     ]
     if suite == "core":
         return [sys.executable, str(TOOLS_DIR / "verify_qemu.py"), *common]
+    if suite == "fdl_cjk":
+        return [sys.executable, str(TOOLS_DIR / "test_fdl_cjk_qemu.py"), *common]
     if suite == "neon":
         return [sys.executable, str(TOOLS_DIR / "test_neon_qemu.py"), *common]
     if suite == "vpatch":

@@ -757,6 +757,9 @@ void s5_ui_open(S5UiHandle page) {
     g_ui_state.visible = 1u;
     g_ui_diag.captured = 0u;
     s5_ui_diag_event("OPEN", (uint32_t)page, g_ui_state.gpu_ready, g_ui_state.egl_epoch);
+#ifndef S5_HOST_TEST
+    s5_ui_ensure_cjk_font();
+#endif
     ui_commit_now(1);
 }
 
@@ -1620,6 +1623,7 @@ static void ui_hook_heartbeat(void) {
     if (hw != 0u) {
         if (!s_hw_ms_init || (hw - s_last_hb_ms) >= 50u) {
             s_last_hb_ms = hw;
+            s5_ui_ensure_cjk_font();
             if (g_ui_state.visible || g_ui_state.dialog_open ||
                 s_toast_msg[0] || g_ui_state.dirty || s5_ui_has_active_huds()) {
                 s5_ui_on_poll_tick(0u);
@@ -1960,6 +1964,9 @@ void s5_ui_install_hooks(void) {
 }
 
 void s5_ui_shutdown(void) {
+#ifndef S5_HOST_TEST
+    s5_ui_render_shutdown();
+#endif
     g_ui_state.visible = 0u;
     g_ui_state.dialog_open = 0u;
     s_dialog.active = 0u;
