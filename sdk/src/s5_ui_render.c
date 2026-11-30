@@ -96,61 +96,6 @@ static int32_t           s_cur_surf_h = 640;
 static S5UiHandle        s_render_vis_ids[S5_UI_MAX_ITEMS];
 static S5UiRailView      s_render_rail;
 
-/* Optional Menu Wallpaper state (backed by zero-copy 128B-aligned cave buffer) */
-static const void       *s_bg_pixels      = 0;
-static int32_t           s_bg_w           = 0;
-static int32_t           s_bg_h           = 0;
-static uint8_t           s_bg_scrim_alpha = 140u;
-static uint8_t           s_bg_dirty       = 0u;
-static uint32_t          s_bg_vg_img      = 0u;
-static uint32_t          s_bg_vg_ctx      = 0u;
-
-/* Zero-FPU exact IEEE-754 float32 for (num / den) where num > 0, den > 0 */
-static uint32_t ui_ratio_to_f32(uint32_t num, uint32_t den) {
-    if (num == 0u || den == 0u) return F32_1_0;
-    /* Compute fixed-point Q16: (num << 16) / den via 64-bit bitwise division (no libgcc) */
-    uint64_t dividend = ((uint64_t)num) << 16;
-    uint32_t q = 0u;
-    uint64_t rem = 0u;
-    for (int i = 47; i >= 0; --i) {
-        rem = (rem << 1) | ((dividend >> (uint32_t)i) & 1u);
-        if (rem >= (uint64_t)den) {
-            rem -= (uint64_t)den;
-            if (i < 32) q |= (1u << (uint32_t)i);
-        }
-    }
-    if (q == 0u) return F32_0_0;
-    uint32_t lz = (uint32_t)__builtin_clz(q);
-    uint32_t msb = 31u - lz;
-    int32_t exp = (int32_t)msb - 16 + 127;
-    if (exp <= 0) return F32_0_0;
-    if (exp >= 255) return 0x7F800000u;
-    uint32_t mant = (msb <= 23u) ? (q << (23u - msb)) : (q >> (msb - 23u));
-    return (((uint32_t)exp) << 23) | (mant & 0x007FFFFFu);
-}
-
-int s5_ui_set_wallpaper(const void *rgba_pre_bottom_up, int32_t w, int32_t h, uint8_t scrim_alpha) {
-    if (!rgba_pre_bottom_up || w <= 0 || h <= 0) {
-        s_bg_pixels      = 0;
-        s_bg_w           = 0;
-        s_bg_h           = 0;
-        s_bg_scrim_alpha = 0u;
-        s_bg_dirty       = 1u;
-        s5_ui_invalidate();
-        return S5_OK;
-    }
-    if (((uintptr_t)rgba_pre_bottom_up & 127u) != 0u ||
-        (w & 15) != 0 || (h & 7) != 0 || w > 1280 || h > 960)
-        return S5_ERR_INVAL;
-    s_bg_pixels      = rgba_pre_bottom_up;
-    s_bg_w           = w;
-    s_bg_h           = h;
-    s_bg_scrim_alpha = scrim_alpha;
-    s_bg_dirty       = 1u;
-    s5_ui_invalidate();
-    return S5_OK;
-}
-
 /* Exact integer -> IEEE-754 float32 bit-pattern converter (ZERO VFP/FPU!) */
 static uint32_t ui_i32_to_f32(int32_t v) {
     if (v == 0) return 0u;
@@ -167,9 +112,15 @@ static uint32_t ui_i32_to_f32(int32_t v) {
 }
 
 static uint32_t ui_u8_to_f32(uint8_t v) {
-    if (v == 0u) return F32_0_0;
-    if (v == 255u) return F32_1_0;
-    return ui_ratio_to_f32((uint32_t)v, 255u);
+    if (v == 0u) return 0x00000000u;
+    if (v == 255u) return 0x3F800000u;
+    uint32_t m = (uint32_t)v;
+    int exp = 127 - 1;
+    while ((m & 0x80u) == 0u) {
+        m <<= 1;
+        exp--;
+    }
+    return ((uint32_t)exp << 23) | ((m & 0x7Fu) << 16);
 }
 
 /* ========================= GPU ASSET LIFECYCLE & ERROR CAPTURE ========================= */
@@ -184,9 +135,6 @@ static void ui_reset_gpu_handles(void) {
     g_ui_state.gpu_ctx      = 0u;
     g_ui_state.gpu_dpy      = 0u;
     g_ui_state.gpu_epoch    = 0u;
-    s_bg_vg_img             = 0u;
-    s_bg_vg_ctx             = 0u;
-    s_bg_dirty              = 1u;
 }
 
 int s5_ui_is_rendering(void) {
@@ -606,43 +554,10 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
 
     uint32_t total_items = s5_ui_collect_visible_items(cur_page, s_render_vis_ids, S5_UI_MAX_ITEMS);
 
-    /* 1. Full-Screen Pure Black Backdrop via hardware vgClear()
+    /* 1. Fixed Full-Screen Pure Black Backdrop via hardware vgClear()
      *    (ignores mask, blend & matrices — 100.0% opaque coverage on every frame!) */
     s5_fw_vg_setfv(VG_CLEAR_COLOR, 4, C_BLACK);
     s5_fw_vg_clear(0, 0, surf_w, surf_h);
-
-    /* 1B. Optional Menu Wallpaper (zero-copy RGBA8888_PRE from verified 07_postboot3 cave) */
-    if (s_bg_dirty || (s_bg_vg_img != 0u && s_bg_vg_ctx != g_ui_state.gpu_ctx)) {
-        if (s_bg_vg_img != 0u && s_bg_vg_ctx == g_ui_state.gpu_ctx) {
-            s5_fw_vg_destroy_image(s_bg_vg_img);
-        }
-        s_bg_vg_img = 0u;
-        s_bg_vg_ctx = g_ui_state.gpu_ctx;
-        if (s_bg_pixels && s_bg_w > 0 && s_bg_h > 0) {
-            uint32_t bytes = (uint32_t)s_bg_w * (uint32_t)s_bg_h * 4u;
-            s5_dcache_clean((uint32_t)(uintptr_t)s_bg_pixels, bytes);
-            s_bg_vg_img = s5_fw_vg_create_std_img_dmp(
-                VG_FMT_SRGBA_8888_PRE, s_bg_w, s_bg_h, bytes, s_bg_pixels, VG_IMAGE_QUAL_BETTER
-            );
-        }
-        s_bg_dirty = 0u;
-    }
-    if (s_bg_vg_img != 0u && s_bg_w > 0 && s_bg_h > 0) {
-        s5_fw_vg_seti(VG_MATRIX_MODE, (int32_t)VG_MATRIX_IMAGE_U2S);
-        s5_fw_vg_load_identity();
-        if (surf_h > vp_h)
-            s5_fw_vg_translate(F32_0_0, ui_i32_to_f32(surf_h - vp_h));
-        s5_fw_vg_scale(ui_ratio_to_f32((uint32_t)vp_w, (uint32_t)s_bg_w),
-                       ui_ratio_to_f32((uint32_t)vp_h, (uint32_t)s_bg_h));
-        s5_fw_vg_draw_subimg_dmp(s_bg_vg_img, 0, 0, s_bg_w, s_bg_h);
-        s5_fw_vg_load_identity();
-        s5_fw_vg_seti(VG_MATRIX_MODE, (int32_t)VG_MATRIX_PATH_U2S);
-
-        if (s_bg_scrim_alpha > 0u) {
-            uint32_t scrim[4] = { F32_0_0, F32_0_0, F32_0_0, ui_u8_to_f32(s_bg_scrim_alpha) };
-            ui_fill_solid_rect(surf_h, 0, 0, vp_w, vp_h, scrim);
-        }
-    }
 
     /* 2. Top Header Bar (y=0..64) — Fixed "Luminol" Title and Page Counter */
     int32_t hdr_h = 64;

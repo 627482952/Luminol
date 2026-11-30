@@ -1,32 +1,26 @@
 #!/usr/bin/env python3
-r"""Real Cortex-A7 QEMU End-to-End Verification for menu_bg.s5p & make_bg.py.
+r"""Real Cortex-A7 QEMU End-to-End Verification for Official-Menu menu_bg.s5p, make_bg.py, and Real-Time Toast Auto-Dismiss.
 
-Tests the REAL compiled ARMv7 Thumb-2 menu_bg.s5p running inside
-S5___V29_DEVKIT_BASE.bin + S5_DK.BIN against the real-HW verified 1.42 MiB
-07_postboot3 tail cave (0x07D7C000..0x07EE6FFF):
+Tests the REAL compiled ARMv7 Thumb-2 S5_DK.BIN + menu_bg.s5p against:
+  - 1.42 MiB verified 07_postboot3 tail cave (0x07D7C000..0x07EE6FFF)
+  - 05_postboot1 official page compositor BL sites (0x072895F8 & 0x0728962E)
+  - 03_program uiTSK heartbeat hook (0x06475E62) + 1 ms SYSTIM (0x08AB6394)
 
-  1. Boot menu_bg.s5p: compact arena footprint (< 10 KiB!), trace='B',
-     default pure-black render with 0 OpenVG state leaks & 0 subimage draws.
-  2. Built-in Procedural Studio Backdrop (480x320 @ 0x07D7C000) + Scrim Control:
-     - Verifies DMP 128B alignment, 16x8 tile alignment, [R,G,B,A] premultiplied
-       pixels in 0x07D7C000, scaled 960x640 OpenVG draw, 0 VG leaks, and visible
-       luminance shift across scrim levels (55% -> 72% -> 0%).
-     -> out/menubg_builtin.png
-  3. End-to-End make_bg.py -> A:\BG\01.S5B (720x480 = 1.32 MiB!) + B:\BG\02.S5B
-     + Misaligned/Corrupt A:\BG\03.S5B Rejection:
-     - Converts a 4-quadrant RGB test image via tools/make_bg.py into 720x480
-       (1,382,416 B), streams into 0x07D7C000 bit-exact, verifies exact corner
-       colors on the 960x640 canvas (proving bottom-up flip & [R,G,B,A] order!).
-     - Verifies Card B fallback (B:\BG\02.S5B) and clean rejection of non-16x8
-       aligned A:\BG\03.S5B.
-     -> out/menubg_sd01.png
-  4. Dual-Cave Coexistence with sfx.s5p (3.50 MiB SFX + 1.42 MiB MenuBG):
-     - Loads both sfx.s5p & menu_bg.s5p together, activates both cave pools,
-       and verifies zero boundary overlap between 0x079FC000..0x07D7BFFF and
-       0x07D7C000..0x07EE6FFF.
-  5. Hot-Unload (deinit) Safety:
-     - Unloads menu_bg.s5p while wallpaper is active, verifies menubg_on_deinit()
-       clears wallpaper & destroys VGImage cleanly on next frame with 0 VG leaks.
+  1. Boot menu_bg.s5p: compact arena (< 10 KiB), trace='B', both 05_postboot1
+     page-compositor BL sites patched cleanly, Luminol UI stays pure black (0 VG leaks).
+  2. Real-Time Toast Auto-Dismiss (0x06475E62 Heartbeat + 0x08AB6394 SYSTIM):
+     - Enabling built-in wallpaper triggers 1500 ms toast.
+     - Advancing SYSTIM +500 ms and beating 0x06475E62 -> toast stays active.
+     - Advancing SYSTIM +1600 ms and beating 0x06475E62 with ZERO key presses ->
+       toast auto-clears & forces immediate commit_ui() repaint!
+  3. Official Panasonic Main Menu Smart Blending via 0x072895F8:
+     - Verifies vgFinish() drain, 960x640 RGB565 tinting of opaque black menu
+       background, crisp preservation of white text / blue rules / amber highlight,
+       anti-double-tint on repeated partial redraws, and 0% LiveView contamination.
+  4. make_bg.py 960x640 RGB565 (1.17 MiB) A:\BG\01.S5B + Dual-Cave Coexistence
+     with sfx.s5p (3.50 MiB SFX + 1.42 MiB MenuBG -> 0 overlap) -> out/menubg_official_menu.png.
+  5. Hot-Unload (deinit): s5_plugin_unload("menu_bg.s5p") restores 0x072895F8 &
+     0x0728962E byte-exact to stock 05_postboot1.bin!
 """
 
 from __future__ import annotations
@@ -50,27 +44,34 @@ sys.path.insert(0, str(TOOLS_DIR))
 import verify_qemu as vq  # noqa: E402
 
 RET_TRAP = 0x0A003F00
+VA_HEARTBEAT_CALL = 0x06475E62
+VA_UI_DISPLAY_UPD = 0x06832C1C
+VA_RTOS_SYSTIM_MS = 0x08AB6394
+
+VA_PB1_COMP_0 = 0x072895F8
+VA_PB1_COMP_1 = 0x0728962E
+VA_PB1_COMP_FN = 0x072890D8
+VA_PAGE_STRUCT = 0x0B352DE8
+VA_SURF_STRUCT = 0x0B352D38
+FB0_PA = 0x0DA0A800
+FB1_PA = 0x0DD0A800
+DMP_STRIDE = 1024
+
 CAVE_SFX_LO = 0x079FC000
 CAVE_SFX_HI = 0x07D7C000
 CAVE_BG_LO = 0x07D7C000
-CAVE_BG_SIZE = 0x0016B000
-CAVE_BG_HI = CAVE_BG_LO + CAVE_BG_SIZE
+BG_W, BG_H = 960, 640
+BG_BYTES = BG_W * BG_H * 2
 
-K_LEFT, K_RIGHT, K_UP, K_DOWN, K_SET = 0x01, 0x02, 0x04, 0x08, 0x10
+K_LEFT, K_RIGHT, K_UP, K_DOWN, K_SET, K_BACK = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20
 
 
 def make_quadrant_png(path: Path) -> None:
-    """Create a 720x480 4-quadrant test image (top-left=Red, top-right=Green, bottom-left=Blue, bottom-right=Gold)."""
-    arr = np.zeros((480, 720, 3), dtype=np.uint8)
-    arr[:240, :360] = (230, 30, 30)    # Top-left: Red
-    arr[:240, 360:] = (30, 220, 40)    # Top-right: Green
-    arr[240:, :360] = (30, 60, 235)    # Bottom-left: Blue
-    arr[240:, 360:] = (240, 190, 20)   # Bottom-right: Gold
-    Image.fromarray(arr, mode="RGB").save(path)
-
-
-def make_solid_png(path: Path, rgb: tuple[int, int, int]) -> None:
-    arr = np.full((240, 320, 3), rgb, dtype=np.uint8)
+    arr = np.zeros((BG_H, BG_W, 3), dtype=np.uint8)
+    arr[:320, :480] = (232, 32, 32)    # Top-left: Red
+    arr[:320, 480:] = (32, 224, 48)    # Top-right: Green
+    arr[320:, :480] = (32, 64, 240)    # Bottom-left: Blue
+    arr[320:, 480:] = (240, 192, 24)   # Bottom-right: Gold
     Image.fromarray(arr, mode="RGB").save(path)
 
 
@@ -81,8 +82,36 @@ def make_wav_pcm16(sample_rate: int, samples: list[int]) -> bytes:
     return struct.pack("<4sI4s", b"RIFF", 4 + len(fmt) + len(data), b"WAVE") + fmt + data
 
 
+def build_official_menu_fb() -> bytearray:
+    """Create a 1024x640 DMP framebuffer (0xRRGGBBAA words) mimicking Panasonic official main menu."""
+    fb = np.full((BG_H, DMP_STRIDE), 0x010101FF, dtype=np.uint32)
+    # LUMIX blue header divider (y=56, x=0..959) and blue sidebar divider (x=116, y=56..639)
+    fb[55:58, :BG_W] = 0x1860D8FF
+    fb[56:BG_H, 115:118] = 0x1860D8FF
+    # Official Panasonic amber highlight bar (y=110..150, x=140..860)
+    fb[110:150, 140:860] = 0xF0AD14FF
+    # Crisp white menu text blocks (y=190..220, x=200..420)
+    fb[190:220, 200:420] = 0xFFFFFFFF
+    return bytearray(fb.tobytes())
+
+
+def fb_pixel(g: vq.GDB, fb_base: int, x: int, y: int) -> int:
+    return struct.unpack("<I", g.rmem(fb_base + (y * DMP_STRIDE + x) * 4, 4))[0]
+
+
+def save_fb_png(g: vq.GDB, fb_base: int, out_path: Path) -> None:
+    raw = g.rmem(fb_base, BG_H * DMP_STRIDE * 4)
+    words = np.frombuffer(raw, dtype=np.uint32).reshape((BG_H, DMP_STRIDE))[:, :BG_W]
+    rgba = np.empty((BG_H, BG_W, 4), dtype=np.uint8)
+    rgba[..., 0] = (words >> 24) & 0xFF
+    rgba[..., 1] = (words >> 16) & 0xFF
+    rgba[..., 2] = (words >> 8) & 0xFF
+    rgba[..., 3] = words & 0xFF
+    Image.fromarray(rgba, mode="RGBA").save(out_path)
+
+
 def main() -> None:
-    ap = vq.add_common_qemu_args(argparse.ArgumentParser(description="Real Cortex-A7 QEMU E2E test for menu_bg.s5p"))
+    ap = vq.add_common_qemu_args(argparse.ArgumentParser(description="Real Cortex-A7 QEMU E2E test for official-menu menu_bg.s5p"))
     args = ap.parse_args()
     t0 = time.perf_counter()
 
@@ -95,6 +124,20 @@ def main() -> None:
     exp = mod_man["exported_symbols"]
     ledger_addr = int(exp["g_plugin_ledger"], 16)
     unload_fn = int(exp["s5_plugin_unload"], 16) | 1
+    if "s5_ui_get_active_toast" in exp:
+        get_toast_fn = int(exp["s5_ui_get_active_toast"], 16) | 1
+    else:
+        nm_out = subprocess.check_output(
+            ["arm-none-eabi-nm", str(DEVKIT_ROOT / "build" / "s5_devkit_core.elf")], text=True
+        )
+        toast_addr = None
+        for line in nm_out.splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[2] == "s5_ui_get_active_toast":
+                toast_addr = int(parts[0], 16)
+                break
+        assert toast_addr is not None, "s5_ui_get_active_toast symbol not found in s5_devkit_core.elf"
+        get_toast_fn = toast_addr | 1
 
     with tempfile.TemporaryDirectory(prefix="s5-menubg-qemu-") as td:
         td_path = Path(td)
@@ -103,35 +146,32 @@ def main() -> None:
             "node", str(DEVKIT_ROOT / "tools" / "pack_from_safe_updater.mjs"),
             "--unpack", "--in", str(fw_bin), "--out-dir", str(unpack_dir), "--indices", "3,5,7",
         ], check=True)
+        pb1_bytes = (unpack_dir / "05_postboot1.bin").read_bytes()
+        stock_comp0 = pb1_bytes[VA_PB1_COMP_0 - 0x07267000 : VA_PB1_COMP_0 - 0x07267000 + 4]
+        stock_comp1 = pb1_bytes[VA_PB1_COMP_1 - 0x07267000 : VA_PB1_COMP_1 - 0x07267000 + 4]
+
         loads = [
             (unpack_dir / "03_program.bin",   0x06280000),
             (unpack_dir / "05_postboot1.bin", 0x07267000),
             (unpack_dir / "07_postboot3.bin", 0x07707000),
         ]
 
-        # Build real .S5B wallpapers via tools/make_bg.py
         q_png = td_path / "quad.png"
-        t_png = td_path / "teal.png"
         s5b_01 = td_path / "01.S5B"
-        s5b_02 = td_path / "02.S5B"
         make_quadrant_png(q_png)
-        make_solid_png(t_png, (20, 180, 200))
-        subprocess.run([sys.executable, str(TOOLS_DIR / "make_bg.py"), str(q_png), str(s5b_01), "--size", "720x480"], check=True)
-        subprocess.run([sys.executable, str(TOOLS_DIR / "make_bg.py"), str(t_png), str(s5b_02), "--size", "320x240"], check=True)
+        subprocess.run([sys.executable, str(TOOLS_DIR / "make_bg.py"), str(q_png), str(s5b_01)], check=True)
         s5b_01_bytes = s5b_01.read_bytes()
-        s5b_02_bytes = s5b_02.read_bytes()
-        assert len(s5b_01_bytes) == 16 + 720 * 480 * 4
+        assert len(s5b_01_bytes) == 16 + BG_BYTES
 
-        # Invalid .S5B (width=333 not multiple of 16 -> DMP would reject!)
-        s5b_03_bad = struct.pack("<IHHII", 0x47423553, 333, 240, 1, 0) + b"\xFF" * (333 * 240 * 4)
+        wav_01 = make_wav_pcm16(48000, [((i * 151) % 24000) - 12000 for i in range(4096)])
 
         sd = {
             "A:\\S5_DK.BIN":         mod_bin.read_bytes(),
-            "A:\\MODS\\LIST.TXT":    b"menu_bg.s5p\n",
+            "A:\\MODS\\LIST.TXT":    b"sfx.s5p\nmenu_bg.s5p\n",
+            "A:\\MODS\\sfx.s5p":     sfx_bin.read_bytes(),
             "A:\\MODS\\menu_bg.s5p": menubg_bin.read_bytes(),
+            "A:\\SFX\\01.WAV":       wav_01,
             "A:\\BG\\01.S5B":        s5b_01_bytes,
-            "B:\\BG\\02.S5B":        s5b_02_bytes,
-            "A:\\BG\\03.S5B":        s5b_03_bad,
         }
 
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_menubg") as qb:
@@ -141,9 +181,16 @@ def main() -> None:
             g.bp(RET_TRAP)
             vq.enable_normal_mmu(g, trap=RET_TRAP)
 
-            vg = vq.OpenVGCanvas(960, 640)
-            h, _c, canvas = vq.make_hle(sd, vg)
-            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
+            vg = vq.OpenVGCanvas(BG_W, BG_H)
+            h, counts, canvas = vq.make_hle(sd, vg)
+
+            # Stubs for UI_DisplayUpdate (0x06832C1C) and official page compositor (0x072890D8)
+            comp_calls = [0]
+            hb_orig_calls = [0]
+            h[VA_UI_DISPLAY_UPD] = lambda _g: hb_orig_calls.__setitem__(0, hb_orig_calls[0] + 1)
+            h[VA_PB1_COMP_FN] = lambda _g: comp_calls.__setitem__(0, comp_calls[0] + 1)
+
+            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E, VA_HEARTBEAT_CALL + 4, VA_PB1_COMP_0 + 4]:
                 g.bp(a)
 
             def key(b0: int = 0) -> None:
@@ -153,176 +200,168 @@ def main() -> None:
                 _, rv = vq.run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
                 assert rv == 1
 
-            def render_frame() -> None:
-                vg_pre = canvas.snapshot_vg_state()
-                vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-                assert canvas.snapshot_vg_state() == vg_pre, "OpenVG state leak during menu_bg render!"
+            def beat_ui(systim_ms: int) -> None:
+                g.wmem(VA_RTOS_SYSTIM_MS, struct.pack("<I", systim_ms))
+                vq.run_thumb(g, VA_HEARTBEAT_CALL, 0x0A002FF0, {VA_HEARTBEAT_CALL + 4}, h)
 
-            # Test 1: Boot & default pure black
+            def active_toast_ptr() -> int:
+                _, rv = vq.run_thumb(g, get_toast_fn, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+                return rv
+
+            # ------------------------------------------------------------------
+            # Test 1: Boot sfx + menu_bg, verify 05_postboot1 hooks & pure black Luminol UI
+            # ------------------------------------------------------------------
+            g.wmem(VA_RTOS_SYSTIM_MS, struct.pack("<I", 10_000))
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             led = vq.read_ledger(g, ledger_addr)
-            assert led["loaded_count"] == 1 and led["records"][0]["name"] == "menu_bg.s5p", f"Load failed: {led}"
-            assert led["trace"] == "B", f"Expected trace 'B', got {led['trace']!r}"
-            bg_arena_sz = led["records"][0]["payload_size"] + led["records"][0]["bss_size"]
-            assert bg_arena_sz < 10_000, f"menu_bg.s5p arena footprint too large: {bg_arena_sz} B"
+            assert led["loaded_count"] == 2 and led["trace"] == "SB", f"Boot failed: {led}"
+            bg_rec = led["records"][1]
+            bg_arena_sz = bg_rec["payload_size"] + bg_rec["bss_size"]
+            assert bg_arena_sz < 10_000, f"menu_bg arena too large: {bg_arena_sz} B"
+            assert g.rmem(VA_PB1_COMP_0, 4) != stock_comp0, "0x072895F8 not hooked!"
+            assert g.rmem(VA_PB1_COMP_1, 4) != stock_comp1, "0x0728962E not hooked!"
 
+            # Open Luminol UI -> stays pure black (0 subimage draws, 0 VG leaks)
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
-            render_frame()
-            assert canvas.subimg_draws == 0, f"Expected 0 subimg draws when mode=Off, got {canvas.subimg_draws}"
-            print(f"[PASS] QEMU Test 1 (Boot menu_bg.s5p): trace='B', arena={bg_arena_sz} B (<10K!), mode=Off pure black, 0 VG leaks!")
+            vg_pre = canvas.snapshot_vg_state()
+            vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert canvas.snapshot_vg_state() == vg_pre, "OpenVG state leak!"
+            assert canvas.subimg_draws == 0, "Luminol menu must stay pure black (wallpaper is for official menu)!"
+            print(f"[PASS] QEMU Test 1 (Boot menu_bg.s5p): trace='SB', arena={bg_arena_sz} B (<10K!), PB1 0x072895F8/962E hooked, Luminol UI pure black!")
 
-            # Test 2: Built-in Studio Backdrop (480x320) + Scrim Brightness Shift
+            # ------------------------------------------------------------------
+            # Test 2: Real-Time Toast Auto-Dismiss via 0x06475E62 + SYSTIM (ZERO key presses!)
+            # ------------------------------------------------------------------
+            # Navigate to sfx -> load A:\SFX\01.WAV first (for Test 4 dual-cave check), then to menu_bg
             key(0)
-            key(K_SET)  # Row 0 -> Mode 1 ("内置暗纹")
-            render_frame()
-            assert canvas.subimg_draws == 1, f"Expected 1 subimg draw for built-in backdrop, got {canvas.subimg_draws}"
-            # Check cave pixels are valid opaque [R, G, B, 0xFF]
-            sample_px = g.rmem(CAVE_BG_LO, 16)
-            assert sample_px[3] == 0xFF and sample_px[7] == 0xFF, f"Bad alpha in built-in backdrop: {sample_px.hex()}"
-            # Sample background patch in empty lower-right area (x=700..800, y=500..560)
-            mean_dim55 = float(canvas.fb[500:560, 700:800, :3].mean())
-            assert mean_dim55 > 0.02, f"Built-in backdrop not visible on canvas: mean={mean_dim55:.4f}"
-            canvas.save_png(DEVKIT_ROOT / "out" / "menubg_builtin.png")
-
-            # Change scrim from 55% (idx 2) -> 72% (idx 3) -> 0% (idx 0)
-            key(K_DOWN)  # Row 1 ("背景遮罩暗度")
-            key(K_SET)   # -> 72%
-            render_frame()
-            mean_dim72 = float(canvas.fb[500:560, 700:800, :3].mean())
-            key(K_SET)   # -> 0% (raw wallpaper)
-            render_frame()
-            mean_dim0 = float(canvas.fb[500:560, 700:800, :3].mean())
-            assert mean_dim72 < mean_dim55 < mean_dim0, (
-                f"Scrim alpha didn't modulate luminance: 72%={mean_dim72:.4f}, 55%={mean_dim55:.4f}, 0%={mean_dim0:.4f}"
-            )
-            assert mean_dim72 < mean_dim0 * 0.40 and mean_dim55 < mean_dim0 * 0.55, (
-                f"Scrim alpha too weak (float32 bug?): 72%={mean_dim72:.4f}, 55%={mean_dim55:.4f}, 0%={mean_dim0:.4f}"
-            )
-            print(
-                f"[PASS] QEMU Test 2 (Built-in 480x320 Backdrop @ 0x07D7C000 + Scrim): "
-                f"lum 72%={mean_dim72:.3f} < 55%={mean_dim55:.3f} < 0%={mean_dim0:.3f}, 0 VG leaks -> out/menubg_builtin.png"
-            )
-
-            # Test 3: make_bg.py 720x480 (1.32 MiB) A:\BG\01.S5B + B:\BG\02.S5B + Bad 03.S5B Reject
-            key(K_UP)    # Back to Row 0 ("背景壁纸来源")
-            key(K_SET)   # -> Mode 2 ("壁纸 01": A:\BG\01.S5B, 720x480 = 1,382,400 B)
-            render_frame()
-            # Verify first & last 64 B of 1.32 MiB cave match s5b_01 pixel payload bit-exact
-            assert g.rmem(CAVE_BG_LO, 64) == s5b_01_bytes[16:80], "01.S5B cave head mismatch!"
-            tail_off = 720 * 480 * 4 - 64
-            assert g.rmem(CAVE_BG_LO + tail_off, 64) == s5b_01_bytes[16 + tail_off:16 + tail_off + 64], "01.S5B cave tail mismatch!"
-            # With scrim=0%, inspect open quadrants on 960x640 canvas (outside UI text/rails):
-            #   Top-right header gap (y=10..50, x=520..700) -> Green (G > R & G > B)
-            #   Bottom-left rail gap (y=520..600, x=20..120) -> Blue (B > R & B > G)
-            #   Bottom-right empty list area (y=500..580, x=600..820) -> Gold (R > 0.7, G > 0.5, B < 0.2)
-            tr = canvas.fb[10:50, 520:700, :3].mean(axis=(0, 1))
-            bl = canvas.fb[520:600, 20:120, :3].mean(axis=(0, 1))
-            br = canvas.fb[500:580, 600:820, :3].mean(axis=(0, 1))
-            assert tr[1] > 0.7 and tr[0] < 0.3 and tr[2] < 0.3, f"Top-right not Green (byte-order/flip bug?): {tr}"
-            assert bl[2] > 0.7 and bl[0] < 0.3 and bl[1] < 0.4, f"Bottom-left not Blue (byte-order/flip bug?): {bl}"
-            assert br[0] > 0.7 and br[1] > 0.5 and br[2] < 0.2, f"Bottom-right not Gold (byte-order/flip bug?): {br}"
-            canvas.save_png(DEVKIT_ROOT / "out" / "menubg_sd01.png")
-
-            # Mode 3 ("壁纸 02": B:\BG\02.S5B teal 320x240)
-            key(K_SET)
-            render_frame()
-            br_teal = canvas.fb[500:580, 600:820, :3].mean(axis=(0, 1))
-            assert br_teal[0] < 0.2 and br_teal[1] > 0.6 and br_teal[2] > 0.65, f"B:\\02.S5B teal fallback failed: {br_teal}"
-
-            # Mode 4 ("壁纸 03": invalid width=333 % 16 != 0 -> MUST reject cleanly & revert to pure black)
-            draws_before = canvas.subimg_draws
-            key(K_SET)
-            render_frame()
-            assert canvas.subimg_draws == draws_before, "Invalid misaligned 03.S5B must NOT draw a VGImage!"
-            print(
-                "[PASS] QEMU Test 3 (make_bg.py 720x480 1.32 MiB A:\\BG\\01.S5B + B:\\02.S5B + Reject 03.S5B): "
-                "bottom-up + [R,G,B,A] RGB quadrants verified exact -> out/menubg_sd01.png"
-            )
-
-            # Test 5: Hot-Unload Cleanup (re-enable built-in wallpaper, then call s5_plugin_unload("menu_bg.s5p"))
-            # Focus is still on Row 0 at mode 4; 7x K_SET wraps 4->5->6->7->8->9->0->1 (Built-in)
-            for _ in range(7):
-                key(K_SET)
-            render_frame()
-            assert len(canvas.images) == 1, f"Expected 1 active VGImage before unload, got {len(canvas.images)}"
-
-            name_va = 0x0A003200
-            g.wmem(name_va, b"menu_bg.s5p\x00")
-            _, rc_un = vq.run_thumb(g, unload_fn, 0x0A002FF0, {RET_TRAP}, h, r0=name_va, lr=RET_TRAP)
-            assert rc_un == 0, f"s5_plugin_unload('menu_bg.s5p') failed: rc={rc_un}"
-            draws_after_un = canvas.subimg_draws
-            # Re-open menu or render next frame (menu stays open if visible; render destroys old VGImage cleanly)
-            render_frame()
-            assert canvas.subimg_draws == draws_after_un, "Wallpaper still drew after menu_bg.s5p hot-unload!"
-            assert len(canvas.images) == 0, f"VGImage handle leaked after menu_bg.s5p unload: {canvas.images}"
-            print("[PASS] QEMU Test 5 (Hot-Unload deinit): menubg_on_deinit() cleared wallpaper, 0 leaked VGImages, 0 VG leaks!")
-
-        # Test 4: Dual-Cave Coexistence (sfx.s5p @ 0x079FC000 + menu_bg.s5p @ 0x07D7C000)
-        wav_01 = make_wav_pcm16(48000, [((i * 151) % 24000) - 12000 for i in range(4096)])
-        sd_dual = {
-            "A:\\S5_DK.BIN":         mod_bin.read_bytes(),
-            "A:\\MODS\\LIST.TXT":    b"sfx.s5p\nmenu_bg.s5p\n",
-            "A:\\MODS\\sfx.s5p":     sfx_bin.read_bytes(),
-            "A:\\MODS\\menu_bg.s5p": menubg_bin.read_bytes(),
-            "A:\\SFX\\01.WAV":       wav_01,
-            "A:\\BG\\01.S5B":        s5b_01_bytes,
-        }
-        with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_dual_cave") as qb:
-            g = qb.gdb
-            g.wmem(RET_TRAP, b"\x00\xbf\x00\xbf")
-            g.wmem(0x064C3CDE, bytes.fromhex("0120bde8f081"))
-            g.bp(RET_TRAP)
-            vq.enable_normal_mmu(g, trap=RET_TRAP)
-
-            vg = vq.OpenVGCanvas(960, 640)
-            h, _c, canvas = vq.make_hle(sd_dual, vg)
-            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
-                g.bp(a)
-
-            def key_d(b0: int = 0) -> None:
-                pkt = bytearray(0x58)
-                struct.pack_into("<I", pkt, 4, b0)
-                g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
-                _, rv = vq.run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
-                assert rv == 1
-
-            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
-            vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
-            led = vq.read_ledger(g, ledger_addr)
-            assert led["loaded_count"] == 2 and led["trace"] == "SB", f"Dual load failed: {led}"
-
-            # Open UI -> L1[0] = sfx.s5p -> Row 3 ("加载全部SD提示音") -> K_SET
-            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
-            key_d(0)
             for _ in range(3):
-                key_d(K_DOWN)
-            key_d(K_SET)
+                key(K_DOWN)
+            key(K_SET)  # Load A:\SFX\01.WAV into 0x07A04000
             sfx_e1 = struct.unpack("<8I", g.rmem(0x06E35100 + 32, 32))
             assert CAVE_SFX_LO <= sfx_e1[1] < CAVE_SFX_HI
             sfx_pcm_before = g.rmem(sfx_e1[1], 8192)
 
-            # Switch L1 down to menu_bg.s5p -> Mode 2 ("壁纸 01", 1.32 MiB)
-            key_d(K_LEFT)   # List -> L2
-            key_d(K_LEFT)   # L2 -> L1 (sfx)
-            key_d(K_DOWN)   # L1 -> menu_bg
-            key_d(K_RIGHT)  # L1 -> List Row 0
-            key_d(K_SET)    # Mode 1
-            key_d(K_SET)    # Mode 2 (720x480 1.32 MiB)
+            key(K_LEFT)   # List -> L2
+            key(K_LEFT)   # L2 -> L1 (sfx)
+            key(K_DOWN)   # L1 -> menu_bg ("菜单美化")
+            key(K_RIGHT)  # L1 -> List Row 0 ("官方菜单壁纸")
 
-            # Render and verify ZERO overlap corruption on sfx.s5p PCM in 0x079FC000..0x07D7BFFF
-            vg_pre = canvas.snapshot_vg_state()
-            vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            assert canvas.snapshot_vg_state() == vg_pre
-            assert g.rmem(sfx_e1[1], 8192) == sfx_pcm_before, "menu_bg.s5p corrupted sfx.s5p cave PCM!"
-            assert g.rmem(CAVE_BG_LO, 64) == s5b_01_bytes[16:80], "menu_bg.s5p cave data missing in dual run!"
+            g.wmem(VA_RTOS_SYSTIM_MS, struct.pack("<I", 20_000))
+            key(K_SET)    # Mode 1 ("内置暗纹") -> triggers 1500 ms Toast!
+            assert active_toast_ptr() != 0, "Expected active toast right after selecting Mode 1!"
+
+            commits_before = counts["commit_ui"]
+            beat_ui(20_500)  # +500 ms < 1500 ms -> toast MUST still be active
+            assert active_toast_ptr() != 0, "Toast disappeared too early at +500 ms!"
+            beat_ui(21_600)  # +1600 ms >= 1500 ms with ZERO key presses -> MUST auto-clear & commit_ui!
+            assert active_toast_ptr() == 0, "Toast did NOT auto-dismiss after 1600 ms!"
+            assert counts["commit_ui"] > commits_before, "Toast expiry did NOT trigger commit_ui() repaint!"
+            assert hb_orig_calls[0] >= 2, "0x06475E62 heartbeat did not chain to 0x06832C1C!"
+            print("[PASS] QEMU Test 2 (Real-Time Toast Auto-Dismiss): active @ +500ms -> auto-cleared + commit_ui() @ +1600ms with ZERO key presses!")
+
+            # ------------------------------------------------------------------
+            # Test 3: Official Panasonic Menu Post-DMP Smart Blending via 0x072895F8
+            # ------------------------------------------------------------------
+            # Close Luminol UI so official menu compositor hook is active
+            key(K_BACK)
+
+            # Set up real Panasonic page (0x0B352DE8) & surface (0x0B352D38) structs
+            page_buf = bytearray(0x80)
+            struct.pack_into("<I", page_buf, 0x2C, VA_SURF_STRUCT)
+            struct.pack_into("<I", page_buf, 0x74, 0xFF010101)
+            struct.pack_into("<I", page_buf, 0x7C, 0xFF010101)
+            g.wmem(VA_PAGE_STRUCT, bytes(page_buf))
+
+            surf_buf = bytearray(0x20)
+            struct.pack_into("<H", surf_buf, 0x0E, 0)       # target index = 0 -> FB0 (0x0DA0A800)
+            struct.pack_into("<I", surf_buf, 0x10, FB1_PA)  # FB B
+            struct.pack_into("<I", surf_buf, 0x14, FB0_PA)  # FB A
+            g.wmem(VA_SURF_STRUCT, bytes(surf_buf))
+
+            # Fill FB0 with official Panasonic menu chrome
+            g.wmem(FB0_PA, bytes(build_official_menu_fb()))
+            # Run hooked BL site 0x072895F8(page=0x0B352DE8, 0, 0, 0)
+            vq.run_thumb(g, VA_PB1_COMP_0, 0x0A002FF0, {VA_PB1_COMP_0 + 4}, h, r0=VA_PAGE_STRUCT, r1=0, r2=0, r3=0)
+            assert comp_calls[0] == 1, "Hook did not chain to orig 0x072890D8!"
+
+            p_bg1 = fb_pixel(g, FB0_PA, 880, 22)
+            p_bg2 = fb_pixel(g, FB0_PA, 60, 355)
+            p_white = fb_pixel(g, FB0_PA, 250, 200)
+            p_amber = fb_pixel(g, FB0_PA, 300, 125)
+            p_blue = fb_pixel(g, FB0_PA, 500, 56)
+            assert p_bg1 != 0x010101FF and p_bg2 != 0x010101FF, f"Official menu bg not blended: {hex(p_bg1)}, {hex(p_bg2)}"
+            assert p_white == 0xFFFFFFFF, f"White text corrupted by smart blend: {hex(p_white)}"
+            assert p_amber == 0xF0AD14FF, f"Amber highlight bar corrupted by smart blend: {hex(p_amber)}"
+            assert p_blue == 0x1860D8FF, f"LUMIX blue header rule corrupted by smart blend: {hex(p_blue)}"
+
+            # Anti-double-tint: repeat 0x072895F8 on already-blended FB0 -> p_bg1 MUST NOT drift!
+            vq.run_thumb(g, VA_PB1_COMP_0, 0x0A002FF0, {VA_PB1_COMP_0 + 4}, h, r0=VA_PAGE_STRUCT, r1=0, r2=0, r3=0)
+            assert fb_pixel(g, FB0_PA, 880, 22) == p_bg1, "Repeated partial redraw double-tinted background!"
+
+            # LiveView zero-contamination: transparent FB1 + non-menu page marker (0) -> FB1 stays 100% 0
+            g.wmem(FB1_PA, b"\x00" * (BG_H * DMP_STRIDE * 4))
+            g.wmem(VA_SURF_STRUCT + 0x0E, struct.pack("<H", 1))
+            g.wmem(VA_PAGE_STRUCT + 0x74, struct.pack("<II", 0, 0))
+            g.wmem(VA_PAGE_STRUCT + 0x7C, struct.pack("<I", 0))
+            vq.run_thumb(g, VA_PB1_COMP_0, 0x0A002FF0, {VA_PB1_COMP_0 + 4}, h, r0=VA_PAGE_STRUCT, r1=0, r2=0, r3=0)
+            assert fb_pixel(g, FB1_PA, 480, 320) == 0, "LiveView FB1 was contaminated!"
             print(
-                f"[PASS] QEMU Test 4 (Dual-Cave Coexistence [sfx 3.50 MiB + menu_bg 1.42 MiB]): "
-                f"total arena={led['arena_used']:,} B (<25K for BOTH!), 0 cave overlap, 0 VG leaks!"
+                f"[PASS] QEMU Test 3 (Official Menu Smart Blend @ 0x072895F8): bg tinted ({hex(p_bg1)}), "
+                f"white/amber/blue chrome 100% preserved, anti-double-tint OK, LiveView 0 contamination!"
             )
 
+            # ------------------------------------------------------------------
+            # Test 4: make_bg.py 960x640 RGB565 (1.17 MiB) A:\BG\01.S5B + Dual-Cave Coexistence
+            # ------------------------------------------------------------------
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            key(0)
+            key(K_LEFT)   # List -> L2 (sfx)
+            key(K_LEFT)   # L2 -> L1 (sfx)
+            key(K_DOWN)   # L1 -> menu_bg ("菜单美化")
+            key(K_RIGHT)  # L1 -> List Row 0 ("官方菜单壁纸")
+            key(K_SET)    # Row 0 -> Mode 2 ("壁纸 01": A:\BG\01.S5B, 1.17 MiB RGB565!)
+            # Verify 1.17 MiB cave head & tail match bit-exact AND sfx.s5p cave untouched
+            assert g.rmem(CAVE_BG_LO, 64) == s5b_01_bytes[16:80], "01.S5B RGB565 head mismatch!"
+            assert g.rmem(CAVE_BG_LO + BG_BYTES - 64, 64) == s5b_01_bytes[16 + BG_BYTES - 64:], "01.S5B RGB565 tail mismatch!"
+            assert g.rmem(sfx_e1[1], 8192) == sfx_pcm_before, "menu_bg corrupted sfx.s5p cave PCM!"
+
+            key(K_BACK)
+            g.wmem(VA_PAGE_STRUCT + 0x74, struct.pack("<I", 0xFF010101))
+            g.wmem(VA_PAGE_STRUCT + 0x7C, struct.pack("<I", 0xFF010101))
+            g.wmem(VA_SURF_STRUCT + 0x0E, struct.pack("<H", 0))
+            g.wmem(FB0_PA, bytes(build_official_menu_fb()))
+            vq.run_thumb(g, VA_PB1_COMP_0, 0x0A002FF0, {VA_PB1_COMP_0 + 4}, h, r0=VA_PAGE_STRUCT, r1=0, r2=0, r3=0)
+
+            # Check quadrant tint colors on official menu FB0 (25% opacity over #010101 -> ~55 in dominant channel)
+            def unpack_rgb(w: int) -> tuple[int, int, int]:
+                return ((w >> 24) & 0xFF, (w >> 16) & 0xFF, (w >> 8) & 0xFF)
+
+            tr = unpack_rgb(fb_pixel(g, FB0_PA, 700, 200))  # Green quadrant
+            bl = unpack_rgb(fb_pixel(g, FB0_PA, 200, 500))  # Blue quadrant
+            br = unpack_rgb(fb_pixel(g, FB0_PA, 700, 500))  # Gold quadrant
+            assert tr[1] > tr[0] + 30 and tr[1] > tr[2] + 30, f"Top-right not Green tinted: {tr}"
+            assert bl[2] > bl[0] + 30 and bl[2] > bl[1] + 25, f"Bottom-left not Blue tinted: {bl}"
+            assert br[0] > br[2] + 35 and br[1] > br[2] + 25, f"Bottom-right not Gold tinted: {br}"
+            save_fb_png(g, FB0_PA, DEVKIT_ROOT / "out" / "menubg_official_menu.png")
+            print(
+                f"[PASS] QEMU Test 4 (make_bg.py 960x640 RGB565 1.17 MiB + Dual-Cave Coexistence): "
+                f"TR={tr} BL={bl} BR={br}, sfx cave 0 corruption -> out/menubg_official_menu.png"
+            )
+
+            # ------------------------------------------------------------------
+            # Test 5: Hot-Unload (deinit) restores 0x072895F8 & 0x0728962E byte-exact!
+            # ------------------------------------------------------------------
+            name_va = 0x0A003200
+            g.wmem(name_va, b"menu_bg.s5p\x00")
+            _, rc_un = vq.run_thumb(g, unload_fn, 0x0A002FF0, {RET_TRAP}, h, r0=name_va, lr=RET_TRAP)
+            assert rc_un == 0, f"s5_plugin_unload('menu_bg.s5p') failed: rc={rc_un}"
+            assert g.rmem(VA_PB1_COMP_0, 4) == stock_comp0, "0x072895F8 not restored to stock on unload!"
+            assert g.rmem(VA_PB1_COMP_1, 4) == stock_comp1, "0x0728962E not restored to stock on unload!"
+            print("[PASS] QEMU Test 5 (Hot-Unload deinit): 0x072895F8 & 0x0728962E restored byte-exact to stock 05_postboot1!")
+
     dt = round(time.perf_counter() - t0, 2)
-    print(f"[DONE] ALL 5/5 menu_bg.s5p Cortex-A7 QEMU E2E TESTS PASSED in {dt}s!")
+    print(f"[DONE] ALL 5/5 Official-Menu menu_bg.s5p + Toast Auto-Dismiss QEMU TESTS PASSED in {dt}s!")
 
 
 if __name__ == "__main__":

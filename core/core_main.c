@@ -86,7 +86,6 @@ static const S5CoreApi g_core_api = {
     .kv_clear_self        = s5_kv_clear_self,
     .kv_flush             = s5_kv_flush,
     .register_deinit      = s5_plugin_register_deinit,
-    .ui_set_wallpaper     = s5_ui_set_wallpaper,
 };
 
 static volatile S5BootstrapEnv *s_boot_env       = 0;

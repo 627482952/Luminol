@@ -26,7 +26,9 @@
 
 #define VA_ONLINE_MANUAL_CALL   0x0685942Au
 #define VA_SOFT_KEY_CALL        0x064759C6u
+#define VA_UI_HEARTBEAT_CALL    0x06475E62u /* uiTSK loop BL 0x06832C1C (runs ~100 Hz even when idle!) */
 #define VA_PHYS_KEY_GATE_CALL   0x06642F5Cu
+#define VA_RTOS_SYSTIM_MS       0x08AB6394u /* Real-HW verified 1,000 Hz 1 ms monotonic SYSTIM counter */
 #define VA_PHYS_DISPATCH_MAIN   0x0663EB5Au
 #define VA_PHYS_DISPATCH_REP    0x0663E87Eu
 #define VA_PHYS_DISPATCH_ALT    0x0663FE34u
@@ -99,6 +101,10 @@ static uint32_t s_last_commit_ms = 0u;
 static uint32_t s_poll_seq = 0u;
 static uint32_t s_last_consumed_seq = 0u;
 static uint32_t s_open_guard_until_ms = 0u;
+static uint32_t s_last_hw_ms = 0u;
+static uint32_t s_last_hb_ms = 0u;
+static uint8_t  s_hw_ms_init = 0u;
+static uint8_t  s_hb_div     = 0u;
 #endif
 
 static char     s_toast_msg[S5_UI_TOAST_MAX];
@@ -122,6 +128,7 @@ static uint8_t        s_l2_scroll  = 0u;
 /* Dynamic hook next pointers & IDs */
 typedef void     (*online_manual_fn)(uint32_t mode, uint32_t flag);
 typedef void     (*soft_key_fn)(uint32_t *ev);
+typedef void     (*ui_heartbeat_fn)(void);
 typedef int      (*phys_gate_fn)(void);
 typedef void     (*phys_disp_fn)(const uint32_t *pkt);
 typedef uint32_t (*egl_term_fn)(uint32_t dpy);
@@ -132,6 +139,7 @@ typedef uint16_t (*osd_get_char_fn)(uint32_t str_id, uint32_t char_idx);
 
 static online_manual_fn   s_next_online_manual = 0;
 static soft_key_fn        s_next_soft_key      = 0;
+static ui_heartbeat_fn    s_next_ui_heartbeat  = 0;
 static phys_gate_fn       s_next_phys_gate     = 0;
 static phys_disp_fn       s_next_phys_main     = 0;
 static phys_disp_fn       s_next_phys_rep      = 0;
@@ -145,6 +153,7 @@ static osd_get_char_fn    s_next_osd_get_char  = 0;
 
 static S5HookId s_hk_online_manual   = S5_HOOK_INVALID_ID;
 static S5HookId s_hk_soft_key        = S5_HOOK_INVALID_ID;
+static S5HookId s_hk_ui_heartbeat    = S5_HOOK_INVALID_ID;
 static S5HookId s_hk_phys_gate       = S5_HOOK_INVALID_ID;
 static S5HookId s_hk_phys_main       = S5_HOOK_INVALID_ID;
 static S5HookId s_hk_phys_rep        = S5_HOOK_INVALID_ID;
@@ -616,15 +625,37 @@ void s5_ui_mark_cfg_dirty(void) {
     g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
 }
 
+static void ui_sync_clock_ms(uint32_t fallback_dt_ms) {
+#ifndef S5_HOST_TEST
+    uint32_t hw = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
+    if (hw != 0u) {
+        if (!s_hw_ms_init) {
+            s_last_hw_ms = hw;
+            s_last_hb_ms = hw;
+            s_hw_ms_init = 1u;
+            g_ui_state.now_ms += fallback_dt_ms;
+        } else {
+            uint32_t dt = hw - s_last_hw_ms;
+            s_last_hw_ms = hw;
+            g_ui_state.now_ms += dt;
+        }
+        return;
+    }
+#endif
+    g_ui_state.now_ms += fallback_dt_ms;
+}
+
 void s5_ui_toast(const char *utf8_msg, uint16_t duration_ms) {
     if (!utf8_msg || !utf8_msg[0]) {
         s_toast_msg[0] = '\0';
         s_toast_expire_ms = 0u;
         return;
     }
+    ui_sync_clock_ms(0u);
     ui_strcpy_lim(s_toast_msg, utf8_msg, sizeof(s_toast_msg));
     uint32_t dur = (duration_ms < 200u) ? 200u : (uint32_t)duration_ms;
     s_toast_expire_ms = g_ui_state.now_ms + dur;
+    if (s_toast_expire_ms == 0u) s_toast_expire_ms = 1u;
     if (g_ui_state.visible || g_ui_state.dialog_open || s5_ui_has_active_huds())
         ui_commit_now(1);
 }
@@ -994,16 +1025,18 @@ int s5_ui_handle_key(uint32_t key) {
 /* ========================= L3 PERIODIC LIVE TICKER ========================= */
 
 void s5_ui_on_poll_tick(uint32_t elapsed_ms) {
-    if (elapsed_ms == 0u) elapsed_ms = S5_UI_POLL_TICK_MS;
-    g_ui_state.now_ms += elapsed_ms;
+    ui_sync_clock_ms((elapsed_ms == 0u) ? S5_UI_POLL_TICK_MS : elapsed_ms);
 
     int need_redraw = 0;
+    int force_redraw = 0;
 
-    /* 1. Toast expiration check */
-    if (s_toast_msg[0] && s_toast_expire_ms != 0u && g_ui_state.now_ms >= s_toast_expire_ms) {
+    /* 1. Toast expiration check (wrap-safe signed delta; forces immediate repaint!) */
+    if (s_toast_msg[0] && s_toast_expire_ms != 0u &&
+        (int32_t)(g_ui_state.now_ms - s_toast_expire_ms) >= 0) {
         s_toast_msg[0] = '\0';
         s_toast_expire_ms = 0u;
         need_redraw = 1;
+        force_redraw = 1;
     }
 
     /* 2. Pending throttled L2 ui_invalidate() flush */
@@ -1056,7 +1089,7 @@ void s5_ui_on_poll_tick(uint32_t elapsed_ms) {
     }
 
     if (need_redraw)
-        ui_commit_now(0);
+        ui_commit_now(force_redraw);
 
 #ifndef S5_HOST_TEST
     if (g_ui_diag.need_flush && !s5_ui_is_rendering()) {
@@ -1571,6 +1604,29 @@ static void ui_hook_soft_key(uint32_t *ev) {
         s_next_soft_key(ev);
 }
 
+static int  ui_try_install_postboot1_hooks(void);
+extern void s5_devlink_poll_heal(void);
+
+/* Entry #2B: uiTSK Periodic Heartbeat (0x06475E62: BL 0x06832C1C)
+ * Runs continuously inside uiTSK (~100 Hz even when idle with zero key presses!).
+ * Advances real 1 ms SYSTIM clock (0x08AB6394) every 50 ms so Toasts auto-dismiss
+ * right on time and S5_UI_FLAG_LIVE items auto-refresh without pressing any button! */
+static void ui_hook_heartbeat(void) {
+    uint32_t hw = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
+    if (hw != 0u) {
+        if (!s_hw_ms_init || (hw - s_last_hb_ms) >= 50u) {
+            s_last_hb_ms = hw;
+            s5_ui_on_poll_tick(0u);
+            if ((++s_hb_div & 7u) == 0u) {
+                (void)ui_try_install_postboot1_hooks();
+                s5_devlink_poll_heal();
+            }
+        }
+    }
+    if (s_next_ui_heartbeat)
+        s_next_ui_heartbeat();
+}
+
 static const uint16_t *ui_hook_osd_get_str(uint32_t str_id);
 static uint16_t ui_hook_osd_get_char(uint32_t str_id, uint32_t char_idx);
 
@@ -1850,6 +1906,10 @@ void s5_ui_init(void) {
     s_last_consumed_seq = 0u;
     s_open_guard_until_ms = 0u;
     s_last_diag_flush_ms = 0u;
+    s_last_hw_ms = 0u;
+    s_last_hb_ms = 0u;
+    s_hw_ms_init = 0u;
+    s_hb_div     = 0u;
 #endif
     s_toast_msg[0] = '\0';
     s_toast_expire_ms = 0u;
@@ -1879,6 +1939,7 @@ void s5_ui_install_hooks(void) {
 #ifndef S5_HOST_TEST
     (void)s5_hook_bl(VA_ONLINE_MANUAL_CALL, (void *)ui_hook_online_manual, &s_hk_online_manual, (void **)&s_next_online_manual);
     (void)s5_hook_bl(VA_SOFT_KEY_CALL,      (void *)ui_hook_soft_key,      &s_hk_soft_key,      (void **)&s_next_soft_key);
+    (void)s5_hook_bl(VA_UI_HEARTBEAT_CALL,  (void *)ui_hook_heartbeat,     &s_hk_ui_heartbeat,  (void **)&s_next_ui_heartbeat);
     (void)s5_hook_bl(VA_PHYS_KEY_GATE_CALL, (void *)ui_hook_phys_poll_gate,&s_hk_phys_gate,     (void **)&s_next_phys_gate);
     (void)s5_hook_inline(VA_PHYS_DISPATCH_MAIN, (void *)ui_hook_phys_main, &s_hk_phys_main,     (void **)&s_next_phys_main);
     (void)s5_hook_inline(VA_PHYS_DISPATCH_REP,  (void *)ui_hook_phys_rep,  &s_hk_phys_rep,      (void **)&s_next_phys_rep);
@@ -1957,7 +2018,14 @@ const S5UiItemSpec *s5_ui_get_item_spec(S5UiHandle item) {
 }
 
 const char *s5_ui_get_active_toast(void) {
-    return s_toast_msg[0] ? s_toast_msg : 0;
+    if (!s_toast_msg[0]) return 0;
+    ui_sync_clock_ms(0u);
+    if (s_toast_expire_ms != 0u && (int32_t)(g_ui_state.now_ms - s_toast_expire_ms) >= 0) {
+        s_toast_msg[0] = '\0';
+        s_toast_expire_ms = 0u;
+        return 0;
+    }
+    return s_toast_msg;
 }
 
 const S5UiDialogView *s5_ui_get_active_dialog(void) {

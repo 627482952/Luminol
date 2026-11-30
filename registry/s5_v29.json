@@ -160,6 +160,7 @@
   ],
   "hooks": [
     { "id": "key_dispatch_call",    "domain": "program",   "addr": "0x064759C6", "kind": "bl_callsite",     "expected_target": "0x06643680" },
+    { "id": "ui_heartbeat_call",    "domain": "program",   "addr": "0x06475E62", "kind": "bl_callsite",     "expected_target": "0x06832C1C" },
     { "id": "phys_key_gate_call",   "domain": "program",   "addr": "0x06642F5C", "kind": "bl_callsite",     "expected_target": "0x066BFD22" },
     { "id": "online_manual_call",         "domain": "program",   "addr": "0x0685942A", "kind": "bl_callsite",     "expected_target": "0x068A35A6" },
     { "id": "setup_pixel_ref_call",       "domain": "program",   "addr": "0x068596AE", "kind": "bl_callsite",     "expected_target": "0x06825F18" },
@@ -173,6 +174,8 @@
     { "id": "egl_destroy_ctx_prologue",   "domain": "program",   "addr": "0x064C33EE", "kind": "inline_prologue", "expected_hex": "2de9f047" },
     { "id": "egl_swap_prologue",          "domain": "program",   "addr": "0x064C3CDA", "kind": "inline_prologue", "expected_hex": "2de9f041" },
     { "id": "power_off_dram_sleep_prologue","domain": "program", "addr": "0x0644F9BE", "kind": "inline_prologue", "expected_hex": "2de9f047" },
+    { "id": "pb1_page_compose_0",         "domain": "postboot1", "addr": "0x072895F8", "kind": "bl_callsite",     "expected_target": "0x072890D8" },
+    { "id": "pb1_page_compose_1",         "domain": "postboot1", "addr": "0x0728962E", "kind": "bl_callsite",     "expected_target": "0x072890D8" },
     { "id": "osd_get_char_prologue",      "domain": "postboot1", "addr": "0x073636AC", "kind": "inline_prologue", "expected_hex": "70b50446" },
     { "id": "osd_get_str_prologue",       "domain": "postboot1", "addr": "0x073636F2", "kind": "inline_prologue", "expected_hex": "70b50446" },
     { "id": "pb3_jpeg_desc_call",         "domain": "postboot3", "addr": "0x877537A2", "kind": "bl_callsite",     "expected_target": "0x87864ACC" }

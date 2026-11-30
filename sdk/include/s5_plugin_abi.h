@@ -127,9 +127,8 @@ typedef struct {
     int         (*kv_del)(S5KvHandle h, const char *key);
     int         (*kv_clear_self)(S5KvHandle h);
     int         (*kv_flush)(void);
-    /* Hot-Reload & Wallpaper lifecycle extensions (check struct_size in older ABI v2 plugins) */
+    /* Hot-Reload lifecycle extension (check struct_size in older ABI v2 plugins) */
     int         (*register_deinit)(void (*deinit_fn)(void));
-    int         (*ui_set_wallpaper)(const void *rgba_pre_bottom_up, int32_t w, int32_t h, uint8_t scrim_alpha);
 } S5CoreApi;
 
 typedef int  (*s5_plugin_init_fn)(const S5CoreApi *api); /* return 0=ok */
