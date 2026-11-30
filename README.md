@@ -9,7 +9,7 @@
 | 功能模块 | 带来的机身体验 | 默认状态 |
 | :--- | :--- | :---: |
 | **实时 3D LUT 直出与监看 (`lut17`)** | 用附带工具将 `.cube` 转换为 `.S5L`，支持 **17³ / 33³ 机内直出 JPEG**（零电脑后期）、实时取景画面同步预览、滤镜强度调节与可选复古日期水印 | 默认开启 |
-| **视频规格与码率扩展 (`v_patch`)** | 解除录制时长限制，开放 **5.4K Open Gate / 5.9K / ALL-I** 与高码率选项 | 默认开启 |
+| **视频规格与时长解锁 (`v_patch`)** | 原地内存补丁（0 视频函数 Hook，带 `视频解锁` 机内实时开关，关机/卸载自动还原）：解除录制时长限制，开放 **6K Open Gate (`5952×3968 23.98p`) / 5.9K (`5888×3312 23.98p`)** 与 **6 组 4K/C4K/4K-A 400M 4:2:2 10-bit ALL-I** | 默认开启 |
 | **自定义机身提示音与对焦静音 (`sfx`)** | 管理全部 28 个机身提示音槽位：一键安全关闭对焦音，或放自定义 48 kHz `.WAV` 替换开关机/菜单提示音（3.50 MiB 流式扩展池） | 可选开启 |
 | **官方菜单自定义壁纸 (`menu_bg`)** | 为官方松下深色菜单注入 `960×640` 自定义壁纸（[`tools/make_bg.py`](tools/make_bg.py) 转换 `.S5B` 放入 `BG\`），支持半透明磨砂斑马纹条目、NEON 极速混合与 LiveView 零功耗自动停用 | 可选开启 |
 | **原生风格中文菜单 (`Luminol`)** | 直接在机身 **「设置（扳手）→ 其他 → `Luminol`」** 打开全中文控制面板，复用相机原生矢量字库，支持拨轮、摇杆与按键完整操控 | 内置 |
@@ -63,6 +63,7 @@ Luminol 在 PC 端与相机机内均内置了 **Safe-Updater 防变砖硬门禁*
 - **🔌 写一个新插件（新手实战）**：[`docs/PLUGIN_LIFECYCLE_GUIDE.md`](docs/PLUGIN_LIFECYCLE_GUIDE.md) — 零字体依赖编译环境、插件完整模板、UI/弹窗/KV API、SD 目录与错误码
 - **⚡ USB-C PTP 零拔卡热加载与实时调试（DevLink）**：[`docs/DEVLINK_USB_PTP.md`](docs/DEVLINK_USB_PTP.md) — `PC (Tether)` 联机配置、Linux udev 免 `sudo` 规则、`s5_dev.py` 命令速查与 `0x9D01..0x9D0B` 协议规范
 - **🛠️ 核心工程、铁律与领域剧本**：[`docs/DEVKIT_ENGINEERING_GUIDE.md`](docs/DEVKIT_ENGINEERING_GUIDE.md) — 权威内存地图、15 条硬件铁律、Hook/OpenVG/FDL/休眠与关机生命周期、视频/LUT/CDU/NEON 实战与 16 条历史踩坑录
+- **🎬 6K Open Gate 与 400M ALL-I 视频解锁踩坑总录**：[`docs/VPATCH_OPENGATE_PITFALLS.md`](docs/VPATCH_OPENGATE_PITFALLS.md) — 原地直接写内存架构、6 大实机踩坑根因、4K ALL-I vs 6K HEVC 编码器/VCL 池对比与开发红线
 - **📐 ABI 线格式与系统接口参考**：[`FIRMWARE_FEATURES.md`](FIRMWARE_FEATURES.md) — `S5DK`/`S5P1` 二进制头、`S5CoreApi` 全量 vtable、状态/错误码与内置插件规格
 - **🧪 自动化测试与双层 QEMU 仿真**：[`docs/TESTING_AND_QEMU_GUIDE.md`](docs/TESTING_AND_QEMU_GUIDE.md) · [`qemu/README.md`](qemu/README.md) — L0–L3 验证金字塔、9 大 QEMU 套件与 `pvc03v` 全启动链模型
 - **🔬 硬件架构与原生固件符号字典**：[`docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md`](docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md) — SoC、MMU、MMIO、UPD-v2 48 分区、启动链与已核验固件地址
