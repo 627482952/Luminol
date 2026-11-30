@@ -1,14 +1,8 @@
-# Lumix DC-S5 (MC801 V2.9) DevKit 工程开发手册
+# Lumix DC-S5 (MC801 V2.90) DevKit 工程开发手册
 
-> **定位**：DevKit 核心工程规范、实机铁律、休眠/关机生命周期、专项业务插件范式（视频/Open Gate/LUT/直出 JPEG/NEON）与排障救砖权威手册。  
-> **配套文档体系**：  
-> - **新手入门与构建流水线**：[PLUGIN_LIFECYCLE_GUIDE.md](PLUGIN_LIFECYCLE_GUIDE.md)（环境安装、插件模板、5 门禁构建命令与 SD 卡部署）  
-> - **核心工程与专项实战（本文）**：[DEVKIT_ENGINEERING_GUIDE.md](DEVKIT_ENGINEERING_GUIDE.md)  
-> - **硬件特性与原生固件架构**：[S5_HARDWARE_AND_FIRMWARE_ARCH.md](S5_HARDWARE_AND_FIRMWARE_ARCH.md)（SoC、MMU、外设 MMIO、UPD-v2 48 分区、启动链与原生子系统）  
-> - **测试工作流与双层 QEMU 仿真**：[TESTING_AND_QEMU_GUIDE.md](TESTING_AND_QEMU_GUIDE.md)（L0～L3 自动化验证、双层 QEMU 互补分工与失败取证）  
-> - **安全刷机规范**：[safe-updater/docs/SPEC.md](../safe-updater/docs/SPEC.md)  
->
-> **证据标注约定**：`[实机]` = DC-S5 V2.9 真机实测/日志确认；`[反汇编]` = 官方解密固件 ARMv7 反汇编实证；`[QEMU]` = QEMU Cortex-A7 仿真验证。
+> **定位（唯一权威来源）**：权威内存版图、15 条实机硬件铁律、Core 子系统工程（Hook / OpenVG / 原生 FDL 字库 / 休眠与关机 / KV）、专项插件实战（视频 / Open Gate / LUT / CDU 直出 JPEG / 3 核 SMP & NEON / 音频）与 16 条历史踩坑总录。  
+> **文档路由**：总览见 [`README.md`](../README.md)，AI Agent 速查见 [`AGENTS.md`](../AGENTS.md)，ABI/vtable 见 [`FIRMWARE_FEATURES.md`](../FIRMWARE_FEATURES.md)，新机刷机与救砖步骤见 [`NEW_CAMERA_DEPLOY_GUIDE.md`](NEW_CAMERA_DEPLOY_GUIDE.md)。  
+> **证据标注**：`[实机]` = DC-S5 V2.90 真机实测/日志；`[反汇编]` = 官方解密固件 ARMv7 反汇编；`[QEMU]` = QEMU Cortex-A7 仿真。
 
 ---
 
@@ -18,22 +12,24 @@
 
 | 层级 | 部署载体 | 核心组件与职责 | 刷写 / 迭代频率 |
 | :--- | :--- | :--- | :--- |
-| **L1：防变砖底座** | 机身 NAND（仅改 `[3]program`，其余 47/48 分区原封不动） | `0x070F8000`（8 KB 锁定）：Safe-Updater v2 机内硬门禁（`5,144 B`）<br/>`0x070FA000`（8 KB）：Stage-1 极简纯 C 引导器（`984 B`，零业务 Hook，仅挂 `0x064759C6` / `0x06642F5C` 透传） | **仅刷一次**，永不因业务迭代重刷 NAND |
-| **L2：Stage-2 核心运行时** | SD 卡 `A:\S5_DK.BIN`（回退 `B:\`） | 加载至 `0x07100000`（1 MB 上限）：尾插双向链表 Hook 引擎、显式 `LIST.TXT` 插件加载器、全屏纯黑 OpenVG UI 框架 + 3,755+ 汉字库、统一 A/B KV 存储、关机热启清理 | 拷入 SD 卡即可升级，拔卡 100% 退回纯净原厂 |
-| **L3：独立可重定位插件** | SD 卡 `A:\MODS\*.s5p` + `LIST.TXT` | `"S5P1"` 零基址重定位二进制（`R_ARM_ABS32`），装入 `0x07208000..0x07266FFF`（~380 KB RWX，上限 16 个），经 `const S5CoreApi *api` 访问全部能力，**零外部链接依赖** | 单插件分钟级编译拷贝；调整 `LIST.TXT` 行序即可变更 Hook 与 UI 优先级 |
+| **L1：防变砖底座** | 机身 NAND（仅改 `[3]program`，其余 47/48 分区原封不动） | `0x070F8000`（8 KB 锁定）：Safe-Updater v2.1 机内硬门禁（`5,224 B`）<br/>`0x070FA000`（8 KB）：Stage-1 极简纯 C 引导器（`984 B`，零业务 Hook，仅挂 `0x064759C6` / `0x06642F5C` 透传） | **仅刷一次**，永不因业务迭代重刷 NAND |
+| **L2：Stage-2 核心运行时** | SD 卡 `A:\S5_DK.BIN`（回退 `B:\`） | 加载至 `0x07100000`（`256 KiB` 槽位，实占 ~123 KB）：尾插双向链表 Hook 引擎、显式 `LIST.TXT` 插件加载器、全屏纯黑 OpenVG UI 框架 + **原生官方 FDL 矢量字库**（0 TTF 依赖）、统一 A/B KV 存储、关机热启清理 | 拷入 SD 卡即可升级，拔卡 100% 退回纯净原厂 |
+| **L3：独立可重定位插件** | SD 卡 `A:\MODS\*.s5p` + `LIST.TXT` | `"S5P1"` 零基址重定位二进制（`R_ARM_ABS32`），由 Best-Fit 分配器装入 **3 段式 1,268 KiB（1.24 MiB）插件竞技场**（Arena 0 `0x07205000` 392K + Arena 1 `0x07140000` 768K + Arena 2 `0x070DD000` 108K，上限 16 个），经 `const S5CoreApi *api` 访问全部能力，**零外部链接依赖** | 单插件分钟级编译拷贝；调整 `LIST.TXT` 行序即可变更 Hook 与 UI 优先级 |
 
 ### 1.2 权威地址规划（单一真源 `registry/s5_v29.json`）
 
 | 虚拟地址区间 | 大小 | 归属 | 关键约束 |
 | :--- | :---: | :--- | :--- |
-| `0x070F8000..0x070F9FFF` | 8 KB | **LOCKED** Safe-Updater v2 门禁 | 实占 `5,144 B`，尾余全 `0xFF`，严禁 Hook 或占用 |
+| `0x070DD000..0x070F7FFF` | 108 KB | **Plugin Arena 2**（`03_program` 门禁前尾洞） | 距 `.data` 终点 `0x070DC95C` 留 1.7 KB 护城河，活体 `pvc03v` 实测 100% `0xFF` |
+| `0x070F8000..0x070F9FFF` | 8 KB | **LOCKED** Safe-Updater v2.1 门禁 | 实占 `5,224 B`，尾余全 `0xFF`，严禁 Hook 或占用 |
 | `0x070FA000..0x070FBFFF` | 8 KB | Stage-1 极简引导器 | `bss=0`，`max_stack<=104 B`，严禁 Hook |
-| `0x070FC000..0x070FFFFF` | 16 KB | `S5BootstrapEnv` + 锁 + 4 KB DMA | 共享引导环境，32B 对齐 |
-| `0x07100000..0x071FFFFF` | 1 MB | Stage-2 核心 `S5_DK.BIN` | RWX，含 2-bit 中文字库（当前总占 ~1,041 KB） |
+| `0x070FC000..0x070FFFFF` | 16 KB | `S5BootstrapEnv` + 锁 + 2 KB Stage-1 DMA | 共享引导环境（`+0x0000`）、自旋锁（`+0x0100`）、2 KB 引导 DMA 缓冲（`+0x0400`，32B 对齐） |
+| `0x07100000..0x0713FFFF` | 256 KB | Stage-2 核心 `S5_DK.BIN` | RWX，调用官方 `05_postboot1` FDL 矢量字库（载荷 ~31 KB，含 16 KB/8 KB DMA 缓冲与查表 CRC32 共 ~123 KB，余 ~139 KB） |
+| `0x07140000..0x071FFFFF` | 768 KB | **Plugin Arena 1**（原 1 MB Core 尾洞回收） | 0 新官方地址，与 `S5_DK.BIN` 由链接脚本硬隔离，支持大体积单插件 |
 | `0x07200000..0x07201FFF` | 8 KB | Core 运行时状态区 | `g_core_state` 等 |
 | `0x07202000..0x07203FFF` | 8 KB | **持久暂存区** (`S5BootGuard` + 4 KB 环形日志) | 替代旧文档错误的 `0x0F300000`！连续崩溃 2 次自动熔断入 `safe_mode` |
-| `0x07204000..0x07207FFF` | 16 KB | Low-VA 动态 Hook 蹦床池 | 512 槽 × 32 B，服务 `03_program` / `05_postboot1` |
-| `0x07208000..0x07266FFF` | ~380 KB | `.S5P` 插件运行竞技场 | 按 32 B 对齐分配，最多 16 个插件 |
+| `0x07204000..0x07204FFF` | 4 KB | Low-VA 动态 Hook 蹦床池 | 128 槽 × 32 B（`2 × S5_HOOK_MAX_NODES`），服务 `03_program` / `05_postboot1` |
+| `0x07205000..0x07266FFF` | 392 KB | **Plugin Arena 0** 主竞技场（3 段合计 **1,268 KB / 1.24 MiB**） | Best-Fit 自动装入，32 B 对齐，最多 16 个插件，零重刷 NAND |
 | `0x879F7900..0x879FB8FF` | 16 KB | High-VA 动态 Hook 蹦床池 | 借用 `07_postboot3` 尾部空洞（NAND 0 字节改动） |
 | **`0x0F000000..0x0FA00000`** | 10 MB | **高危禁区**（`20_osdover.bin` 映射） | **`0x0F300000` 为英文字符串指针表！严禁写入或放可执行代码** |
 
@@ -53,11 +49,11 @@
     ```
   - **绝对禁止 `-mfloat-abi=hard`**（会破坏与 `S5CoreApi` 及原厂 Thumb-2 函数的浮点传参 ABI）。
 - **5 道强制自动化门禁**：
-  1. **Gate 1**：解包 Safe-Updater v2 基线，核验 SSOT 注册表 60 函数符号、17 Hook 指纹、内存零重叠与 3,755+ 中文字库生成。
+  1. **Gate 1**：解包 Safe-Updater v2.1 基线，核验 SSOT 注册表 **`65` 函数符号 + `8` RAM 变量 + `17` Hook 指纹**与内存版图零重叠（原生官方 FDL 字库，0 TTF 构建步骤）。
   2. **Gate 2**：Host 原生单元测试（Thumb-16/32 序言分类器、链式 Hook 增删/回滚、UI 框架、A/B KV 存储）。
   3. **Gate 3**：ARMv7 交叉编译 + 5 项二进制审计——**FAT32 8.3 文件名**、**Zero-FPU（除非 Opt-in `S5_ALLOW_NEON`）**、**Zero-ARM-BLX**、**单函数静态栈 `<= 1024 B`（禁 VLA）**、**重定位白名单（仅 PC 相对 + 4B 对齐 `R_ARM_ABS32`/`R_ARM_TARGET1`，零未定义符号）**，以及 `.bss` 起始偏移零填充校验。
-  4. **Gate 4**：零依赖 5 轮 AES-128-CBC 重打包 + `safe-updater --strict`（`FAIL=0, WARN=0`）硬门禁。
-  5. **Gate 5**：真实 `qemu-system-arm` (Cortex-A7) 14 场景仿真（开 1:1 MMU + 严格 FAT32 8.3 `0xA402` 复现 + OpenVG 像素/越界/128B 对齐断言 + 机内 Safe-To-Flash 门禁实跑 + KV A/B 断电回滚与策略 A 清理 + 休眠 EGL 重建 + `dram_sleep` 热启清理）；可选通过 `tools/run_qemu_suite.py` 串联 3 个插件专项套件及 L3 `pvc03v` 全启动链硬件级冒烟测试（详见 [qemu/README.md](../qemu/README.md)）。
+  4. **Gate 4**：零依赖 5 轮 AES-128-CBC 重打包 + `safe-updater v2.1 --strict`（`FAIL=0, WARN=0`）硬门禁。
+  5. **Gate 5**：真实 `qemu-system-arm` (Cortex-A7) 14 场景仿真 + 4 个插件专项套件（`neon`/`vpatch`/`lut17`/`sfx`）与 L3 `pvc03v` / `deploy`（合计 7 套件，详见 [`TESTING_AND_QEMU_GUIDE.md`](TESTING_AND_QEMU_GUIDE.md)）。
 
 ---
 
@@ -76,7 +72,7 @@
 | **9** | **严格区分 Cached Low-VA 与 Uncached High-VA** | `0x00000000..0x3FFFFFFF`（Bank 0）为 Cached 1:1 映射，`+0x80000000` 为 Uncached 别名；**Bank 1 (`0x40000000..0x7FFFFFFF`) 无低 VA 映射（`0x06FF11B0` 标 `0x0000DEAD`）** `[反汇编][实机]` | 向正在执行的 Cached 代码（如 `07_postboot3` 实跑在 `0x07707000`）写补丁必须写 Cached VA 并清缓存；访问物理 `>= 0x40000000` 图像缓冲必须经 `+0x80000000` (`0xC0000000+`) |
 | **10** | **绝不触碰 49 区间红线 & `0x0F300000`** | 47 个安全/校准/内核/通道 4 保护区 + 门禁 + Stage-1 为救砖与固件命脉；`0x0F300000` 是 `20_osdover` 英文指针表 `[反汇编][实机]` | Hook 必须避开全部 49 保护区（引擎返 `-2` 强拦）；持久数据一律放 `0x07202000` 或 SD KV |
 | **11** | **EGL/OpenVG 单线程 + 上下文生命周期绑定** | EGL 仅绑定于 `uiTSK018`；休眠/模式切换销毁重创上下文后 DMP 从 slot 0 重分句柄，`vgSetPaint` 先减旧引用再验新句柄 `[反汇编][实机]` | 后台线程只改状态 + `commit_ui()`；GPU 句柄必须绑定 `(dpy, ctx, epoch)`，Hook `eglTerminate`/`eglDestroyContext` 失效旧句柄且绝不 `vgDestroy*` |
-| **12** | **DMP 图像 128B 对齐 + Zero-Copy 同步** | `vgCreateImageStandardDataDMP` (`0x065E7BFE`) 强检 `addr & 0x7F == 0`，否则返回 0（文字全无）；且 GPU 异步零拷贝读该缓冲 `[反汇编][实机]` | 纹理像素缓冲必须 `__attribute__((aligned(128)))`、16×8 尺寸对齐、改像素后 `dcache_clean`；覆写旧字形槽前必调 `vgFinish()` |
+| **12** | **DMP 位图 128B 对齐 + Zero-Copy 同步** | `vgCreateImageStandardDataDMP` (`0x065E7BFE`) 强检 `addr & 0x7F == 0`，否则返回 0；且 GPU 异步零拷贝读该缓冲（注：Core 文本已切至原生 FDL 矢量字库，此铁律仍适用于自定义 DMP 位图插件）`[反汇编][实机]` | 任何 DMP 纹理像素缓冲必须 `__attribute__((aligned(128)))`、16×8 尺寸对齐、改像素后 `dcache_clean`；覆写旧槽前必调 `vgFinish()` |
 | **13** | **区分显存 `1024×768` 与可见区 `960×640`** | 后屏 LCD (Mode 0) Surface 瓦片对齐为 `1024×768`，但硬件扫描输出仅左上角 `960×640`（`0x0B352DE8`）`[反汇编][实机]` | `vgClear` 与 OpenVG Y 翻转用 `surf_w × surf_h`，所有可见 UI 排版/右对齐/弹窗居中/HUD 严格约束在 `vp_w × vp_h` (`960×640`) 内 |
 | **14** | **警惕 `postboot` 异步加载与热重载** | `05_postboot1` 开机异步 DMA 载入可能晚于 Core 初始化；`07_postboot3` 切回放/模式可能重载覆写代码 `[实机][反汇编]` | 优先把业务 Hook 全部落在常驻 `03_program`；若必须挂 `05_postboot1` 须验序言并周期自愈；挂 `07_postboot3` 须容错延迟重试，切勿导致插件回滚 |
 | **15** | **关机 `dram_sleep` 纯内存自清理** | 拨开关机经 `0x0644F9BE` 让 LPDDR4 自刷新，下次开机 `loader3` 跳过重读 `03_program` 导致旧 Core/插件滞留 `[反汇编][实机]` | 关机 Hook 内（此时 SD 已卸载，禁任何 SD I/O）执行纯内存原子卸载全 Hook + 清 `env->loaded` + D-Cache Clean，实现「免拔电池开关机热更新」 |
@@ -99,15 +95,15 @@
 1. **三层刷新与免线程节拍器**：
    - 静态菜单态为脏标志事件驱动，不调 `s5_fw_commit_ui (0x0683291C)` 则 `eglSwapBuffers` 为 **0 fps**。
    - L1（按键触发即时重绘）、L2（后台改状态后调 `api->ui_invalidate()`，内置 50ms 防抖）、L3（`S5_UI_FLAG_LIVE` 复用 `0x06642F5C` 轮询做节拍器，默认 10 Hz / 最快 20 Hz + FNV-1a 文本哈希 Diff，未变不刷 GPU）。
-2. **必须保存并恢复的 14 项 OpenVG 状态**：
+2. **必须保存并恢复的 18 项 OpenVG 状态**（见 `sdk/src/s5_ui_render.c`）：
    - `VG_MATRIX_MODE (0x1100)` + 4 个矩阵（`PATH_U2S 0x1400`, `IMAGE_U2S 0x1401`, `FILL_P2U 0x1402`, **`STROKE_P2U 0x1403`**）；
    - **`VG_MASKING (0x1130)`**（不关会导致原厂残余遮罩随机裁切背景导致「穿透未遮住原菜单」）；
    - **`VG_SCISSORING (0x1131)`**（注意 `0x1102` 是 `VG_IMAGE_QUALITY`，历史曾写错！）；
-   - **`VG_COLOR_TRANSFORM (0x1170)`**、`VG_CLEAR_COLOR (0x1121)`、`VG_BLEND_MODE (0x1104)`、`VG_IMAGE_MODE (0x1105)`、`VG_FILL_RULE (0x1101)`、`VG_STROKE_LINE_WIDTH (0x1110)`；
-   - 原厂 Fill / Stroke 两个 `VGPaint` 句柄。
-3. **思源黑体 2-bit 字库与文本防越界**：
-   - 生成字体 (`tools/gen_font_pack.py`) 使用可变字体 `NotoSansSC-VF.ttf` 时**必须显式设置字重 `wght=400/450`**（默认 `100 Thin` 实机发虚）；当前主文字 `27px` / 辅文字 `21px`，内置 3,755 GB2312 一级汉字 + ASCII + 常用标点，2-bit 压缩 `.rodata ≈ 536 KB`，运行时解码到 128B 对齐 `448×224`（128 槽 × `28×28`）零拷贝缓存。
-   - 右对齐文字绘制必须使用带右字形边界 `xoff + gw` 计算的截断函数（保留左右最小间距 `16 px`，按 UTF-8 字符边界安全截断 `...`），且绝不越出 `vp_w = 960`。
+   - **`VG_COLOR_TRANSFORM (0x1170)`**、`VG_CLEAR_COLOR (0x1121)`、`VG_BLEND_MODE (0x1104)`、`VG_IMAGE_MODE (0x1105)`、`VG_RENDERING_QUALITY (0x1103)`、`VG_IMAGE_QUALITY (0x1102)`、`VG_FILL_RULE (0x1101)`、`VG_STROKE_LINE_WIDTH (0x1110)`、**`VG_STROKE_JOIN_STYLE (0x1112)`**；
+   - 原厂 Fill / Stroke 两个 `VGPaint` 句柄（注意 FDL 绘制可能临时切换 Paint，出帧前必须恢复原厂 Paint）。
+3. **官方原生 FDL 矢量字库与文本防越界**：
+   - 文本渲染直接调用松下官方 `05_postboot1` FDL 矢量字体引擎（`0x072A09B7` 创建路径 / `0x072A09F1` 绘制 / `0x072A09BF` 释放，运行期先守卫 `*(void **)0x0B14BF4C != NULL`），原生复用 `05_postboot1 @ 0x170BA4`（`2,411` 个基础/ASCII/全角标点字形）+ `20_osdover @ 0x12B4EC`（`21,107` 个简中字形，含 `20,902/20,902` 完整 Unicode 基本汉字 `U+4E00..U+9FA5` 与 100% GB2312 一二级汉字，主文字 `26px` / 辅文字 `20px`），**0 字节内嵌字库 `.rodata`、0 字节位图缓存 `.bss`、0 TTF 构建依赖**，且与圆角矩形同属一次 `eglSwapBuffers` OpenVG 命令流。
+   - 右对齐文字绘制必须使用带右字形边界计算的截断函数（保留左右最小间距 `16 px`，按 UTF-8 字符边界安全截断 `...`），且绝不越出 `vp_w = 960`。
 4. **实机物理按键真值表与四路防穿透**（`03_program @ 0x06F10054` + 真机日志验证）：
 
    | 物理按键 | `0x58`B 输入包 `pkt` 位掩码 | 软键 ID | DevKit 面板推荐交互语义 |
@@ -218,7 +214,7 @@
 3. **取景 9³ 硬件 LUT 与直出 17³ 解耦**：
    - 监看 LUT 槽位指针表 `0x08A9D47C[1..4]`（每槽 `{0xBEEF, 1}` + 729 节点 6-bit RGB 按 `0x06E39EB4` 八分体乱序，32B 对齐）；下发调 `lv_lut_apply (0x066AE6BC)`，同时同步开关 `0x08CC576A/B/C`、`0x08BDC310/14/30` 与脏标志 `0x08A9D471[2]` / `0x08AA0CB6` / `0x08AA0CB9`。
    - **⚠️ 格调门控铁律**：**严禁 `hook_inline(0x066A07F4)`**（会全局篡改 `is_vlog_style()` 污染回放/测光/ISO），必须只挂 Live View 专属调用点 **`hook_bl(0x066AE7C4)`**！
-   - 推荐 `.S5L` 紧凑二进制容器（8.3 命名，带 IEEE CRC32）：封装 9³ 监看块 + 17³ Direct-YCbCr 8-bit 直出块（配合 2×2 Bayer 有序抖动，相比 9³ 6-bit Y/C RMSE 降低 ~60%）；强度 (0..100%) 在切换时预烘焙进活动表，拍照热路径零乘加开销。
+   - 推荐通过 [`tools/bake_s5l.py`](../tools/bake_s5l.py) 将 `.cube` 烘焙为 `.S5L`（`"S5L1"`，8.3 命名，带 IEEE CRC32）：封装 9³ 监看块 + **17³（`22,660 B`）或 33³ Direct-YCbCr 8-bit 直出块**（配合 Opt-in NEON + 2×2 Bayer 有序抖动，相比 9³ 6-bit Y/C RMSE 降低 ~60%）；支持 `A:\LUT\S5L.TXT` 清单或 `001.S5L..100.S5L` 自动扫描（最多 256 组，带空卡快速跳过优化减少开机阻塞）；强度 (0..100%) 在切换时预烘焙进活动表，拍照热路径零乘加开销。
 4. **零锁直读相机实时时钟 RTC（`0x08AA047A`）**：
    - 布局（2B 对齐）：`+0x00 u16 year`, `+0x02 u8 month`, `+0x03 u8 day`, `+0x04 u8 hour`, `+0x05 u8 min`, `+0x06 u8 sec`。
    - 用按字节双读 + `dmb sy` 前后一致校验即可无锁、`-mno-unaligned-access` 安全读取实机时间（可用于胶片日期水印等，且仅对水印覆盖的局部行做 Cache 清洗）。
@@ -239,14 +235,11 @@
 
 ### 5.1 安全刷机与 USB 服务模式（`04DA:2370`）解锁规范
 
-1. **刷前强制校验**：任何固件包写入 SD 卡前必须经 `node safe-updater/tools/verify_s5_v29_flash_safety.mjs <file.bin> --strict` 校验（核验 48 分区元数据、23 硬锁分区、9 头魔数、47 核心保护区 `1,965,682 B`、`hdr[0x20..0x23] == 0x00010004`、`0x0681E9DE ∈ {0xD009, 0xE00A}`）。
-2. **FAT32 刷机文件名**：`<= 32 GB` FAT32 卡菜单刷机务必重命名为 8.3 短名（如 `S5___V30.BIN`），否则菜单不识别（`0xA402`）。
-3. **首次从官方原厂解锁刷机（USB `04DA:2370`）**：
-   - 左肩拨盘 **单拍** + 按住 **`AF-ON` + `PLAY`** 开机进通道 3 服务模式；Windows 用 Zadig 为 `04DA:2370` (Interface 0) 绑定 **WinUSB**。
-   - **先备份 512 KiB 活体 EEPROM**（尤其 `eep_adj @ 0x862E0000`, 128 KiB 每台机身唯一工厂传感器/WB/IBIS 校准！）。
-   - 执行一键解锁（向易失性 RAM 写 `0x8631801A=1`、清零 7 门控灰显标志并按 2B 对齐改 `0x88A749BE=4` / `0x866924F4=0x2104`），**完成后拔掉 USB 线（不断电）再进菜单点「固件更新」**，防止后台轮询重设 USB 灰显门控。
-   - **首次使用 RAM 开关 `0x8631801A=1` 会同时跳过原厂逐组件 SHA-256**，务必在 PC 端核对拷贝到 SD 卡后的文件 SHA-256，使用 **≥ 80% 满电原厂电池**，写盘期间严禁断电或拔卡。
-   - 刷入 DevKit 底座后，机身已自带永久去 ECDSA（保留 48/48 SHA-256）+ 自由升降级 + Safe-To-Flash v2 门禁，后续无需再进 USB 服务模式。
+1. **刷前强制校验**：任何固件包写入 SD 卡前必须经 `node safe-updater/tools/verify_s5_v29_flash_safety.mjs <file.bin> --strict` 校验（核验 48 分区元数据、23 硬锁分区、9 头魔数、48 核心保护区 `1,965,678 B`、`hdr[0x20..0x23] == 0x00010004`、`0x0681E9DE ∈ {0xD009, 0xE00A}`）。
+2. **FAT32 刷机文件名**：`<= 32 GB` FAT32 卡菜单刷机务必使用 8.3 短名（默认底座包外壳 Ver 3.0 对应 `S5___V30.BIN`，刷完机身显示 Ver 2.0，由 `tools/deploy_sd.py stage-first-flash` 自动命名并做全量读回 SHA-256），否则菜单不识别（`0xA402`）。
+3. **首次从官方原厂解锁刷机（USB `04DA:2370`，完整分步命令见 [NEW_CAMERA_DEPLOY_GUIDE.md](NEW_CAMERA_DEPLOY_GUIDE.md)）**：
+   - 通道 3 服务模式（单拍 + `AF-ON` + `PLAY`）→ 先备份 512 KiB 活体 EEPROM（尤其 `eep_adj @ 0x862E0000` 128 KiB 机身唯一校准）→ 纯 RAM 门禁解锁（写 `0x8631801A=1`、`0x8631801C=1`、清 7 灰显标志 + 2B 对齐 RMW 改 `0x88A749BE=4` / `0x866924F4=0x2104`）→ **不断电拔 USB 线**进菜单刷机。
+   - 首次 `0x8631801A=1` 会同时跳过原厂逐组件 SHA-256，必须先用 `deploy_sd.py stage-first-flash` 做 90 MB 读回 SHA-256 校验并使用 **≥ 80% 满电原厂电池**。刷入 DevKit 底座后已永久去 ECDSA（保留 48/48 SHA-256）+ Safe-To-Flash v2.1 门禁，后续无需再进服务模式。
 
 ### 5.2 无串口实机排障与 QEMU 反“循环自证”方法论
 
@@ -265,27 +258,27 @@
    - **卡槽 1 优先且无回退**：若卡槽 1 插有普通拍照卡（哪怕不含 `MC801.upd`），通道 4 会直接退出**绝不查卡槽 2**！必须插卡槽 1，或彻底拔空卡槽 1 再插卡槽 2。
    - **根目录严禁出现 `MC801e.upd`**：通道 4 先查 `MC801e.upd (mode=3)`。普通包改名 `MC801e.upd` 会报错红灯 6 闪并遮蔽 `MC801.upd`；工程包触发 `mode=3` 更会**跳过 Phase C 永久抹除 128 KB `eep_adj` 工厂校准**！
    - **通道 4 依赖全部 5 个 `postboot1..5` 的 `"LOAD"` 头**：`uiTSK001` 在进入通道 4 刷机前会无限等待 TID 254 加载全部 `postboot1..5` 后发出的 Event 125，破坏任意一个即永久死锁通道 4。
-   - **Safe-To-Flash v2 已原生直通通道 4（`LR=0x063CA895`）与附件 UPD v2（`LR=0x068C749B`）**：可直接用通道 4 离线无痛刷回 100% 官方原厂固件。
+   - **Safe-To-Flash v2.1 已原生直通通道 4（`LR=0x063CA895`）与附件 UPD v2（`LR=0x068C749B`）**：可直接用通道 4 离线无痛刷回 100% 官方原厂固件。
 
 ---
 
-## 六、历史踩坑与被证伪假设总录（13 会话血泪速查表）
+## 六、历史踩坑与被证伪假设总录（16 条血泪速查表）
 
-| # | 踩坑 / 被证伪的旧假设 | 真实根因（实机/反汇编实证） | 正确做法 / 规避方案 | 来源会话 |
-| :-: | :--- | :--- | :--- | :---: |
-| 1 | `FS_OPEN` 只读传 `0x0401` | 原厂 FAT32/exFAT 检查 `(mode & 1) && (mode & 0x0D00)` 必返 `0xA403` | 只读一律传 **`0x0001`** | `81023cc5` |
-| 2 | 长文件名（如 `S5_DEVKIT.BIN` / `.CUBE`）在 SD 卡可用 | FAT32 `0x06678908` 无 LFN 支持，主名 `>8` 或扩展名 `>3` 必返 `0xA402`（exFAT 掩盖） | 全路径严格 ASCII 8.3；Gate 3 与 QEMU 强检 | `bb5f5c51`, `7c2d7ceb` |
-| 3 | 只 Hook `0x064759C6` 就能拦实机按键 | `0x064759C6` 仅处理串口/脚本模拟键；实机物理键走 `0x06642F5C` (`0x58`B 包) | 同时挂 `0x06642F5C` + 四路防穿透 `0x0663EB5A/E87E/FE34/E3A6` | `81023cc5`, `35f9ff4b` |
-| 4 | 相机屏幕有效区域是 `eglQuerySurface` 返回的 `1024×768` | 后屏 LCD (Mode 0) 显存对齐 `1024×768`，硬件扫描输出仅左上角 **`960×640`** (`0x0B352DE8`) | `vgClear`/Y 翻转用 `surf`，全部可见 UI 严格限在 `960×640` 内 | `35f9ff4b` |
-| 5 | `VG_SCISSORING = 0x1102` / 不关 `VG_MASKING` | `0x1102` 是 `VG_IMAGE_QUALITY`，真值 `VG_SCISSORING=0x1131`；残余 `VG_MASKING (0x1130)` 随机裁剪背景 | 必保 14 项状态，用 `0x1131` 关 Scissor、`0x1130` 关 Mask 后再 `vgClear` | `a94d629c`, `bb5f5c51` |
-| 6 | 32B 对齐缓冲传给 `vgCreateImageStandardDataDMP` | `0x065E7BFE` 强检 **128B 对齐** (`addr & 0x7F == 0`)，否则返回 0 致全部文字消失 | `aligned(128)` + Zero-Copy 淘汰前调 `vgFinish()` | `bb5f5c51`, `8c86b0e4` |
-| 7 | 休眠后中文字体消失、UI 黑屏、甚至非休眠崩渲染引擎 | 休眠/切模式 `eglTerminate`/`eglDestroyContext` 后 DMP 从 slot 0 重分句柄；`vgSetPaint` 先减旧引用后验新句柄 | 绑定 `(dpy, ctx, epoch)`，挂 EGL 拆毁钩子，全句柄非零再 `vgClear` | `8c86b0e4` |
-| 8 | 拨开关机重启就能热更新 SD 卡上的 Core / 插件 | 电源关机走 `0x0644F9BE` (`dram_sleep`) LPDDR4 自刷新，热启跳过重载 `03_program` | 挂 `0x0644F9BE` 纯内存卸载全 Hook 并清 `env->loaded` | `8c86b0e4` |
-| 9 | 持久暂存区可以放在 `0x0F300000` | `20_osdover.bin` 映射到 `0x0F000000..0x0FA00000`，`0x0F300000` 正是英文指针表！ | `S5BootGuard` 与环形日志已迁至 **`0x07202000`** | `bb5f5c51` |
-| 10 | 静态拍照直出 JPEG 走 `07_postboot3 @ 0x877537A2` | 真机静态拍照 0 命中；且 `07_postboot3` 实跑于 Cached Low-VA `0x07707000` | 改挂 **`03_program @ 0x06890D38 -> 0x068243C0` (CDU)** + Pass-1/2 去重 | `f77371b5` |
-| 11 | `hook_inline(0x066A07F4)` 解锁全格调 LUT | `0x066A07F4` 是全局 `is_vlog_style()`，内联挂钩会污染回放/测光/ISO | 仅挂 Live View 调用点 **`hook_bl(0x066AE7C4)`** | `f77371b5` |
-| 12 | 仅改 RCP `w[6]/w[7]` 就能解锁 300M 码率 & 6K Open Gate | `0x06547BF4` 有 96M/核硬钳位；`rc12` 未缩放；**6K OG 需求 100M/核溢出 `07_postboot3` 84M/核固定池必 Crash** | 清 `w[17]=0` + 同步缩放 `rc12`/`rec_mode`/UI 表；用 5.4K OG / 5.9K 替代 6K OG | `eef4e4d3` |
-| 13 | 通道 4 盲刷早于 `postboot`，改坏 `postboot` 也能救砖 | `uiTSK001` 进通道 4 前无限等 TID 254 加载全部 `postboot1..5` 并校验 `"LOAD"` 后发 Event 125 | `postboot2/4` 硬锁、`postboot1/3/5` 强检完整 28B `"LOAD"` 段表 | `7c2d7ceb` |
-| 14 | 通道 4 任意卡槽均可；`0x0681E9DE` 可改 `0xE009` | 槽 1 有卡即不查槽 2；`0xE009` 带着 `r0=0` 返回打废全部镜头升级 | 救砖卡放槽 1 且禁 `MC801e.upd`；`0x0681E9DE` 仅允许 `0xD009` 或 `0xE00A` | `81023cc5`, `7c2d7ceb` |
-| 15 | 固件 48 分区里只有 `loader`/EEPROM 不能动，其余皆可通道 4 救回 | **`[32] usbcharge`** 是外部 STM32 Cortex-M0 充电芯片固件，Phase D 在写 NAND 前烧录，坏即硬件砖；`hdr[0x20..23]` 改错会跳 Phase C 抹校准 | 严格执行 Safe-Updater v2 23 硬锁分区 + 47 保护区 + 头硬锁 | `7c2d7ceb` |
-| 16 | DC-S5 RTOS 不保存 VFP，绝不能用 NEON | 反汇编内核 + 实机 15/15 验证 RTOS 完整保存 `d0..d31` + `FPSCR` | 默认保持 Zero-FPU；重算力插件可 Opt-in `/* S5_ALLOW_NEON */` (`softfp`) | `f77371b5` |
+| # | 踩坑 / 被证伪的旧假设 | 真实根因（实机/反汇编实证） | 正确做法 / 规避方案 |
+| :-: | :--- | :--- | :--- |
+| 1 | `FS_OPEN` 只读传 `0x0401` | 原厂 FAT32/exFAT 检查 `(mode & 1) && (mode & 0x0D00)` 必返 `0xA403` | 只读一律传 **`0x0001`** |
+| 2 | 长文件名（如超 8.3 主名 / `.CUBE`）在 SD 卡可用 | FAT32 `0x06678908` 无 LFN 支持，主名 `>8` 或扩展名 `>3` 必返 `0xA402`（exFAT 掩盖） | 全路径严格 ASCII 8.3；Gate 3 与 QEMU 强检 |
+| 3 | 只 Hook `0x064759C6` 就能拦实机按键 | `0x064759C6` 仅处理串口/脚本模拟键；实机物理键走 `0x06642F5C` (`0x58`B 包) | 同时挂 `0x06642F5C` + 四路防穿透 `0x0663EB5A/E87E/FE34/E3A6` |
+| 4 | 相机屏幕有效区域是 `eglQuerySurface` 返回的 `1024×768` | 后屏 LCD (Mode 0) 显存对齐 `1024×768`，硬件扫描输出仅左上角 **`960×640`** (`0x0B352DE8`) | `vgClear`/Y 翻转用 `surf`，全部可见 UI 严格限在 `960×640` 内 |
+| 5 | `VG_SCISSORING = 0x1102` / 不关 `VG_MASKING` | `0x1102` 是 `VG_IMAGE_QUALITY`，真值 `VG_SCISSORING=0x1131`；残余 `VG_MASKING (0x1130)` 随机裁剪背景 | 必保 18 项状态，用 `0x1131` 关 Scissor、`0x1130` 关 Mask 后再 `vgClear` |
+| 6 | 32B 对齐缓冲传给 `vgCreateImageStandardDataDMP` | `0x065E7BFE` 强检 **128B 对齐** (`addr & 0x7F == 0`)，否则返回 0 致纹理/画面消失 | `aligned(128)` + Zero-Copy 淘汰前调 `vgFinish()`（Core 文本已改用原生 FDL 矢量字库） |
+| 7 | 休眠后中文字体消失、UI 黑屏、甚至非休眠崩渲染引擎 | 休眠/切模式 `eglTerminate`/`eglDestroyContext` 后 DMP 从 slot 0 重分句柄；`vgSetPaint` 先减旧引用后验新句柄 | 绑定 `(dpy, ctx, epoch)`，挂 EGL 拆毁钩子，全句柄非零再 `vgClear` |
+| 8 | 拨开关机重启就能热更新 SD 卡上的 Core / 插件 | 电源关机走 `0x0644F9BE` (`dram_sleep`) LPDDR4 自刷新，热启跳过重载 `03_program` | 挂 `0x0644F9BE` 纯内存卸载全 Hook 并清 `env->loaded` |
+| 9 | 持久暂存区可以放在 `0x0F300000` | `20_osdover.bin` 映射到 `0x0F000000..0x0FA00000`，`0x0F300000` 正是英文指针表！ | `S5BootGuard` 与环形日志已迁至 **`0x07202000`** |
+| 10 | 静态拍照直出 JPEG 走 `07_postboot3 @ 0x877537A2` | 真机静态拍照 0 命中；且 `07_postboot3` 实跑于 Cached Low-VA `0x07707000` | 改挂 **`03_program @ 0x06890D38 -> 0x068243C0` (CDU)** + Pass-1/2 去重 |
+| 11 | `hook_inline(0x066A07F4)` 解锁全格调 LUT | `0x066A07F4` 是全局 `is_vlog_style()`，内联挂钩会污染回放/测光/ISO | 仅挂 Live View 调用点 **`hook_bl(0x066AE7C4)`** |
+| 12 | 仅改 RCP `w[6]/w[7]` 就能解锁 300M 码率 & 6K Open Gate | `0x06547BF4` 有 96M/核硬钳位；`rc12` 未缩放；**6K OG 需求 100M/核溢出 `07_postboot3` 84M/核固定池必 Crash** | 清 `w[17]=0` + 同步缩放 `rc12`/`rec_mode`/UI 表；用 5.4K OG / 5.9K 替代 6K OG |
+| 13 | 通道 4 盲刷早于 `postboot`，改坏 `postboot` 也能救砖 | `uiTSK001` 进通道 4 前无限等 TID 254 加载全部 `postboot1..5` 并校验 `"LOAD"` 后发 Event 125 | `postboot2/4` 硬锁、`postboot1/3/5` 强检完整 28B `"LOAD"` 段表 |
+| 14 | 通道 4 任意卡槽均可；`0x0681E9DE` 可改 `0xE009` | 槽 1 有卡即不查槽 2；`0xE009` 带着 `r0=0` 返回打废全部镜头升级 | 救砖卡放槽 1 且禁 `MC801e.upd`；`0x0681E9DE` 仅允许 `0xD009` 或 `0xE00A` |
+| 15 | 固件 48 分区里只有 `loader`/EEPROM 不能动，其余皆可通道 4 救回 | **`[32] usbcharge`** 是外部 STM32 Cortex-M0 充电芯片固件，Phase D 在写 NAND 前烧录，坏即硬件砖；`hdr[0x20..23]` 改错会跳 Phase C 抹校准 | 严格执行 Safe-Updater v2.1 23 硬锁分区 + 48 保护区（`1,965,678 B`）+ 头硬锁 |
+| 16 | DC-S5 RTOS 不保存 VFP，绝不能用 NEON | 反汇编内核 + 实机 15/15 验证 RTOS 完整保存 `d0..d31` + `FPSCR` | 默认保持 Zero-FPU；重算力插件可 Opt-in `/* S5_ALLOW_NEON */` (`softfp`) |

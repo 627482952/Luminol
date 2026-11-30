@@ -404,9 +404,11 @@ int s5_plugin_init(const S5CoreApi *api) {
     vp_apply_all();
     vp_write_boot_log();
 
-    /* Single teardown hook on dram_sleep power-off (0 video function hooks!) */
+    /* Single teardown hook on dram_sleep power-off + DevLink hot-unload deinit callback */
     (void)s_api->hook_inline(VA_POWER_OFF_DRAM_SLEEP, (void *)vp_hook_power_off,
                              &s_hk_power_off, (void **)&s_next_power_off);
+    if (s_api->register_deinit)
+        (void)s_api->register_deinit(vp_restore_all);
 
     s_api->trace_push('V');
     s_api->log_str("[v_patch] opengate + 4K/C4K/4K-A 400M ALL-I direct RAM patch ready (0 video hooks, 0 UI)\n");

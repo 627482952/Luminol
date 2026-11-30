@@ -39,7 +39,7 @@ import time
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 TOOLS_DIR = Path(__file__).resolve().parent
 DEVKIT_ROOT = TOOLS_DIR.parent
@@ -357,6 +357,7 @@ class OpenVGCanvas:
             0x1104: 0x2000,  # VG_BLEND_MODE
             0x1105: 0x1F01,  # VG_IMAGE_MODE
             0x1110: 3.5,     # VG_STROKE_LINE_WIDTH (non-default sentinel!)
+            0x1112: 0x1800,  # VG_STROKE_JOIN_STYLE (non-default sentinel!)
             0x1130: 1,       # VG_MASKING (enabled sentinel!)
             0x1131: 1,       # VG_SCISSORING (enabled sentinel!)
             0x1170: 1,       # VG_COLOR_TRANSFORM (OpenVG 1.1 enabled sentinel!)
@@ -371,10 +372,14 @@ class OpenVGCanvas:
         self.bound_paints: dict[int, int] = {1: 0x77770001, 2: 0x77770002}
         self.paints: dict[int, dict] = {}
         self.images: dict[int, tuple[int, int, int]] = {}  # handle -> (dram_ptr, w, h) ZERO-COPY!
+        self.fdl_paths: dict[int, tuple[int, str]] = {}    # handle -> (size_px, utf8) official FDL vector paths
         self.next_paint = 0x100
         self.next_img = 0x200
+        self.next_fdl_path = 0x300
         self.path_draws = 0
         self.subimg_draws = 0
+        self.fdl_draws = 0
+        self._pil_fonts: dict[int, ImageFont.ImageFont] = {}
         self.egl_api = 0x30A1        # EGL_OPENVG_API
         self.egl_ctx = 0xCAFE0001    # Active EGLContext handle
         self.egl_draw_surf = 2       # Active EGL draw surface
@@ -388,9 +393,11 @@ class OpenVGCanvas:
         """Simulate camera sleep / eglTerminate wiping ALL OpenVG objects and resetting handle tables."""
         self.paints.clear()
         self.images.clear()
+        self.fdl_paths.clear()
         self.bound_paints = {1: 0x77770001, 2: 0x77770002}
         self.next_paint = 0x100
         self.next_img = 0x200
+        self.next_fdl_path = 0x300
         self.fb[:, :, :] = (0.0, 0.0, 0.0, 1.0)
         if new_ctx is not None:
             self.egl_ctx = new_ctx
@@ -483,10 +490,17 @@ class OpenVGCanvas:
         # Flip bottom-up rows to top-down for framebuffer compositing
         sub_full = np.concatenate(rows, axis=0)[::-1, :, :].astype(np.float32) / 255.0
         m = self.matrices[0x1401]
+        sc_x, sc_y = float(m[0]), float(m[4])
+        dw = max(1, int(round(sw * sc_x)))
+        dh = max(1, int(round(sh * sc_y)))
+        if dw != sw or dh != sh:
+            ys = np.clip((np.arange(dh) * sh) // dh, 0, sh - 1)
+            xs = np.clip((np.arange(dw) * sw) // dw, 0, sw - 1)
+            sub_full = sub_full[ys[:, None], xs[None, :]]
         dx = int(round(m[6]))
-        dy = self.h - int(round(m[7])) - sh
+        dy = self.h - int(round(m[7])) - dh
         cx0, cy0 = max(0, dx), max(0, dy)
-        cx1, cy1 = min(self.w, dx + sw), min(self.h, dy + sh)
+        cx1, cy1 = min(self.w, dx + dw), min(self.h, dy + dh)
         if cx0 >= cx1 or cy0 >= cy1:
             return
         sub = sub_full[cy0 - dy:cy1 - dy, cx0 - dx:cx1 - dx]
@@ -495,6 +509,56 @@ class OpenVGCanvas:
         dst[..., :3] = np.clip(sub[..., :3] + dst[..., :3] * (1.0 - a), 0.0, 1.0)
         dst[..., 3:4] = np.clip(a + dst[..., 3:4] * (1.0 - a), 0.0, 1.0)
         self.subimg_draws += 1
+
+    def _get_pil_font(self, size_px: int):
+        if size_px not in self._pil_fonts:
+            loaded = None
+            for cand, idx in (
+                ("/tmp/NotoSansSC-VF.ttf", 0),
+                ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
+                ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+            ):
+                if os.path.exists(cand):
+                    try:
+                        loaded = ImageFont.truetype(cand, size=max(8, size_px), index=idx)
+                        if hasattr(loaded, "set_variation_by_axes"):
+                            try:
+                                loaded.set_variation_by_axes([450])
+                            except Exception:
+                                pass
+                        break
+                    except Exception:
+                        pass
+            self._pil_fonts[size_px] = loaded if loaded is not None else ImageFont.load_default()
+        return self._pil_fonts[size_px]
+
+    def draw_fdl_path(self, handle: int, rgba_u32: int):
+        assert self.state[0x1130] == 0, "VG_MASKING (0x1130) was NOT disabled before FDL text draw!"
+        assert self.state[0x1131] == 0, "VG_SCISSORING (0x1131) was NOT disabled before FDL text draw!"
+        assert self.state[0x1170] == 0, "VG_COLOR_TRANSFORM (0x1170) was NOT disabled before FDL text draw!"
+        assert handle in self.fdl_paths, f"STALE/RELEASED FDL VGPath handle 0x{handle:X}!"
+        size_px, text = self.fdl_paths[handle]
+        m = self.matrices[0x1400]
+        # Top-left screen coords from vgTranslate(x, surf_h - y_top) + vgScale(1, -1)
+        x = int(round(m[6]))
+        y_top = int(round(self.h - m[7]))
+        r = ((rgba_u32 >> 24) & 0xFF) / 255.0
+        g = ((rgba_u32 >> 16) & 0xFF) / 255.0
+        b = ((rgba_u32 >>  8) & 0xFF) / 255.0
+        a = ( rgba_u32        & 0xFF) / 255.0
+        # Emulate real 0x072A09F0 side-effects: mutates blend/fill/join & binds/destroys temp fill paint
+        self.state[0x1104] = 0x2001
+        self.state[0x1101] = 0x1901
+        self.state[0x1112] = 0x1801
+        self.bound_paints[2] = 0xDEAD0001  # forces caller to rebind its persistent fill paint!
+        img_a = Image.new("L", (self.w, self.h), 0)
+        dr = ImageDraw.Draw(img_a)
+        dr.text((x, y_top), text, fill=255, font=self._get_pil_font(size_px))
+        mask = np.asarray(img_a, dtype=np.float32) / 255.0
+        if np.any(mask > 0.0):
+            rgba = np.array([r, g, b, a], dtype=np.float32)
+            self._composite_straight(mask, rgba, 0, 0, self.w, self.h)
+        self.fdl_draws += 1
 
     def save_png(self, path: Path, crop: tuple[int, int] | None = None):
         fb = self.fb[:crop[1], :crop[0], :] if crop is not None else self.fb
@@ -547,6 +611,8 @@ def enable_normal_mmu(g: GDB, l1_addr: int = 0x0A004000, stub_addr: int = 0x0A00
     g.wreg(15, stub_addr)
     g.cont()
     assert (g.rreg(15) & ~1) == (trap & ~1)
+    # Seed real Panasonic postboot1 global FDL font engine context pointer @ 0x0B14BF4C
+    g.wmem(0x0B14BF4C, struct.pack("<I", 0x0AC0ECAC))
 
 
 def run_thumb(g: GDB, pc: int, sp: int, stop_addrs: set[int], handlers: dict[int, callable],
@@ -580,8 +646,8 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         "orig_key": 0, "orig_phys": 0, "vg_clears": 0, "pb3_get_desc": 0,
         "pb3_get_desc_low": 0, "pb3_get_desc_high": 0,
         "commit_ui": 0, "orig_online_manual": 0, "orig_phys_disp": 0,
-        "dly_tsk": 0, "dly_ms": 0, "fs_seek": 0, "lv_lut_apply": 0, "audio_play": 0,
-        "power_off_dram_sleep": 0,
+        "dly_tsk": 0, "dly_ms": 0, "fs_seek": 0, "fs_mkdir": 0, "lv_lut_apply": 0, "audio_play": 0,
+        "power_off_dram_sleep": 0, "orig_ui_heartbeat": 0,
     }
     canvas = vg if vg is not None else OpenVGCanvas(960, 640)
 
@@ -702,6 +768,33 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         m = canvas.matrices[int(canvas.state[0x1100])]
         m[6] += u32_to_f32(g.rreg(0))
         m[7] += u32_to_f32(g.rreg(1))
+
+    def vg_scale(g: GDB):
+        m = canvas.matrices[int(canvas.state[0x1100])]
+        sx, sy = u32_to_f32(g.rreg(0)), u32_to_f32(g.rreg(1))
+        m[0] *= sx; m[1] *= sx
+        m[3] *= sy; m[4] *= sy
+
+    def text_create_path(g: GDB):
+        desc_p, utf8_p = g.rreg(0), g.rreg(1)
+        desc = g.rmem(desc_p, 12)
+        size_px = desc[0] if desc[0] else 24
+        raw = g.rmem(utf8_p, 128).split(b"\x00", 1)[0]
+        text = raw.decode("utf-8", errors="replace")
+        ph = canvas.next_fdl_path; canvas.next_fdl_path += 1
+        canvas.fdl_paths[ph] = (size_px, text)
+        g.wreg(0, ph)
+
+    def text_release_path(g: GDB):
+        ph = g.rreg(0)
+        if canvas.strict_handles:
+            assert ph in canvas.fdl_paths, f"STALE/DOUBLE-RELEASE FDL VGPath 0x{ph:X}!"
+        canvas.fdl_paths.pop(ph, None)
+
+    def text_draw_path(g: GDB):
+        _desc_p, ph, rgba = g.rreg(0), g.rreg(1), g.rreg(2)
+        canvas.draw_fdl_path(ph, rgba)
+        g.wreg(0, 0)
 
     def vg_setf(g: GDB):
         canvas.state[g.rreg(0)] = u32_to_f32(g.rreg(1))
@@ -845,6 +938,7 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         0x06432F00: fs_read,
         0x067302D4: fs_write,
         0x067DA160: fs_close,
+        0x065C6CFC: inc("fs_mkdir", 0),
         0x066C23E8: rtos_dly_tsk,
         0x066AE6BC: lv_lut_apply,
         0x06479B38: inc("audio_play", 0),
@@ -860,6 +954,7 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         0x065D9306: vg_load_mat,
         0x065D931E: vg_get_mat,
         0x065D934E: vg_translate,
+        0x065D936A: vg_scale,
         0x065D93BA: vg_setf,
         0x065D93D6: vg_seti,
         0x065D93F2: vg_setfv,
@@ -877,7 +972,11 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         0x065DA76E: vg_draw_subimg,
         0x065DA884: vg_draw_path_dmp,
         0x065DA992: vg_create_std_img,
+        0x072A09B6: text_create_path,
+        0x072A09BE: text_release_path,
+        0x072A09F0: text_draw_path,
         0x0683291C: inc("commit_ui", None),
+        0x06832C1C: inc("orig_ui_heartbeat", None),
         0x068A35A6: inc("orig_online_manual", None),
         0x066C1B4C: lambda g: None,     # OSD cache addr passthrough (returns r0 unchanged)
         0x06643680: inc("orig_key", None),
@@ -894,13 +993,20 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
 
 
 def read_ledger(g: GDB, ledger_addr: int) -> dict:
-    raw = g.rmem(ledger_addr, 80 + 4 * 56)
+    raw = g.rmem(ledger_addr, 80 + 16 * 56)
     magic, list_found, list_drive, listed, loaded, failed, trace_len, _, _, arena_used, trace_raw = struct.unpack_from("<I8BI64s", raw, 0)
     trace = trace_raw[:trace_len].decode("ascii", errors="replace")
     recs = []
-    for i in range(min(listed, 4)):
+    for i in range(min(listed, 16)):
         r_name, load_base, pl_sz, bss_sz, crc, init_rc, status, _, _, _ = struct.unpack_from("<32s4Ii4B", raw, 80 + i * 56)
-        recs.append({"name": r_name.split(b"\x00", 1)[0].decode("ascii", errors="replace"), "status": status})
+        recs.append({
+            "name": r_name.split(b"\x00", 1)[0].decode("ascii", errors="replace"),
+            "load_base": load_base,
+            "payload_size": pl_sz,
+            "bss_size": bss_sz,
+            "init_rc": init_rc,
+            "status": status,
+        })
     return {
         "magic": magic, "list_found": list_found, "list_drive": list_drive,
         "listed_count": listed, "loaded_count": loaded, "failed_count": failed,
@@ -1311,7 +1417,7 @@ def main() -> None:
             assert ust["visible"] == 1 and ust["open_count"] == 1 and c["orig_online_manual"] == 0
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg_def_pre
-            assert len(canvas.paints) == 2 and len(canvas.images) == 1
+            assert len(canvas.paints) == 2 and len(canvas.images) == 0 and len(canvas.fdl_paths) == 0 and canvas.fdl_draws > 0
             assert_inside_lcd_960x640("default_lut17")
             canvas.save_png(out_png_dir / "lut17_ui.png", crop=(960, 640))
 
@@ -1329,7 +1435,7 @@ def main() -> None:
             paints_f1, imgs_f1 = len(canvas.paints), len(canvas.images)
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg_def_pre
-            assert len(canvas.paints) == paints_f1 and len(canvas.images) == imgs_f1, "GPU handle leak!"
+            assert len(canvas.paints) == paints_f1 and len(canvas.images) == imgs_f1 and len(canvas.fdl_paths) == 0, "GPU handle leak!"
             assert_inside_lcd_960x640("default_global")
 
             def_gate(0x10)

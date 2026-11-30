@@ -21,11 +21,24 @@
  *     strictly match LIST.TXT line order!
  * ============================================================================ */
 
-#define S5_PLUGIN_HDR_MAGIC       0x31503553u  /* "S5P1" */
-#define S5_PLUGIN_ABI_MAJOR       2u
-#define S5_PLUGIN_ARENA_ADDR      0x07208000u
-#define S5_PLUGIN_ARENA_SIZE      0x0005F000u  /* ~380 KB RWX */
-#define S5_PLUGIN_MAX_COUNT       16u
+#define S5_PLUGIN_HDR_MAGIC        0x31503553u  /* "S5P1" */
+#define S5_PLUGIN_ABI_MAJOR        2u
+#define S5_PLUGIN_ARENA_ADDR       0x07205000u  /* Arena 0 primary: 392 KB RWX (0x07205000..0x07266FFF) */
+#define S5_PLUGIN_ARENA_SIZE       0x00062000u
+#define S5_PLUGIN_ARENA1_ADDR      0x07140000u  /* Arena 1 core-tail: 512 KB contiguous RWX (0x07140000..0x071BFFFF) */
+#define S5_PLUGIN_ARENA1_SIZE      0x00080000u
+#define S5_DEVLINK_STAGE_ADDR      0x071C0000u  /* DevLink USB RX staging buffer: 256 KB (0x071C0000..0x071FFFFF) */
+#define S5_DEVLINK_STAGE_SIZE      0x00040000u
+#define S5_PLUGIN_ARENA2_ADDR      0x070DD000u  /* Arena 2 pre-gate cave: 108 KB RWX (0x070DD000..0x070F7FFF) */
+#define S5_PLUGIN_ARENA2_SIZE      0x0001B000u
+/* Real-HW verified 07_postboot3 tail cave (0x079FC000..0x07EE6FFF, 4.92 MiB RW, 0B NAND patch) */
+#define S5_CAVE_SFX_POOL_ADDR      0x079FC000u  /* 3.50 MiB (3,670,016 B): 28-slot native 48 kHz SFX pool */
+#define S5_CAVE_SFX_POOL_SIZE      0x00380000u
+#define S5_CAVE_MENUBG_POOL_ADDR   0x07D7C000u  /* 1.42 MiB (1,486,848 B): Luminol menu wallpaper pixel pool */
+#define S5_CAVE_MENUBG_POOL_SIZE   0x0016B000u
+#define S5_PLUGIN_ARENA_SEG_COUNT  3u
+#define S5_PLUGIN_ARENA_TOTAL_SIZE (S5_PLUGIN_ARENA_SIZE + S5_PLUGIN_ARENA1_SIZE + S5_PLUGIN_ARENA2_SIZE) /* 1,012 KB */
+#define S5_PLUGIN_MAX_COUNT        16u
 #define S5_PLUGIN_NAME_MAX        32u
 #define S5_PLUGIN_TRACE_MAX       64u
 
@@ -36,6 +49,7 @@
 #define S5_PLG_ERR_OOM            4u
 #define S5_PLG_ERR_RELOC          5u
 #define S5_PLG_ERR_INIT           6u
+#define S5_PLG_UNLOADED           7u
 
 /* 32-byte header at offset 0 of every *.s5p file:
  *   [S5PluginHeader (32 B)] [payload (payload_size B, 4B-aligned)] [relocs (reloc_count * 4 B)]
@@ -113,9 +127,12 @@ typedef struct {
     int         (*kv_del)(S5KvHandle h, const char *key);
     int         (*kv_clear_self)(S5KvHandle h);
     int         (*kv_flush)(void);
+    /* Hot-Reload lifecycle extension (check struct_size in older ABI v2 plugins) */
+    int         (*register_deinit)(void (*deinit_fn)(void));
 } S5CoreApi;
 
-typedef int (*s5_plugin_init_fn)(const S5CoreApi *api); /* return 0=ok */
+typedef int  (*s5_plugin_init_fn)(const S5CoreApi *api); /* return 0=ok */
+typedef void (*s5_plugin_deinit_fn)(void);
 
 typedef struct {
     char     name[S5_PLUGIN_NAME_MAX];
@@ -144,9 +161,14 @@ typedef struct {
 
 extern S5PluginLedger g_plugin_ledger;
 
-void s5_plugin_mgr_init(const S5CoreApi *api);
-int  s5_plugin_mgr_load_list(void);
-void s5_plugin_trace_push(char tag);
-void s5_plugin_trace_clear(void);
+void     s5_plugin_mgr_init(const S5CoreApi *api);
+int      s5_plugin_mgr_load_list(void);
+int      s5_plugin_register_deinit(s5_plugin_deinit_fn deinit_fn);
+int      s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_len,
+                            uint32_t *out_slot, uint32_t *out_load_base, int32_t *out_init_rc);
+int      s5_plugin_unload(const char *name);
+uint32_t s5_plugin_arena_free_bytes(void);
+void     s5_plugin_trace_push(char tag);
+void     s5_plugin_trace_clear(void);
 
 #endif /* S5_PLUGIN_ABI_H */

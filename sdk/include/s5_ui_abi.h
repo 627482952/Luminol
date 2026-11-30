@@ -91,6 +91,8 @@ typedef enum {
 #define S5_UI_KEY_DIAL_L          16u        /* Top Front/Rear Dial CCW (step -1 in list / up in rail) */
 #define S5_UI_KEY_DIAL_R          17u        /* Top Front/Rear Dial CW  (step +1 in list / down in rail) */
 #define S5_UI_KEY_SET             58u
+#define S5_UI_KEY_OPEN_PANEL      0x100u     /* DevLink synthetic action: open Luminol panel */
+#define S5_UI_KEY_CLOSE_PANEL     0x101u     /* DevLink synthetic action: close Luminol panel */
 
 /* Declarative UI item descriptor passed to api->ui_register_item() */
 typedef struct S5UiItemSpec {
@@ -354,6 +356,8 @@ void       s5_ui_close(int save_cfg);
 
 /* Input & Dynamic Refresh entrypoints (also directly callable by tests) */
 int        s5_ui_handle_key(uint32_t key);
+void       s5_ui_inject_key(uint32_t key);
+int        s5_ui_drain_injected_key(void);
 void       s5_ui_on_poll_tick(uint32_t elapsed_ms);
 int        s5_ui_cfg_load(void);
 int        s5_ui_cfg_save(void);

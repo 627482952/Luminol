@@ -1,136 +1,74 @@
-# lumix-s5-devkit (ABI v3 — Clean-Slate Chained Dynamic Hook + Explicit `LIST.TXT` Plugin System)
+# Luminol — 松下 LUMIX DC-S5 扩展固件与热插拔插件套件
 
-基于内置 [safe-updater/](safe-updater/README.md)（机内 Safe-To-Flash 硬门禁 v2 与防变砖校验器）从零干净构建的 **Panasonic Lumix DC-S5 (MC801) V2.9** 现代 C 开发套件。
+**Luminol** 是为 **Panasonic LUMIX DC-S5（含 DC-S5D，官方固件 V2.90）** 打造的模块化扩展固件套件。你只需刷入一次轻量级防变砖底座，之后所有功能都运行在 **SD 卡上的独立插件** 中——日常增删功能或升级无需再次刷机，**拔掉 SD 卡立即 100% 回到原厂系统**。
 
-## 文档导航
+---
 
-| 文档 | 定位与核心内容 |
-| :--- | :--- |
-| [docs/PLUGIN_LIFECYCLE_GUIDE.md](docs/PLUGIN_LIFECYCLE_GUIDE.md) | **新手入门与全生命周期构建手册**：依赖安装、插件代码模板、5 门禁构建命令、SD 卡部署与卸载演进 |
-| [docs/DEVKIT_ENGINEERING_GUIDE.md](docs/DEVKIT_ENGINEERING_GUIDE.md) | **核心工程开发手册**：15 条实机铁律、休眠/关机生命周期、视频/Open Gate、ISP LUT/CDU 直出 JPEG、NEON Opt-in 与 16 条历史踩坑总录 |
-| [docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md](docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md) | **DC-S5 硬件特性与原生固件架构参考**：SoC/多核/协处理器、MMU、外设 MMIO、UPD-v2 48 分区、启动链与原生子系统实现 |
-| [docs/TESTING_AND_QEMU_GUIDE.md](docs/TESTING_AND_QEMU_GUIDE.md) | **测试工作流与双层 QEMU 仿真指南（L0～L3）**：`doctor` / `check_docs`、L2 HLE vs L3 `pvc03v` 互补分工、命令速查与失败取证排障 |
-| [docs/VPATCH_OPENGATE_PITFALLS.md](docs/VPATCH_OPENGATE_PITFALLS.md) | **6K Open Gate 与高码率踩坑总录**：Lumix Tool 19-halfword 原地写内存方案、6 大实机踩坑根因、4K vs 6K 编码器/VCL 池对比与开发红线 |
-| [FIRMWARE_FEATURES.md](FIRMWARE_FEATURES.md) | DevKit 分层内存映射、Hook/插件/KV 基础设施功能定义 |
-| [qemu/README.md](qemu/README.md) | **L3 全启动链硬件级 QEMU (`pvc03v`)**：QEMU 8.2.2 编译补丁、零私有 dump 镜像构建与 VNC/QMP 交互手册 |
-| [safe-updater/docs/SPEC.md](safe-updater/docs/SPEC.md) | Safe-Updater v2 防变砖校验、23 硬锁分区与 47 保护区规范 |
+## 核心功能亮点
 
-## 核心架构
+| 功能模块 | 带来的机身体验 | 默认状态 |
+| :--- | :--- | :---: |
+| **实时 3D LUT 直出与监看 (`lut17`)** | 用附带工具将 `.cube` 转换为 `.S5L`，支持 **17³ / 33³ 机内直出 JPEG**（零电脑后期）、实时取景画面同步预览、滤镜强度调节与可选复古日期水印 | 默认开启 |
+| **视频规格与时长解锁 (`v_patch`)** | 无头原地内存补丁（0 视频函数 Hook，关机/卸载自动还原）：解除录制时长限制，开放 **6K Open Gate (`5952×3968 23.98p`) / 5.9K (`5888×3312 23.98p`)** 与 **6 组 4K/C4K/4K-A 400M 4:2:2 10-bit ALL-I** | 默认开启 |
+| **自定义机身提示音与对焦静音 (`sfx`)** | 管理全部 28 个机身提示音槽位：一键安全关闭对焦音，或放自定义 48 kHz `.WAV` 替换开关机/菜单提示音（3.50 MiB 流式扩展池） | 可选开启 |
+| **官方菜单自定义壁纸 (`menu_bg`)** | 为官方松下深色菜单注入 `960×640` 自定义壁纸（[`tools/make_bg.py`](tools/make_bg.py) 转换 `.S5B` 放入 `BG\`），支持半透明磨砂斑马纹条目、NEON 极速混合与 LiveView 零功耗自动停用 | 可选开启 |
+| **原生风格中文菜单 (`Luminol`)** | 直接在机身 **「设置（扳手）→ 其他 → `Luminol`」** 打开全中文控制面板，复用相机原生矢量字库，支持拨轮、摇杆与按键完整操控 | 内置 |
+| **安全可逆的热插拔体验** | 底座仅刷一次；更换或更新 SD 卡插件后**正常开关机即热生效（免拔电池）**；内置异常重启自动熔断与离线救砖兜底 | 内置 |
 
-1. **NAND 底座（刷机一次，永不重刷，`47/48` 分区与官方 V2.9 0 字节差异）**
-   - `0x070F8000..0x070F9FFF` (8 KB)：**完全锁定**的 [Safe-Updater v2](safe-updater/docs/SPEC.md) 机内 Safe-To-Flash 刷前硬门禁（5,144 B，原封不动；通道 4 与附件 UPD v2 自动直通）。
-   - `0x070FA000..0x070FBFFF` (8 KB)：**984 B 极简 Stage-1 引导器**（纯 C 零内联汇编、零硬编码业务 Hook），仅在 `03_program.bin` 中放置 2 个透明触发点（`0x064759C6` 与 `0x06642F5C`），负责带 CRC32 校验与 `0x07202000` 连续崩溃熔断地热加载 `A:\S5_DK.BIN`（或 `B:\S5_DK.BIN`）。
-   - `07_postboot3.bin`、`05_postboot1.bin`、`20_osdover.bin` 在 NAND 中 **0 字节改动**，跨地址域 Hook 与菜单改名均在运行时动态挂载。
+---
 
-2. **SD 卡 Stage-2 核心运行时 (`A:\S5_DK.BIN` @ `0x07100000`)**
-   - **尾插双向链表动态链式 Hook 引擎 (`sdk/src/s5_hook.c`)**：
-     - 同一目标地址（无论是 `s5_hook_inline` 还是 `s5_hook_bl`，含跨地址域 `07_postboot3`）支持多个插件依次链式挂载。
-     - 采用 **尾插法 (Tail-Append)**：先启动的 Mod 位于链头，后启动的 Mod 追加到链尾，链尾指向原厂蹦床/原函数。
-     - 执行顺序严格保证：`目标函数 -> Mod 1 -> Mod 2 -> ... -> 原厂实现`（完全等价于 `LIST.TXT` 行序）。
-     - 支持 O(1) 摘除任意节点（链头 / 链中 / 链尾）；当链清空时，自动原位恢复 100% 原厂机器码并释放蹦床槽位。
-     - 内置 **49 区间硬件红线防火墙**（47 个 Safe-Updater v2 核心保护区 + `0x070F8000` 刷前门禁 + `0x070FA000` 引导器）和 **Thumb-16/32 PC 相对指令安全分析器**。
-   - **严格显式 `LIST.TXT` 可重定位插件加载器 (`sdk/src/s5_plugin_mgr.c`)**：
-     - 仅读取 `A:\MODS\LIST.TXT`（回退 `B:\MODS\LIST.TXT`），支持 UTF-8 BOM、`#` 注释、空白裁剪、去重、路径穿越拦截。
-     - **严禁目录自动扫描**：未在 `LIST.TXT` 中显式列出的 `.s5p` 文件**绝不加载**；不存在 `LIST.TXT` 时加载 0 个插件。
-     - 单个插件损坏（如 CRC32 失败）会记录错误并跳过，不阻塞后续合法插件加载。
+## 相机用户快速上手
 
-3. **独立可重定位插件 (`A:\MODS\*.s5p`, `"S5P1"` 格式)**
-   - 链接基址 `0x00000000`，通过 `-mword-relocations -Wl,--emit-relocs` 编译并自动审计全量重定位表（仅允许 PC 相对重定位和 `R_ARM_ABS32` / `R_ARM_TARGET1`）。
-   - 加载器将其载入 `0x07208000..0x07266FFF`（~380 KB RWX 插件竞技场），逐项完成 IEEE CRC32 校验、基址重定位、`bss` 清零、4 核 I-Cache 同步（`ICIALLUIS`），并按 `LIST.TXT` 顺序调用 `s5_plugin_init(const S5CoreApi *api)`。
+### 1. 适用机型与准备
+- **适用设备**：Panasonic LUMIX DC-S5 / DC-S5D（官方 V2.90 固件）。
+- **必备物品**：满电原厂电池（电量 `>= 80%`）、SD 卡（FAT32 或 exFAT）、USB 数据线（仅首次解锁底座需要一次）。
 
-## SD 卡部署结构（⚠️ 强制 FAT32 严格 8.3 文件名规范）
+### 2. 新机首次安装（仅需一次）
+首次从官方 V2.90 安装底座固件前，工具会强制先备份你的 **机身唯一出厂校准数据（EEPROM）**，并通过安全校验与纯内存解锁引导你从相机官方菜单完成刷入。
 
-> **[!IMPORTANT] 松下 FAT32 严格 8.3 文件名硬规范（实机反汇编实证）**  
-> 松下 V2.9 固件的 `s5_fw_fs_open`（`0x067DC0D4`）在 **FAT32** SD 卡（包含所有 `<= 32 GB` SDHC 卡）上会进入 FAT32 分支 `0x067DBF38` 并调用短文件名校验器 **`0x06678908`**（**不支持 VFAT 长文件名 LFN**）：
-> - `0x0667891C: cmp r4, #8` → **主文件名 `> 8` 字符**直接返回错误码 **`0xA402`**；
-> - `0x06678922: cmp r3, #4` → **扩展名 `> 3` 字符**直接返回错误码 **`0xA402`**；
-> - 仅 **exFAT**（`>= 64 GB` SDXC，`0x067DC15C -> 0x067DB28A`）允许长文件名。
->
-> **铁律**：本项目所有经相机文件系统访问的目录名与文件名（运行时、配置、日志、插件 `.s5p` 及插件读写的数据文件）**必须严格满足 ASCII 8.3 规范**（主名 `1..8` 字符，扩展名 `<= 3` 字符，仅限 `[A-Za-z0-9_-]`，严禁中文与空格）。`tools/build_devkit.py` Gate 3 与 `tools/verify_qemu.py` 均已强制拦截超长文件名。
+👉 **完整图文步骤、备份命令与应急救砖请直接阅读：[`新机部署与应急救砖指南`](docs/NEW_CAMERA_DEPLOY_GUIDE.md)**
 
-```text
-SD 卡根目录 (槽 1: A:\ 或 槽 2: B:\)
-├── S5_DK.BIN              # Stage-2 核心运行时 (out/S5_DK.BIN)
-├── S5_UD_A.BIN            # 自动生成的统一 KV A/B 持久数据槽 A（8.3 规范）
-├── S5_UD_B.BIN            # 自动生成的统一 KV A/B 持久数据槽 B（8.3 规范）
-├── S5_DK.LOG              # 自动生成的启动诊断日志（8.3 规范）
-└── MODS\
-    ├── LIST.TXT           # 严格显式启动顺序与链式 Hook 顺序 (out/mods/LIST.TXT)
-    ├── lut17.s5p          # [默认启用] 17³ 直出 JPEG LUT + 监看同步 + 时间水印
-    ├── v_patch.s5p        # [默认启用] 视频不限时 + 5.4K/5.9K/ALL-I/码率解锁
-    ├── sfx.s5p            # [可选] 28 槽自定义 WAV 提示音 + DMA-Safe 对焦静音（默认注释）
-    └── neontst.s5p        # [可选] NEON/VFPv4 硬件自检（默认在 LIST.TXT 注释）
-```
+### 3. 日常使用、开关插件与热更新
+- **打开菜单**：插好配完的 SD 卡开机，进入 **MENU → 设置（扳手图标）→ 其他 → `Luminol`**。
+- **导入自定义 LUT / 提示音**：
+  - 将电脑上的 `.cube` 滤镜用 [`tools/bake_s5l.py`](tools/bake_s5l.py) 转换为短文件名 `.S5L`（如 `001.S5L`）放入 SD 卡 `LUT\` 目录即可在机内选用；
+  - 开启 `sfx` 后可将 16-bit `.WAV` 命名为 `00.WAV`～`27.WAV` 放入 SD 卡 `SFX\` 目录自定义对应提示音。
+- **开关或排序插件**：编辑 SD 卡中的 `MODS\LIST.TXT`，每行写一个想启用的插件文件名（加 `#` 注释即可停用，上下调换顺序即可改变菜单排序）。
+- **一键热更新 SD 卡**：后续升级新版本无需再刷机身固件，直接同步 SD 卡后正常开关机即可生效（不覆盖你的照片、LUT 与 KV 配置）：
+  ```bash
+  # 默认同步 S5_DK.BIN 与全部插件并保留现有 LIST.TXT（如需启用提示音可追加 --enable-sfx）
+  python3 tools/deploy_sd.py sync-mods --target /path/to/sd_card
+  ```
+- **一键恢复原厂**：
+  - 临时恢复：直接拔掉含插件的 SD 卡（或重命名 `S5_DK.BIN`），重启即 100% 原厂；
+  - 彻底刷回官方 V2.90：底座刷完后机身显示 `Ver.2.0`，直接把官方 `S5___V29.bin` 放入 SD 卡按常规菜单更新即可一键刷回。
 
-`LIST.TXT` 示例（自上而下决定启动顺序与链式 Hook 执行顺序）：
+---
 
-```text
-# 仅此处显式列出的插件会被加载，且 Hook 执行顺序严格按行序自上而下
-lut17.s5p
-v_patch.s5p
-# neontst.s5p
-```
+## 安全保护与两条使用须知
 
-## 常用构建与强制 5 门禁验证命令
+Luminol 在 PC 端与相机机内均内置了 **Safe-Updater 防变砖硬门禁**，严格锁定引导链、外部充电芯片与全部出厂校准分区，同时完整保留相机底层的离线救砖通道（详见 [`safe-updater/README.md`](safe-updater/README.md)）。
 
-```bash
-# 安装 Python 依赖（capstone / pyelftools / Pillow / numpy）
-pip install -r requirements.txt
+使用前请牢记两条铁律：
+1. **保持 SD 卡短文件名**：相机对 `<= 32 GB` 的 FAT32 存储卡仅支持传统 8.3 短文件名（主名 `<= 8` 字符、后缀 `<= 3` 字符、仅英文数字与下划线，如 `S5_DK.BIN`、`MY_LUT.S5L`）。
+2. **严禁放入 `MC801e.upd`**：切勿在任何 SD 卡根目录放置名为 `MC801e.upd` 的文件；通道 4 离线救砖仅使用 `MC801.upd` 且必须使用满电原厂电池。
 
-# 首次从官方原厂 S5___V29.bin 一键构建 Safe-Updater v2 基线 + DevKit 底座 + Core + 全部 .S5P 插件并跑完 5 道门禁
-python tools/build_devkit.py --official <path/to/S5___V29.bin>
+---
 
-# 已有 build/S5___V29_SAFE_UPDATER_V2.bin 时，全量构建底座固件 + Core 运行时 + 全部 .S5P 插件，并自动跑完 5 道门禁 + QEMU 14 场景验证
-python tools/build_devkit.py
+## 面向开发者与 AI Agent
 
-# 构建并同时跑完 L2 插件专项 QEMU 套件（或用 --all-tests 额外串联 L3 pvc03v）
-python tools/build_devkit.py --with-plugin-tests
-python tools/build_devkit.py --all-tests
+如果你想编写自定义 `.s5p` 插件、修改核心运行时与 UI 框架、运行本地 QEMU 虚拟相机测试，或查阅 DC-S5 硬件/固件底层逆向资料，请移步开发者文档体系（采用单一权威源架构，**按需只读对应 1 篇**）：
 
-# 日常迭代（不重打 90MB NAND 固件，仅重编 S5_DK.BIN 与 plugins/*.c -> *.s5p，仍强制跑全量验证）
-python tools/build_devkit.py --mod-only
+- **🚀 开发者与 AI Agent 统一入口（推荐先读）**：[`AGENTS.md`](AGENTS.md) — 仓库目录、三层架构、内存简表、8 条红线、构建与测试门禁命令
+- **🔌 写一个新插件（新手实战）**：[`docs/PLUGIN_LIFECYCLE_GUIDE.md`](docs/PLUGIN_LIFECYCLE_GUIDE.md) — 零字体依赖编译环境、插件完整模板、UI/弹窗/KV API、SD 目录与错误码
+- **⚡ USB-C PTP 零拔卡热加载与实时调试（DevLink）**：[`docs/DEVLINK_USB_PTP.md`](docs/DEVLINK_USB_PTP.md) — `PC (Tether)` 联机配置、Linux udev 免 `sudo` 规则、`s5_dev.py` 命令速查与 `0x9D01..0x9D0B` 协议规范
+- **🛠️ 核心工程、铁律与领域剧本**：[`docs/DEVKIT_ENGINEERING_GUIDE.md`](docs/DEVKIT_ENGINEERING_GUIDE.md) — 权威内存地图、15 条硬件铁律、Hook/OpenVG/FDL/休眠与关机生命周期、视频/LUT/CDU/NEON 实战与 16 条历史踩坑录
+- **🎬 6K Open Gate 与 400M ALL-I 视频解锁踩坑总录**：[`docs/VPATCH_OPENGATE_PITFALLS.md`](docs/VPATCH_OPENGATE_PITFALLS.md) — 原地直接写内存架构、6 大实机踩坑根因、4K ALL-I vs 6K HEVC 编码器/VCL 池对比与开发红线
+- **📐 ABI 线格式与系统接口参考**：[`FIRMWARE_FEATURES.md`](FIRMWARE_FEATURES.md) — `S5DK`/`S5P1` 二进制头、`S5CoreApi` 全量 vtable、状态/错误码与内置插件规格
+- **🧪 自动化测试与双层 QEMU 仿真**：[`docs/TESTING_AND_QEMU_GUIDE.md`](docs/TESTING_AND_QEMU_GUIDE.md) · [`qemu/README.md`](qemu/README.md) — L0–L3 验证金字塔、9 大 QEMU 套件与 `pvc03v` 全启动链模型
+- **🔬 硬件架构与原生固件符号字典**：[`docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md`](docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md) — SoC、MMU、MMIO、UPD-v2 48 分区、启动链与已核验固件地址
+- **🛡️ 防变砖安全规范（Safe-Updater v2.1）**：[`safe-updater/docs/SPEC.md`](safe-updater/docs/SPEC.md) — 23 硬锁分区、48 核心保护区与机内硬门禁实现细节
 
-# 仅复核现有产物（Safe-Updater v2 --strict + QEMU 14 场景仿真）
-python tools/build_devkit.py --verify-only
+---
 
-# L0 极速预检 & 多层级 QEMU 编排（详细工作流与取证排障见 docs/TESTING_AND_QEMU_GUIDE.md）
-python tools/doctor.py
-python tools/run_qemu_suite.py --list
-python tools/run_qemu_suite.py --tier l2       # 快速 HLE 全套 (core + neon + vpatch + lut17 + sfx)
-python tools/run_qemu_suite.py                 # L2 + L3 pvc03v 全量编排（失败自动打包取证）
-
-# 单独使用内置 Safe-Updater v2 工具链（构建纯净防变砖固件 / 校验任意固件 / 生成单 bit 拦截测试包）
-node safe-updater/tools/build_s5_v29_safe_updater.mjs --official <S5___V29.bin> --out build/S5___V29_SAFE_UPDATER_V2.bin
-node safe-updater/tools/verify_s5_v29_flash_safety.mjs out/S5___V29_DEVKIT_BASE.bin --strict
-node safe-updater/tools/make_1bit_reject_test.mjs --in build/S5___V29_SAFE_UPDATER_V2.bin --out build/S5___V29_TEST_CH4_1BIT_REJECT.bin
-```
-
-> 工具链路径默认按 `环境变量 (S5_ARM_BIN / S5_QEMU / S5_FONT_PATH) -> 系统 PATH -> 常见默认目录` 自动探测，也可通过 `--arm-bin`、`--qemu`、`--font` 参数显式覆盖。
-
-内置 Safe-Updater v2 详细用法与硬件安全规范请参阅 [safe-updater/README.md](safe-updater/README.md) 与 [safe-updater/docs/SPEC.md](safe-updater/docs/SPEC.md)。
-
-## 编写新插件
-
-在 `plugins/` 目录下新建 `my_mod.c`（⚠️ 文件名主干长度必须 **`<= 8` ASCII 字符**，例如 `my_mod.c` -> `my_mod.s5p`），仅需 `#include "s5_plugin_abi.h"` 并实现 `s5_plugin_init(const S5CoreApi *api)`：
-
-```c
-#include "s5_plugin_abi.h"
-
-typedef uint32_t (*egl_swap_fn)(uint32_t dpy, uint32_t surf);
-static const S5CoreApi *s_api = 0;
-static egl_swap_fn      s_next_egl = 0;
-static S5HookId         s_hook_id = S5_HOOK_INVALID_ID;
-
-static uint32_t my_egl_swap(uint32_t dpy, uint32_t surf) {
-    /* 前置逻辑... */
-    return s_next_egl ? s_next_egl(dpy, surf) : 0u; /* 传递给 LIST.TXT 下一插件或原厂 */
-}
-
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    s_api = api;
-    return api->hook_inline(0x064C3CDAu, (void *)my_egl_swap, &s_hook_id, (void **)&s_next_egl);
-}
-```
-
-运行 `python tools\build_devkit.py --mod-only` 即可自动生成 `out/mods/my_mod.s5p` 并通过 FAT32 8.3 文件名门禁、零 FPU、零 ARM-BLX、栈预算、重定位表白名单与 QEMU 全套验证；最后将其文件名加入 SD 卡的 `A:\MODS\LIST.TXT` 即可按指定顺序生效。
+> **免责声明**：本项目仅供个人学习、硬件研究与合法设备定制。尽管内置多层静态审计、机内硬门禁与离线救砖通道，刷写固件仍存在固有风险，请务必使用满电原厂电池并在操作前完成 EEPROM 备份。

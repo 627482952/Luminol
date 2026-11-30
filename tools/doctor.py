@@ -32,7 +32,6 @@ DEVKIT_ROOT = TOOLS_DIR.parent
 sys.path.insert(0, str(TOOLS_DIR))
 
 import check_docs  # noqa: E402
-import gen_font_pack  # noqa: E402
 from qemu_common import (  # noqa: E402
     find_default_qemu,
     qemu_capabilities,
@@ -45,7 +44,7 @@ S5_DK_ABI = 3
 S5_PLG_MAGIC = 0x31503553  # "S5P1"
 S5_PLG_ABI = 2
 MOD_LOAD_VA = 0x07100000
-MOD_CODE_LIMIT = 0x00100000
+MOD_CODE_LIMIT = 0x00040000
 MOD_CODE_WARN_FREE = 16384
 FAT32_83_STEM_RE = re.compile(r"^[A-Za-z0-9_-]{1,8}$")
 
@@ -116,18 +115,8 @@ def _check_env(qemu_override: Path | None) -> list[dict]:
         tier_str = caps["tiers"] if caps["has_pvc03v"] else f"{caps['tiers']}; run ./qemu/build_qemu.sh for L3 pvc03v"
         add("env.qemu", "PASS", f"{qemu_bin} ({caps['version'] or 'ok'}) [{tier_str}]")
 
-    # 6. Font detection & TTC 1 MiB budget warning
-    font_path = next((p for p in gen_font_pack.candidate_font_paths() if p and p.exists()), None)
-    if font_path is None:
-        add("env.font", "WARN", "no default CJK font auto-detected (pass --font or set S5_FONT_PATH)")
-    elif font_path.suffix.lower() in (".ttc", ".otc"):
-        idx = gen_font_pack._pick_ttc_sc_index(font_path, 27)
-        add(
-            "env.font", "WARN",
-            f"{font_path} [index={idx}]; static TTC glyphs can exceed S5_DK.BIN 1 MiB MOD_CODE — prefer NotoSansSC-VF.ttf",
-        )
-    else:
-        add("env.font", "PASS", str(font_path))
+    # 6. Font backend (native official FDL vector font in 05_postboot1 — zero TTF build dependency!)
+    add("env.font", "PASS", "Native DC-S5 V2.90 FDL vector font (05_postboot1 @ 0x072A09B7; 0 TTF deps)")
 
     return results
 

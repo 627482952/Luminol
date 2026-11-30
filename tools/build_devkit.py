@@ -98,7 +98,7 @@ BOOT_ENV_CLEAR_SIZE = 0x4000
 APP_STATE_VA = 0x07200000
 APP_STATE_CLEAR_SIZE = 0x8000  # 16 KB app state + 16 KB Low-VA trampoline pool
 MOD_LOAD_VA = 0x07100000
-MOD_CODE_LIMIT = 0x00100000  # 1 MiB Stage-2 Core budget (0x07100000..0x071FFFFF)
+MOD_CODE_LIMIT = 0x00040000  # 256 KiB Stage-2 Core budget (0x07100000..0x0713FFFF; 0x07140000..0x071FFFFF = 768 KiB Plugin Arena 1)
 MOD_CODE_WARN_FREE = 16384
 S5_DK_HDR_MAGIC = 0x4B443553   # "S5DK"
 S5_DK_ABI_MAJOR = 3
@@ -312,8 +312,9 @@ def main() -> None:
     ap.add_argument("--safe-updater", type=Path, default=DEFAULT_SAFE_UPDATER)
     ap.add_argument("--arm-bin", type=Path, default=DEFAULT_ARM_BIN, help="Directory containing arm-none-eabi-gcc/objcopy (default: auto-detect PATH/S5_ARM_BIN)")
     ap.add_argument("--qemu", type=Path, default=DEFAULT_QEMU, help="Path to qemu-system-arm binary (default: auto-detect PATH/S5_QEMU)")
-    ap.add_argument("--font", type=Path, default=None, help="Path to Source Han Sans SC / Noto Sans SC font (default: auto-detect or S5_FONT_PATH)")
-    ap.add_argument("--version-bcd", default="0x0300")
+    ap.add_argument("--font", type=Path, default=None, help="Deprecated no-op (UI now uses native DC-S5 V2.90 FDL vector font)")
+    ap.add_argument("--version-bcd", default="0x0300", help="UPD container shell version BCD (default: 0x0300 = Ver 3.0 -> S5___V30.BIN)")
+    ap.add_argument("--body-ver-bcd", default="0x0200", help="Flashed 03_program.bin body display version BCD @ 0x063B0000/02 (default: 0x0200 = Ver 2.0 so stock V2.90 passes version gate)")
     ap.add_argument("--mod-only", action="store_true")
     ap.add_argument("--verify-only", action="store_true")
     ap.add_argument(
@@ -376,17 +377,9 @@ def main() -> None:
         "--out-dir", str(gen_dir),
         "--verify-dec-dir", str(base_dec),
     ], check=True)
-    font_cmd = [
-        sys.executable, str(DEVKIT_ROOT / "tools" / "gen_font_pack.py"),
-        "--out-header", str(gen_dir / "s5_ui_font_builtin.h"),
-        "--scan-dir", str(DEVKIT_ROOT / "plugins"),
-        "--scan-dir", str(DEVKIT_ROOT / "sdk" / "src"),
-        "--scan-dir", str(DEVKIT_ROOT / "core"),
-        "--debug-png", str(build_dir / "font_atlas_debug.png"),
-    ]
-    if args.font is not None:
-        font_cmd.extend(["--font", str(args.font)])
-    subprocess.run(font_cmd, check=True)
+    # Text rendering now uses Panasonic's native 10 MiB FDL vector font engine (05_postboot1 @ 0x072A09B7);
+    # no embedded 536 KB TTF font pack is compiled into S5_DK.BIN (--font is kept as a harmless no-op).
+    print("[PASS] Font backend: Native DC-S5 V2.90 FDL vector font (0 B embedded .rodata, 0 B glyph cache .bss)")
 
     # GATE 2: Tier 1 Host-Native Unit Tests
     print("\n--- [Gate 2] Tier 1 Host-Native Unit Tests (Hooks + KV Store + UI Framework + Live Refresh) ---")
@@ -400,6 +393,7 @@ def main() -> None:
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_hook.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_kv.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c"),
         str(DEVKIT_ROOT / "tests" / "host_mock_test.c"),
         "-o", str(host_exe),
     ], check=True)
@@ -424,10 +418,16 @@ def main() -> None:
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_render.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_plugin_mgr.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c",
                 DEVKIT_ROOT / "core" / "core_main.c",
             ],
             syms_obj, gen_dir / "s5_mod.ld", build_dir, "s5_devkit_core",
-            extra_ld=["-Wl,-u,core_shutdown", "-Wl,-u,s5_plugin_trace_clear", "-Wl,-u,s5_ui_on_poll_tick"],
+            extra_ld=[
+                "-Wl,-u,core_shutdown",
+                "-Wl,-u,s5_plugin_trace_clear",
+                "-Wl,-u,s5_ui_on_poll_tick",
+                "-Wl,-u,s5_devlink_set_transport",
+            ],
         )
         bss_off = mod_syms["__s5_bss_start"] - MOD_LOAD_VA
         assert len(mod_payload) <= bss_off
@@ -492,6 +492,8 @@ def main() -> None:
                 for k in (
                     "s5_devkit_main", "g_core_state", "g_plugin_ledger", "g_ui_state", "g_kv_state",
                     "core_shutdown", "s5_plugin_trace_clear", "s5_ui_on_poll_tick",
+                    "s5_ui_drain_injected_key", "s5_devlink_poll_heal", "s5_devlink_set_transport",
+                    "s5_devlink_handle_msg", "s5_plugin_hot_load", "s5_plugin_unload",
                 )
                 if k in mod_syms
             },
@@ -528,6 +530,18 @@ def main() -> None:
             prog[ldr_off:ldr_off + len(ldr_payload)] = ldr_payload
             prog[env_off:env_off + BOOT_ENV_CLEAR_SIZE] = b"\x00" * BOOT_ENV_CLEAR_SIZE
             prog[st_off:st_off + APP_STATE_CLEAR_SIZE] = b"\x00" * APP_STATE_CLEAR_SIZE
+            # Patch flashed body version @ 0x063B0000..0x063B0003 (default 0x0200 = Ver.2.0 so official S5___V29.bin natively passes version check)
+            body_ver = int(args.body_ver_bcd, 0)
+            if not (0 < body_ver <= 0x0290) or any(((body_ver >> s) & 0xF) > 9 for s in (0, 4, 8, 12)):
+                raise SystemExit(f"Invalid --body-ver-bcd '{args.body_ver_bcd}': must be non-zero legal BCD <= 0x0290")
+            body_ver_off = 0x063B0000 - PROG_BASE_LOW
+            cur_v0, cur_v1 = struct.unpack_from("<HH", prog, body_ver_off)
+            assert cur_v0 == 0x0290 and cur_v1 == 0x0290, (
+                f"Unexpected stock body version @ 0x063B0000: 0x{cur_v0:04X}/0x{cur_v1:04X}"
+            )
+            struct.pack_into("<HH", prog, body_ver_off, body_ver, body_ver)
+            print(f"[PASS] Patched 03_program.bin body display version @ 0x063B0000/02: 0x0290 -> 0x{body_ver:04X} (shell={args.version_bcd})")
+
             patched_prog = build_dir / "03_program_devkit.bin"
             patched_prog.write_bytes(prog)
 
@@ -568,7 +582,7 @@ def main() -> None:
     if args.with_plugin_tests or args.all_tests:
         extra_suites.extend(["neon", "vpatch", "lut17", "sfx"])
     if args.with_pvc03v or args.all_tests:
-        extra_suites.append("pvc03v")
+        extra_suites.extend(["pvc03v", "deploy"])
     if extra_suites:
         print(f"\n--- [Gate 5+] Extended Multi-Tier QEMU Suites ({', '.join(extra_suites)}) ---")
         subprocess.run([
