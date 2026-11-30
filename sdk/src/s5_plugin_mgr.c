@@ -6,19 +6,24 @@
  *   3. Loads, relocates (R_ARM_ABS32), CRC32-verifies, I-Cache-syncs, and calls
  *      s5_plugin_init(core_api) in the EXACT line order of LIST.TXT.
  *   4. A corrupted/missing entry is recorded as failed and skipped without blocking valid mods.
+ *   5. 3-Segment Best-Fit Coalescing Free-Span Allocator (zero-malloc, zero middle-hole leaks
+ *      on DevLink hot-unload / hot-reload). Reuses Core's 16 KiB 64B-aligned DMA buffer.
  */
 #include "s5_plugin_abi.h"
 #include "s5_sdk.h"
 
-#define S5_LEDGER_MAGIC 0x474C5053u /* "SPLG" */
+#define S5_LEDGER_MAGIC     0x474C5053u /* "SPLG" */
+#define S5_ARENA_MAX_SPANS  32u         /* >= S5_PLUGIN_MAX_COUNT + S5_PLUGIN_ARENA_SEG_COUNT */
 
 S5PluginLedger g_plugin_ledger;
 
 typedef struct {
     uint32_t base;
-    uint32_t end;
-    uint32_t cursor;
-} S5ArenaSeg;
+    uint32_t size;
+    uint8_t  seg_idx;
+    uint8_t  used;
+    uint8_t  pad[2];
+} S5FreeSpan;
 
 typedef struct {
     uint32_t            load_base;
@@ -31,23 +36,124 @@ typedef struct {
 
 static const S5CoreApi *s_core_api = 0;
 static char             s_list_buf[2048];
-static uint8_t          s_io_buf[8192] __attribute__((aligned(32)));
-static S5ArenaSeg       s_arenas[S5_PLUGIN_ARENA_SEG_COUNT];
+static S5FreeSpan       s_free_spans[S5_ARENA_MAX_SPANS];
 static S5PluginSlotMeta s_slot_meta[S5_PLUGIN_MAX_COUNT];
 static int32_t          s_loading_slot = -1;
 
+/* ============================================================================
+ * 3-Segment Best-Fit Coalescing RWX Arena Allocator (1,012 KiB Total)
+ *   - Arena 0: 0x07205000..0x07266FFF (392 KiB)
+ *   - Arena 1: 0x07140000..0x071BFFFF (512 KiB; 0x071C0000..0x071FFFFF reserved for DevLink RX)
+ *   - Arena 2: 0x070DD000..0x070F7FFF (108 KiB)
+ * ============================================================================ */
+
 static void plg_reset_arenas(void) {
-    s_arenas[0].base   = S5_PLUGIN_ARENA_ADDR;
-    s_arenas[0].end    = S5_PLUGIN_ARENA_ADDR  + S5_PLUGIN_ARENA_SIZE;
-    s_arenas[0].cursor = S5_PLUGIN_ARENA_ADDR;
+    for (uint32_t i = 0u; i < S5_ARENA_MAX_SPANS; ++i) {
+        s_free_spans[i].base    = 0u;
+        s_free_spans[i].size    = 0u;
+        s_free_spans[i].seg_idx = 0u;
+        s_free_spans[i].used    = 0u;
+    }
 
-    s_arenas[1].base   = S5_PLUGIN_ARENA1_ADDR;
-    s_arenas[1].end    = S5_PLUGIN_ARENA1_ADDR + S5_PLUGIN_ARENA1_SIZE;
-    s_arenas[1].cursor = S5_PLUGIN_ARENA1_ADDR;
+    s_free_spans[0].base    = S5_PLUGIN_ARENA_ADDR;
+    s_free_spans[0].size    = S5_PLUGIN_ARENA_SIZE;
+    s_free_spans[0].seg_idx = 0u;
+    s_free_spans[0].used    = 1u;
 
-    s_arenas[2].base   = S5_PLUGIN_ARENA2_ADDR;
-    s_arenas[2].end    = S5_PLUGIN_ARENA2_ADDR + S5_PLUGIN_ARENA2_SIZE;
-    s_arenas[2].cursor = S5_PLUGIN_ARENA2_ADDR;
+    s_free_spans[1].base    = S5_PLUGIN_ARENA1_ADDR;
+    s_free_spans[1].size    = S5_PLUGIN_ARENA1_SIZE;
+    s_free_spans[1].seg_idx = 1u;
+    s_free_spans[1].used    = 1u;
+
+    s_free_spans[2].base    = S5_PLUGIN_ARENA2_ADDR;
+    s_free_spans[2].size    = S5_PLUGIN_ARENA2_SIZE;
+    s_free_spans[2].seg_idx = 2u;
+    s_free_spans[2].used    = 1u;
+}
+
+static int plg_arena_alloc(uint32_t req_bytes, uint32_t *out_base,
+                           uint8_t *out_seg, uint32_t *out_alloc_sz) {
+    uint32_t need = (req_bytes + 127u) & ~127u;
+    if (need == 0u) need = 128u;
+
+    int best_idx = -1;
+    uint32_t best_size = 0xFFFFFFFFu;
+    for (uint32_t i = 0u; i < S5_ARENA_MAX_SPANS; ++i) {
+        if (!s_free_spans[i].used || s_free_spans[i].size < need)
+            continue;
+        if (s_free_spans[i].size < best_size) {
+            best_size = s_free_spans[i].size;
+            best_idx  = (int)i;
+        }
+    }
+    if (best_idx < 0)
+        return -1;
+
+    S5FreeSpan *sp = &s_free_spans[best_idx];
+    uint32_t base  = sp->base;
+    uint8_t  seg   = sp->seg_idx;
+    sp->base += need;
+    sp->size -= need;
+    if (sp->size == 0u)
+        sp->used = 0u;
+
+    if (out_base)     *out_base     = base;
+    if (out_seg)      *out_seg      = seg;
+    if (out_alloc_sz) *out_alloc_sz = need;
+    return (int)seg;
+}
+
+static void plg_arena_free(uint32_t base, uint32_t size, uint8_t seg_idx) {
+    if (base == 0u || size == 0u || seg_idx >= S5_PLUGIN_ARENA_SEG_COUNT)
+        return;
+
+    uint32_t end = base + size;
+    int left_idx  = -1;
+    int right_idx = -1;
+
+    for (uint32_t i = 0u; i < S5_ARENA_MAX_SPANS; ++i) {
+        if (!s_free_spans[i].used || s_free_spans[i].seg_idx != seg_idx)
+            continue;
+        if (s_free_spans[i].base + s_free_spans[i].size == base)
+            left_idx = (int)i;
+        else if (end == s_free_spans[i].base)
+            right_idx = (int)i;
+    }
+
+    if (left_idx >= 0 && right_idx >= 0) {
+        s_free_spans[left_idx].size += size + s_free_spans[right_idx].size;
+        s_free_spans[right_idx].used = 0u;
+        s_free_spans[right_idx].size = 0u;
+        return;
+    }
+    if (left_idx >= 0) {
+        s_free_spans[left_idx].size += size;
+        return;
+    }
+    if (right_idx >= 0) {
+        s_free_spans[right_idx].base  = base;
+        s_free_spans[right_idx].size += size;
+        return;
+    }
+
+    for (uint32_t i = 0u; i < S5_ARENA_MAX_SPANS; ++i) {
+        if (!s_free_spans[i].used) {
+            s_free_spans[i].base    = base;
+            s_free_spans[i].size    = size;
+            s_free_spans[i].seg_idx = seg_idx;
+            s_free_spans[i].used    = 1u;
+            return;
+        }
+    }
+}
+
+uint32_t s5_plugin_arena_free_bytes(void) {
+    uint32_t free_b = 0u;
+    for (uint32_t i = 0u; i < S5_ARENA_MAX_SPANS; ++i) {
+        if (s_free_spans[i].used)
+            free_b += s_free_spans[i].size;
+    }
+    return free_b;
 }
 
 static void plg_recalc_ledger_counts(void) {
@@ -61,20 +167,9 @@ static void plg_recalc_ledger_counts(void) {
     g_plugin_ledger.loaded_count = loaded;
     g_plugin_ledger.failed_count = failed;
 
-    uint32_t total_used = 0u;
-    for (uint32_t s = 0u; s < S5_PLUGIN_ARENA_SEG_COUNT; ++s)
-        total_used += (s_arenas[s].cursor - s_arenas[s].base);
-    g_plugin_ledger.arena_used_bytes = total_used;
-}
-
-uint32_t s5_plugin_arena_free_bytes(void) {
-    uint32_t free_b = 0u;
-    for (uint32_t s = 0u; s < S5_PLUGIN_ARENA_SEG_COUNT; ++s) {
-        uint32_t cur = (s_arenas[s].cursor + 127u) & ~127u;
-        if (cur < s_arenas[s].end)
-            free_b += (s_arenas[s].end - cur);
-    }
-    return free_b;
+    uint32_t free_b = s5_plugin_arena_free_bytes();
+    g_plugin_ledger.arena_used_bytes = (free_b <= S5_PLUGIN_ARENA_TOTAL_SIZE)
+        ? (S5_PLUGIN_ARENA_TOTAL_SIZE - free_b) : 0u;
 }
 
 int s5_plugin_register_deinit(s5_plugin_deinit_fn deinit_fn) {
@@ -138,45 +233,11 @@ void s5_plugin_mgr_init(const S5CoreApi *api) {
 }
 
 static uint32_t plg_fs_read_exact(uint32_t fd, uint8_t *dst, uint32_t len) {
-    uint32_t off = 0u;
-    while (off < len) {
-        uint32_t chunk = (len - off > sizeof(s_io_buf)) ? (uint32_t)sizeof(s_io_buf) : (len - off);
-        s5_dcache_clean_inv((uint32_t)(uintptr_t)s_io_buf, chunk);
-        uint32_t stat[2] = { 0u, 0u };
-        if (s5_fw_fs_read(fd, s_io_buf, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u)
-            break;
-        s5_dcache_clean_inv((uint32_t)(uintptr_t)s_io_buf, stat[1]);
-        __builtin_memcpy(dst + off, s_io_buf, stat[1]);
-        off += stat[1];
-        if (stat[1] < chunk) break;
-    }
-    return off;
-}
-
-/* Best-fit segment selection across all 3 safe 03_program tail RWX arenas (1,012 KB total:
- * Arena 0 392 KB + Arena 1 512 KB + Arena 2 108 KB; top 256 KB of Arena 1 reserved for DevLink RX).
- * 128-byte aligned to satisfy DMA / cache-line / NEON alignment invariants. */
-static int plg_pick_arena_seg(S5ArenaSeg *segs, uint32_t count, uint32_t peak_bytes, uint32_t *out_load_base) {
-    int best_idx = -1;
-    uint32_t best_rem = 0xFFFFFFFFu;
-    uint32_t best_base = 0u;
-    for (uint32_t i = 0u; i < count; ++i) {
-        uint32_t cand = (segs[i].cursor + 127u) & ~127u;
-        if (cand >= segs[i].end) continue;
-        uint32_t rem = segs[i].end - cand;
-        if (rem >= peak_bytes && rem < best_rem) {
-            best_rem = rem;
-            best_idx = (int)i;
-            best_base = cand;
-        }
-    }
-    if (best_idx >= 0 && out_load_base)
-        *out_load_base = best_base;
-    return best_idx;
+    return s5_file_stream_read(fd, dst, len);
 }
 
 static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
-                        S5ArenaSeg *segs, uint32_t seg_count, S5PluginRecord *rec) {
+                        S5PluginRecord *rec) {
     plg_strcpy_lim(rec->name, name, S5_PLUGIN_NAME_MAX);
     rec->status = S5_PLG_ERR_OPEN;
 
@@ -225,9 +286,10 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     /* Need space for max(image_bytes, payload_size + reloc_bytes) inside chosen arena segment */
     uint32_t peak_bytes = (hdr.payload_size + reloc_bytes > image_bytes)
                             ? (hdr.payload_size + reloc_bytes) : image_bytes;
-    uint32_t load_base = 0u;
-    int seg_idx = plg_pick_arena_seg(segs, seg_count, peak_bytes, &load_base);
-    if (seg_idx < 0) {
+    uint32_t load_base  = 0u;
+    uint32_t alloc_size = 0u;
+    uint8_t  seg_idx    = 0u;
+    if (plg_arena_alloc(peak_bytes, &load_base, &seg_idx, &alloc_size) < 0) {
         s5_fw_fs_close(fd, 0u);
         rec->status = S5_PLG_ERR_OOM;
         return -1;
@@ -236,6 +298,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     uint8_t *dst = (uint8_t *)(uintptr_t)load_base;
     if (plg_fs_read_exact(fd, dst, hdr.payload_size) != hdr.payload_size) {
         s5_fw_fs_close(fd, 0u);
+        plg_arena_free(load_base, alloc_size, seg_idx);
         rec->status = S5_PLG_ERR_HDR;
         return -1;
     }
@@ -244,6 +307,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     uint32_t *relocs = (uint32_t *)(uintptr_t)(load_base + hdr.payload_size);
     if (reloc_bytes > 0u && plg_fs_read_exact(fd, (uint8_t *)relocs, reloc_bytes) != reloc_bytes) {
         s5_fw_fs_close(fd, 0u);
+        plg_arena_free(load_base, alloc_size, seg_idx);
         rec->status = S5_PLG_ERR_HDR;
         return -1;
     }
@@ -256,6 +320,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
         crc = plg_crc32_update(crc, (const uint8_t *)relocs, reloc_bytes);
     crc = ~crc;
     if (crc != hdr.crc32) {
+        plg_arena_free(load_base, alloc_size, seg_idx);
         rec->status = S5_PLG_ERR_CRC;
         return -1;
     }
@@ -264,6 +329,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     for (uint32_t i = 0u; i < hdr.reloc_count; ++i) {
         uint32_t r_off = relocs[i];
         if ((r_off & 3u) != 0u || r_off + 4u > hdr.payload_size) {
+            plg_arena_free(load_base, alloc_size, seg_idx);
             rec->status = S5_PLG_ERR_RELOC;
             return -1;
         }
@@ -282,12 +348,9 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     rec->bss_size     = hdr.bss_size;
     rec->crc32        = crc;
 
-    uint32_t alloc_size = (peak_bytes + 127u) & ~127u;
-    /* Commit arena allocation BEFORE init so nested calls never overlap */
-    segs[seg_idx].cursor = (load_base + alloc_size + 127u) & ~127u;
     s_slot_meta[slot_idx].load_base  = load_base;
     s_slot_meta[slot_idx].alloc_size = alloc_size;
-    s_slot_meta[slot_idx].seg_idx    = (uint8_t)seg_idx;
+    s_slot_meta[slot_idx].seg_idx    = seg_idx;
     s_slot_meta[slot_idx].active     = 1u;
     s_slot_meta[slot_idx].deinit_fn  = 0;
 
@@ -305,8 +368,13 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     if (rc != 0) {
         (void)s5_hook_remove_owner((int32_t)slot_idx);
         s5_ui_rollback_owner((int32_t)slot_idx);
-        s_slot_meta[slot_idx].active    = 0u;
-        s_slot_meta[slot_idx].deinit_fn = 0;
+        __builtin_memset((void *)(uintptr_t)load_base, 0, alloc_size);
+        s5_icache_sync_smp(load_base, alloc_size);
+        plg_arena_free(load_base, alloc_size, seg_idx);
+        s_slot_meta[slot_idx].load_base  = 0u;
+        s_slot_meta[slot_idx].alloc_size = 0u;
+        s_slot_meta[slot_idx].active     = 0u;
+        s_slot_meta[slot_idx].deinit_fn  = 0;
         rec->status = S5_PLG_ERR_INIT;
         return -1;
     }
@@ -397,7 +465,7 @@ int s5_plugin_mgr_load_list(void) {
     plg_reset_arenas();
     for (uint8_t idx = 0u; idx < g_plugin_ledger.listed_count; ++idx) {
         (void)plg_load_one((uint8_t)found_drv, idx, g_plugin_ledger.records[idx].name,
-                           s_arenas, S5_PLUGIN_ARENA_SEG_COUNT, &g_plugin_ledger.records[idx]);
+                           &g_plugin_ledger.records[idx]);
     }
 
     plg_recalc_ledger_counts();
@@ -405,7 +473,7 @@ int s5_plugin_mgr_load_list(void) {
 }
 
 /* ============================================================================
- * Hot-Unload & RAM Hot-Reload (Luminol DevLink — zero SD swap, zero reboot!)
+ * Hot-Unload, Power-Off Deinit & RAM Hot-Reload (Luminol DevLink)
  * ============================================================================ */
 
 static int plg_find_slot_by_name(const char *name) {
@@ -415,6 +483,18 @@ static int plg_find_slot_by_name(const char *name) {
             return (int)i;
     }
     return -1;
+}
+
+void s5_plugin_deinit_all(void) {
+    /* Reverse-order deinit during power-off/core_shutdown (pure RAM, idempotent) */
+    for (int32_t i = (int32_t)S5_PLUGIN_MAX_COUNT - 1; i >= 0; --i) {
+        S5PluginSlotMeta *m = &s_slot_meta[i];
+        if (m->active && m->deinit_fn) {
+            s5_plugin_deinit_fn fn = m->deinit_fn;
+            m->deinit_fn = 0;
+            fn();
+        }
+    }
 }
 
 static void plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
@@ -427,16 +507,20 @@ static void plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
         s5_ui_rollback_owner((int32_t)slot);
         (void)s5_hook_remove_owner((int32_t)slot);
 
-        /* 2. Quiesce 2+ frames so any in-flight hook/render on another core exits cleanly */
+        /* 2. Wait for any in-flight UI render pass to finish, then quiesce 2+ frames */
+        for (uint32_t wait_ms = 0u; s5_ui_is_rendering() && wait_ms < 100u; wait_ms += 2u) {
+            s5_yield_ms(2u);
+        }
         s5_yield_ms(40u);
 
-        /* 3. Invoke optional plugin deinit() to restore any patched firmware data tables */
+        /* 3. Invoke optional plugin deinit() to drain workers & restore firmware tables */
         if (m->deinit_fn) {
-            m->deinit_fn();
+            s5_plugin_deinit_fn fn = m->deinit_fn;
             m->deinit_fn = 0;
+            fn();
         }
 
-        /* 4. Zero old code + .bss and flush I-cache */
+        /* 4. Zero old code + .bss and flush 4-core I-cache */
         if (m->load_base != 0u && m->alloc_size > 0u) {
             __builtin_memset((void *)(uintptr_t)m->load_base, 0, m->alloc_size);
             s5_icache_sync_smp(m->load_base, m->alloc_size);
@@ -444,16 +528,11 @@ static void plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
         m->active = 0u;
     }
 
-    /* Reclaim tail of arena segment if this slot was at the tip and caller does not reuse it */
-    if (!keep_mem_reservation && m->load_base != 0u && m->alloc_size > 0u &&
-        m->seg_idx < S5_PLUGIN_ARENA_SEG_COUNT) {
-        S5ArenaSeg *seg = &s_arenas[m->seg_idx];
-        uint32_t slot_end = (m->load_base + m->alloc_size + 127u) & ~127u;
-        if (seg->cursor == slot_end) {
-            seg->cursor = m->load_base;
-            m->load_base = 0u;
-            m->alloc_size = 0u;
-        }
+    /* Return & coalesce arena span unconditionally when caller does not reuse it in-place */
+    if (!keep_mem_reservation && m->load_base != 0u && m->alloc_size > 0u) {
+        plg_arena_free(m->load_base, m->alloc_size, m->seg_idx);
+        m->load_base  = 0u;
+        m->alloc_size = 0u;
     }
 
     rec->status = S5_PLG_UNLOADED;
@@ -550,28 +629,27 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
         slot = (uint32_t)free_slot;
     }
 
-    /* Step 3: Cleanly unload old instance (preserving its RAM slot if large enough!) */
+    /* Step 3: Cleanly unload old instance (preserving its RAM slot if large enough,
+     * else returning & coalescing the old span with zero leak!) */
     int can_reuse = (s_slot_meta[slot].load_base != 0u && s_slot_meta[slot].alloc_size >= need_bytes);
     if (s_slot_meta[slot].active || existing_slot >= 0) {
         plg_unload_slot_internal(slot, can_reuse);
     }
 
-    uint32_t load_base = 0u;
+    uint32_t load_base  = 0u;
     uint32_t alloc_size = need_bytes;
-    int seg_idx = -1;
+    uint8_t  seg_idx    = 0u;
     if (can_reuse) {
         load_base  = s_slot_meta[slot].load_base;
         alloc_size = s_slot_meta[slot].alloc_size;
-        seg_idx    = (int)s_slot_meta[slot].seg_idx;
+        seg_idx    = s_slot_meta[slot].seg_idx;
     } else {
-        seg_idx = plg_pick_arena_seg(s_arenas, S5_PLUGIN_ARENA_SEG_COUNT, need_bytes, &load_base);
-        if (seg_idx < 0) {
+        if (plg_arena_alloc(need_bytes, &load_base, &seg_idx, &alloc_size) < 0) {
             plg_strcpy_lim(g_plugin_ledger.records[slot].name, name, S5_PLUGIN_NAME_MAX);
             g_plugin_ledger.records[slot].status = S5_PLG_ERR_OOM;
             plg_recalc_ledger_counts();
             return (int)S5_PLG_ERR_OOM;
         }
-        s_arenas[seg_idx].cursor = (load_base + alloc_size + 127u) & ~127u;
     }
 
     /* Step 4: Copy payload, apply R_ARM_ABS32 relocs, zero .bss, sync 4-core I-Cache */
@@ -596,7 +674,7 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
 
     s_slot_meta[slot].load_base  = load_base;
     s_slot_meta[slot].alloc_size = alloc_size;
-    s_slot_meta[slot].seg_idx    = (uint8_t)seg_idx;
+    s_slot_meta[slot].seg_idx    = seg_idx;
     s_slot_meta[slot].active     = 1u;
     s_slot_meta[slot].deinit_fn  = 0;
 
@@ -620,8 +698,13 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
     if (rc != 0) {
         (void)s5_hook_remove_owner((int32_t)slot);
         s5_ui_rollback_owner((int32_t)slot);
-        s_slot_meta[slot].active    = 0u;
-        s_slot_meta[slot].deinit_fn = 0;
+        __builtin_memset((void *)(uintptr_t)load_base, 0, alloc_size);
+        s5_icache_sync_smp(load_base, alloc_size);
+        plg_arena_free(load_base, alloc_size, seg_idx);
+        s_slot_meta[slot].load_base  = 0u;
+        s_slot_meta[slot].alloc_size = 0u;
+        s_slot_meta[slot].active     = 0u;
+        s_slot_meta[slot].deinit_fn  = 0;
         rec->status = S5_PLG_ERR_INIT;
         plg_recalc_ledger_counts();
         return (int)S5_PLG_ERR_INIT;

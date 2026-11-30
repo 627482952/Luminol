@@ -107,6 +107,7 @@ static void core_hook_power_off(void) {
         s5_log_str("[core] pwr_off -> unload for warm-boot reload\n");
         s5_devlink_shutdown();
         s5_ui_shutdown();
+        s5_plugin_deinit_all();
         s5_hook_remove_all();
         s_hk_power_off = S5_HOOK_INVALID_ID;
         s_next_power_off = 0;
@@ -131,6 +132,7 @@ static void core_hook_power_off(void) {
 int core_shutdown(void) {
     s5_devlink_shutdown();
     s5_ui_shutdown();
+    s5_plugin_deinit_all();
     s5_hook_remove_all();
     s_hk_power_off = S5_HOOK_INVALID_ID;
     s_next_power_off = 0;

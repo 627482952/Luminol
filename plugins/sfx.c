@@ -89,8 +89,8 @@ static S5KvHandle       s_kv  = S5_KV_INVALID_HANDLE;
 static S5HookId         s_hk_power_off   = S5_HOOK_INVALID_ID;
 static power_off_fn     s_next_power_off = 0;
 
-/* Single 4 KiB 32B-aligned DMA streaming chunk buffer (replaces old 144 KiB .bss pools!) */
-static uint8_t          s_io_chunk[SFX_IO_CHUNK_BYTES] __attribute__((aligned(32)));
+/* Single 4 KiB 64B-aligned (Cortex-A7 L1 D-Cache line) DMA streaming chunk buffer */
+static uint8_t          s_io_chunk[SFX_IO_CHUNK_BYTES] __attribute__((aligned(64)));
 
 /* Stock snapshot & block allocator metadata */
 static S5SoundEntry     s_stock_tbl[SFX_SLOT_COUNT];
@@ -208,8 +208,24 @@ static void sfx_clean_entry(uint32_t slot) {
     }
 }
 
+static int sfx_pb3_cave_ready(void) {
+    return (*(const volatile uint32_t *)(uintptr_t)S5_PB3_BASE_ADDR == S5_PB3_LOAD_MAGIC) ? 1 : 0;
+}
+
+static uint8_t s_silence_ready = 0u;
+
+static void sfx_ensure_silence_buf(void) {
+    if (s_silence_ready || !sfx_pb3_cave_ready()) return;
+    mem_zero((void *)(uintptr_t)SFX_SILENCE_VA, SFX_SILENCE_BYTES);
+    if (s_api) s_api->dcache_clean(SFX_SILENCE_VA, SFX_SILENCE_BYTES);
+    s_silence_ready = 1u;
+}
+
 static void sfx_snapshot_stock(void) {
-    if (s_stock_saved) return;
+    if (s_stock_saved) {
+        sfx_ensure_silence_buf();
+        return;
+    }
     const volatile S5SoundEntry *tbl = (const volatile S5SoundEntry *)(uintptr_t)VA_SOUND_TABLE;
     for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i) {
         s_stock_tbl[i].id      = tbl[i].id;
@@ -223,8 +239,7 @@ static void sfx_snapshot_stock(void) {
     }
     for (uint32_t b = 0u; b < SFX_POOL_BLOCKS; ++b)
         s_blk_owner[b] = 0xFFu;
-    mem_zero((void *)(uintptr_t)SFX_SILENCE_VA, SFX_SILENCE_BYTES);
-    if (s_api) s_api->dcache_clean(SFX_SILENCE_VA, SFX_SILENCE_BYTES);
+    sfx_ensure_silence_buf();
     s_stock_saved = 1u;
 }
 
@@ -256,6 +271,8 @@ static uint32_t sfx_custom_count(void) {
 
 /* First-fit contiguous 1 KiB block allocator inside verified 07_postboot3 cave @ 0x07A04000 */
 static uint8_t *sfx_pool_alloc(uint32_t slot, uint32_t total_bytes) {
+    if (!sfx_pb3_cave_ready())
+        return 0;
     uint32_t need_blks = (total_bytes + SFX_BLK_SIZE - 1u) / SFX_BLK_SIZE;
     if (need_blks == 0u || need_blks > SFX_POOL_BLOCKS)
         return 0;
@@ -285,6 +302,8 @@ static void sfx_sync_slot_hw(uint32_t slot) {
     volatile S5SoundEntry *tbl = (volatile S5SoundEntry *)(uintptr_t)VA_SOUND_TABLE;
 
     if (s_mute_focus && is_focus_beep_slot(slot)) {
+        sfx_ensure_silence_buf();
+        if (!s_silence_ready) return;
         uint32_t keep_sz = s_stock_tbl[slot].size;
         if (keep_sz == 0u || keep_sz + SFX_TAIL_BYTES > SFX_SILENCE_BYTES)
             keep_sz = 0x3880u;

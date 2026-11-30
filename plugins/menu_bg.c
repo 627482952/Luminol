@@ -53,9 +53,9 @@ typedef uint32_t (*fs_open_fn)(uint32_t drv, uint32_t *out_fd, const char *rel, 
 typedef uint32_t (*fs_read_fn)(uint32_t fd, void *buf, uint32_t flags, uint32_t len, uint32_t z, uint32_t *out_stat);
 typedef uint32_t (*fs_close_fn)(uint32_t fd, uint32_t flags);
 
-/* Compact relocatable state (~4.2 KiB .bss total — Zero-libc) */
+/* Compact relocatable state (~4.2 KiB .bss total — Zero-libc; 64B L1 D-Cache line aligned DMA) */
 static const S5CoreApi *s_api = 0;
-static uint8_t          s_io_buf[BG_IO_CHUNK_BYTES] __attribute__((aligned(32)));
+static uint8_t          s_io_buf[BG_IO_CHUNK_BYTES] __attribute__((aligned(64)));
 
 static S5HookId         s_hk_comp0   = S5_HOOK_INVALID_ID;
 static S5HookId         s_hk_comp1   = S5_HOOK_INVALID_ID;
@@ -144,7 +144,15 @@ static inline void dcache_clean_row(uint32_t addr, uint32_t bytes) {
  * 1.42 MiB PB3 Cave Wallpaper Storage (0x07D7C000: 960x640 RGB565 = 1.17 MiB)
  * ============================================================================ */
 
-static void bg_render_builtin(void) {
+static int bg_pb3_cave_ready(void) {
+    return (*(const volatile uint32_t *)(uintptr_t)S5_PB3_BASE_ADDR == S5_PB3_LOAD_MAGIC) ? 1 : 0;
+}
+
+static int bg_render_builtin(void) {
+    if (!bg_pb3_cave_ready()) {
+        s_bg_ready = 0u;
+        return -11;
+    }
     uint16_t *dst = (uint16_t *)(uintptr_t)S5_CAVE_MENUBG_POOL_ADDR;
     uint32_t idx = 0u;
     for (uint32_t y = 0u; y < BG_H; ++y) {
@@ -162,9 +170,14 @@ static void bg_render_builtin(void) {
     }
     if (s_api) s_api->dcache_clean(S5_CAVE_MENUBG_POOL_ADDR, BG_BYTES);
     s_bg_ready = 1u;
+    return 0;
 }
 
 static int bg_load_sd_slot(uint32_t slot_1_to_8) {
+    if (!bg_pb3_cave_ready()) {
+        s_bg_ready = 0u;
+        return -11;
+    }
     fs_parse_fn f_parse = (fs_parse_fn)(uintptr_t)(VA_FS_PARSE_PATH | 1u);
     fs_open_fn  f_open  = (fs_open_fn)(uintptr_t)(VA_FS_OPEN | 1u);
     fs_read_fn  f_read  = (fs_read_fn)(uintptr_t)(VA_FS_READ | 1u);
@@ -458,8 +471,7 @@ static int bg_apply_current(void) {
     }
     ensure_pb1_hooks();
     if (s_bg_mode == 1) {
-        bg_render_builtin();
-        return 0;
+        return bg_render_builtin();
     }
     int rc = bg_load_sd_slot((uint32_t)(s_bg_mode - 1));
     if (rc != 0) s_bg_ready = 0u;

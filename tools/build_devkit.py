@@ -96,9 +96,9 @@ LOADER_VA = 0x070FA000
 BOOT_ENV_VA = 0x070FC000
 BOOT_ENV_CLEAR_SIZE = 0x4000
 APP_STATE_VA = 0x07200000
-APP_STATE_CLEAR_SIZE = 0x8000  # 16 KB app state + 16 KB Low-VA trampoline pool
+APP_STATE_CLEAR_SIZE = 0x5000  # 8 KB reserved state + 8 KB BootGuard/log + 4 KB Low-VA tramp pool (stops cleanly before Arena 0 @ 0x07205000)
 MOD_LOAD_VA = 0x07100000
-MOD_CODE_LIMIT = 0x00040000  # 256 KiB Stage-2 Core budget (0x07100000..0x0713FFFF; 0x07140000..0x071FFFFF = 768 KiB Plugin Arena 1)
+MOD_CODE_LIMIT = 0x00040000  # 256 KiB Stage-2 Core budget (0x07100000..0x0713FFFF; 0x07140000..0x071BFFFF = 512 KiB Arena 1; 0x071C0000..0x071FFFFF = 256 KiB DevLink RX)
 MOD_CODE_WARN_FREE = 16384
 S5_DK_HDR_MAGIC = 0x4B443553   # "S5DK"
 S5_DK_ABI_MAJOR = 3
@@ -443,7 +443,7 @@ def main() -> None:
         )
         if mod_free < MOD_CODE_WARN_FREE:
             print(
-                f"[WARN] MOD_CODE headroom is tight: only {mod_free} B free in 1 MiB Core budget "
+                f"[WARN] MOD_CODE headroom is tight: only {mod_free} B free in 256 KiB Core budget "
                 f"(< {MOD_CODE_WARN_FREE} B threshold)."
             )
 

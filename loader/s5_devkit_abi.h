@@ -11,17 +11,20 @@
  *   0x070DD000..0x070F7FFF (108 KB) : Plugin Arena 2 (pre-gate 03_program tail cave, 100% 0xFF)
  *   0x070F8000..0x070F9FFF (  8 KB) : LOCKED — lumix-s5-safe-updater In-Camera Gate v2.1 (5,224 B)
  *   0x070FA000..0x070FBFFF (  8 KB) : Stage-1 Minimal Bootstrapper (ZERO hardcoded feature hooks!)
- *   0x070FC000..0x070FFFFF ( 16 KB) : S5BootstrapEnv (+0x0000), Spinlock (+0x0100), 4KB DMA (+0x0400)
- *   0x07100000..0x0713FFFF (256 KB) : Hot-pluggable SD module A:\S5_DK.BIN (~32KB payload + ~85KB bss, official FDL font)
- *   0x07140000..0x071FFFFF (768 KB) : Plugin Arena 1 (contiguous RWX reclaimed from 1MB Core slot tail)
- *   0x07200000..0x07201FFF (  8 KB) : App/UI shared runtime state
+ *   0x070FC000..0x070FFFFF ( 16 KB) : S5BootstrapEnv (+0x0000), Spinlock (+0x0100), 2KB DMA (+0x0400)
+ *   0x07100000..0x0713FFFF (256 KB) : Hot-pluggable SD module A:\S5_DK.BIN (~37KB payload + ~84KB bss, official FDL font)
+ *   0x07140000..0x071BFFFF (512 KB) : Plugin Arena 1 (contiguous RWX reclaimed from 1MB Core slot tail)
+ *   0x071C0000..0x071FFFFF (256 KB) : DevLink USB-C PTP RX staging buffer (exclusive, non-arena)
+ *   0x07200000..0x07201FFF (  8 KB) : Reserved App/UI shared runtime state (unused, cleared at build)
  *   0x07202000..0x07203FFF (  8 KB) : S5BootGuard (+0x00) & 4KB diagnostic ring log (+0x40)
  *                                     (safely inside 03_program cave — avoids 20_osdover @ 0x0F000000!)
- *   0x07204000..0x07204FFF (  4 KB) : Low-VA Dynamic Hook Trampoline Pool (128 x 32B slots = 2x max hooks)
- *   0x07205000..0x07266FFF (392 KB) : Plugin Arena 0 primary (total 3-segment arena = 1,268 KB RWX)
+ *   0x07204000..0x07204FFF (  4 KB) : Low-VA Dynamic Hook Trampoline Pool (128 x 32B slots; engine caps at 64)
+ *   0x07205000..0x07266FFF (392 KB) : Plugin Arena 0 primary (total 3-segment arena = 1,012 KB RWX)
  *
- * High-VA Dynamic Hook Trampoline Pool (07_postboot3.bin tail RWX cave — 0 bytes patched in NAND!):
- *   0x879F7900..0x879FB8FF ( 16 KB) : High-VA Dynamic Hook Trampoline Pool (512 x 32B slots)
+ * High-VA Dynamic Hook Trampoline Pool & Media Caves (07_postboot3.bin tail — 0 bytes patched in NAND!):
+ *   0x879F7900..0x879FB8FF ( 16 KB) : High-VA Dynamic Hook Trampoline Pool (512 x 32B slots; engine caps at 64)
+ *   0x079FC000..0x07D7BFFF (3.50MB) : SFX 28-slot 48 kHz PCM & silence pool (0x079FC000..0x07D7BFFF)
+ *   0x07D7C000..0x07EE6FFF (1.42MB) : Official-menu RGB565 wallpaper pool (0x07D7C000..0x07EE6FFF)
  * ============================================================================ */
 
 #define S5_SAFE_GATE_ADDR         0x070F8000u
@@ -31,7 +34,7 @@
 #define S5_LOADER_DMA_BUF_ADDR    0x070FC400u
 #define S5_LOADER_DMA_BUF_SIZE    2048u
 #define S5_MOD_LOAD_ADDR          0x07100000u
-#define S5_MOD_MAX_SIZE           0x00100000u
+#define S5_MOD_MAX_SIZE           0x00040000u  /* 256 KiB Core budget (0x07100000..0x0713FFFF) */
 #define S5_APP_STATE_ADDR         0x07200000u
 #define S5_BOOT_GUARD_ADDR        0x07202000u
 #define S5_PERSIST_LOG_ADDR       0x07202040u

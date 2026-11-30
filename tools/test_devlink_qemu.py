@@ -201,6 +201,9 @@ def main() -> None:
     mod_man = json.loads(args.mod_manifest.read_text(encoding="utf-8"))
     exp = mod_man["exported_symbols"]
     vpatch_bytes = (args.mods_dir / "v_patch.s5p").read_bytes()
+    sfx_bytes = (args.mods_dir / "sfx.s5p").read_bytes()
+    menubg_bytes = (args.mods_dir / "menu_bg.s5p").read_bytes()
+    lut17_bytes = (args.mods_dir / "lut17.s5p").read_bytes()
 
     with tempfile.TemporaryDirectory(prefix="s5-devlink-qemu-") as td:
         td_path = Path(td)
@@ -447,15 +450,56 @@ def main() -> None:
             px_rgba = Image.frombytes("RGBA", (4, 1), sdata, "raw", "ABGR").getpixel((0, 0))
             assert px_rgba == (240, 173, 20, 255), f"ABGR decode mismatch: {px_rgba}"
 
+            # --- Test 9: Middle-Slot Arena Coalescing (0 B Leak) + lut17.s5p Hot-Load/Unload deinit ---
+            for nm, blob in (("v_patch.s5p", vpatch_bytes), ("sfx.s5p", sfx_bytes), ("menu_bg.s5p", menubg_bytes)):
+                pl = nm.encode("ascii").ljust(32, b"\x00") + blob
+                rc, pars, _ = drv.transact(s5_dev.OP_PUSH_PLUGIN, (0,), data_out=pl, out_chunk_size=12288)
+                assert rc == s5_dev.PTP_RC_OK and pars[0] == 0, f"Test 9 push {nm} failed: rc=0x{rc:X} pars={pars}"
+            _, _, p_abc = drv.transact(s5_dev.OP_PING)
+            used_abc = s5_dev.parse_devlink_info(p_abc)["arena_used_bytes"]
+            assert used_abc > 20000, f"Unexpected 3-plugin arena_used_bytes: {used_abc}"
+
+            # Unload MIDDLE plugin (sfx.s5p): coalescing allocator MUST reclaim its middle hole immediately!
+            rc, _, _ = drv.transact(s5_dev.OP_UNLOAD_PLUGIN, (), data_out=b"sfx.s5p".ljust(32, b"\x00"))
+            assert rc == s5_dev.PTP_RC_OK
+            _, _, p_ac = drv.transact(s5_dev.OP_PING)
+            used_ac = s5_dev.parse_devlink_info(p_ac)["arena_used_bytes"]
+            assert used_ac < used_abc - 10000, f"Middle-slot unload did not reclaim arena ({used_abc} -> {used_ac})!"
+
+            # Unload remaining two plugins and verify 100% coalescing back to 0 used / 1,036,288 free!
+            for nm in ("v_patch.s5p", "menu_bg.s5p"):
+                rc, _, _ = drv.transact(s5_dev.OP_UNLOAD_PLUGIN, (), data_out=nm.encode("ascii").ljust(32, b"\x00"))
+                assert rc == s5_dev.PTP_RC_OK
+            _, _, p_empty = drv.transact(s5_dev.OP_PING)
+            info_empty = s5_dev.parse_devlink_info(p_empty)
+            assert info_empty["arena_used_bytes"] == 0 and info_empty["arena_free_bytes"] == 1036288, (
+                f"Arena did not coalesce cleanly back to 100% free: {info_empty}"
+            )
+
+            # Hot-load & hot-unload lut17.s5p (verifies register_deinit + 0 B arena leak on 204 KiB plugin!)
+            pl_lut = b"lut17.s5p".ljust(32, b"\x00") + lut17_bytes
+            rc, pars, _ = drv.transact(s5_dev.OP_PUSH_PLUGIN, (0,), data_out=pl_lut, out_chunk_size=12288)
+            assert rc == s5_dev.PTP_RC_OK and pars[0] == 0, f"lut17 hot-load failed: rc=0x{rc:X} pars={pars}"
+            rc, _, _ = drv.transact(s5_dev.OP_UNLOAD_PLUGIN, (), data_out=b"lut17.s5p".ljust(32, b"\x00"))
+            assert rc == s5_dev.PTP_RC_OK
+            _, _, p_after_lut = drv.transact(s5_dev.OP_PING)
+            info_after_lut = s5_dev.parse_devlink_info(p_after_lut)
+            assert info_after_lut["arena_used_bytes"] == 0 and info_after_lut["arena_free_bytes"] == 1036288, (
+                f"lut17 unload leaked arena: {info_after_lut}"
+            )
+
             # core_shutdown() MUST restore 0x07F6943E byte-for-byte to stock!
             vq.run_thumb(g, int(exp["core_shutdown"], 16), 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert g.rmem(VA_PTP_CALLSITE, 4) == STOCK_PTP_BL, "0x07F6943E not restored by core_shutdown!"
             print(
                 "[PASS] DevLink Test 8 (300 KiB Streaming Put/Get + Auto-mkdir + 1024-Stride ABGR Screen + core_shutdown): PASS!"
             )
+            print(
+                f"[PASS] DevLink Test 9 (Middle-Slot Arena Coalescing {used_abc}->{used_ac}->0 B + lut17 deinit 0 B leak): PASS!"
+            )
 
     dt = time.perf_counter() - t0
-    print(f"\n[PASS] ALL 8/8 LUMINOL DEVLINK CORTEX-A7 QEMU E2E TESTS PASSED in {dt:.2f}s!")
+    print(f"\n[PASS] ALL 9/9 LUMINOL DEVLINK CORTEX-A7 QEMU E2E TESTS PASSED in {dt:.2f}s!")
 
 
 if __name__ == "__main__":
