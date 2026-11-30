@@ -1429,13 +1429,19 @@ def main() -> None:
 
             # Phantom SET guard check + release tick
             def_gate(0x10); def_gate(0x00)
-            # Headless v_patch registers 0 UI tabs -> L1 has ["LUT", "全局设置"]!
-            # Navigate L1 -> "全局设置" -> L2 "插件列表" -> SET on row 0 (lut17.s5p) opens Plugin Detail Modal Dialog!
-            def_gate(0x01); def_gate(0x08); def_gate(0x02); def_gate(0x02)
+            # L1 tabs: ["LUT", "视频解锁", "全局设置"] -> render v_patch UI tab first!
+            def_gate(0x01); def_gate(0x08); def_gate(0x02)
             paints_f1, imgs_f1 = len(canvas.paints), len(canvas.images)
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg_def_pre
             assert len(canvas.paints) == paints_f1 and len(canvas.images) == imgs_f1 and len(canvas.fdl_paths) == 0, "GPU handle leak!"
+            assert_inside_lcd_960x640("default_vpatch")
+            canvas.save_png(out_png_dir / "vpatch_ui.png", crop=(960, 640))
+
+            # Navigate L1 -> "全局设置" -> L2 "插件列表" -> SET on row 0 (lut17.s5p) opens Plugin Detail Modal Dialog!
+            def_gate(0x01); def_gate(0x08); def_gate(0x02); def_gate(0x02)
+            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert canvas.snapshot_vg_state() == vg_def_pre
             assert_inside_lcd_960x640("default_global")
 
             def_gate(0x10)

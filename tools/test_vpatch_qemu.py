@@ -196,7 +196,7 @@ def setup_box(qb: vq.QemuBox, vsd: dict[str, bytes]):
     g.bp(RET_TRAP)
     vq.enable_normal_mmu(g, trap=RET_TRAP)
     h, c, _ = vq.make_hle(vsd)
-    for a in list(h) + [0x064759CA, 0x06642F60, VA_MENU_BUILD_AFTER_COPY, VA_COMMIT_AFTER_STORE]:
+    for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E, VA_MENU_BUILD_AFTER_COPY, VA_COMMIT_AFTER_STORE]:
         g.bp(a)
     return g, h, c
 
@@ -278,9 +278,9 @@ def main() -> None:
             assert led["loaded_count"] == 1 and led["records"][0]["name"] == "v_patch.s5p" and led["records"][0]["status"] == 0
             assert led["trace"] == "V"
 
-            # Test 1: Headless + 0 video hooks + all 79 writes verified in Low-VA & High-VA
+            # Test 1: 1 compact UI tab + 0 video hooks + all 79 writes verified in Low-VA & High-VA
             ust = vq.read_ui_state(g, ui_state_addr)
-            assert ust["page_count"] == 4 and ust["hud_count"] == 0
+            assert ust["page_count"] == 5 and ust["hud_count"] == 0, f"Unexpected UI pages/huds: {ust}"
             for va, exp_b in old_video_hook_sites.items():
                 assert g.rmem(va, 4) == exp_b, f"Unexpected video hook @ 0x{va:08X}!"
             assert ru32(g, 0x06462C34) == 0x06F15E30
@@ -348,6 +348,29 @@ def main() -> None:
                 assert bps == exp_bps, f"{label}: expected {exp_bps} bps, got {bps}"
 
             print("[PASS] QEMU Test 3 (All 8 Unlocked Modes: 6K/5.9K 200M + 6x 4K/C4K/4K-A 400M ALL-I): 0 reverts, 10-bit stock intact!")
+
+            # Test 3b: Live UI Menu Toggle OFF -> restores ALL 79/79 writes -> Toggle ON -> re-applies ALL 79/79!
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+
+            def press_key(b0: int) -> None:
+                pkt = bytearray(0x58); struct.pack_into("<I", pkt, 4, b0)
+                g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
+                vq.run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+
+            press_key(0x00)  # release open guard
+            press_key(0x10)  # SET on Row 0 ("视频规格与时长解锁"): ON -> OFF!
+            for va, _unl, stk, _hi in UNLOCK_PATCHES_16:
+                assert ru16(g, va) == stk, f"UI toggle OFF failed to restore 0x{va:08X}"
+            for va, _unl, stk, _hi in UNLOCK_PATCHES_32:
+                assert ru32(g, va) == stk, f"UI toggle OFF failed to restore 0x{va:08X}"
+            press_key(0x10)  # SET on Row 0: OFF -> ON!
+            for va, unl, _stk, _hi in UNLOCK_PATCHES_16:
+                assert ru16(g, va) == unl, f"UI toggle ON failed to re-apply 0x{va:08X}"
+            for va, unl, _stk, _hi in UNLOCK_PATCHES_32:
+                assert ru32(g, va) == unl, f"UI toggle ON failed to re-apply 0x{va:08X}"
+            press_key(0x2000)  # Q/BACK closes panel & persists ON to A:\S5_UD_A.BIN
+            assert "A:\\S5_UD_A.BIN" in vsd_a and b"v_patch" in vsd_a["A:\\S5_UD_A.BIN"]
+            print("[PASS] QEMU Test 3B (Luminol UI Switch Toggle OFF->79/79 Stock->ON->79/79 Active + KV Persist): PASS!")
 
             # Test 4: Power-off / dram_sleep (0x0644F9BE) restores ALL 79/79 writes to 100% stock
             vq.run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)

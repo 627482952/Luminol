@@ -104,6 +104,7 @@ static uint8_t          s_slot_has_custom[SFX_SLOT_COUNT];
 static int32_t          s_mute_focus = 0;
 static int32_t          s_auto_load  = 0;
 static int32_t          s_sel_order  = 0;
+static uint32_t         s_slot_mask  = 0u; /* Bitmask of custom-enabled slots (0..27) persisted in KV */
 
 static const uint8_t SLOT_ORDER[SFX_SLOT_COUNT] = {
     1u, 2u, 3u, 20u, 21u, 22u, 11u, 12u, 13u, 0u,
@@ -577,13 +578,28 @@ static uint32_t sfx_load_all_sd(uint32_t *out_too_large) {
     uint32_t too_large = 0u;
     for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i) {
         int rc = sfx_load_slot_sd(i, 0);
-        if (rc == 0)
+        if (rc == 0) {
+            s_slot_mask |= (1u << i);
             loaded++;
-        else if (rc == -6)
+        } else if (rc == -6) {
             too_large++;
+        }
     }
     if (out_too_large) *out_too_large = too_large;
     return loaded;
+}
+
+static void sfx_persist_now(int flush_if_open) {
+    if (!s_api) return;
+    if (s_kv != S5_KV_INVALID_HANDLE) {
+        (void)s_api->kv_set_u32(s_kv, "slots", s_slot_mask);
+        (void)s_api->kv_set_i32(s_kv, "_ui.1", s_mute_focus);
+        (void)s_api->kv_set_i32(s_kv, "_ui.2", s_auto_load);
+    }
+    if (flush_if_open && s_api->ui_is_open()) {
+        s_api->ui_mark_cfg_dirty();
+        (void)s_api->kv_flush();
+    }
 }
 
 /* ============================================================================
@@ -612,6 +628,7 @@ static void sfx_set_mute_focus(void *ctx, int32_t v) {
     *(int32_t *)ctx = v ? 1 : 0;
     for (uint32_t id = 1u; id <= 3u; ++id)
         sfx_sync_slot_hw(id);
+    sfx_persist_now(1);
     if (s_api) s_api->ui_invalidate();
 }
 
@@ -621,6 +638,7 @@ static void sfx_set_auto_load(void *ctx, int32_t v) {
     *(int32_t *)ctx = nv;
     if (nv && !prev)
         (void)sfx_load_all_sd(0);
+    sfx_persist_now(1);
     if (s_api) s_api->ui_invalidate();
 }
 
@@ -667,6 +685,8 @@ static void sfx_act_load_all(void *ctx) {
     (void)ctx;
     uint32_t too_large = 0u;
     uint32_t n = sfx_load_all_sd(&too_large);
+    if (n > 0u)
+        sfx_persist_now(1);
     if (s_api) {
         s_api->ui_invalidate();
         if (n > 0u && too_large > 0u)
@@ -674,16 +694,18 @@ static void sfx_act_load_all(void *ctx) {
         else if (n == 0u && too_large > 0u)
             s_api->ui_toast("WAV超时(单槽最长3.0s)", 1800u);
         else
-            s_api->ui_toast(n > 0u ? "已加载卡内自定义提示音" : "未找到卡内提示音文件", 1600u);
+            s_api->ui_toast(n > 0u ? "已加载并保存自定义提示音" : "未找到卡内提示音文件", 1600u);
     }
 }
 
 static void sfx_act_restore_all(void *ctx) {
     (void)ctx;
     s_mute_focus = 0;
+    s_auto_load  = 0;
+    s_slot_mask  = 0u;
     sfx_restore_all_stock_ram();
+    sfx_persist_now(1);
     if (s_api) {
-        s_api->ui_mark_cfg_dirty();
         s_api->ui_invalidate();
         s_api->ui_toast("已恢复全部28槽原厂提示音", 1600u);
     }
@@ -693,10 +715,14 @@ static void sfx_act_load_cur(void *ctx) {
     (void)ctx;
     uint32_t slot = selected_slot_id();
     int rc = sfx_load_slot_sd(slot, 1);
+    if (rc == 0) {
+        s_slot_mask |= (1u << slot);
+        sfx_persist_now(1);
+    }
     if (s_api) {
         s_api->ui_invalidate();
         if (rc == 0)
-            s_api->ui_toast("当前槽位提示音已更新", 1500u);
+            s_api->ui_toast("当前槽位已更新并保存", 1500u);
         else if (rc == -6)
             s_api->ui_toast("WAV超时(单槽最长3.0s)", 1800u);
         else if (rc == -5)
@@ -720,11 +746,13 @@ static void sfx_act_preview_cur(void *ctx) {
 static void sfx_act_restore_cur(void *ctx) {
     (void)ctx;
     uint32_t slot = selected_slot_id();
+    s_slot_mask &= ~(1u << slot);
     sfx_pool_free_slot(slot);
     sfx_sync_slot_hw(slot);
+    sfx_persist_now(1);
     if (s_api) {
         s_api->ui_invalidate();
-        s_api->ui_toast("当前槽位已恢复原厂提示音", 1500u);
+        s_api->ui_toast("当前槽位已恢复原厂并保存", 1500u);
     }
 }
 
@@ -741,6 +769,32 @@ int s5_plugin_init(const S5CoreApi *api) {
 
     /* 1. Snapshot stock 28-slot sound table & prepare 32 KiB silence in 07_postboot3 cave */
     sfx_snapshot_stock();
+
+    /* 1B. Restore persisted settings & per-slot custom WAVs from unified A/B KV
+     *     (works identically on cold boot, warm reboot, AND DevLink hot-reload!) */
+    if (s_kv != S5_KV_INVALID_HANDLE) {
+        int32_t v = 0;
+        if (api->kv_get_i32(s_kv, "_ui.1", &v) == S5_KV_OK)
+            s_mute_focus = v ? 1 : 0;
+        if (api->kv_get_i32(s_kv, "_ui.2", &v) == S5_KV_OK)
+            s_auto_load = v ? 1 : 0;
+        uint32_t saved_mask = 0u;
+        if (api->kv_get_u32(s_kv, "slots", &saved_mask) == S5_KV_OK) {
+            s_slot_mask = saved_mask & ((1u << SFX_SLOT_COUNT) - 1u);
+            for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i) {
+                if (s_slot_mask & (1u << i)) {
+                    if (sfx_load_slot_sd(i, 1) != 0)
+                        s_slot_mask &= ~(1u << i);
+                }
+            }
+        }
+        if (s_auto_load)
+            (void)sfx_load_all_sd(0);
+        if (s_mute_focus) {
+            for (uint32_t id = 1u; id <= 3u; ++id)
+                sfx_sync_slot_hw(id);
+        }
+    }
 
     /* 2. Register DevLink hot-unload cleanup callback if supported by Core */
     if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&

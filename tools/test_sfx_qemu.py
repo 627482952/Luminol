@@ -396,7 +396,7 @@ def main() -> None:
             assert 0x07140000 <= recs["pad400k.s5p"]["load_base"] < 0x07200000, f"pad400k not in 768K Arena 1: {recs['pad400k.s5p']}"
             assert g.rmem(0x070F8000, 64) == gate_before, "Safe-Updater v2.1 gate @ 0x070F8000 was touched!"
 
-            # Open UI, navigate L1 down once to "提示音" (v_patch.s5p is headless with 0 UI tabs),
+            # Open UI, navigate L1 down twice to "提示音" (tab 0 = lut17, tab 1 = v_patch, tab 2 = sfx),
             # and enable Focus Mute so the sound table is dirty
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
 
@@ -409,8 +409,9 @@ def main() -> None:
 
             key_m(0)
             key_m(K_LEFT)   # List -> L2
-            key_m(K_LEFT)   # L2 -> L1 (tab 0 = lut17; v_patch is headless)
-            key_m(K_DOWN)   # L1 tab 1 = sfx ("提示音")
+            key_m(K_LEFT)   # L2 -> L1 (tab 0 = lut17)
+            key_m(K_DOWN)   # L1 tab 1 = v_patch ("视频解锁")
+            key_m(K_DOWN)   # L1 tab 2 = sfx ("提示音")
             key_m(K_RIGHT)  # L1 -> L2
             key_m(K_RIGHT)  # L2 -> List Row 0 ("对焦提示音静音")
             key_m(K_SET)    # Mute ON
@@ -433,8 +434,78 @@ def main() -> None:
                 f"arena={led['arena_used']:,}/{ARENA_TOTAL_BYTES:,} B (sfx shrunk 154K->14.3K!), gate@0x070F8000 intact, 28 slots + hooks restored!"
             )
 
+        # ---- Test 6: Cold-Reboot KV Persistence (per-slot WAV + immediate flush on power-off!) ----
+        vsd_persist = {
+            "A:\\S5_DK.BIN":      mod_bin.read_bytes(),
+            "A:\\MODS\\LIST.TXT": b"sfx.s5p\n",
+            "A:\\MODS\\sfx.s5p":  sfx_bin.read_bytes(),
+            "A:\\SFX\\01.WAV":    wav_01,
+            "A:\\SFX\\20.WAV":    wav_20,
+        }
+        with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_persist_1") as qb:
+            g = qb.gdb
+            g.wmem(RET_TRAP, b"\x00\xbf\x00\xbf")
+            g.wmem(0x064C3CDE, bytes.fromhex("0120bde8f081"))
+            g.bp(RET_TRAP)
+            vq.enable_normal_mmu(g, trap=RET_TRAP)
+            vg_p1 = vq.OpenVGCanvas(960, 640)
+            h, _c, _cv = vq.make_hle(vsd_persist, vg_p1)
+            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
+                g.bp(a)
+
+            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
+            vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+
+            def key_p(b0: int = 0) -> None:
+                pkt = bytearray(0x58)
+                struct.pack_into("<I", pkt, 4, b0)
+                g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
+                _, rv = vq.run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+                assert rv == 1
+
+            key_p(0)
+            key_p(K_SET)    # Row 0 ("对焦提示音静音"): ON -> immediately flushed to KV!
+            key_p(K_LEFT)   # List -> L2 ("对焦与全局")
+            key_p(K_DOWN)   # L2 -> "28槽管理"
+            key_p(K_RIGHT)  # L2 -> List Row 0 ("选择提示音槽位" = 01)
+            key_p(K_SET); key_p(K_SET); key_p(K_SET)  # 01 -> 02 -> 03 -> 20
+            key_p(K_DOWN); key_p(K_DOWN)              # Row 2 ("加载当前槽WAV")
+            key_p(K_SET)    # Load Slot 20 WAV -> immediately persisted in KV "slots"!
+            assert read_sound_entry(g, 1)[1] == SFX_SILENCE_VA
+            assert SFX_POOL_LO <= read_sound_entry(g, 20)[1] < SFX_POOL_HI
+            # Note: deliberately do NOT press Q/BACK — test direct power-switch OFF survival!
+            assert "A:\\S5_UD_A.BIN" in vsd_persist and b"slots" in vsd_persist["A:\\S5_UD_A.BIN"]
+
+        with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_persist_2") as qb:
+            g = qb.gdb
+            g.wmem(RET_TRAP, b"\x00\xbf\x00\xbf")
+            g.wmem(0x064C3CDE, bytes.fromhex("0120bde8f081"))
+            g.bp(RET_TRAP)
+            vq.enable_normal_mmu(g, trap=RET_TRAP)
+            vg_p2 = vq.OpenVGCanvas(960, 640)
+            h, _c, _cv = vq.make_hle(vsd_persist, vg_p2)
+            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
+                g.bp(a)
+
+            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
+            vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+
+            assert read_sound_entry(g, 1)[1] == SFX_SILENCE_VA, "Cold reboot lost focus mute setting!"
+            assert read_sound_entry(g, 2)[1] == SFX_SILENCE_VA
+            assert read_sound_entry(g, 3)[1] == SFX_SILENCE_VA
+            e20_reboot = read_sound_entry(g, 20)
+            assert SFX_POOL_LO <= e20_reboot[1] < SFX_POOL_HI, (
+                f"Cold reboot lost custom Slot 20 WAV! entry={e20_reboot}"
+            )
+            print(
+                "[PASS] QEMU Test 6 (Cold-Reboot KV Persistence): direct power-off focus mute + per-slot WAV "
+                "(Slot 20) survived reboot automatically!"
+            )
+
     dt = round(time.perf_counter() - t0, 2)
-    print(f"[DONE] ALL 5/5 sfx.s5p Cortex-A7 QEMU E2E TESTS PASSED in {dt}s!")
+    print(f"[DONE] ALL 6/6 sfx.s5p Cortex-A7 QEMU E2E TESTS PASSED in {dt}s!")
 
 
 if __name__ == "__main__":

@@ -1,9 +1,12 @@
-/* Headless OpenGate + 4K/C4K/4K-A 400M All-Intra Direct RAM Patch Plugin: v_patch.s5p (strict FAT32 8.3)
+/* OpenGate + 4K/C4K/4K-A 400M All-Intra Direct RAM Patch Plugin: v_patch.s5p (strict FAT32 8.3)
  *
  * Extends the verified Lumix Tool OpenGate direct-RAM method (rileydeacon/s5-unlocker,
  * MC801 firmware 2.9) strictly in-place via volatile pointer writes:
  *
- *   - 0 UI panels, 0 HUDs, 0 video function hooks (only 1 dram_sleep teardown hook).
+ *   - 0 video function hooks (only 1 dram_sleep teardown hook + register_deinit hot-unload).
+ *   - Minimal Luminol L1 UI tab ("视频解锁") with persistent ON/OFF toggle, live anchor/patch
+ *     status readout, and one-key re-verify/re-apply action (toggling OFF immediately restores
+ *     all 79 writes back to 100% stock and persists across reboots via unified A/B KV).
  *   - NEVER touches table pointers (0x06462C34/C40, 0x066931B8/1D4) or expands table length!
  *   - NEVER mutates HEVC 200M bitrate/rate-control tables (6K/5.9K stay 100% stock 200M;
  *     4K/C4K/4K-A All-Intra natively run at 400M 4:2:2 10-bit H.264 from stock firmware).
@@ -32,6 +35,7 @@
  */
 #include "s5_plugin_abi.h"
 
+#define FOURCC_VPAT             0x54415056u /* "VPAT" */
 #define VA_POWER_OFF_DRAM_SLEEP 0x0644F9BEu
 
 #define VA_ANCHOR_G3_ACTIVE_TPL 0x08A68C4Cu /* Expected 0x00CE when .data initialized */
@@ -179,6 +183,7 @@ static const S5CoreApi *s_api = 0;
 static S5HookId         s_hk_power_off = S5_HOOK_INVALID_ID;
 static void           (*s_next_power_off)(void) = 0;
 
+static int32_t s_enabled      = 1;  /* Default ON; persisted via S5_UI_FLAG_PERSIST */
 static uint8_t s_anchors_ok   = 0u;
 static uint8_t s_words_ok     = 0u;
 static uint8_t s_applied_core = 0u; /* Groups 1, 2, 5 */
@@ -395,11 +400,81 @@ static void vp_hook_power_off(void) {
     if (next_fn) next_fn();
 }
 
+/* ========================= LUMINOL UI MENU CALLBACKS ========================= */
+
+static int32_t vp_get_enabled(void *ctx) {
+    (void)ctx;
+    return s_enabled;
+}
+
+static void vp_set_enabled(void *ctx, int32_t new_val) {
+    (void)ctx;
+    int want = (new_val != 0) ? 1 : 0;
+    int prev = (s_enabled != 0) ? 1 : 0;
+    s_enabled = want;
+
+    if (want) {
+        if (!prev || !s_applied_core || !s_applied_g4)
+            vp_apply_all();
+        if (s_api && s_api->ui_is_open()) {
+            if (s_applied_core)
+                s_api->ui_toast("已开启 6K/400M/不限时", 1500u);
+            else
+                s_api->ui_toast("锚点不匹配，已中止写入", 1500u);
+        }
+    } else {
+        vp_restore_all();
+        if (s_api && s_api->ui_is_open())
+            s_api->ui_toast("已恢复原厂视频规格", 1500u);
+    }
+}
+
+static void vp_fmt_status(void *ctx, char *buf, uint32_t max_len) {
+    (void)ctx;
+    uint32_t pos = 0u;
+    if (!buf || max_len == 0u) return;
+    buf[0] = '\0';
+    if (!s_enabled) {
+        log_str(buf, &pos, max_len, "已关闭(原厂)");
+        return;
+    }
+    if (!s_applied_core) {
+        log_str(buf, &pos, max_len, "锚点异常 ");
+        log_u8_dec(buf, &pos, max_len, s_anchors_ok);
+        log_str(buf, &pos, max_len, "/13");
+        return;
+    }
+    log_str(buf, &pos, max_len, "锚点");
+    log_u8_dec(buf, &pos, max_len, s_anchors_ok);
+    log_str(buf, &pos, max_len, "/13 写入");
+    log_u8_dec(buf, &pos, max_len, s_words_ok);
+    log_str(buf, &pos, max_len, "/79");
+}
+
+static void vp_act_refresh(void *ctx) {
+    (void)ctx;
+    if (!s_enabled) {
+        if (s_api) s_api->ui_toast("请先开启视频解锁开关", 1500u);
+        return;
+    }
+    vp_apply_all();
+    vp_write_boot_log();
+    if (s_api) {
+        if (!s_applied_core)
+            s_api->ui_toast("锚点校验失败，未写入", 1500u);
+        else if (s_applied_g4)
+            s_api->ui_toast("刷新成功: 79/79 已生效", 1500u);
+        else
+            s_api->ui_toast("已生效(请切至NTSC MOV)", 1500u);
+    }
+}
+
 __attribute__((section(".text.s5_plugin_init")))
 int s5_plugin_init(const S5CoreApi *api) {
     if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
         return -1;
     s_api = api;
+    s_enabled = 1;
 
     vp_apply_all();
     vp_write_boot_log();
@@ -410,7 +485,33 @@ int s5_plugin_init(const S5CoreApi *api) {
     if (s_api->register_deinit)
         (void)s_api->register_deinit(vp_restore_all);
 
+    /* Register compact Luminol L1 tab ("视频解锁") for live ON/OFF toggle & status inspection */
+    S5UiHandle l1 = api->ui_add_l1_tab("视频解锁", FOURCC_VPAT);
+    if (l1 >= 0) {
+        static const S5UiItemSpec items[3] = {
+            {
+                .plugin_fourcc = FOURCC_VPAT, .item_id = 1u, .kind = S5_UI_TOGGLE,
+                .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+                .label = "视频规格与时长解锁",
+                .get_val = vp_get_enabled, .set_val = vp_set_enabled,
+            },
+            {
+                .plugin_fourcc = FOURCC_VPAT, .item_id = 2u, .kind = S5_UI_INFO,
+                .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+                .label = "当前状态与锚点",
+                .get_val = vp_get_enabled, .format_val = vp_fmt_status,
+            },
+            {
+                .plugin_fourcc = FOURCC_VPAT, .item_id = 3u, .kind = S5_UI_ACTION,
+                .label = "重新校验并应用",
+                .on_action = vp_act_refresh,
+            },
+        };
+        for (uint32_t i = 0u; i < 3u; ++i)
+            (void)api->ui_register_item(l1, &items[i]);
+    }
+
     s_api->trace_push('V');
-    s_api->log_str("[v_patch] opengate + 4K/C4K/4K-A 400M ALL-I direct RAM patch ready (0 video hooks, 0 UI)\n");
+    s_api->log_str("[v_patch] opengate + 4K/C4K/4K-A 400M ALL-I direct RAM patch + UI toggle ready\n");
     return 0;
 }
