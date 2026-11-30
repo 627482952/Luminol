@@ -27,6 +27,7 @@ DEVKIT_ROOT = Path(__file__).resolve().parent.parent
 SCOPE_GLOBS = (
     "README.md",
     "AGENTS.md",
+    "CONTRIBUTING.md",
     "FIRMWARE_FEATURES.md",
     "docs/*.md",
     "qemu/*.md",

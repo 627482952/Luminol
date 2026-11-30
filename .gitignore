@@ -25,6 +25,19 @@ __pycache__/
 .DS_Store
 Thumbs.db
 *.log
+*.LOG
 node_modules/
 .vscode/
 .idea/
+
+# Never commit user/sample media assets (LUTs, SFX, wallpapers)
+*.s5l
+*.S5L
+*.s5b
+*.S5B
+*.vlt
+*.VLT
+*.cube
+*.CUBE
+*.wav
+*.WAV
