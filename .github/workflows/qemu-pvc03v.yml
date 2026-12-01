@@ -35,7 +35,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential ninja-build pkg-config patch curl xz-utils \
             python3 python3-venv python3-tomli \
-            libglib2.0-dev libpixman-1-dev zlib1g-dev
+            libglib2.0-dev libpixman-1-dev libfdt-dev zlib1g-dev
 
       - name: Cache QEMU 8.2.2 source tarball
         id: qemu-cache
