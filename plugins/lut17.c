@@ -44,12 +44,22 @@
 #define AUTO_SCAN_MAX          100u
 #define AUTO_SCAN_MISS_LIMIT   3u
 #define AUTO_SCAN_EMPTY_LIMIT  2u
+#define IO_CHUNK_SIZE          4096u
+#define S5L_CACHE_MAGIC        0x48434143u /* "CACH" stored inside S5LHeader.reserved[0..19] */
+
+enum {
+    LUT_FMT_S5L  = 0u,
+    LUT_FMT_VLT  = 1u,
+    LUT_FMT_CUBE = 2u,
+};
 
 typedef struct {
-    char    fname[13];   /* Strict FAT32 8.3 filename (e.g. "001.S5L" / "KODAK23.S5L") */
-    uint8_t drv;         /* 0='A', 1='B' */
-    uint8_t grid;        /* 17 or 33 */
-    char    title[24];   /* Display title from S5L1 header */
+    char    fname[S5_DIR_NAME_MAX]; /* FAT32 8.3 or exFAT long filename (*.S5L / *.VLT / *.CUB / *.CUBE) */
+    uint8_t drv;                    /* 0='A', 1='B' */
+    uint8_t grid;                   /* Target Direct-YCbCr grid: 17 or 33 */
+    uint8_t fmt;                    /* LUT_FMT_* */
+    uint8_t pad;
+    char    title[24];              /* Display title from S5L1 header or TITLE "..." */
 } S5LutEntry;
 
 typedef struct {
@@ -62,10 +72,19 @@ typedef struct {
 } S5LHeader;
 
 typedef struct {
+    uint32_t magic;      /* S5L_CACHE_MAGIC ("CACH") */
+    uint32_t src_size;   /* Exact byte size of source .VLT / .CUB / .CUBE */
+    uint32_t head_crc;   /* CRC32 of first min(src_size, 4096) bytes */
+    uint32_t tail_crc;   /* CRC32 of last min(src_size, 4096) bytes */
+    uint32_t src_grid;   /* Parsed source 3D grid dimension (e.g. 17, 33, 65) */
+} S5LCacheMeta;
+
+typedef struct {
     S5LHeader hdr;
-    uint16_t  beef9[S5L_BEEF9_WORDS];      /* +0x0040 (2,944 B, 32B aligned) */
-    uint32_t  ycbcr[S5L_YCBCR33_NODES];    /* +0x0BC0 (143,748 B, holds 17^3 or 33^3 in-place!) */
-    uint8_t   tail_pad64[60];              /* Pad total size to 146,816 B (64B D-Cache line aligned) */
+    uint16_t  beef9[S5L_BEEF9_WORDS];      /* +0x0040 (2,944 B, 32B aligned, pristine 100%) */
+    uint32_t  ycbcr[S5L_YCBCR33_NODES];    /* +0x0BC0 (143,748 B, active strength-blended) */
+    uint32_t  ycbcr_raw[S5L_YCBCR33_NODES];/* +0x23D44 (143,748 B, pristine 100% cache) */
+    uint8_t   tail_pad64[56];              /* Pad total size to 64B D-Cache line alignment */
 } S5LLoadBuf;
 
 #define DIAG_RING_MAX 16u
@@ -137,6 +156,8 @@ static S5HookId         s_id_lv_apply   = S5_HOOK_INVALID_ID;
  * so lut17.s5p shrinks from 204 KB -> ~57 KB in RWX Arena, and consumes 0 B when no .S5L is loaded!) */
 static S5LLoadBuf      *s_lut_buf     = 0;
 static S5LHeader        s_scan_hdr    __attribute__((aligned(64)));
+static uint8_t          s_io_buf[IO_CHUNK_SIZE]   __attribute__((aligned(64)));
+static uint8_t          s_tail_buf[IO_CHUNK_SIZE] __attribute__((aligned(64)));
 static uint16_t         s_beef_act[S5L_BEEF9_WORDS]   __attribute__((aligned(64)));
 static uint8_t          s_lut17_y[S5L_YCBCR17_NODES]  __attribute__((aligned(64)));
 static uint32_t         s_w_stk[2][1024]              __attribute__((aligned(64)));
@@ -161,6 +182,7 @@ static uint8_t          s_lut_grid     = 17u; /* 17 or 33 */
 static uint8_t          s_beef_ready   = 0u;
 static uint8_t          s_sd_err       = 0u;  /* 0=ok, 1=open fail, 2=hdr/size bad, 3=crc bad */
 static uint8_t          s_loaded_drv   = 0u;  /* 0='A', 1='B' */
+static uint8_t          s_last_rebaked = 0u;  /* 1 if last load performed a runtime .VLT/.CUB/.CUBE rebake */
 static uint32_t         s_calls_a      = 0u;
 static uint32_t         s_calls_b      = 0u;
 static uint32_t         s_jpg_hits     = 0u;
@@ -191,6 +213,19 @@ static inline uint8_t clamp_u8(int32_t v) {
 static inline uint32_t get32_le(const unsigned char *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void mem_copy_u8(void *dst, const void *src, uint32_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (uint32_t i = 0u; i < n; ++i)
+        d[i] = s[i];
+}
+
+static void mem_zero_u8(void *dst, uint32_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    for (uint32_t i = 0u; i < n; ++i)
+        d[i] = 0u;
 }
 
 static void str_copy(char *dst, const char *src, uint32_t cap) {
@@ -237,20 +272,23 @@ static void str_append_i32(char *dst, uint32_t *pos, uint32_t cap, int32_t v) {
 }
 
 /* Compact IEEE 802.3 CRC32 (nibble-table, 64 B rodata, zero stack overhead) */
-static uint32_t calc_crc32(const uint8_t *data, uint32_t len) {
+static uint32_t calc_crc32_step(uint32_t crc, const uint8_t *data, uint32_t len) {
     static const uint32_t LUT[16] = {
         0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,
         0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
         0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
         0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu,
     };
-    uint32_t crc = 0xFFFFFFFFu;
     for (uint32_t i = 0u; i < len; ++i) {
         crc ^= data[i];
         crc = (crc >> 4) ^ LUT[crc & 0xFu];
         crc = (crc >> 4) ^ LUT[crc & 0xFu];
     }
-    return ~crc;
+    return crc;
+}
+
+static uint32_t calc_crc32(const uint8_t *data, uint32_t len) {
+    return ~calc_crc32_step(0xFFFFFFFFu, data, len);
 }
 
 static void str_append_hex32(char *dst, uint32_t *pos, uint32_t cap, uint32_t v) {
@@ -316,22 +354,48 @@ static const uint16_t BEEF9_SLOT_OFF[729] = {
     112, 221, 113, 222, 114, 223, 115, 224, 124
 };
 
-/* Pack active 9^3 0xBEEF ISP Live View table from s_lut_buf->beef9 (100% strength)
- * or dynamically re-baked from s_lut_buf->ycbcr (17^3 or 33^3 at <100% strength).
- * Keeps s_beef_act[0..1] == {0xBEEF, 1} intact throughout rebuilds to avoid any transient
- * invalid-header window if AVIO refreshes on another core, and cleans D-Cache before publishing. */
+/* Pack active 9^3 0xBEEF ISP Live View table from pristine s_lut_buf->beef9 (100% or
+ * fast RGB linear blend at <100% strength), falling back to YCbCr sampling if needed.
+ * Keeps s_beef_act[0..1] == {0xBEEF, 1} intact throughout rebuilds and cleans D-Cache. */
 static void rebuild_beef9_active(void) {
     if (!s_lut_ready || !s_lut_buf) {
         s_beef_ready = 0u;
         return;
     }
 
-    /* Fast path: SD .S5L with pre-baked float64 0xBEEF at 100% strength */
-    if (s_mode >= 1 && s_strength == 100 &&
-        (s_lut_buf->hdr.flags & S5L_FLAG_BEEF9) != 0u &&
+    int32_t pct = s_strength;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+
+    if ((s_lut_buf->hdr.flags & S5L_FLAG_BEEF9) != 0u &&
         s_lut_buf->beef9[0] == 0xBEEFu && s_lut_buf->beef9[1] == 1u) {
-        for (uint32_t i = 2u; i < S5L_BEEF9_WORDS; ++i)
-            s_beef_act[i] = s_lut_buf->beef9[i];
+        if (pct == 100) {
+            for (uint32_t i = 2u; i < S5L_BEEF9_WORDS; ++i)
+                s_beef_act[i] = s_lut_buf->beef9[i];
+        } else {
+            uint32_t alpha = (uint32_t)((pct * 256 + 50) / 100);
+            uint32_t inv   = 256u - alpha;
+            for (uint32_t i = 2u + 729u * 2u; i < S5L_BEEF9_WORDS; ++i)
+                s_beef_act[i] = 0u;
+            for (uint32_t bi = 0u; bi < 9u; ++bi) {
+                uint32_t id_b6 = (bi * 63u + 4u) >> 3;
+                for (uint32_t gi = 0u; gi < 9u; ++gi) {
+                    uint32_t id_g6 = (gi * 63u + 4u) >> 3;
+                    for (uint32_t ri = 0u; ri < 9u; ++ri) {
+                        uint32_t id_r6 = (ri * 63u + 4u) >> 3;
+                        uint32_t slot = BEEF9_SLOT_OFF[bi * 81u + gi * 9u + ri];
+                        uint32_t w0 = s_lut_buf->beef9[2u + slot * 2u];
+                        uint32_t w1 = s_lut_buf->beef9[2u + slot * 2u + 1u];
+                        uint32_t r6 = (((w0 & 0x3Fu) * alpha) + id_r6 * inv + 128u) >> 8;
+                        uint32_t b6 = ((((w0 >> 6) & 0x3Fu) * alpha) + id_b6 * inv + 128u) >> 8;
+                        uint32_t g6_raw = ((w0 >> 12) & 0x0Fu) | ((w1 & 0x03u) << 4);
+                        uint32_t g6 = ((g6_raw * alpha) + id_g6 * inv + 128u) >> 8;
+                        s_beef_act[2u + slot * 2u]      = (uint16_t)((r6 & 0x3Fu) | ((b6 & 0x3Fu) << 6) | ((g6 & 0x0Fu) << 12));
+                        s_beef_act[2u + slot * 2u + 1u] = (uint16_t)((g6 >> 4) & 0x03u);
+                    }
+                }
+            }
+        }
         s_beef_act[0] = 0xBEEFu;
         s_beef_act[1] = 1u;
         __asm__ volatile("dmb sy" ::: "memory");
@@ -342,7 +406,7 @@ static void rebuild_beef9_active(void) {
         return;
     }
 
-    /* Universal path: bake 9^3 0xBEEF directly from active 17^3 or 33^3 s_lut_buf->ycbcr */
+    /* Fallback path: bake 9^3 0xBEEF from active 17^3 or 33^3 s_lut_buf->ycbcr */
     for (uint32_t i = 2u + 729u * 2u; i < S5L_BEEF9_WORDS; ++i)
         s_beef_act[i] = 0u;
 
@@ -412,8 +476,8 @@ static void rebuild_beef9_active(void) {
     s_beef_ready = 1u;
 }
 
-/* Blend s_lut_buf.ycbcr IN-PLACE with exact identity according to s_strength (0..100%).
- * Supports both 17^3 (also populates 4.8 KB L1-hot s_lut17_y) and 33^3! */
+/* Blend pristine s_lut_buf->ycbcr_raw -> active s_lut_buf->ycbcr according to s_strength (0..100%)
+ * without mutating ycbcr_raw (zero SD re-read or .VLT/.CUBE re-bake on strength adjustment). */
 static void rebuild_active_lut(void) {
     if (!s_lut_ready || !s_lut_buf) {
         s_beef_ready = 0u;
@@ -428,9 +492,12 @@ static void rebuild_active_lut(void) {
     const uint32_t sh   = (grid == 33u) ? 3u : 4u;
 
     if (pct == 100) {
-        if (grid == 17u) {
-            for (uint32_t i = 0u; i < S5L_YCBCR17_NODES; ++i)
-                s_lut17_y[i] = (uint8_t)(s_lut_buf->ycbcr[i] & 0xFFu);
+        const uint32_t nodes = grid * grid * grid;
+        for (uint32_t i = 0u; i < nodes; ++i) {
+            uint32_t v = s_lut_buf->ycbcr_raw[i];
+            s_lut_buf->ycbcr[i] = v;
+            if (grid == 17u)
+                s_lut17_y[i] = (uint8_t)(v & 0xFFu);
         }
         rebuild_beef9_active();
         return;
@@ -446,7 +513,7 @@ static void rebuild_active_lut(void) {
             uint32_t id_cb = (cb_i == grid - 1u) ? 255u : (cb_i << sh);
             for (uint32_t y_i = 0u; y_i < grid; ++y_i) {
                 uint32_t id_y = (y_i == grid - 1u) ? 255u : (y_i << sh);
-                uint32_t raw  = s_lut_buf->ycbcr[idx];
+                uint32_t raw  = s_lut_buf->ycbcr_raw[idx];
                 uint32_t ry   = raw & 0xFFu;
                 uint32_t rcb  = (raw >> 8) & 0xFFu;
                 uint32_t rcr  = (raw >> 16) & 0xFFu;
@@ -480,57 +547,90 @@ static void sync_liveview_isp(void) {
 }
 
 /* ============================================================================
- * Dynamic SD LUT Catalog (Up to 256 Strict FAT32 8.3 *.S5L — Zero Missing Shown!)
- *
- * Discovery order at startup:
- *   1. Optional manifest A:\LUT\S5L.TXT / B:\LUT\S5L.TXT (and *.S5L lines in LIST.TXT)
- *      -> supports up to 256 arbitrary 8.3 *.S5L filenames!
- *   2. Zero-config numbered auto-scan: 001.S5L .. 100.S5L (A:\ then B:\),
- *      stopping early after 10 consecutive empty slots.
- * Only files that physically exist and carry a valid S5L1 64B header are listed!
+ * Dynamic SD LUT Catalog (.S5L / .VLT / .CUB / exFAT .CUBE, up to 256 slots)
+ * + Streaming Fixed-Point Runtime Rebaker & Persistent A:\LUT\CACHE\*.S5L
  * ============================================================================ */
 
 static char ascii_upper(char c) {
     return (c >= 'a' && c <= 'z') ? (char)(c - ('a' - 'A')) : c;
 }
 
-static int str_eq_ascii(const char *a, const char *b) {
+static int str_cmp_ci(const char *a, const char *b) {
     while (*a && *b) {
-        if (*a != *b) return 0;
+        uint8_t ca = (uint8_t)ascii_upper(*a);
+        uint8_t cb = (uint8_t)ascii_upper(*b);
+        if (ca != cb)
+            return (ca < cb) ? -1 : 1;
         ++a; ++b;
     }
-    return (*a == '\0' && *b == '\0');
+    if (*a == '\0' && *b == '\0') return 0;
+    return (*a == '\0') ? -1 : 1;
 }
 
-/* Validate & normalize a strict FAT32 8.3 *.S5L filename -> out[13] */
-static int norm_s5l_83_name(const char *in, char out[13]) {
-    uint32_t base = 0u, ext = 0u, pos = 0u;
-    int seen_dot = 0;
-    for (uint32_t i = 0u; in[i] != '\0'; ++i) {
-        char c = ascii_upper(in[i]);
-        if (c == '.') {
-            if (seen_dot || base == 0u) return 0;
-            seen_dot = 1;
-            out[pos++] = '.';
-            continue;
-        }
-        int ok = (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
-        if (!ok) return 0;
-        if (!seen_dot) {
-            if (++base > 8u) return 0;
-        } else {
-            if (++ext > 3u) return 0;
-        }
-        if (pos >= 12u) return 0;
-        out[pos++] = c;
+static int str_eq_ci(const char *a, const char *b) {
+    return str_cmp_ci(a, b) == 0;
+}
+
+static int has_stream_fs(void) {
+    return (s_api &&
+            s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, file_close) + sizeof(s_api->file_close)) &&
+            s_api->file_open && s_api->file_read && s_api->file_seek && s_api->file_close) ? 1 : 0;
+}
+
+static int has_dir_list(void) {
+    return (s_api &&
+            s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, dir_list) + sizeof(s_api->dir_list)) &&
+            s_api->dir_list != 0) ? 1 : 0;
+}
+
+/* Validate & normalize *.S5L / *.VLT / *.CUB (8.3 FAT32) or exFAT long filenames (<= 63 chars).
+ * Sets *out_fmt to LUT_FMT_* and preserves exact filename case when upper_ascii == 0 (for dir_list). */
+static int norm_lut_name(const char *in, char out[S5_DIR_NAME_MAX], uint8_t *out_fmt, int upper_ascii) {
+    if (!in || in[0] == '\0' || in[0] == '.')
+        return 0;
+
+    uint32_t len = 0u;
+    uint32_t last_dot = 0xFFFFFFFFu;
+    while (in[len] != '\0') {
+        char c = in[len];
+        if (c == '\\' || c == '/' || c == ':' || (uint8_t)c < 0x20u || (uint8_t)c >= 0x7Fu)
+            return 0;
+        if (c == '.')
+            last_dot = len;
+        if (len + 1u >= S5_DIR_NAME_MAX)
+            return 0;
+        out[len] = upper_ascii ? ascii_upper(c) : c;
+        len++;
     }
-    out[pos] = '\0';
-    if (!seen_dot || base == 0u || ext != 3u) return 0;
-    if (out[pos - 3u] != 'S' || out[pos - 2u] != '5' || out[pos - 1u] != 'L') return 0;
-    return 1;
+    out[len] = '\0';
+
+    if (last_dot == 0xFFFFFFFFu || last_dot == 0u)
+        return 0;
+    uint32_t ext_off = last_dot + 1u;
+    uint32_t ext_len = len - ext_off;
+    const char *e = in + ext_off;
+    char e0 = ascii_upper(e[0]);
+    char e1 = ascii_upper(e[1]);
+    char e2 = ascii_upper(e[2]);
+    char e3 = (ext_len == 4u) ? ascii_upper(e[3]) : '\0';
+
+    if (ext_len == 3u && e0 == 'S' && e1 == '5' && e2 == 'L') {
+        if (out_fmt) *out_fmt = LUT_FMT_S5L;
+        return 1;
+    }
+    if (ext_len == 3u && e0 == 'V' && e1 == 'L' && e2 == 'T') {
+        if (out_fmt) *out_fmt = LUT_FMT_VLT;
+        return 1;
+    }
+    if ((ext_len == 3u && e0 == 'C' && e1 == 'U' && e2 == 'B') ||
+        (ext_len == 4u && e0 == 'C' && e1 == 'U' && e2 == 'B' && e3 == 'E')) {
+        if (out_fmt) *out_fmt = LUT_FMT_CUBE;
+        return 1;
+    }
+    return 0;
 }
 
-static void build_lut_path(char dst[24], uint8_t drv, const char *fname) {
+static void build_lut_path(char dst[80], uint8_t drv, const char *fname) {
     uint32_t pos = 0u;
     dst[pos++] = (drv == 0u) ? 'A' : 'B';
     dst[pos++] = ':';
@@ -539,49 +639,247 @@ static void build_lut_path(char dst[24], uint8_t drv, const char *fname) {
     dst[pos++] = 'U';
     dst[pos++] = 'T';
     dst[pos++] = '\\';
-    for (uint32_t i = 0u; fname[i] && pos < 23u; ++i)
+    for (uint32_t i = 0u; fname[i] && pos < 79u; ++i)
         dst[pos++] = fname[i];
     dst[pos] = '\0';
 }
 
+static int is_fat83_stem_char(char c) {
+    char u = ascii_upper(c);
+    return (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') || u == '_' || u == '-';
+}
+
+/* Deterministic strict FAT32 8.3 cache path: <A|B>:\LUT\CACHE\<stem+tag>.S5L (stem <= 8 [A-Z0-9_-]) */
+static void build_cache_path(char dst[32], uint8_t drv, const char *fname, uint8_t fmt) {
+    static const char HEX[] = "0123456789ABCDEF";
+    uint32_t pos = 0u;
+    dst[pos++] = (drv == 0u) ? 'A' : 'B';
+    dst[pos++] = ':'; dst[pos++] = '\\';
+    dst[pos++] = 'L'; dst[pos++] = 'U'; dst[pos++] = 'T'; dst[pos++] = '\\';
+    dst[pos++] = 'C'; dst[pos++] = 'A'; dst[pos++] = 'C'; dst[pos++] = 'H'; dst[pos++] = 'E'; dst[pos++] = '\\';
+
+    uint32_t last_dot = 0xFFFFFFFFu;
+    uint32_t fn_len = 0u;
+    char up_fn[S5_DIR_NAME_MAX];
+    while (fname[fn_len] != '\0' && fn_len + 1u < S5_DIR_NAME_MAX) {
+        if (fname[fn_len] == '.')
+            last_dot = fn_len;
+        up_fn[fn_len] = ascii_upper(fname[fn_len]);
+        fn_len++;
+    }
+    up_fn[fn_len] = '\0';
+
+    uint32_t stem_len = (last_dot != 0xFFFFFFFFu) ? last_dot : fn_len;
+    int simple_stem = (stem_len >= 1u && stem_len <= 7u) ? 1 : 0;
+    for (uint32_t i = 0u; i < stem_len && simple_stem; ++i) {
+        if (!is_fat83_stem_char(up_fn[i]))
+            simple_stem = 0;
+    }
+
+    char tag = (fmt == LUT_FMT_VLT) ? 'V'
+             : ((last_dot != 0xFFFFFFFFu && (fn_len - last_dot) == 5u) ? 'E' : 'C');
+    if (simple_stem) {
+        for (uint32_t i = 0u; i < stem_len && pos < 27u; ++i)
+            dst[pos++] = up_fn[i];
+        dst[pos++] = tag;
+    } else {
+        uint32_t pfx_cnt = 0u;
+        for (uint32_t i = 0u; i < stem_len && pfx_cnt < 4u && pos < 27u; ++i) {
+            if (is_fat83_stem_char(up_fn[i])) {
+                dst[pos++] = up_fn[i];
+                pfx_cnt++;
+            }
+        }
+        if (pfx_cnt == 0u)
+            dst[pos++] = 'L';
+        uint32_t h = calc_crc32((const uint8_t *)up_fn, fn_len) & 0xFFFFu;
+        dst[pos++] = HEX[(h >> 12) & 0xFu];
+        dst[pos++] = HEX[(h >> 8) & 0xFu];
+        dst[pos++] = HEX[(h >> 4) & 0xFu];
+        dst[pos++] = HEX[h & 0xFu];
+    }
+    dst[pos++] = '.'; dst[pos++] = 'S'; dst[pos++] = '5'; dst[pos++] = 'L'; dst[pos] = '\0';
+}
+
+static int ascii_ci_starts(const char *s, const char *pfx) {
+    uint32_t i = 0u;
+    while (pfx[i] != '\0') {
+        if (ascii_upper(s[i]) != pfx[i])
+            return 0;
+        i++;
+    }
+    return 1;
+}
+
+static uint32_t parse_u32_tok(const char *s) {
+    uint32_t v = 0u;
+    while (*s == ' ' || *s == '\t') s++;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10u + (uint32_t)(*s - '0');
+        s++;
+    }
+    return v;
+}
+
+/* Fast 512-byte header probe for .VLT / .CUB / .CUBE without loading multi-MB body */
+static int __attribute__((noinline)) probe_vlt_cube_header(const char *buf, uint32_t len,
+                                                           const char *fname, uint8_t fmt,
+                                                           uint8_t drv, S5LutEntry *out_e) {
+    if (!buf || len == 0u || !out_e)
+        return 0;
+
+    uint8_t src_grid = 17u;
+    int saw_valid = 0;
+    int has_explicit_size = 0;
+    char title[24];
+    title[0] = '\0';
+    for (uint32_t i = 0u; fname[i] && fname[i] != '.' && i < 23u; ++i) {
+        title[i] = fname[i];
+        title[i + 1u] = '\0';
+    }
+
+    uint32_t pos = 0u;
+    while (pos < len) {
+        while (pos < len && (buf[pos] == ' ' || buf[pos] == '\t' || buf[pos] == '\r' || buf[pos] == '\n'))
+            pos++;
+        if (pos >= len) break;
+        if (pos == 0u && len >= 3u && (uint8_t)buf[0] == 0xEFu && (uint8_t)buf[1] == 0xBBu && (uint8_t)buf[2] == 0xBFu) {
+            pos += 3u;
+            continue;
+        }
+        uint32_t line_start = pos;
+        while (pos < len && buf[pos] != '\r' && buf[pos] != '\n')
+            pos++;
+        uint32_t line_end = pos;
+        if (buf[line_start] == '#') {
+            saw_valid = 1;
+            continue;
+        }
+        if (ascii_ci_starts(buf + line_start, "TITLE")) {
+            saw_valid = 1;
+            uint32_t q1 = line_start + 5u;
+            while (q1 < line_end && buf[q1] != '"') q1++;
+            if (q1 < line_end) {
+                q1++;
+                uint32_t ti = 0u;
+                while (q1 < line_end && buf[q1] != '"' && ti < 23u)
+                    title[ti++] = buf[q1++];
+                title[ti] = '\0';
+            }
+            continue;
+        }
+        if (ascii_ci_starts(buf + line_start, "VLT_")) {
+            saw_valid = 1;
+            if (!has_explicit_size)
+                src_grid = 17u;
+            continue;
+        }
+        if (ascii_ci_starts(buf + line_start, "LUT_3D_SIZE") && line_end > line_start + 11u) {
+            saw_valid = 1;
+            uint32_t n = parse_u32_tok(buf + line_start + 11u);
+            if (n >= 2u && n <= 65u) {
+                src_grid = (uint8_t)n;
+                has_explicit_size = 1;
+            }
+            continue;
+        }
+        if (ascii_ci_starts(buf + line_start, "LUT_3D") && line_end > line_start + 6u) {
+            saw_valid = 1;
+            uint32_t n = parse_u32_tok(buf + line_start + 6u);
+            if (n >= 2u && n <= 65u) {
+                src_grid = (uint8_t)n;
+                has_explicit_size = 1;
+            }
+            continue;
+        }
+        if (ascii_ci_starts(buf + line_start, "LUT_1D") ||
+            ascii_ci_starts(buf + line_start, "DOMAIN_")) {
+            saw_valid = 1;
+            continue;
+        }
+        char c0 = buf[line_start];
+        if ((c0 >= '0' && c0 <= '9') || c0 == '-' || c0 == '+' || c0 == '.') {
+            saw_valid = 1;
+            break; /* Header ended cleanly */
+        }
+    }
+    if (!saw_valid)
+        return 0;
+
+    str_copy(out_e->fname, fname, sizeof(out_e->fname));
+    out_e->drv  = drv;
+    out_e->grid = (src_grid >= 33u) ? 33u : 17u;
+    out_e->fmt  = fmt;
+    out_e->pad  = 0u;
+    str_copy(out_e->title, title[0] ? title : fname, sizeof(out_e->title));
+    return 1;
+}
+
 static int catalog_contains(const char *fname) {
     for (uint32_t i = 0u; i < s_catalog_cnt; ++i) {
-        if (str_eq_ascii(s_catalog[i].fname, fname))
+        if (str_eq_ci(s_catalog[i].fname, fname))
             return 1;
     }
     return 0;
 }
 
-/* Probe 64-byte S5L1 header (1 sector) and append to catalog ONLY if physically present & valid */
-static int try_add_catalog_entry(const char *raw_name, int prefer_drv) {
+/* Probe 64-byte S5L1 or 512-byte VLT/CUBE header and append to catalog ONLY if valid */
+static int __attribute__((noinline)) try_add_catalog_entry_ex(const char *raw_name, int prefer_drv,
+                                                               int exact_drv, int upper_ascii) {
     if (s_catalog_cnt >= MAX_SD_LUTS || !s_api)
         return 0;
-    char norm[13];
-    if (!norm_s5l_83_name(raw_name, norm))
+    char norm[S5_DIR_NAME_MAX];
+    uint8_t fmt = LUT_FMT_S5L;
+    if (!norm_lut_name(raw_name, norm, &fmt, upper_ascii))
         return 0;
     if (catalog_contains(norm))
         return 1; /* already present -> counts as existing */
 
     uint32_t drv_order[2] = { (prefer_drv == 1) ? 1u : 0u, (prefer_drv == 1) ? 0u : 1u };
-    for (uint32_t k = 0u; k < 2u; ++k) {
-        char path[24];
+    uint32_t max_k = exact_drv ? 1u : 2u;
+    for (uint32_t k = 0u; k < max_k; ++k) {
+        char path[80];
         uint32_t got = 0u;
-        build_lut_path(path, (uint8_t)drv_order[k], norm);
-        if (s_api->file_read_all(path, &s_scan_hdr, (uint32_t)sizeof(s_scan_hdr), &got) == 0 &&
-            got == (uint32_t)sizeof(s_scan_hdr) &&
-            s_scan_hdr.magic == S5L_MAGIC &&
-            s_scan_hdr.version == S5L_VERSION &&
-            (s_scan_hdr.flags & (S5L_FLAG_YCBCR17 | S5L_FLAG_YCBCR33)) != 0u) {
-            S5LutEntry *e = &s_catalog[s_catalog_cnt++];
-            str_copy(e->fname, norm, sizeof(e->fname));
-            e->drv  = (uint8_t)drv_order[k];
-            e->grid = (s_scan_hdr.flags & S5L_FLAG_YCBCR33) ? 33u : 17u;
-            s_scan_hdr.title[23] = '\0';
-            str_copy(e->title, s_scan_hdr.title[0] ? s_scan_hdr.title : norm, sizeof(e->title));
-            return 1;
+        uint8_t drv = (uint8_t)drv_order[k];
+        build_lut_path(path, drv, norm);
+        if (fmt == LUT_FMT_S5L) {
+            if (s_api->file_read_all(path, &s_scan_hdr, (uint32_t)sizeof(s_scan_hdr), &got) == 0 &&
+                got == (uint32_t)sizeof(s_scan_hdr) &&
+                s_scan_hdr.magic == S5L_MAGIC &&
+                s_scan_hdr.version == S5L_VERSION &&
+                (s_scan_hdr.flags & (S5L_FLAG_YCBCR17 | S5L_FLAG_YCBCR33)) != 0u) {
+                S5LutEntry *e = &s_catalog[s_catalog_cnt++];
+                str_copy(e->fname, norm, sizeof(e->fname));
+                e->drv  = drv;
+                e->grid = (s_scan_hdr.flags & S5L_FLAG_YCBCR33) ? 33u : 17u;
+                e->fmt  = LUT_FMT_S5L;
+                e->pad  = 0u;
+                s_scan_hdr.title[23] = '\0';
+                str_copy(e->title, s_scan_hdr.title[0] ? s_scan_hdr.title : norm, sizeof(e->title));
+                return 1;
+            }
+        } else {
+            if (has_stream_fs()) {
+                uint32_t pfd = 0u;
+                if (s_api->file_open(path, S5_FOPEN_READ, &pfd) == 0) {
+                    got = s_api->file_read(pfd, s_io_buf, 512u);
+                    s_api->file_close(pfd);
+                }
+            } else {
+                (void)s_api->file_read_all(path, s_io_buf, 512u, &got);
+            }
+            if (got > 0u && probe_vlt_cube_header((const char *)s_io_buf, got, norm, fmt, drv,
+                                                  &s_catalog[s_catalog_cnt])) {
+                s_catalog_cnt++;
+                return 1;
+            }
         }
     }
     return 0;
+}
+
+static int try_add_catalog_entry(const char *raw_name, int prefer_drv) {
+    return try_add_catalog_entry_ex(raw_name, prefer_drv, 0, 1);
 }
 
 static void scan_manifest_file(const char *path, int prefer_drv) {
@@ -599,7 +897,7 @@ static void scan_manifest_file(const char *path, int prefer_drv) {
             while (i < got && s_log_buf[i] != '\n') ++i;
             continue;
         }
-        char tok[20];
+        char tok[S5_DIR_NAME_MAX];
         uint32_t t = 0u;
         while (i < got && s_log_buf[i] != '\r' && s_log_buf[i] != '\n' &&
                s_log_buf[i] != '#' && s_log_buf[i] != ' ' && s_log_buf[i] != '\t') {
@@ -613,27 +911,130 @@ static void scan_manifest_file(const char *path, int prefer_drv) {
     }
 }
 
+typedef struct {
+    char    name[S5_DIR_NAME_MAX];
+    uint8_t drv;
+    uint8_t fmt;
+    uint8_t pad[2];
+} S5DirLutCand;
+
+typedef struct {
+    S5DirLutCand *cands;
+    uint32_t      cnt;
+    uint32_t      cap;
+    uint8_t       cur_drv;
+} S5DirScanCtx;
+
+/* Phase 1 (runs under non-reentrant fs_io_lock): pure in-memory filtering ONLY, zero file I/O! */
+static int lut17_dir_cb(const S5DirEntry *entry, void *ctx) {
+    if (!entry || !ctx)
+        return 0;
+    S5DirScanCtx *dctx = (S5DirScanCtx *)ctx;
+    if ((entry->attr & (S5_DIR_ATTR_DIR | S5_DIR_ATTR_HIDDEN | S5_DIR_ATTR_SYSTEM | S5_DIR_ATTR_VOLUME)) != 0u)
+        return 1;
+    if (entry->name[0] == '\0' || entry->name[0] == '.')
+        return 1;
+    if (entry->size == 0u || entry->size > (16u * 1024u * 1024u))
+        return 1;
+
+    char norm[S5_DIR_NAME_MAX];
+    uint8_t fmt = LUT_FMT_S5L;
+    if (!norm_lut_name(entry->name, norm, &fmt, 0))
+        return 1;
+    if (catalog_contains(norm))
+        return 1;
+    for (uint32_t i = 0u; i < dctx->cnt; ++i) {
+        if (str_eq_ci(dctx->cands[i].name, norm))
+            return 1; /* A: preferred over B: on duplicate filename */
+    }
+    if (s_catalog_cnt + dctx->cnt >= dctx->cap)
+        return 0;
+
+    S5DirLutCand *dst = &dctx->cands[dctx->cnt++];
+    str_copy(dst->name, norm, sizeof(dst->name));
+    dst->drv = dctx->cur_drv;
+    dst->fmt = fmt;
+    dst->pad[0] = 0u;
+    dst->pad[1] = 0u;
+    return (s_catalog_cnt + dctx->cnt < dctx->cap) ? 1 : 0;
+}
+
+static void mem_copy_u8(void *dst, const void *src, uint32_t n);
+
+/* Phase 2: enumerate A:\LUT & B:\LUT safely, sort combined candidates alphabetically, then probe headers. */
+static int __attribute__((noinline)) scan_dir_luts(void) {
+    if (!has_dir_list() || !s_api->heap_alloc || !s_api->heap_free)
+        return 0;
+    S5DirLutCand *cands = (S5DirLutCand *)s_api->heap_alloc(MAX_SD_LUTS * (uint32_t)sizeof(S5DirLutCand), 8u);
+    if (!cands)
+        return 0;
+
+    S5DirScanCtx dctx;
+    dctx.cands   = cands;
+    dctx.cnt     = 0u;
+    dctx.cap     = MAX_SD_LUTS;
+    dctx.cur_drv = 0u;
+    (void)s_api->dir_list("A:\\LUT", lut17_dir_cb, &dctx);
+
+    if (s_catalog_cnt + dctx.cnt < dctx.cap) {
+        dctx.cur_drv = 1u;
+        (void)s_api->dir_list("B:\\LUT", lut17_dir_cb, &dctx);
+    }
+
+    for (uint32_t i = 1u; i < dctx.cnt; ++i) {
+        S5DirLutCand key;
+        mem_copy_u8(&key, &cands[i], (uint32_t)sizeof(S5DirLutCand));
+        uint32_t j = i;
+        while (j > 0u) {
+            int cmp = str_cmp_ci(cands[j - 1u].name, key.name);
+            if (cmp < 0 || (cmp == 0 && cands[j - 1u].drv <= key.drv))
+                break;
+            mem_copy_u8(&cands[j], &cands[j - 1u], (uint32_t)sizeof(S5DirLutCand));
+            j--;
+        }
+        mem_copy_u8(&cands[j], &key, (uint32_t)sizeof(S5DirLutCand));
+    }
+
+    for (uint32_t i = 0u; i < dctx.cnt && s_catalog_cnt < MAX_SD_LUTS; ++i)
+        (void)try_add_catalog_entry_ex(cands[i].name, (int)cands[i].drv, 1, 0);
+
+    s_api->heap_free(cands);
+    return 1;
+}
+
 static void scan_sd_luts(void) {
     s_catalog_cnt = 0u;
     if (!s_api) return;
 
-    /* 1. Manifest files (up to 256 arbitrary 8.3 *.S5L filenames!) */
+    /* 1. Manifest files (explicit user priority ordering across A:/B:) */
     scan_manifest_file("A:\\LUT\\S5L.TXT", 0);
     scan_manifest_file("B:\\LUT\\S5L.TXT", 1);
     scan_manifest_file("A:\\LUT\\LIST.TXT", 0);
     scan_manifest_file("B:\\LUT\\LIST.TXT", 1);
 
-    /* 2. Zero-config numbered auto-scan: 001.S5L .. 100.S5L
-     *    Fast early-stop on empty cards (2 misses if catalog still empty, 3 misses once found)
-     *    to avoid 20+ slow empty-slot B:\ fs_open probes during boot! */
+    /* 2. Native directory enumeration via Core api->dir_list (discovers arbitrary *.S5L / *.VLT / *.CUB / *.CUBE) */
+    if (scan_dir_luts())
+        return;
+
+    /* 3. Legacy fallback ONLY when Core lacks api->dir_list: numbered 001..100 auto-scan */
+    static const char *const EXTS[4] = { ".S5L", ".VLT", ".CUB", ".CUBE" };
     uint32_t consec_miss = 0u;
     for (uint32_t n = 1u; n <= AUTO_SCAN_MAX && s_catalog_cnt < MAX_SD_LUTS; ++n) {
-        char num[12];
-        num[0] = (char)('0' + (n / 100u));
-        num[1] = (char)('0' + ((n / 10u) % 10u));
-        num[2] = (char)('0' + (n % 10u));
-        num[3] = '.'; num[4] = 'S'; num[5] = '5'; num[6] = 'L'; num[7] = '\0';
-        if (try_add_catalog_entry(num, 0)) {
+        int slot_hit = 0;
+        for (uint32_t ei = 0u; ei < 4u && s_catalog_cnt < MAX_SD_LUTS; ++ei) {
+            char num[12];
+            num[0] = (char)('0' + (n / 100u));
+            num[1] = (char)('0' + ((n / 10u) % 10u));
+            num[2] = (char)('0' + (n % 10u));
+            const char *ext = EXTS[ei];
+            uint32_t ep = 3u;
+            for (uint32_t j = 0u; ext[j]; ++j)
+                num[ep++] = ext[j];
+            num[ep] = '\0';
+            if (try_add_catalog_entry(num, 0))
+                slot_hit = 1;
+        }
+        if (slot_hit) {
             consec_miss = 0u;
         } else {
             uint32_t lim = (s_catalog_cnt == 0u) ? AUTO_SCAN_EMPTY_LIMIT : AUTO_SCAN_MISS_LIMIT;
@@ -655,7 +1056,580 @@ static int lut_ensure_buf(void) {
     return (s_lut_buf != 0) ? 1 : 0;
 }
 
-static int load_catalog_s5l(uint32_t idx_0based) {
+/* ============================================================================
+ * Runtime Streaming .VLT / .CUB / .CUBE Parser, Integer Q15 Rebaker & .S5L Cache
+ * ============================================================================ */
+
+static uint32_t div_u64_u32(uint64_t num, uint32_t den) {
+    if (den == 0u) return 0u;
+    uint64_t rem = 0u, quo = 0u;
+    for (int b = 63; b >= 0; --b) {
+        rem = (rem << 1) | ((num >> b) & 1u);
+        if (rem >= (uint64_t)den) {
+            rem -= (uint64_t)den;
+            quo |= (1ULL << b);
+        }
+    }
+    return (uint32_t)quo;
+}
+
+typedef struct {
+    char      line_buf[128];
+    uint32_t  line_len;
+    int32_t   dom_min_q15[3];
+    int32_t   dom_max_q15[3];
+    uint16_t *rgb;
+    uint32_t  lut_n;
+    uint32_t  expected;
+    uint32_t  count;
+    uint32_t  skip_1d;
+    uint8_t   is_vlt;
+    uint8_t   has_explicit_size;
+    uint8_t   has_domain;
+    uint8_t   seen_float;
+    uint8_t   error;
+    char      title[24];
+    uint32_t  total_bytes;
+    uint32_t  head_crc;
+    uint32_t  tail_len;
+} S5CubeParseState;
+
+static S5CubeParseState s_parse __attribute__((aligned(64)));
+
+static inline uint16_t clamp_q15(int32_t v) {
+    if (v <= 0) return 0u;
+    if (v >= 32768) return 32768u;
+    return (uint16_t)v;
+}
+
+/* Pure 32-bit integer fixed-point parser -> Q15 (1.0 == 32768), zero libgcc 64-bit div. */
+static int __attribute__((noinline)) parse_fp_q15(const char **pp, int32_t *out_q15, int *out_is_float) {
+    const char *p = *pp;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0') return 0;
+
+    int neg = 0;
+    if (*p == '-') { neg = 1; p++; }
+    else if (*p == '+') { p++; }
+
+    uint32_t ip = 0u;
+    int saw_digit = 0;
+    while (*p >= '0' && *p <= '9') {
+        saw_digit = 1;
+        if (ip < 65000u) ip = ip * 10u + (uint32_t)(*p - '0');
+        p++;
+    }
+    uint32_t frac = 0u, scale = 1u;
+    int is_flt = 0;
+    if (*p == '.') {
+        is_flt = 1;
+        p++;
+        while (*p >= '0' && *p <= '9') {
+            saw_digit = 1;
+            if (scale < 100000u) {
+                frac = frac * 10u + (uint32_t)(*p - '0');
+                scale *= 10u;
+            }
+            p++;
+        }
+    }
+    if (!saw_digit) return 0;
+
+    uint32_t frac_q15 = (frac * 32768u + (scale >> 1)) / scale;
+    uint32_t mag_q15 = (ip << 15) + frac_q15;
+    if (*p == 'e' || *p == 'E') {
+        is_flt = 1;
+        p++;
+        int eneg = 0;
+        if (*p == '-') { eneg = 1; p++; }
+        else if (*p == '+') { p++; }
+        int exp = 0;
+        while (*p >= '0' && *p <= '9') {
+            if (exp < 12) exp = exp * 10 + (*p - '0');
+            p++;
+        }
+        for (int e = 0; e < exp && e < 12; ++e) {
+            if (eneg) mag_q15 = (mag_q15 + 5u) / 10u;
+            else      mag_q15 = (mag_q15 < 200000000u) ? (mag_q15 * 10u) : 200000000u;
+        }
+    }
+    *out_q15 = neg ? -(int32_t)mag_q15 : (int32_t)mag_q15;
+    if (out_is_float) *out_is_float = is_flt;
+    *pp = p;
+    return 1;
+}
+
+static int parse_ensure_rgb_buf(uint32_t lut_n) {
+    if (s_parse.rgb) return 1;
+    if (lut_n < 2u || lut_n > 65u) return 0;
+    uint32_t nodes = lut_n * lut_n * lut_n;
+    if (!s_api || !s_api->heap_alloc) return 0;
+    s_parse.lut_n    = lut_n;
+    s_parse.expected = nodes;
+    s_parse.rgb      = (uint16_t *)s_api->heap_alloc(nodes * 3u * (uint32_t)sizeof(uint16_t), 64u);
+    return (s_parse.rgb != 0) ? 1 : 0;
+}
+
+static void __attribute__((noinline)) parse_vlt_cube_line(char *line, uint32_t len) {
+    if (s_parse.error) return;
+    if (len >= 3u && (uint8_t)line[0] == 0xEFu && (uint8_t)line[1] == 0xBBu && (uint8_t)line[2] == 0xBFu) {
+        line += 3;
+        len  -= 3u;
+    }
+    uint32_t s = 0u;
+    while (s < len && (line[s] == ' ' || line[s] == '\t')) s++;
+    while (len > s && (line[len - 1u] == ' ' || line[len - 1u] == '\t' || line[len - 1u] == '\r'))
+        len--;
+    line[len] = '\0';
+    const char *p = line + s;
+    if (*p == '\0' || *p == '#')
+        return;
+
+    if (ascii_ci_starts(p, "TITLE")) {
+        const char *q1 = p + 5u;
+        while (*q1 && *q1 != '"') q1++;
+        if (*q1 == '"') {
+            q1++;
+            uint32_t ti = 0u;
+            while (*q1 && *q1 != '"' && ti < 23u)
+                s_parse.title[ti++] = *q1++;
+            s_parse.title[ti] = '\0';
+        }
+        return;
+    }
+    if (ascii_ci_starts(p, "VLT_")) {
+        s_parse.is_vlt = 1u;
+        if (!s_parse.has_explicit_size)
+            s_parse.lut_n = 17u;
+        return;
+    }
+    if (ascii_ci_starts(p, "LUT_1D_SIZE")) {
+        s_parse.skip_1d = parse_u32_tok(p + 11u);
+        return;
+    }
+    if (ascii_ci_starts(p, "LUT_3D_SIZE")) {
+        uint32_t n = parse_u32_tok(p + 11u);
+        if (n < 2u || n > 65u || s_parse.rgb) { s_parse.error = 1u; return; }
+        s_parse.lut_n = n;
+        s_parse.has_explicit_size = 1u;
+        return;
+    }
+    if (ascii_ci_starts(p, "LUT_3D")) {
+        uint32_t n = parse_u32_tok(p + 6u);
+        if (n >= 2u && n <= 65u && !s_parse.rgb) {
+            s_parse.lut_n = n;
+            s_parse.has_explicit_size = 1u;
+        }
+        return;
+    }
+    if (ascii_ci_starts(p, "DOMAIN_MIN") || ascii_ci_starts(p, "DOMAIN_MAX")) {
+        int is_max = ascii_ci_starts(p, "DOMAIN_MAX");
+        const char *q = p + 10u;
+        int32_t *dst = is_max ? s_parse.dom_max_q15 : s_parse.dom_min_q15;
+        (void)parse_fp_q15(&q, &dst[0], 0);
+        (void)parse_fp_q15(&q, &dst[1], 0);
+        (void)parse_fp_q15(&q, &dst[2], 0);
+        s_parse.has_domain = 1u;
+        return;
+    }
+
+    char c0 = *p;
+    if (!((c0 >= '0' && c0 <= '9') || c0 == '-' || c0 == '+' || c0 == '.'))
+        return;
+
+    if (s_parse.skip_1d > 0u) {
+        s_parse.skip_1d--;
+        return;
+    }
+
+    int32_t r15 = 0, g15 = 0, b15 = 0;
+    int f0 = 0, f1 = 0, f2 = 0;
+    if (!parse_fp_q15(&p, &r15, &f0) || !parse_fp_q15(&p, &g15, &f1) || !parse_fp_q15(&p, &b15, &f2))
+        return;
+
+    if (!s_parse.rgb && !parse_ensure_rgb_buf(s_parse.lut_n)) {
+        s_parse.error = 1u;
+        return;
+    }
+    if (s_parse.count >= s_parse.expected)
+        return;
+
+    if (f0 || f1 || f2)
+        s_parse.seen_float = 1u;
+    if (!s_parse.is_vlt && !s_parse.seen_float && !s_parse.has_domain && !f0 && !f1 && !f2 &&
+        (r15 > (16 << 15) || g15 > (16 << 15) || b15 > (16 << 15))) {
+        s_parse.is_vlt = 1u;
+    }
+
+    uint16_t *out = s_parse.rgb + s_parse.count * 3u;
+    int32_t vals[3] = { r15, g15, b15 };
+    for (uint32_t ch = 0u; ch < 3u; ++ch) {
+        int32_t q15 = vals[ch];
+        if (s_parse.is_vlt)
+            q15 = (q15 <= 0) ? 0 : (int32_t)(((uint32_t)q15 + 2047u) / 4095u);
+        out[ch] = clamp_q15(q15);
+    }
+    s_parse.count++;
+}
+
+static int __attribute__((noinline)) parse_vlt_cube_stream(const char *path, const S5LutEntry *e,
+                                                           S5LCacheMeta *out_meta) {
+    if (!has_stream_fs())
+        return 0;
+
+    uint32_t fd = 0u;
+    if (s_api->file_open(path, S5_FOPEN_READ, &fd) != 0)
+        return 0;
+
+    s_parse.line_len          = 0u;
+    s_parse.dom_min_q15[0]    = 0; s_parse.dom_min_q15[1] = 0; s_parse.dom_min_q15[2] = 0;
+    s_parse.dom_max_q15[0]    = 32768; s_parse.dom_max_q15[1] = 32768; s_parse.dom_max_q15[2] = 32768;
+    s_parse.rgb               = 0;
+    s_parse.lut_n             = 17u;
+    s_parse.expected          = 0u;
+    s_parse.count             = 0u;
+    s_parse.skip_1d           = 0u;
+    s_parse.is_vlt            = (e->fmt == LUT_FMT_VLT) ? 1u : 0u;
+    s_parse.has_explicit_size = 0u;
+    s_parse.has_domain        = 0u;
+    s_parse.seen_float        = 0u;
+    s_parse.error             = 0u;
+    s_parse.total_bytes       = 0u;
+    s_parse.head_crc          = 0u;
+    s_parse.tail_len          = 0u;
+    str_copy(s_parse.title, e->title[0] ? e->title : e->fname, sizeof(s_parse.title));
+
+    for (;;) {
+        uint32_t got = s_api->file_read(fd, s_io_buf, IO_CHUNK_SIZE);
+        if (got == 0u)
+            break;
+
+        if (s_parse.total_bytes == 0u)
+            s_parse.head_crc = calc_crc32(s_io_buf, got);
+        s_parse.total_bytes += got;
+
+        /* Maintain rolling last-4096-byte tail window in 1 sequential pass */
+        if (got >= IO_CHUNK_SIZE) {
+            mem_copy_u8(s_tail_buf, s_io_buf + (got - IO_CHUNK_SIZE), IO_CHUNK_SIZE);
+            s_parse.tail_len = IO_CHUNK_SIZE;
+        } else if (s_parse.tail_len + got <= IO_CHUNK_SIZE) {
+            mem_copy_u8(s_tail_buf + s_parse.tail_len, s_io_buf, got);
+            s_parse.tail_len += got;
+        } else {
+            uint32_t shift = s_parse.tail_len + got - IO_CHUNK_SIZE;
+            uint32_t keep  = s_parse.tail_len - shift;
+            for (uint32_t k = 0u; k < keep; ++k)
+                s_tail_buf[k] = s_tail_buf[k + shift];
+            mem_copy_u8(s_tail_buf + keep, s_io_buf, got);
+            s_parse.tail_len = IO_CHUNK_SIZE;
+        }
+
+        if (!s_parse.error) {
+            for (uint32_t i = 0u; i < got; ++i) {
+                char c = (char)s_io_buf[i];
+                if (c == '\n' || c == '\r') {
+                    if (s_parse.line_len > 0u) {
+                        parse_vlt_cube_line(s_parse.line_buf, s_parse.line_len);
+                        s_parse.line_len = 0u;
+                    }
+                } else if (s_parse.line_len + 1u < sizeof(s_parse.line_buf)) {
+                    s_parse.line_buf[s_parse.line_len++] = c;
+                }
+            }
+        }
+    }
+    s_api->file_close(fd);
+
+    if (s_parse.line_len > 0u && !s_parse.error) {
+        parse_vlt_cube_line(s_parse.line_buf, s_parse.line_len);
+        s_parse.line_len = 0u;
+    }
+
+    if (s_parse.error || !s_parse.rgb || s_parse.expected == 0u || s_parse.count < s_parse.expected) {
+        if (s_parse.rgb && s_api->heap_free) {
+            s_api->heap_free(s_parse.rgb);
+            s_parse.rgb = 0;
+        }
+        return 0;
+    }
+
+    if (out_meta) {
+        out_meta->magic    = S5L_CACHE_MAGIC;
+        out_meta->src_size = s_parse.total_bytes;
+        out_meta->head_crc = s_parse.head_crc;
+        out_meta->tail_crc = calc_crc32(s_tail_buf, s_parse.tail_len);
+        out_meta->src_grid = s_parse.lut_n;
+    }
+    return 1;
+}
+
+/* Pure integer 6-simplex tetrahedral interpolation over RGB LUT in Q15 (0..32768) */
+static void sample_rgb_q15(const uint16_t *rgb, uint32_t n,
+                           uint32_t r15, uint32_t g15, uint32_t b15,
+                           uint32_t *out_r15, uint32_t *out_g15, uint32_t *out_b15) {
+    uint32_t sc = n - 1u;
+    uint32_t rf = r15 * sc, gf = g15 * sc, bf = b15 * sc;
+    uint32_t ri = rf >> 15, gi = gf >> 15, bi = bf >> 15;
+    if (ri > n - 2u) ri = n - 2u;
+    if (gi > n - 2u) gi = n - 2u;
+    if (bi > n - 2u) bi = n - 2u;
+    uint32_t dr = rf - (ri << 15);
+    uint32_t dg = gf - (gi << 15);
+    uint32_t db = bf - (bi << 15);
+
+    uint32_t sn  = n * 3u;
+    uint32_t sn2 = n * sn;
+    const uint16_t *p = rgb + bi * sn2 + gi * sn + ri * 3u;
+    const uint16_t *c0 = p;
+    const uint16_t *c7 = p + sn2 + sn + 3u;
+    const uint16_t *c1, *c2;
+    uint32_t w1, w2, w3;
+
+    if (dr >= dg) {
+        if (dg >= db)      { c1 = p + 3u;  c2 = p + sn + 3u;  w1 = dr; w2 = dg; w3 = db; }
+        else if (dr >= db) { c1 = p + 3u;  c2 = p + sn2 + 3u; w1 = dr; w2 = db; w3 = dg; }
+        else               { c1 = p + sn2; c2 = p + sn2 + 3u; w1 = db; w2 = dr; w3 = dg; }
+    } else {
+        if (db > dg)       { c1 = p + sn2; c2 = p + sn2 + sn; w1 = db; w2 = dg; w3 = dr; }
+        else if (db > dr)  { c1 = p + sn;  c2 = p + sn2 + sn; w1 = dg; w2 = db; w3 = dr; }
+        else               { c1 = p + sn;  c2 = p + sn + 3u;  w1 = dg; w2 = dr; w3 = db; }
+    }
+
+    uint32_t k0 = 32768u - w1, k1 = w1 - w2, k2 = w2 - w3, k3 = w3;
+    *out_r15 = ((uint32_t)c0[0] * k0 + (uint32_t)c1[0] * k1 + (uint32_t)c2[0] * k2 + (uint32_t)c7[0] * k3 + 16384u) >> 15;
+    *out_g15 = ((uint32_t)c0[1] * k0 + (uint32_t)c1[1] * k1 + (uint32_t)c2[1] * k2 + (uint32_t)c7[1] * k3 + 16384u) >> 15;
+    *out_b15 = ((uint32_t)c0[2] * k0 + (uint32_t)c1[2] * k1 + (uint32_t)c2[2] * k2 + (uint32_t)c7[2] * k3 + 16384u) >> 15;
+}
+
+typedef struct {
+    const uint16_t *rgb;
+    uint32_t        src_n;
+    uint32_t        dst_grid;
+    int32_t         dom_min_q15[3];
+    int32_t         dom_max_q15[3];
+} S5RebakeYcbcrCtx;
+
+/* Adobe Cube LUT 1.0 spec: DOMAIN_MIN / DOMAIN_MAX normalize INPUT coordinates into [0..32768]. */
+static inline uint32_t norm_dom_q15(uint32_t in15, int32_t dmin, int32_t dmax) {
+    if (dmin == 0 && dmax == 32768)
+        return in15;
+    int32_t span = dmax - dmin;
+    if (span <= 0)
+        return in15;
+    int32_t rel = (int32_t)in15 - dmin;
+    if (rel <= 0)
+        return 0u;
+    if (rel >= span)
+        return 32768u;
+    uint64_t num = ((uint64_t)(uint32_t)rel << 15) + ((uint32_t)span >> 1);
+    return (uint32_t)div_u64_u32(num, (uint32_t)span);
+}
+
+static void __attribute__((noinline)) rebake_ycbcr_cr_range(const S5RebakeYcbcrCtx *ctx,
+                                                            uint32_t cr0, uint32_t cr1) {
+    const uint32_t grid = ctx->dst_grid;
+    const uint32_t step = (grid == 33u) ? 8u : 16u;
+    const uint32_t g2   = grid * grid;
+
+    for (uint32_t cr_i = cr0; cr_i < cr1; ++cr_i) {
+        int32_t cr_v = (int32_t)((cr_i * step > 255u) ? 255u : (cr_i * step)) - 128;
+        for (uint32_t cb_i = 0u; cb_i < grid; ++cb_i) {
+            int32_t cb_v = (int32_t)((cb_i * step > 255u) ? 255u : (cb_i * step)) - 128;
+            uint32_t *dst_row = s_lut_buf->ycbcr_raw + cr_i * g2 + cb_i * grid;
+            for (uint32_t y_i = 0u; y_i < grid; ++y_i) {
+                int32_t y_v = (int32_t)((y_i * step > 255u) ? 255u : (y_i * step));
+                /* BT.601 Full-Range YCbCr -> RGB Q15 using pure 32-bit hardware sdiv */
+                int32_t r_u = (y_v * 16384 + 22970 * cr_v) * 2;
+                int32_t g_u = (y_v * 16384 - 5638 * cb_v - 11700 * cr_v) * 2;
+                int32_t b_u = (y_v * 16384 + 29032 * cb_v) * 2;
+
+                uint32_t r15 = norm_dom_q15(clamp_q15((r_u <= 0) ? 0 : ((r_u + 127) / 255)),
+                                            ctx->dom_min_q15[0], ctx->dom_max_q15[0]);
+                uint32_t g15 = norm_dom_q15(clamp_q15((g_u <= 0) ? 0 : ((g_u + 127) / 255)),
+                                            ctx->dom_min_q15[1], ctx->dom_max_q15[1]);
+                uint32_t b15 = norm_dom_q15(clamp_q15((b_u <= 0) ? 0 : ((b_u + 127) / 255)),
+                                            ctx->dom_min_q15[2], ctx->dom_max_q15[2]);
+
+                uint32_t ro = 0u, go = 0u, bo = 0u;
+                sample_rgb_q15(ctx->rgb, ctx->src_n, r15, g15, b15, &ro, &go, &bo);
+
+                /* BT.601 Full-Range RGB Q15 -> YCbCr u8 (exact sum=32768 / 0 -> bit-exact gray) */
+                uint32_t y15   = (9798u * ro + 19235u * go + 3735u * bo + 16384u) >> 15;
+                uint32_t yo    = (uint32_t)clamp_u8((int32_t)((y15 * 255u + 16384u) >> 15));
+                int32_t  cb15  = -5529 * (int32_t)ro - 10855 * (int32_t)go + 16384 * (int32_t)bo;
+                int32_t  cr15  = 16384 * (int32_t)ro - 13720 * (int32_t)go - 2664  * (int32_t)bo;
+                int64_t  cb255 = (int64_t)cb15 * 255LL;
+                int64_t  cr255 = (int64_t)cr15 * 255LL;
+                int32_t  cbs   = (int32_t)((cb255 + (1LL << 29)) >> 30);
+                int32_t  crs   = (int32_t)((cr255 + (1LL << 29)) >> 30);
+                if (cbs < -128) cbs = -128; else if (cbs > 127) cbs = 127;
+                if (crs < -128) crs = -128; else if (crs > 127) crs = 127;
+
+                dst_row[y_i] = (yo & 0xFFu) | (((uint32_t)(cbs + 128) & 0xFFu) << 8) |
+                               (((uint32_t)(crs + 128) & 0xFFu) << 16);
+            }
+        }
+    }
+}
+
+static void rebake_ycbcr_smp_cb(void *user_ctx, uint32_t u0, uint32_t u1, uint32_t worker_idx) {
+    (void)worker_idx;
+    rebake_ycbcr_cr_range((const S5RebakeYcbcrCtx *)user_ctx, u0, u1);
+}
+
+static void __attribute__((noinline)) rebake_rgb_to_s5l(const uint16_t *rgb, uint32_t src_n,
+                                                        uint32_t dst_grid, const char *title,
+                                                        const S5LCacheMeta *meta,
+                                                        const int32_t dmin[3], const int32_t dmax[3]) {
+    /* 1. Direct RGB->RGB 9^3 0xBEEF (avoids intermediate YCbCr roundtrip loss) */
+    s_lut_buf->beef9[0] = 0xBEEFu;
+    s_lut_buf->beef9[1] = 1u;
+    for (uint32_t i = 2u + 729u * 2u; i < S5L_BEEF9_WORDS; ++i)
+        s_lut_buf->beef9[i] = 0u;
+
+    for (uint32_t bi = 0u; bi < 9u; ++bi) {
+        uint32_t b15 = norm_dom_q15(bi << 12, dmin[2], dmax[2]);
+        for (uint32_t gi = 0u; gi < 9u; ++gi) {
+            uint32_t g15 = norm_dom_q15(gi << 12, dmin[1], dmax[1]);
+            for (uint32_t ri = 0u; ri < 9u; ++ri) {
+                uint32_t r15 = norm_dom_q15(ri << 12, dmin[0], dmax[0]);
+                uint32_t ro = 0u, go = 0u, bo = 0u;
+                sample_rgb_q15(rgb, src_n, r15, g15, b15, &ro, &go, &bo);
+                uint32_t r6 = (ro * 63u + 16384u) >> 15;
+                uint32_t g6 = (go * 63u + 16384u) >> 15;
+                uint32_t b6 = (bo * 63u + 16384u) >> 15;
+                if (r6 > 63u) r6 = 63u;
+                if (g6 > 63u) g6 = 63u;
+                if (b6 > 63u) b6 = 63u;
+                uint32_t slot = BEEF9_SLOT_OFF[bi * 81u + gi * 9u + ri];
+                s_lut_buf->beef9[2u + slot * 2u]      = (uint16_t)((r6 & 0x3Fu) | ((b6 & 0x3Fu) << 6) | ((g6 & 0x0Fu) << 12));
+                s_lut_buf->beef9[2u + slot * 2u + 1u] = (uint16_t)((g6 >> 4) & 0x03u);
+            }
+        }
+    }
+
+    /* 2. Direct-YCbCr 17^3 or 33^3 into ycbcr_raw (3-Core SMP accelerated for 33^3!) */
+    S5RebakeYcbcrCtx rctx;
+    rctx.rgb            = rgb;
+    rctx.src_n          = src_n;
+    rctx.dst_grid       = dst_grid;
+    rctx.dom_min_q15[0] = dmin[0]; rctx.dom_min_q15[1] = dmin[1]; rctx.dom_min_q15[2] = dmin[2];
+    rctx.dom_max_q15[0] = dmax[0]; rctx.dom_max_q15[1] = dmax[1]; rctx.dom_max_q15[2] = dmax[2];
+    S5SmpRunStats st;
+    s5_smp_pool_run(&s_smp, (s_smp_en && dst_grid == 33u) ? 1 : 0, dst_grid, 4u, dst_grid,
+                    rebake_ycbcr_smp_cb, &rctx, &st);
+
+    /* 3. Build canonical S5L1 header + "CACH" source fingerprint + CRC32 */
+    mem_zero_u8(&s_lut_buf->hdr, sizeof(s_lut_buf->hdr));
+    s_lut_buf->hdr.magic   = S5L_MAGIC;
+    s_lut_buf->hdr.version = S5L_VERSION;
+    s_lut_buf->hdr.flags   = S5L_FLAG_BEEF9 | ((dst_grid == 33u) ? S5L_FLAG_YCBCR33 : S5L_FLAG_YCBCR17);
+    str_copy(s_lut_buf->hdr.title, title, sizeof(s_lut_buf->hdr.title));
+    if (meta)
+        mem_copy_u8(s_lut_buf->hdr.reserved, meta, sizeof(*meta));
+
+    uint32_t ycbcr_bytes = dst_grid * dst_grid * dst_grid * 4u;
+    uint32_t crc = calc_crc32_step(0xFFFFFFFFu, (const uint8_t *)s_lut_buf->beef9, S5L_BEEF9_WORDS * 2u);
+    crc = calc_crc32_step(crc, (const uint8_t *)s_lut_buf->ycbcr_raw, ycbcr_bytes);
+    s_lut_buf->hdr.crc32 = ~crc;
+}
+
+static int __attribute__((noinline)) verify_source_matches_cache(const char *src_path,
+                                                                 const S5LCacheMeta *meta) {
+    uint32_t sfd = 0u;
+    if (meta->src_size == 0u || s_api->file_open(src_path, S5_FOPEN_READ, &sfd) != 0)
+        return 0;
+
+    int ok = 0;
+    if (meta->src_size <= IO_CHUNK_SIZE) {
+        uint32_t got = s_api->file_read(sfd, s_io_buf, IO_CHUNK_SIZE);
+        uint8_t eof_b = 0u;
+        if (got == meta->src_size && s_api->file_read(sfd, &eof_b, 1u) == 0u) {
+            uint32_t hc = calc_crc32(s_io_buf, got);
+            if (hc == meta->head_crc && hc == meta->tail_crc)
+                ok = 1;
+        }
+    } else {
+        uint8_t eof_b = 0u;
+        if (s_api->file_seek(sfd, (int32_t)meta->src_size, S5_SEEK_SET) == 0 &&
+            s_api->file_read(sfd, &eof_b, 1u) == 0u &&
+            s_api->file_seek(sfd, 0, S5_SEEK_SET) == 0) {
+            uint32_t hg = s_api->file_read(sfd, s_io_buf, IO_CHUNK_SIZE);
+            if (hg == IO_CHUNK_SIZE && calc_crc32(s_io_buf, IO_CHUNK_SIZE) == meta->head_crc &&
+                s_api->file_seek(sfd, -(int32_t)IO_CHUNK_SIZE, S5_SEEK_END) == 0) {
+                uint32_t tg = s_api->file_read(sfd, s_tail_buf, IO_CHUNK_SIZE);
+                if (tg == IO_CHUNK_SIZE && calc_crc32(s_tail_buf, IO_CHUNK_SIZE) == meta->tail_crc)
+                    ok = 1;
+            }
+        }
+    }
+    s_api->file_close(sfd);
+    return ok;
+}
+
+static int __attribute__((noinline)) try_load_cached_s5l(const char *src_path, const char *cache_path,
+                                                         uint8_t *out_grid) {
+    if (!has_stream_fs())
+        return 0;
+
+    uint32_t cfd = 0u;
+    if (s_api->file_open(cache_path, S5_FOPEN_READ, &cfd) != 0)
+        return 0;
+
+    uint32_t hg = s_api->file_read(cfd, &s_lut_buf->hdr, S5L_HEADER_SIZE);
+    S5LCacheMeta meta;
+    mem_copy_u8(&meta, s_lut_buf->hdr.reserved, sizeof(meta));
+
+    uint8_t grid = 0u;
+    if ((s_lut_buf->hdr.flags & S5L_FLAG_YCBCR33) != 0u)      grid = 33u;
+    else if ((s_lut_buf->hdr.flags & S5L_FLAG_YCBCR17) != 0u) grid = 17u;
+
+    if (hg != S5L_HEADER_SIZE ||
+        s_lut_buf->hdr.magic != S5L_MAGIC ||
+        s_lut_buf->hdr.version != S5L_VERSION ||
+        meta.magic != S5L_CACHE_MAGIC ||
+        grid == 0u ||
+        !verify_source_matches_cache(src_path, &meta)) {
+        s_api->file_close(cfd);
+        return 0;
+    }
+
+    uint32_t beef_bytes  = S5L_BEEF9_WORDS * 2u;
+    uint32_t ycbcr_bytes = (uint32_t)grid * (uint32_t)grid * (uint32_t)grid * 4u;
+    uint32_t bg = s_api->file_read(cfd, s_lut_buf->beef9, beef_bytes);
+    uint32_t yg = s_api->file_read(cfd, s_lut_buf->ycbcr_raw, ycbcr_bytes);
+    uint8_t extra = 0u;
+    uint32_t eg = s_api->file_read(cfd, &extra, 1u);
+    s_api->file_close(cfd);
+
+    if (bg != beef_bytes || yg != ycbcr_bytes || eg != 0u)
+        return 0;
+
+    uint32_t crc = calc_crc32_step(0xFFFFFFFFu, (const uint8_t *)s_lut_buf->beef9, beef_bytes);
+    crc = calc_crc32_step(crc, (const uint8_t *)s_lut_buf->ycbcr_raw, ycbcr_bytes);
+    if (~crc != s_lut_buf->hdr.crc32)
+        return 0;
+
+    *out_grid = grid;
+    return 1;
+}
+
+static void __attribute__((noinline)) save_cached_s5l(const char *cache_path, uint32_t dst_grid) {
+    if (!has_stream_fs())
+        return;
+    uint32_t wfd = 0u;
+    if (s_api->file_open(cache_path, S5_FOPEN_WRITE | S5_FOPEN_MKDIR, &wfd) != 0)
+        return;
+    uint32_t ycbcr_bytes = dst_grid * dst_grid * dst_grid * 4u;
+    if (s_api->file_write(wfd, &s_lut_buf->hdr, S5L_HEADER_SIZE) == 0 &&
+        s_api->file_write(wfd, s_lut_buf->beef9, S5L_BEEF9_WORDS * 2u) == 0) {
+        (void)s_api->file_write(wfd, s_lut_buf->ycbcr_raw, ycbcr_bytes);
+    }
+    s_api->file_close(wfd);
+}
+
+static int __attribute__((noinline)) load_catalog_s5l(uint32_t idx_0based) {
+    s_last_rebaked = 0u;
     if (idx_0based >= s_catalog_cnt || !s_api) {
         s_sd_err = 1u;
         return 0;
@@ -665,31 +1639,55 @@ static int load_catalog_s5l(uint32_t idx_0based) {
         return 0;
     }
     const S5LutEntry *e = &s_catalog[idx_0based];
-    char path[24];
-    uint32_t got = 0u;
+    char path[80];
     build_lut_path(path, e->drv, e->fname);
 
-    if (s_api->file_read_all(path, s_lut_buf, (uint32_t)sizeof(S5LLoadBuf), &got) != 0 || got == 0u) {
-        s_sd_err = 1u;
-        return 0;
-    }
     uint8_t grid = 0u;
-    if (s_lut_buf->hdr.magic == S5L_MAGIC && s_lut_buf->hdr.version == S5L_VERSION) {
-        if ((s_lut_buf->hdr.flags & S5L_FLAG_YCBCR33) != 0u && got == S5L33_TOTAL_SIZE)
-            grid = 33u;
-        else if ((s_lut_buf->hdr.flags & S5L_FLAG_YCBCR17) != 0u && got == S5L17_TOTAL_SIZE)
-            grid = 17u;
-    }
-    if (grid == 0u) {
-        s_sd_err = 2u;
-        return 0;
-    }
-
-    const uint8_t *body = ((const uint8_t *)s_lut_buf) + S5L_HEADER_SIZE;
-    uint32_t crc = calc_crc32(body, got - S5L_HEADER_SIZE);
-    if (crc != s_lut_buf->hdr.crc32) {
-        s_sd_err = 3u;
-        return 0;
+    if (e->fmt == LUT_FMT_S5L) {
+        uint32_t got = 0u;
+        uint32_t max_read = S5L33_TOTAL_SIZE + 1u;
+        if (max_read > (uint32_t)sizeof(S5LLoadBuf))
+            max_read = (uint32_t)sizeof(S5LLoadBuf);
+        if (s_api->file_read_all(path, s_lut_buf, max_read, &got) != 0 || got == 0u) {
+            s_sd_err = 1u;
+            return 0;
+        }
+        if (s_lut_buf->hdr.magic == S5L_MAGIC && s_lut_buf->hdr.version == S5L_VERSION) {
+            if ((s_lut_buf->hdr.flags & S5L_FLAG_YCBCR33) != 0u && got == S5L33_TOTAL_SIZE)
+                grid = 33u;
+            else if ((s_lut_buf->hdr.flags & S5L_FLAG_YCBCR17) != 0u && got == S5L17_TOTAL_SIZE)
+                grid = 17u;
+        }
+        if (grid == 0u) {
+            s_sd_err = 2u;
+            return 0;
+        }
+        const uint8_t *body = ((const uint8_t *)s_lut_buf) + S5L_HEADER_SIZE;
+        uint32_t crc = calc_crc32(body, got - S5L_HEADER_SIZE);
+        if (crc != s_lut_buf->hdr.crc32) {
+            s_sd_err = 3u;
+            return 0;
+        }
+        uint32_t nodes = (uint32_t)grid * (uint32_t)grid * (uint32_t)grid;
+        mem_copy_u8(s_lut_buf->ycbcr_raw, s_lut_buf->ycbcr, nodes * 4u);
+    } else {
+        char cache_path[32];
+        build_cache_path(cache_path, e->drv, e->fname, e->fmt);
+        if (!try_load_cached_s5l(path, cache_path, &grid)) {
+            S5LCacheMeta meta;
+            if (!parse_vlt_cube_stream(path, e, &meta)) {
+                s_sd_err = (s_parse.total_bytes == 0u) ? 1u : 2u;
+                return 0;
+            }
+            grid = (meta.src_grid >= 33u) ? 33u : 17u;
+            rebake_rgb_to_s5l(s_parse.rgb, meta.src_grid, grid, s_parse.title, &meta,
+                              s_parse.dom_min_q15, s_parse.dom_max_q15);
+            if (s_api->heap_free)
+                s_api->heap_free(s_parse.rgb);
+            s_parse.rgb = 0;
+            save_cached_s5l(cache_path, grid);
+            s_last_rebaked = 1u;
+        }
     }
 
     s_sd_err = 0u;
@@ -699,34 +1697,119 @@ static int load_catalog_s5l(uint32_t idx_0based) {
     /* NOTE: s_beef_ready is published ONLY by rebuild_beef9_active() AFTER s_beef_act
      * is fully populated and D-Cache cleaned (never before!). */
     s_lut_buf->hdr.title[23] = '\0';
-    str_copy(s_active_title, s_lut_buf->hdr.title[0] ? s_lut_buf->hdr.title : e->fname, sizeof(s_active_title));
+    str_copy(s_active_title, s_lut_buf->hdr.title[0] ? s_lut_buf->hdr.title : e->title, sizeof(s_active_title));
     return 1;
+}
+
+/* Formats an elegant, pure printable-ASCII EXIF note for Core's Software (0x0131) writer.
+ * Result fits inside S5_PHOTO_EXIF_NOTE_MAX (48 B) so "Ver.2.9 | <note>" is <= 63 chars:
+ *   - 100% LUT:              "Cinema TealOrange"
+ *   - <100% LUT:             "Cinema TealOrange (50%)"
+ *   - LUT + Time Stamp:      "Cinema TealOrange (50%) | TimeStamp"
+ *   - Stamp only:            "TimeStamp" */
+static __attribute__((noinline)) void lut17_format_exif_note(int do_lut, int do_stamp,
+                                                             char *out, uint32_t cap) {
+    if (!out || cap == 0u)
+        return;
+    out[0] = '\0';
+    if (!do_lut && !do_stamp)
+        return;
+
+    uint32_t pos = 0u;
+    if (do_lut) {
+        char name[24];
+        uint32_t npos = 0u;
+        int started = 0;
+        for (uint32_t i = 0u; i < sizeof(s_active_title) && s_active_title[i] != '\0' && npos + 1u < sizeof(name); ++i) {
+            uint8_t c = (uint8_t)s_active_title[i];
+            if (c < 0x20u || c > 0x7Eu || c == '"' || c == '|' || c == '/')
+                continue;
+            if (!started && c == ' ')
+                continue;
+            started = 1;
+            name[npos++] = (char)c;
+        }
+        while (npos > 0u && name[npos - 1u] == ' ')
+            npos--;
+        name[npos] = '\0';
+
+        if (npos == 0u && s_mode > 0 && (uint32_t)(s_mode - 1) < s_catalog_cnt) {
+            const char *fn = s_catalog[s_mode - 1].fname;
+            for (uint32_t i = 0u; fn[i] != '\0' && fn[i] != '.' && npos + 1u < sizeof(name); ++i)
+                name[npos++] = fn[i];
+            name[npos] = '\0';
+        }
+        if (npos == 0u)
+            str_copy(name, "Custom", sizeof(name));
+
+        str_append(out, &pos, cap, name);
+        if (s_strength > 0 && s_strength < 100) {
+            str_append(out, &pos, cap, " (");
+            str_append_u32(out, &pos, cap, (uint32_t)s_strength);
+            str_append(out, &pos, cap, "%)");
+        }
+        if (do_stamp)
+            str_append(out, &pos, cap, " | TimeStamp");
+    } else {
+        str_append(out, &pos, cap, "TimeStamp");
+    }
+}
+
+static void lut17_on_exif(void *ctx, char *out_note, uint32_t cap) {
+    (void)ctx;
+    int do_lut = (s_enabled && s_lut_ready && s_lut_buf != 0 && s_strength > 0 &&
+                  s5_photo_style_matches_lut(s5_photo_style_read(), s_all_styles)) ? 1 : 0;
+    int do_stamp = (s_stamp_fmt > 0) ? 1 : 0;
+    lut17_format_exif_note(do_lut, do_stamp, out_note, cap);
+}
+
+/* Drain any in-flight CDU pass (and its s_smp usage) under Core lock before mutating s_lut_buf or s_smp */
+static void lut17_drain_cdu_for_reconfig(void) {
+    if (s_photo_h != S5_PHOTO_INVALID_HANDLE && s_api &&
+        s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, photo_set_active) + sizeof(s_api->photo_set_active)) &&
+        s_api->photo_set_active) {
+        (void)s_api->photo_set_active(s_photo_h, 0);
+    }
 }
 
 static void lut17_sync_photo_state(void) {
     if (!s_api || s_photo_h == S5_PHOTO_INVALID_HANDLE)
         return;
-    int active = ((s_enabled && s_lut_ready && s_lut_buf != 0 && s_strength > 0) ||
-                  s_stamp_fmt > 0) ? 1 : 0;
+    int do_lut   = (s_enabled && s_lut_ready && s_lut_buf != 0 && s_strength > 0);
+    int do_stamp = (s_stamp_fmt > 0);
+    int active   = (do_lut || do_stamp) ? 1 : 0;
     (void)s_api->photo_set_active(s_photo_h, active);
     s_api->photo_notify_cfg_changed(s_photo_h);
+    if (s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, photo_set_exif) + sizeof(s_api->photo_set_exif)) &&
+        s_api->photo_set_exif) {
+        int style_lut = (do_lut && s5_photo_style_matches_lut(s5_photo_style_read(), s_all_styles)) ? 1 : 0;
+        if (style_lut || do_stamp) {
+            char note[S5_PHOTO_EXIF_NOTE_MAX];
+            lut17_format_exif_note(style_lut, do_stamp, note, sizeof(note));
+            (void)s_api->photo_set_exif(s_photo_h, note);
+        } else {
+            (void)s_api->photo_set_exif(s_photo_h, 0);
+        }
+    }
 }
 
 static void apply_current_mode(void) {
-    s_sd_err = 0u;
-    s_beef_ready = 0u;
+    lut17_drain_cdu_for_reconfig();
+    s_lut_ready    = 0u;
+    s_beef_ready   = 0u;
+    s_sd_err       = 0u;
+    s_last_rebaked = 0u;
+    s5_dmb_sy();
 
     if (s_catalog_cnt == 0u) {
         s_mode = MODE_OFF;
-        s_lut_ready = 0u;
-        str_copy(s_active_title, "无可用S5L", sizeof(s_active_title));
+        str_copy(s_active_title, "无可用LUT", sizeof(s_active_title));
         lut17_sync_photo_state();
         sync_liveview_isp();
         return;
     }
 
     if (s_mode == MODE_OFF) {
-        s_lut_ready = 0u;
         str_copy(s_active_title, "关闭", sizeof(s_active_title));
         lut17_sync_photo_state();
         sync_liveview_isp();
@@ -2125,6 +3208,8 @@ static void lut17_on_photo_pass(void *ctx, S5PhotoPass *pass) {
     }
 
     if (!do_lut && !do_stamp) {
+        if (pass->set_exif)
+            pass->set_exif(pass, 0);
         uint8_t st = (!s_enabled || !s_lut_ready || s_strength <= 0) ? 1u : 2u;
         rec->status = st;
         s_last_skip = (uint32_t)st;
@@ -2190,6 +3275,12 @@ static void lut17_on_photo_pass(void *ctx, S5PhotoPass *pass) {
     s_last_skip = 0u;
     s_last_w    = pass->w;
     s_last_h    = pass->h;
+
+    if (pass->set_exif) {
+        char exif_note[S5_PHOTO_EXIF_NOTE_MAX];
+        lut17_format_exif_note(do_lut, do_stamp, exif_note, sizeof(exif_note));
+        pass->set_exif(pass, exif_note);
+    }
 
     pass->modified        = 1u;
     pass->touched_partial = do_lut ? 0u : 1u;
@@ -2403,10 +3494,13 @@ static void set_mode(void *ctx, int32_t v) {
     s_mode = v;
     s_prof.dim_w = 0u; /* refresh profiler snapshot cleanly when switching 17^3 <-> 33^3 */
     apply_current_mode();
-    if (s_sd_err != 0u && s_api) {
-        if (s_sd_err == 1u)      s_api->ui_toast("S5L 读取失败", 1600u);
-        else if (s_sd_err == 2u) s_api->ui_toast("S5L 文件头或大小异常", 1600u);
-        else                     s_api->ui_toast("S5L CRC32 校验失败", 1600u);
+    if (s_sd_err != 0u && s_api && s_api->ui_toast) {
+        if (s_sd_err == 1u)      s_api->ui_toast("LUT 读取失败", 1600u);
+        else if (s_sd_err == 2u) s_api->ui_toast("LUT 文件头或格式异常", 1600u);
+        else                     s_api->ui_toast("LUT 校验失败", 1600u);
+    } else if (s_sd_err == 0u && s_last_rebaked && s_api && s_api->ui_toast &&
+               s_api->ui_is_open && s_api->ui_is_open()) {
+        s_api->ui_toast("已烘焙并缓存 LUT", 1200u);
     }
 }
 
@@ -2414,7 +3508,7 @@ static void format_mode(void *ctx, char *buf, uint32_t max_len) {
     (void)ctx;
     uint32_t pos = 0u;
     if (s_catalog_cnt == 0u) {
-        str_copy(buf, "无可用S5L", max_len);
+        str_copy(buf, "无可用LUT", max_len);
         return;
     }
     if (s_mode <= 0) {
@@ -2443,8 +3537,14 @@ static void set_strength(void *ctx, int32_t v) {
     if (v < 0) v = 0;
     if (v > 100) v = 100;
     s_strength = v;
-    /* In-place single buffer: reload raw SD table cleanly before blending new strength */
-    apply_current_mode();
+    if (s_lut_ready && s_lut_buf) {
+        lut17_drain_cdu_for_reconfig();
+        rebuild_active_lut();
+        lut17_sync_photo_state();
+        sync_liveview_isp();
+    } else {
+        apply_current_mode();
+    }
 }
 
 static void set_dither(void *ctx, int32_t v) {
@@ -2584,6 +3684,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         .min_h         = 512u,
         .ctx           = 0,
         .process       = lut17_on_photo_pass,
+        .on_exif       = lut17_on_exif,
     };
     s_photo_h = api->photo_register(&photo_spec);
     if (s_photo_h == S5_PHOTO_INVALID_HANDLE)
@@ -2609,7 +3710,7 @@ int s5_plugin_init(const S5CoreApi *api) {
     static S5UiItemSpec it_mode = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 2u, .kind = S5_UI_INT,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "LUT槽位",
+        .label = "当前LUT",
         .int_min = 0, .int_max = 0, .int_step = 1, .int_fast_step = 1,
         .ctx = &s_mode, .get_val = get_i32, .set_val = set_mode, .format_val = format_mode,
     };
@@ -2638,7 +3739,7 @@ int s5_plugin_init(const S5CoreApi *api) {
     static const S5UiItemSpec it_lv = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 6u, .kind = S5_UI_TOGGLE,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "取景ISP同步",
+        .label = "实时预览",
         .ctx = &s_lv_sync, .get_val = get_i32, .set_val = set_lv_sync,
     };
     static const S5UiItemSpec it_stamp = {
@@ -2676,17 +3777,19 @@ int s5_plugin_init(const S5CoreApi *api) {
         .ctx = &s_smp_en, .get_val = get_i32, .set_val = set_smp_en,
     };
 
+    /* Page 1 (rows 0..5): daily shooting workflow controls */
     if (api->ui_register_item(l1, &it_en)    < 0) return -10;
     if (api->ui_register_item(l1, &it_mode)  < 0) return -11;
     if (api->ui_register_item(l1, &it_str)   < 0) return -12;
-    if (api->ui_register_item(l1, &it_dith)  < 0) return -13;
-    if (api->ui_register_item(l1, &it_sty)   < 0) return -14;
     if (api->ui_register_item(l1, &it_lv)    < 0) return -15;
     if (api->ui_register_item(l1, &it_stamp) < 0) return -19;
     if (api->ui_register_item(l1, &it_stsz)  < 0) return -20;
+    /* Page 2 (rows 6..10): advanced rendering, performance & diagnostics */
+    if (api->ui_register_item(l1, &it_sty)   < 0) return -14;
+    if (api->ui_register_item(l1, &it_dith)  < 0) return -13;
+    if (api->ui_register_item(l1, &it_smp)   < 0) return -18;
     if (api->ui_register_item(l1, &it_stat)  < 0) return -16;
     if (api->ui_register_item(l1, &it_log)   < 0) return -17;
-    if (api->ui_register_item(l1, &it_smp)   < 0) return -18;
 
     api->log_str("[lut17] initialized (CDU A/B + NEON + 3-Core SMP + PMU Profiler)\n");
     return 0;

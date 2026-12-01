@@ -641,12 +641,14 @@ def run_thumb(g: GDB, pc: int, sp: int, stop_addrs: set[int], handlers: dict[int
 
 def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
     open_fds: dict[int, list] = {}
+    open_finds: set[int] = set()
     next_fd = [100]
     counts = {
         "orig_key": 0, "orig_phys": 0, "vg_clears": 0, "pb3_get_desc": 0,
         "pb3_get_desc_low": 0, "pb3_get_desc_high": 0,
         "commit_ui": 0, "orig_online_manual": 0, "orig_phys_disp": 0,
-        "dly_tsk": 0, "dly_ms": 0, "fs_seek": 0, "fs_mkdir": 0, "lv_lut_apply": 0, "audio_play": 0,
+        "dly_tsk": 0, "dly_ms": 0, "fs_seek": 0, "fs_mkdir": 0, "fs_find": 0, "fs_find_close": 0,
+        "lv_lut_apply": 0, "audio_play": 0,
         "power_off_dram_sleep": 0, "orig_ui_heartbeat": 0,
     }
     canvas = vg if vg is not None else OpenVGCanvas(960, 640)
@@ -686,13 +688,30 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         g.wreg(0, 0)
 
     def fs_seek(g: GDB):
-        fd, off, whence = g.rreg(0), g.rreg(1), g.rreg(2)
+        fd, raw_off, whence = g.rreg(0), g.rreg(1), g.rreg(2)
         assert fd in open_fds, f"FS_SEEK on invalid fd {fd}"
         counts["fs_seek"] += 1
-        if whence == 0:
-            open_fds[fd][2] = off
-        elif whence == 1:
-            open_fds[fd][3] = True
+        ent = open_fds[fd]
+        soff = struct.unpack("<i", struct.pack("<I", raw_off))[0]
+        fsize = len(virtual_sd.get(ent[0], b""))
+        if whence == 1:  # Panasonic SEEK_SET
+            if soff < 0 or soff > fsize:
+                g.wreg(0, 0xA401); return
+            ent[2] = soff
+            if soff == 0:
+                ent[3] = True  # FS_SEEK(fd, 0, 1) before FS_WRITE!
+        elif whence == 2:  # Panasonic SEEK_CUR
+            np = ent[2] + soff
+            if np < 0 or np > fsize:
+                g.wreg(0, 0xA401); return
+            ent[2] = np
+        elif whence == 4:  # Panasonic SEEK_END
+            np = fsize + soff
+            if soff > 0 or np < 0:
+                g.wreg(0, 0xA401); return
+            ent[2] = np
+        else:
+            g.wreg(0, 0xA401); return
         g.wreg(0, 0)
 
     def fs_read(g: GDB):
@@ -715,12 +734,105 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         assert open_fds[fd][3], f"Panasonic FS iron rule violated: FS_WRITE on {open_fds[fd][0]} without FS_SEEK(fd,0,1)!"
         stat_p = struct.unpack("<I", g.rmem(g.rreg(13) + 4, 4))[0]
         blob = g.rmem(buf_p, length)
-        virtual_sd[open_fds[fd][0]] = virtual_sd.get(open_fds[fd][0], b"") + blob
+        ent = open_fds[fd]
+        prev = bytearray(virtual_sd.get(ent[0], b""))
+        cur = ent[2]
+        if cur > len(prev):
+            prev.extend(b"\x00" * (cur - len(prev)))
+        prev[cur:cur + len(blob)] = blob
+        virtual_sd[ent[0]] = bytes(prev)
+        ent[2] = cur + len(blob)
         g.wmem(stat_p, struct.pack("<II", 0, len(blob)))
         g.wreg(0, 0)
 
     def fs_close(g: GDB):
         open_fds.pop(g.rreg(0), None); g.wreg(0, 0)
+
+    def fs_find_first(g: GDB):
+        counts["fs_find"] += 1
+        drv, spec_p, out_hnd_p, out_entries_p = g.rreg(0), g.rreg(1), g.rreg(2), g.rreg(3)
+        sp = g.rreg(13)
+        out_cnt_p, _resv, out_extra_p = struct.unpack("<III", g.rmem(sp, 12))
+        pat_p, _flags, max_cnt, spec_resv, cb_ptr, cb_ctx = struct.unpack("<IHHIII", g.rmem(spec_p, 20))
+        assert spec_resv == 0, f"s5_fw_fs_find_first spec.reserved != 0 ({spec_resv})"
+        pat = rcstr(g, pat_p)
+        if len(pat) >= 2 and pat[1] == ":":
+            full_pat = pat
+        else:
+            full_pat = ("A:" if drv == 1 else "B:") + pat
+        assert len(full_pat) <= 63 and full_pat.endswith("*"), f"Invalid find pattern: {full_pat!r}"
+        prefix = full_pat[:-1]
+        pfx_u = prefix.upper()
+
+        dirs: dict[str, str] = {}
+        files: list[tuple[str, str, int, int]] = []
+        for k, blob in virtual_sd.items():
+            if not k.upper().startswith(pfx_u):
+                continue
+            rest = k[len(prefix):]
+            if not rest:
+                continue
+            if "\\" in rest:
+                dname = rest.split("\\", 1)[0]
+                du = dname.upper()
+                if du not in dirs:
+                    dirs[du] = dname
+            else:
+                files.append((rest, k, len(blob), 0x20))
+        entries: list[tuple[str, str, int, int]] = [
+            (dname, prefix + dname, 0, 0x10) for _, dname in sorted(dirs.items())
+        ] + sorted(files, key=lambda x: x[0].upper())
+
+        hnd = next_fd[0]; next_fd[0] += 1
+        open_finds.add(hnd)
+        g.wmem(out_hnd_p, struct.pack("<I", hnd))
+        g.wmem(out_extra_p, struct.pack("<I", 0))
+
+        emitted = 0
+        if cb_ptr != 0 and entries:
+            saved = {r: g.rreg(r) for r in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 25)}
+            cb_trap = 0x065D3D8A
+            raw_addr = (saved[13] - 192) & ~7
+            info_addr = raw_addr + 128
+            cb_sp = raw_addr - 16
+            g.bp(cb_trap)
+            try:
+                for name, full_p, sz, attr in entries:
+                    raw = bytearray(128)
+                    nb = name.encode("ascii", errors="ignore")[:12]
+                    fb = full_p.encode("ascii", errors="ignore")[:63]
+                    raw[0:len(nb)] = nb
+                    raw[0x0D:0x0D + len(fb)] = fb
+                    struct.pack_into("<QI6H", raw, 0x50, sz, attr, 2026, 12, 1, 2, 0, 0)
+                    g.wmem(raw_addr, bytes(raw))
+                    g.wmem(info_addr, struct.pack("<II", 0, cb_ctx))
+                    _, cb_rc = run_thumb(g, cb_ptr, cb_sp, {cb_trap}, handlers, r0=raw_addr, r1=info_addr, lr=cb_trap)
+                    emitted += 1
+                    if cb_rc == 0 or (max_cnt and emitted >= max_cnt):
+                        break
+            finally:
+                g.unbp(cb_trap)
+                for r, v in saved.items():
+                    g.wreg(r, v)
+        elif cb_ptr == 0 and out_entries_p != 0 and entries:
+            limit = max_cnt if max_cnt else len(entries)
+            for name, full_p, sz, attr in entries[:limit]:
+                raw = bytearray(128)
+                nb = name.encode("ascii", errors="ignore")[:12]
+                fb = full_p.encode("ascii", errors="ignore")[:63]
+                raw[0:len(nb)] = nb
+                raw[0x0D:0x0D + len(fb)] = fb
+                struct.pack_into("<QI6H", raw, 0x50, sz, attr, 2026, 12, 1, 2, 0, 0)
+                g.wmem(out_entries_p + emitted * 128, bytes(raw))
+                emitted += 1
+
+        g.wmem(out_cnt_p, struct.pack("<I", emitted))
+        g.wreg(0, 0 if emitted > 0 else 0xA508)
+
+    def fs_find_close(g: GDB):
+        counts["fs_find_close"] += 1
+        open_finds.discard(g.rreg(0))
+        g.wreg(0, 0)
 
     def egl_get_error(g: GDB):
         g.wreg(0, canvas.egl_err)
@@ -938,6 +1050,8 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         0x06432F00: fs_read,
         0x067302D4: fs_write,
         0x067DA160: fs_close,
+        0x065D3C72: fs_find_first,
+        0x065D3D62: fs_find_close,
         0x065C6CFC: inc("fs_mkdir", 0),
         0x066C23E8: rtos_dly_tsk,
         0x066AE6BC: lv_lut_apply,

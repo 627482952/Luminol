@@ -14,7 +14,7 @@ Luminol 将全部底层钩子与规划下沉至 **`S5_DK.BIN` Core 照片管线�
 
 | 模块 / SDK 文件 | 职责定位 | 硬件贴合与性能特征 |
 | :--- | :--- | :--- |
-| [`s5_photo_abi.h`](../sdk/include/s5_photo_abi.h) / [`s5_photo.c`](../sdk/src/s5_photo.c) | **Core 级统一照片管线服务**：管理 4 个共有底层 Hook、`dag_serialize_refcount`、CH 0/1 票据锁、MMU 映射与 8 槽 LRU | 上层插件只需 `api->photo_register(&spec)` 传入 `ctx + process(ctx, pass)`，**100% 感知不到 DAG/CDU 地址与参数**；多插件不重复扫描，全部关闭时 0 开销退回原厂并行；热卸载自动排空并回收 |
+| [`s5_photo_abi.h`](../sdk/include/s5_photo_abi.h) / [`s5_photo.c`](../sdk/src/s5_photo.c) | **Core 级统一照片管线服务**：管理 4 个共有底层 Hook、`dag_serialize_refcount`、CH 0/1 票据锁、MMU 映射、8 槽 LRU 与 JPEG EXIF `Software` 注入 | 上层插件只需 `api->photo_register(&spec)` 传入 `ctx + process(ctx, pass)`，在回调中可选调用 `pass->set_exif(pass, note)`（或 `api->photo_set_exif(h, note)`）写入滤镜/处理标注，**100% 感知不到 DAG/CDU/IFD 地址与参数**；多插件不重复扫描，全部关闭时 0 开销退回原厂并行；热卸载自动排空并回收 |
 | [`common/s5_photo_cdu.h`](../sdk/include/common/s5_photo_cdu.h) | Still DAG Kahn 拓扑重排 + `S5CduTracker` + MC801 MMU 翻译/行指纹纯内联库 | 被 Core 照片服务与宿主测试直接复用；输出零开销 `S5PhotoSlice` 数组，像素循环 **0 次间接回调开销** |
 | [`common/s5_lv_lut.h`](../sdk/include/common/s5_lv_lut.h) | Live View 9³ `0xBEEF` 硬件 3D-LUT 三钩状态机 + 抑制态延迟推送 + 回放 AVIO 抑制 | 仅在状态切换/VSync 触发；集成 `S5LvMockHw` 支持宿主白盒验证 |
 | [`common/s5_smp_pool.h`](../sdk/include/common/s5_smp_pool.h) | Core 0/1/2 uITRON 绑核工作池 + `pri + 4` 降权 + Dekker 无死锁屏障 + 热卸载退出 | 传静态 `.bss` 栈跳过内核堆分配；16 行动态 work-stealing 粒度（24MP 仅 250 次分片），空闲 0% CPU |
@@ -130,3 +130,43 @@ int s5_plugin_init(const S5CoreApi *api) {
 
 /* 参数切换时通知 Core 刷新活跃态与 cfg_gen；卸载时 api->photo_unregister(s_photo_h) */
 ```
+
+---
+
+## 五、JPEG EXIF `Software (0x0131)` 自动标注接口
+
+Core 照片管线服务在 `07_postboot3.bin` 动态加载到 Low-VA `0x07707000`（魔数 `"LOAD"`）后，会通过自愈轮询机制挂接 IFD0 `Software (0x0131)` 字符串获取调用点 **`0x078B25EA`（`BL 0x078B043E`）**。插件无需了解任何 TIFF/IFD 结构细节，只需调用以下任一接口写入精简可打印 ASCII 标注：
+
+- **回调内按张实时写入**：`if (pass->set_exif) pass->set_exif(pass, "Cinema TealOrange");`（在 `process()` 回调持锁上下文内零重入安全调用；若当前照片未生效则传 `0` 清除）；
+- **配置变更时预先同步**：`api->photo_set_exif(s_photo_h, note);`（适合在构建 APP1 时序先于 CDU 的场景下预先就绪）；
+- **零 CDU / DAG 开销纯 EXIF 模式**（`process = 0`）：只改 EXIF、完全绕开像素管线时，无需挂载 CDU 与 Still-DAG Hook：
+  - **静态/事件同步型**：`spec.process = 0, spec.on_exif = 0`，随时调用 `api->photo_set_exif(h, note)` 更新；
+  - **按张实时动态回调型**：`spec.process = 0, spec.on_exif = my_on_exif`（签名 `void my_on_exif(void *ctx, char *out_note, uint32_t cap)`），在 `0x078B25EA` 写入 EXIF 瞬间现场生成字符串（留空即本张跳过）。
+
+```c
+static void my_on_exif(void *ctx, char *out_note, uint32_t cap) {
+    (void)ctx;
+    /* Core 已预清零 out_note[0] = '\0'，最大可写 cap - 1 (47) 个 ASCII 字符 */
+    snprintf(out_note, cap, "Lens 50mm f/1.8");
+}
+
+static const S5PhotoEffectSpec exif_only_spec = {
+    .plugin_fourcc = 0x4C454E53u,
+    .ctx           = &g_my_cfg,
+    .process       = 0,           /* 完全旁路 CDU 与 Still-DAG */
+    .on_exif       = my_on_exif,  /* 可设为 0，改用 api->photo_set_exif() 更新 */
+};
+```
+
+Core 按槽位顺序拼接所有激活插件的非空标注，输出 `"Ver.#.# | <note1> / <note2>"`（最长 `63` 字符 + NUL 结尾），由原厂 `0x07855624` 自动把 `#.#` 回填为 **`"Ver.2.9 | Cinema TealOrange (50%) | TimeStamp"`**；当所有激活插件都未设置标注或全部关闭时，自动无缝回退原厂 **`"Ver.2.9  "`**。
+
+---
+
+## 六、机内流式解析 `.VLT` / `.CUB` / `.CUBE` 与 `A:\LUT\CACHE\*.S5L` 持久化缓存
+
+`lut17.s5p` 原生兼容 `.S5L`（直读）、Panasonic `.VLT`（12-bit 整数）与 Adobe `.CUB` / exFAT `.CUBE`（9/17/33/65³ 浮点）：
+
+- **文件名规则（遵守 [AGENTS.md](../AGENTS.md) FAT32 8.3 铁律）**：`<= 32 GB` FAT32 卡请使用 **`.S5L` / `.VLT` / `.CUB`**（3 字符扩展名、主名 `1..8` 字符，如 `PORTRA.VLT`、`KODAK23.CUB`）；`>= 64 GB` exFAT 卡也可直接放置长文件名 `.CUBE`。
+- **任意文件名自动发现（两阶段保护遍历 `api->dir_list`）**：不再强制 `001.S5L` 编号或手写清单！启动时先按优先顺序读取 `LIST.TXT` / `S5L.TXT`（若存在），再通过 Core 的 **`api->dir_list`**（`0x065D3C72 / 0x065D3D62`）枚举 `A:\LUT\` 与 `B:\LUT\`——Phase 1 在非可重入 `fs_io_lock` 内纯内存过滤目录项（`CACHE/`）、隐藏/系统文件、`.` / `._*`、0 字节或 `> 16 MiB` 文件及合法扩展名，释放锁后再按字母序统一探测文件头（最多 256 个槽位）。
+- **流式解析与切换时一次 Rebake**：借助 Core 暴露的流式文件接口 `file_open / file_read / file_write / file_seek / file_close`，切换槽位时按 `4 KiB` 分块流式解析（支持高达 `65³` 大 `.CUBE`），以纯定点 Q15 六面体插值在机内生成 **`9³ 0xBEEF`（Live View）+ `17³ / 33³ Direct-YCbCr`（SOOC JPEG）**，同时在堆内保留 100% 原表 `ycbcr_raw` 与 `beef9`，调整强度时仅做内存线性混合，零 SD 重读。
+- **持久化缓存 (`A:\LUT\CACHE\*.S5L`)**：首次 Rebake 后自动按严格 FAT32 8.3 规范写回 `<A|B>:\LUT\CACHE\<id>.S5L`（`.VLT` 用后缀 `V`、`.CUB` 用 `C`、`.CUBE` 用 `E`；长名/含空格文件自动哈希为 `4字母+4HEX`，在 `reserved[0..19]` 写入 `"CACH"` + `src_size` + 首尾 `4 KiB` CRC32）；后续切回同一文件时通过 `S5_SEEK_SET` / `S5_SEEK_END` 做 O(1) 校验直接命中缓存，源文件大小或首尾变化时自动失效重烘（若仅原地修改超大 `.CUBE` 正文中间行且字节数完全不变，删去缓存文件后重新切入即可重建）。

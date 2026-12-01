@@ -106,9 +106,11 @@ uint32_t s5_fw_fs_write(uint32_t fd, const void *b, uint32_t fl, uint32_t l, uin
     (void)fl; (void)z; assert(((uintptr_t)b & 31u) == 0u);
     int idx = (int)fd - 1;
     assert(idx >= 0 && idx < (int)VSD_MAX_FILES && v_files[idx].used);
-    assert(v_files[idx].len + l <= VSD_FILE_CAP);
-    memcpy(v_files[idx].data + v_files[idx].len, b, l);
-    v_files[idx].len += l;
+    assert(v_open_pos + l <= VSD_FILE_CAP);
+    memcpy(v_files[idx].data + v_open_pos, b, l);
+    v_open_pos += l;
+    if (v_open_pos > v_files[idx].len)
+        v_files[idx].len = v_open_pos;
     st[0] = 0u; st[1] = l;
     return 0u;
 }
@@ -126,8 +128,23 @@ uint32_t s5_fw_fs_read(uint32_t fd, void *b, uint32_t fl, uint32_t l, uint32_t z
 uint32_t s5_fw_fs_seek(uint32_t fd, uint32_t offset, uint32_t whence) {
     int idx = (int)fd - 1;
     assert(idx >= 0 && idx < (int)VSD_MAX_FILES && v_files[idx].used);
-    if (whence == 0u)
-        v_open_pos = offset;
+    int32_t soff = (int32_t)offset;
+    int64_t np = -1;
+    int64_t flen = (int64_t)v_files[idx].len;
+    if (whence == 1u) {        /* Panasonic SEEK_SET */
+        if (soff < 0) return 0xA401u;
+        np = (int64_t)soff;
+    } else if (whence == 2u) { /* Panasonic SEEK_CUR */
+        np = (int64_t)v_open_pos + (int64_t)soff;
+    } else if (whence == 4u) { /* Panasonic SEEK_END */
+        if (soff > 0) return 0xA401u;
+        np = flen + (int64_t)soff;
+    } else {
+        return 0xA401u;
+    }
+    if (np < 0 || np > flen)
+        return 0xA401u;
+    v_open_pos = (uint32_t)np;
     return 0u;
 }
 int32_t s5_fw_fs_mkdir(const char *path) {
@@ -137,6 +154,92 @@ int32_t s5_fw_fs_mkdir(const char *path) {
     return 0;
 }
 uint32_t s5_fw_fs_close(uint32_t fd, uint32_t fl) { (void)fd; (void)fl; v_open_slot = -1; return 0u; }
+
+typedef struct {
+    const char *pattern;
+    uint16_t    flags;
+    uint16_t    max_count;
+    uint32_t    reserved;
+    void       *cb;
+    void       *cb_ctx;
+} HostFindSpec;
+
+static uint32_t v_find_close_calls = 0u;
+
+uint32_t s5_fw_fs_find_first(uint32_t drv, void *spec_20b, uint32_t *out_handle,
+                             void *out_entries, uint32_t *out_count,
+                             void *reserved_zero, uint32_t *out_extra) {
+    (void)drv; (void)out_entries; (void)reserved_zero;
+    HostFindSpec *sp = (HostFindSpec *)spec_20b;
+    assert(sp != NULL && sp->reserved == 0u && out_handle != NULL && out_count != NULL && out_extra != NULL);
+    *out_handle = 0x55AA0001u;
+    *out_extra  = 0u;
+    *out_count  = 0u;
+    if (!v_sd_present) return 0xA406u;
+
+    size_t plen = strlen(sp->pattern);
+    assert(plen >= 4u && plen <= 63u && sp->pattern[plen - 1u] == '*');
+    size_t pfx_len = plen - 1u; /* e.g. "A:\\" or "A:\\MODS\\" */
+
+    typedef int (*fw_cb_fn)(const uint8_t *raw128, const uintptr_t *info);
+    fw_cb_fn cb = (fw_cb_fn)sp->cb;
+    uintptr_t info[2] = { 0u, (uintptr_t)sp->cb_ctx };
+
+    char seen_dirs[VSD_MAX_FILES][16];
+    uint32_t seen_dir_cnt = 0u;
+    uint32_t emitted = 0u;
+
+    for (uint32_t i = 0u; i < VSD_MAX_FILES; ++i) {
+        if (!v_files[i].used) continue;
+        if (strncmp(v_files[i].path, sp->pattern, pfx_len) != 0) continue;
+        const char *rest = v_files[i].path + pfx_len;
+        const char *slash = strchr(rest, '\\');
+        uint8_t raw[128];
+        memset(raw, 0, sizeof(raw));
+        if (slash != NULL) {
+            size_t dlen = (size_t)(slash - rest);
+            if (dlen == 0u || dlen >= 16u) continue;
+            int dup = 0;
+            for (uint32_t j = 0u; j < seen_dir_cnt; ++j) {
+                if (strlen(seen_dirs[j]) == dlen && memcmp(seen_dirs[j], rest, dlen) == 0) { dup = 1; break; }
+            }
+            if (dup) continue;
+            memcpy(seen_dirs[seen_dir_cnt], rest, dlen);
+            seen_dirs[seen_dir_cnt][dlen] = '\0';
+            seen_dir_cnt++;
+            memcpy(raw, rest, dlen < 12u ? dlen : 12u);
+            size_t flen = pfx_len + dlen;
+            if (flen > 63u) flen = 63u;
+            memcpy(raw + 0x0Du, v_files[i].path, flen);
+            raw[0x58u] = (uint8_t)S5_DIR_ATTR_DIR;
+        } else {
+            size_t blen = strlen(rest);
+            memcpy(raw, rest, blen < 12u ? blen : 12u);
+            size_t flen = strlen(v_files[i].path);
+            if (flen > 63u) flen = 63u;
+            memcpy(raw + 0x0Du, v_files[i].path, flen);
+            uint32_t sz = v_files[i].len;
+            raw[0x50u] = (uint8_t)(sz & 0xFFu);
+            raw[0x51u] = (uint8_t)((sz >> 8) & 0xFFu);
+            raw[0x52u] = (uint8_t)((sz >> 16) & 0xFFu);
+            raw[0x53u] = (uint8_t)((sz >> 24) & 0xFFu);
+            raw[0x58u] = (uint8_t)S5_DIR_ATTR_ARCHIVE;
+        }
+        /* Timestamp: 2026-12-01 02:03:04 */
+        raw[0x5Cu] = (uint8_t)(2026u & 0xFFu); raw[0x5Du] = (uint8_t)(2026u >> 8);
+        raw[0x5Eu] = 12u; raw[0x60u] = 1u; raw[0x62u] = 2u; raw[0x64u] = 3u; raw[0x66u] = 4u;
+        emitted++;
+        if (cb && cb(raw, info) == 0) break;
+    }
+    *out_count = emitted;
+    return (emitted > 0u) ? 0u : 0xA508u;
+}
+
+uint32_t s5_fw_fs_find_close(uint32_t handle, uint32_t extra) {
+    (void)handle; (void)extra;
+    v_find_close_calls++;
+    return 0u;
+}
 uint32_t s5_fw_egl_query_surface(uint32_t d, uint32_t s, uint32_t a, int32_t *v) { (void)d; (void)s; *v = (a == 0x3057u) ? 960 : 640; return 1u; }
 void     s5_fw_vg_seti(uint32_t p, int32_t v) { (void)p; (void)v; }
 int32_t  s5_fw_vg_geti(uint32_t p) { (void)p; return 1; }
@@ -1040,13 +1143,15 @@ static uint32_t sim_fw_dag_063fd3b8(const uint32_t *deps, uint32_t count,
 }
 
 typedef struct {
-    uint32_t calls_a;
-    uint32_t calls_b;
-    uint8_t  last_dec_a;
-    uint8_t  last_dec_b;
-    uint8_t  last_step_a;
-    uint8_t  last_action_a;
-    uint32_t last_slices_a;
+    uint32_t    calls_a;
+    uint32_t    calls_b;
+    uint8_t     last_dec_a;
+    uint8_t     last_dec_b;
+    uint8_t     last_step_a;
+    uint8_t     last_action_a;
+    uint32_t    last_slices_a;
+    const char *exif_a;
+    const char *exif_b;
 } MockPhotoEffectCtx;
 
 static void mock_photo_effect_a(void *ctx, S5PhotoPass *pass) {
@@ -1056,6 +1161,8 @@ static void mock_photo_effect_a(void *ctx, S5PhotoPass *pass) {
     mc->last_step_a   = pass->skip_step;
     mc->last_action_a = pass->action;
     mc->last_slices_a = pass->slice_count;
+    if (mc->exif_a && pass->set_exif)
+        pass->set_exif(pass, mc->exif_a);
     pass->modified    = 1u;
 }
 
@@ -1063,8 +1170,26 @@ static void mock_photo_effect_b(void *ctx, S5PhotoPass *pass) {
     MockPhotoEffectCtx *mc = (MockPhotoEffectCtx *)ctx;
     mc->calls_b++;
     mc->last_dec_b = pass->decimated;
+    if (mc->exif_b && pass->set_exif)
+        pass->set_exif(pass, mc->exif_b);
     pass->modified = 1u;
     pass->touched_partial = 1u;
+}
+
+typedef struct {
+    uint32_t    calls;
+    const char *text;
+    int         omit;
+} MockDynExifCtx;
+
+static void mock_photo_exif_dyn_cb(void *ctx, char *out_note, uint32_t cap) {
+    MockDynExifCtx *dc = (MockDynExifCtx *)ctx;
+    dc->calls++;
+    assert(cap == S5_PHOTO_EXIF_NOTE_MAX);
+    assert(out_note[0] == '\0');
+    if (dc->omit || !dc->text)
+        return;
+    snprintf(out_note, cap, "%s", dc->text);
 }
 
 static void test_photo_pipeline_sdk(void) {
@@ -1326,6 +1451,119 @@ static void test_photo_pipeline_sdk(void) {
     s5_photo_test_cdu_dispatch('B', ph_buf);
     assert(pctx.calls_a == 2u && pctx.calls_b == 2u);
 
+    /* 6. EXIF Software (0x0131) callback annotation, sanitization, multi-plugin join & lifecycle cleanup */
+    uint32_t exif_len = 0u;
+    assert(s5_photo_test_get_exif_sw(&exif_len) == 0 && exif_len == 0u); /* No note -> stock fallback */
+    assert(s5_photo_set_active(hb, 1) == 0);
+    pctx.exif_b = "LUT: Kodak 2383";
+    build_mock_cdu_param(ph_buf, 0u, 0x1A000000u, 0x1A800000u, 1920u, 1280u, 1920u, 1920u, 1u, 0u, 0u);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    const char *sw = s5_photo_test_get_exif_sw(&exif_len);
+    assert(sw != 0 && strcmp(sw, "Ver.#.# | LUT: Kodak 2383") == 0 && exif_len == 26u);
+
+    /* Control-char / non-ASCII sanitization + slot-order join (hc reused freed slot 0 ahead of hb slot 1) + length cap */
+    S5PhotoHandle hc = s5_photo_register(&spec_a);
+    assert(hc >= 0 && hc != hb);
+    assert(s5_photo_set_exif(hc, " \x01" "FilmGrain\x7F\n  ") == 0);
+    sw = s5_photo_test_get_exif_sw(&exif_len);
+    assert(sw != 0 && strcmp(sw, "Ver.#.# | FilmGrain / LUT: Kodak 2383") == 0 && exif_len == 38u);
+
+    /* Overlong multi-plugin note cleanly truncates at <= S5_PHOTO_EXIF_SW_MAX - 1 chars + NUL */
+    assert(s5_photo_set_exif(hc, "VeryLongPluginEffectAnnotationNameForCapTest") == 0);
+    sw = s5_photo_test_get_exif_sw(&exif_len);
+    assert(sw != 0 && exif_len == S5_PHOTO_EXIF_SW_MAX && strlen(sw) == S5_PHOTO_EXIF_SW_MAX - 1u);
+
+    /* Deactivating or unregistering drops only that slot's EXIF note and restores stock when empty */
+    assert(s5_photo_set_active(hc, 0) == 0);
+    sw = s5_photo_test_get_exif_sw(&exif_len);
+    assert(sw != 0 && strcmp(sw, "Ver.#.# | LUT: Kodak 2383") == 0);
+    assert(s5_photo_unregister(hb) == 0);
+    assert(s5_photo_test_get_exif_sw(&exif_len) == 0 && exif_len == 0u);
+
+    s5_photo_shutdown();
+    s5_hook_remove_all();
+
+    /* 7. EXIF-only zero-CDU/DAG bypass modes (process == NULL & live on_exif callback) */
+    s5_photo_init();
+    assert(s5_hook_active_count() == 0u);
+
+    /* 7A. Static/event-driven EXIF-only plugin (process = NULL, on_exif = NULL) */
+    const S5PhotoEffectSpec spec_exif_static = {
+        .plugin_fourcc = 0x4C454E53u, /* LENS */
+        .flags         = 0u,
+        .ctx           = 0,
+        .process       = 0,
+        .on_exif       = 0,
+    };
+    s5_photo_set_loading_owner(3);
+    S5PhotoHandle he = s5_photo_register(&spec_exif_static);
+    s5_photo_set_loading_owner(-1);
+    assert(he >= 0);
+    assert(s5_hook_active_count() == 0u); /* No CDU or Still-DAG hooks installed! */
+    (void)s5_photo_get_dag_stats(&dag_ref);
+    assert(dag_ref == 0u);
+    s5_photo_test_cdu_dispatch('B', ph_buf); /* Zero-overhead CDU bypass */
+    assert(s5_photo_set_exif(he, "Lens 50mm f/1.8") == 0);
+    sw = s5_photo_test_get_exif_sw(&exif_len);
+    assert(sw != 0 && strcmp(sw, "Ver.#.# | Lens 50mm f/1.8") == 0);
+    assert(s5_photo_set_active(he, 0) == 0);
+    assert(s5_photo_test_get_exif_sw(&exif_len) == 0 && exif_len == 0u);
+    assert(s5_photo_unregister(he) == 0);
+
+    /* 7B. Dynamic per-shot EXIF-only plugin (process = NULL, on_exif = cb) */
+    MockDynExifCtx dctx;
+    memset(&dctx, 0, sizeof(dctx));
+    const S5PhotoEffectSpec spec_exif_dyn = {
+        .plugin_fourcc = 0x44594E45u, /* DYNE */
+        .flags         = 0u,
+        .ctx           = &dctx,
+        .process       = 0,
+        .on_exif       = mock_photo_exif_dyn_cb,
+    };
+    s5_photo_set_loading_owner(2);
+    S5PhotoHandle hd = s5_photo_register(&spec_exif_dyn);
+    s5_photo_set_loading_owner(-1);
+    assert(hd >= 0);
+    assert(s5_hook_active_count() == 0u);
+    (void)s5_photo_get_dag_stats(&dag_ref);
+    assert(dag_ref == 0u);
+
+    dctx.text = "Shot #1";
+    sw = s5_photo_test_get_exif_sw(&exif_len);
+    assert(sw != 0 && strcmp(sw, "Ver.#.# | Shot #1") == 0 && dctx.calls == 1u);
+
+    dctx.text = " \x07" "Shot #2\n";
+    sw = s5_photo_test_get_exif_sw(&exif_len);
+    assert(sw != 0 && strcmp(sw, "Ver.#.# | Shot #2") == 0 && dctx.calls == 2u);
+
+    dctx.omit = 1;
+    assert(s5_photo_test_get_exif_sw(&exif_len) == 0 && exif_len == 0u && dctx.calls == 3u);
+    assert(s5_photo_unregister(hd) == 0);
+
+    /* 7C. Mixed Pixel plugin (slot 0) + Dynamic EXIF-only plugin (slot 1) + owner unload */
+    MockPhotoEffectCtx pctx2;
+    memset(&pctx2, 0, sizeof(pctx2));
+    pctx2.exif_a = "Cinema";
+    S5PhotoEffectSpec spec_mix_px = spec_a;
+    spec_mix_px.ctx = &pctx2;
+    s5_photo_set_loading_owner(1);
+    S5PhotoHandle hpx = s5_photo_register(&spec_mix_px);
+    s5_photo_set_loading_owner(2);
+    S5PhotoHandle hdy = s5_photo_register(&spec_exif_dyn);
+    s5_photo_set_loading_owner(-1);
+    assert(hpx == 0 && hdy == 1);
+
+    build_mock_cdu_param(ph_buf, 0u, 0x1B000000u, 0x1B800000u, 1920u, 1280u, 1920u, 1920u, 1u, 0u, 0u);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    dctx.omit = 0;
+    dctx.text = "Dyn #3";
+    sw = s5_photo_test_get_exif_sw(&exif_len);
+    assert(sw != 0 && strcmp(sw, "Ver.#.# | Cinema / Dyn #3") == 0);
+
+    s5_photo_release_owner(2);
+    sw = s5_photo_test_get_exif_sw(&exif_len);
+    assert(sw != 0 && strcmp(sw, "Ver.#.# | Cinema") == 0);
+
     s5_photo_shutdown();
     s5_hook_remove_all();
 
@@ -1379,6 +1617,99 @@ static void test_photo_pipeline_sdk(void) {
         assert(mc.hit[u] == 1u);
     for (uint32_t u = 50u; u < 64u; ++u)
         assert(mc.hit[u] == 0u);
+
+    /* 8. Core streaming File I/O + Panasonic whence (1=SET, 2=CUR, 4=END) Seek */
+    vsd_reset();
+    uint32_t sfd = 0u;
+    const char *stream_payload = "0123456789ABCDEF";
+    assert(s5_file_open("A:\\LUT\\CACHE\\STRMTEST.BIN", S5_FOPEN_WRITE | S5_FOPEN_MKDIR, &sfd) == S5_OK && sfd != 0u);
+    assert(s5_file_stream_write(sfd, stream_payload, 16u) == S5_OK);
+    s5_file_stream_close(sfd);
+    assert(strstr(v_last_mkdir, "CACHE") != 0);
+
+    sfd = 0u;
+    assert(s5_file_open("A:\\LUT\\CACHE\\STRMTEST.BIN", S5_FOPEN_READ, &sfd) == S5_OK && sfd != 0u);
+    char sbuf[16];
+    memset(sbuf, 0, sizeof(sbuf));
+    assert(s5_file_stream_seek(sfd, 6, S5_SEEK_SET) == S5_OK);
+    assert(s5_file_stream_read(sfd, sbuf, 4u) == 4u && memcmp(sbuf, "6789", 4u) == 0);
+    assert(s5_file_stream_seek(sfd, -6, S5_SEEK_CUR) == S5_OK);
+    assert(s5_file_stream_read(sfd, sbuf, 4u) == 4u && memcmp(sbuf, "4567", 4u) == 0);
+    assert(s5_file_stream_seek(sfd, -4, S5_SEEK_END) == S5_OK);
+    assert(s5_file_stream_read(sfd, sbuf, 4u) == 4u && memcmp(sbuf, "CDEF", 4u) == 0);
+    assert(s5_file_stream_read(sfd, sbuf, 1u) == 0u); /* exact EOF */
+    assert(s5_file_stream_seek(sfd, 32, S5_SEEK_SET) == S5_ERR_IO);  /* past EOF */
+    assert(s5_file_stream_seek(sfd, -1, S5_SEEK_SET) == S5_ERR_INVAL);
+    assert(s5_file_stream_seek(sfd, 1, S5_SEEK_END) == S5_ERR_INVAL);
+    s5_file_stream_close(sfd);
+}
+
+typedef struct {
+    int      stop_after;
+    int      count;
+    int      dir_count;
+    int      saw_mods;
+    int      saw_lut17;
+    uint64_t lut17_size;
+} HostDirTestCtx;
+
+static int host_dir_test_cb(const S5DirEntry *e, void *ctx) {
+    HostDirTestCtx *c = (HostDirTestCtx *)ctx;
+    c->count++;
+    if (e->attr & S5_DIR_ATTR_DIR) c->dir_count++;
+    if (strcmp(e->name, "MODS") == 0 && (e->attr & S5_DIR_ATTR_DIR)) c->saw_mods = 1;
+    if (strcmp(e->name, "LUT17.S5P") == 0) { c->saw_lut17 = 1; c->lut17_size = e->size; }
+    assert(e->year == 2026u && e->month == 12u && e->day == 1u);
+    if (c->stop_after > 0 && c->count >= c->stop_after) return 0;
+    return 1;
+}
+
+static void test_dir_list(void) {
+    vsd_reset();
+    v_find_close_calls = 0u;
+    assert(s5_file_write_all("A:\\S5_DK.BIN", "CORE", 4u) == S5_OK);
+    assert(s5_file_write_all("A:\\TEST.TXT", "HELLO_WORLD", 11u) == S5_OK);
+    assert(s5_file_write_all("A:\\MODS\\LIST.TXT", "lut17.s5p\n", 10u) == S5_OK);
+    assert(s5_file_write_all("A:\\MODS\\LUT17.S5P", "1234567890123456", 16u) == S5_OK);
+    assert(s5_file_write_all("B:\\CARD2.TXT", "B2", 2u) == S5_OK);
+
+    /* 1. Root A:\ -> S5_DK.BIN, TEST.TXT, MODS/ */
+    HostDirTestCtx c = { 0 };
+    assert(s5_dir_list("A:\\", host_dir_test_cb, &c) == 3);
+    assert(c.count == 3 && c.dir_count == 1 && c.saw_mods == 1);
+
+    /* 2. Subdir A:\MODS (without and with trailing backslash) */
+    memset(&c, 0, sizeof(c));
+    assert(s5_dir_list("A:\\MODS", host_dir_test_cb, &c) == 2);
+    assert(c.count == 2 && c.dir_count == 0 && c.saw_lut17 == 1 && c.lut17_size == 16u);
+    memset(&c, 0, sizeof(c));
+    assert(s5_dir_list("A:\\MODS\\", host_dir_test_cb, &c) == 2);
+    assert(c.saw_lut17 == 1);
+
+    /* 3. Early stop callback (return 0 stops after 1st entry) */
+    memset(&c, 0, sizeof(c));
+    c.stop_after = 1;
+    assert(s5_dir_list("A:\\", host_dir_test_cb, &c) == 1);
+    assert(c.count == 1);
+
+    /* 4. Empty dir -> 0 entries (0xA508 treated as OK) */
+    memset(&c, 0, sizeof(c));
+    assert(s5_dir_list("A:\\EMPTY", host_dir_test_cb, &c) == 0);
+    assert(c.count == 0);
+
+    /* 5. Card B:\ isolation */
+    memset(&c, 0, sizeof(c));
+    assert(s5_dir_list("B:\\", host_dir_test_cb, &c) == 1);
+    assert(v_find_close_calls == 6u);
+
+    /* 6. Strict FAT32 8.3 & bounds rejection */
+    assert(s5_dir_list(NULL, host_dir_test_cb, &c) == S5_ERR_INVAL);
+    assert(s5_dir_list("A:\\", NULL, &c) == S5_ERR_INVAL);
+    assert(s5_dir_list("C:\\", host_dir_test_cb, &c) == S5_ERR_INVAL);
+    assert(s5_dir_list("A:/MODS", host_dir_test_cb, &c) == S5_ERR_INVAL);
+    assert(s5_dir_list("A:\\BAD.DIR", host_dir_test_cb, &c) == S5_ERR_INVAL);
+    assert(s5_dir_list("A:\\TOOLONGDIR", host_dir_test_cb, &c) == S5_ERR_INVAL);
+    assert(s5_dir_list("A:\\\\MODS", host_dir_test_cb, &c) == S5_ERR_INVAL);
 }
 
 int main(void) {
@@ -1388,6 +1719,7 @@ int main(void) {
     test_devlink_and_ownership();
     test_heap_service();
     test_photo_pipeline_sdk();
-    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK\n");
+    test_dir_list();
+    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK + s5_dir_list\n");
     return 0;
 }

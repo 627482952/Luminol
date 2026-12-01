@@ -94,6 +94,13 @@ static const S5CoreApi g_core_api = {
     .photo_set_active         = s5_photo_set_active,
     .photo_notify_cfg_changed = s5_photo_notify_cfg_changed,
     .photo_get_dag_stats      = s5_photo_get_dag_stats,
+    .photo_set_exif           = s5_photo_set_exif,
+    .file_open                = s5_file_open,
+    .file_read                = s5_file_stream_read,
+    .file_write               = s5_file_stream_write,
+    .file_seek                = s5_file_stream_seek,
+    .file_close               = s5_file_stream_close,
+    .dir_list                 = s5_dir_list,
 };
 
 static volatile S5BootstrapEnv *s_boot_env       = 0;

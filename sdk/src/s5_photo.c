@@ -16,30 +16,46 @@
 #include "s5_sdk.h"
 #include "common/s5_photo_cdu.h"
 
+#define S5_VA_PB3_EXIF_SW_CALL  0x078B25EAu /* BL 0x078B043E in 07_postboot3 IFD0 0x0131 writer */
+#define S5_PB3_EXIF_SW_STOCK    0xFF28F7FDu /* Little-endian bytes fd f7 28 ff */
+
+typedef const char *(*s5_exif_sw_fn)(uint32_t id, uint32_t *out_len);
+
 typedef struct {
     uint8_t           used;
     uint8_t           active;
     int8_t            owner_slot;
     uint8_t           pad;
     S5PhotoEffectSpec spec;
+    char              exif_note[S5_PHOTO_EXIF_NOTE_MAX];
 } S5PhotoSlot;
 
-static S5PhotoSlot      s_slots[S5_PHOTO_MAX_EFFECTS];
+static S5PhotoSlot       s_slots[S5_PHOTO_MAX_EFFECTS];
 static volatile uint32_t s_active_count       = 0u;
 static volatile uint32_t s_dag_refcount       = 0u;
+static volatile uint32_t s_exif_cb_count      = 0u;
 static volatile uint32_t s_dag_ser_hits       = 0u;
 static volatile uint32_t s_cfg_gen            = 1u;
-static int32_t          s_photo_loading_owner = -1;
-static uint8_t          s_hooks_installed     = 0u;
+static int32_t           s_photo_loading_owner = -1;
+static uint8_t           s_hooks_installed     = 0u;
 
-static S5HookId         s_hk_cdu_a            = S5_HOOK_INVALID_ID;
-static S5HookId         s_hk_cdu_b            = S5_HOOK_INVALID_ID;
-static S5HookId         s_hk_dag_norm         = S5_HOOK_INVALID_ID;
-static S5HookId         s_hk_dag_alt          = S5_HOOK_INVALID_ID;
-static s5_cdu_enc_fn    s_next_cdu_a          = 0;
-static s5_cdu_enc_fn    s_next_cdu_b          = 0;
-static s5_dag_build_fn  s_next_dag_norm       = 0;
-static s5_dag_build_fn  s_next_dag_alt        = 0;
+static S5HookId          s_hk_cdu_a            = S5_HOOK_INVALID_ID;
+static S5HookId          s_hk_cdu_b            = S5_HOOK_INVALID_ID;
+static S5HookId          s_hk_dag_norm         = S5_HOOK_INVALID_ID;
+static S5HookId          s_hk_dag_alt          = S5_HOOK_INVALID_ID;
+static S5HookId          s_hk_exif_sw          = S5_HOOK_INVALID_ID;
+static s5_cdu_enc_fn     s_next_cdu_a          = 0;
+static s5_cdu_enc_fn     s_next_cdu_b          = 0;
+static s5_dag_build_fn   s_next_dag_norm       = 0;
+static s5_dag_build_fn   s_next_dag_alt        = 0;
+static s5_exif_sw_fn     s_next_exif_sw        = 0;
+
+/* Lock-free double-buffered EXIF Software (0x0131) string snapshot:
+ * (len_incl_nul << 1) | bank_idx; 0 == fall back to stock "Ver.2.9  ". */
+static char              s_exif_sw_buf[2][S5_PHOTO_EXIF_SW_MAX];
+static volatile uint32_t s_exif_sw_pub         = 0u;
+static char              s_exif_dyn_raw[S5_PHOTO_EXIF_NOTE_MAX];
+static char              s_exif_dyn_clean[S5_PHOTO_EXIF_NOTE_MAX];
 
 /* Large planner/pass scratchpad kept in Core .bss under s_cdu_lock to protect
  * firmware CDU task stacks (zero stack bloat across all photo plugins). */
@@ -80,19 +96,162 @@ static uint32_t core_cdu_fp_cb(void *ctx, int do_inv) {
 #endif
 }
 
-static void photo_recalc_counts_locked(void) {
-    uint32_t act = 0u;
-    uint32_t dag = 0u;
+static void photo_sanitize_exif_note(const char *src, char *dst, uint32_t cap) {
+    if (!dst || cap == 0u)
+        return;
+    dst[0] = '\0';
+    if (!src)
+        return;
+
+    uint32_t pos = 0u;
+    int started = 0;
+    for (uint32_t i = 0u; src[i] != '\0' && pos + 1u < cap; ++i) {
+        uint8_t c = (uint8_t)src[i];
+        if (c < 0x20u || c > 0x7Eu)
+            continue;
+        if (!started && c == ' ')
+            continue;
+        started = 1;
+        dst[pos++] = (char)c;
+    }
+    while (pos > 0u && dst[pos - 1u] == ' ')
+        pos--;
+    dst[pos] = '\0';
+}
+
+/* Composes the double-buffered JPEG EXIF Software (0x0131) string in slot order.
+ * Caller MUST hold s_cdu_lock. When run_callbacks != 0, invokes active on_exif()
+ * callbacks live into Core .bss scratch buffers. Format matches 0x078B043E +
+ * 0x07855624 ("Ver.#.# | ...") so firmware patches dst[4]='2', dst[6]='9'. */
+static void photo_compose_exif_locked(int run_callbacks) {
+    uint32_t next_bank = (s_exif_sw_pub & 1u) ^ 1u;
+    char *buf = s_exif_sw_buf[next_bank];
+    static const char PREFIX[] = "Ver.#.# | ";
+    const uint32_t prefix_len = 10u;
+    const uint32_t max_chars  = S5_PHOTO_EXIF_SW_MAX - 1u;
+
+    uint32_t pos   = 0u;
+    uint32_t count = 0u;
     for (uint32_t i = 0u; i < S5_PHOTO_MAX_EFFECTS; ++i) {
         const S5PhotoSlot *sl = &s_slots[i];
         if (!sl->used || !sl->active)
             continue;
-        act++;
-        if ((sl->spec.flags & S5_PHOTO_FLAG_NO_DAG_SERIAL) == 0u)
-            dag++;
+
+        const char *note = sl->exif_note;
+        if (run_callbacks && sl->spec.on_exif) {
+            s_exif_dyn_raw[0] = '\0';
+            sl->spec.on_exif(sl->spec.ctx, s_exif_dyn_raw, S5_PHOTO_EXIF_NOTE_MAX);
+            s_exif_dyn_raw[S5_PHOTO_EXIF_NOTE_MAX - 1u] = '\0';
+            photo_sanitize_exif_note(s_exif_dyn_raw, s_exif_dyn_clean, S5_PHOTO_EXIF_NOTE_MAX);
+            note = s_exif_dyn_clean;
+        }
+        if (note[0] == '\0')
+            continue;
+
+        if (count == 0u) {
+            for (uint32_t k = 0u; k < prefix_len && pos < max_chars; ++k)
+                buf[pos++] = PREFIX[k];
+        } else {
+            if (pos + 4u >= max_chars)
+                break;
+            buf[pos++] = ' ';
+            buf[pos++] = '/';
+            buf[pos++] = ' ';
+        }
+        for (uint32_t j = 0u; note[j] != '\0' && pos < max_chars; ++j)
+            buf[pos++] = note[j];
+        count++;
     }
-    s_active_count = act;
-    s_dag_refcount = dag;
+
+    if (count == 0u) {
+        s_exif_sw_pub = 0u;
+        s5_dmb_sy();
+        return;
+    }
+
+    buf[pos] = '\0';
+    uint32_t len_incl_nul = pos + 1u;
+    s5_dmb_sy();
+    s_exif_sw_pub = (len_incl_nul << 1) | next_bank;
+    s5_dmb_sy();
+}
+
+static void photo_rebuild_exif_locked(void) {
+    photo_compose_exif_locked(0);
+}
+
+static const char *photo_resolve_exif_sw(uint32_t *out_len) {
+    uint32_t pub = 0u;
+    if (s_exif_cb_count != 0u) {
+        s5_cdu_lock_acquire(&s_cdu_lock, &s_photo_mini_api);
+        photo_compose_exif_locked(1);
+        pub = s_exif_sw_pub;
+        s5_cdu_lock_release(&s_cdu_lock);
+    } else {
+        pub = s_exif_sw_pub;
+        s5_dmb_sy();
+    }
+    uint32_t len = pub >> 1;
+    if (len >= 10u && len <= S5_PHOTO_EXIF_SW_MAX) {
+        if (out_len)
+            *out_len = len;
+        return s_exif_sw_buf[pub & 1u];
+    }
+    if (out_len)
+        *out_len = 0u;
+    return 0;
+}
+
+static void photo_set_exif_locked(int32_t slot, const char *note) {
+    if (slot < 0 || (uint32_t)slot >= S5_PHOTO_MAX_EFFECTS)
+        return;
+    S5PhotoSlot *sl = &s_slots[slot];
+    if (!sl->used)
+        return;
+    photo_sanitize_exif_note(note, sl->exif_note, S5_PHOTO_EXIF_NOTE_MAX);
+    photo_rebuild_exif_locked();
+}
+
+/* Callback helper exposed on pass->set_exif; s_cdu_lock is ALREADY held by photo_dispatch_cdu(). */
+static void core_pass_set_exif(S5PhotoPass *pass, const char *note) {
+    if (!pass)
+        return;
+    photo_set_exif_locked(pass->_slot, note);
+}
+
+#ifndef S5_HOST_TEST
+static const char *photo_hook_exif_sw(uint32_t id, uint32_t *out_len) {
+    if (id == 0u && out_len) {
+        uint32_t len = 0u;
+        const char *str = photo_resolve_exif_sw(&len);
+        if (str) {
+            *out_len = len;
+            return str;
+        }
+    }
+    return s_next_exif_sw ? s_next_exif_sw(id, out_len) : 0;
+}
+#endif
+
+static void photo_recalc_counts_locked(void) {
+    uint32_t act = 0u;
+    uint32_t dag = 0u;
+    uint32_t ecb = 0u;
+    for (uint32_t i = 0u; i < S5_PHOTO_MAX_EFFECTS; ++i) {
+        const S5PhotoSlot *sl = &s_slots[i];
+        if (!sl->used || !sl->active)
+            continue;
+        if (sl->spec.process != 0) {
+            act++;
+            if ((sl->spec.flags & S5_PHOTO_FLAG_NO_DAG_SERIAL) == 0u)
+                dag++;
+        }
+        if (sl->spec.on_exif != 0)
+            ecb++;
+    }
+    s_active_count  = act;
+    s_dag_refcount  = dag;
+    s_exif_cb_count = ecb;
     s5_dmb_sy();
 }
 
@@ -195,6 +354,8 @@ static void photo_dispatch_cdu(uint8_t site, void *param) {
 
         s_pass.modified        = 0u;
         s_pass.touched_partial = 0u;
+        s_pass.set_exif        = core_pass_set_exif;
+        s_pass._slot           = (int32_t)i;
         sl->spec.process(sl->spec.ctx, &s_pass);
         if (s_pass.modified) {
             any_modified = 1;
@@ -202,6 +363,7 @@ static void photo_dispatch_cdu(uint8_t site, void *param) {
                 any_partial = 1;
         }
     }
+    s_pass._slot = -1;
 
     if (any_modified) {
         s5_dsb_sy();
@@ -228,7 +390,38 @@ static uint32_t core_cdu_hook_b(void *param) {
     return s_next_cdu_b ? s_next_cdu_b(param) : 0x12Cu;
 }
 
+static void photo_poll_heal_internal(int from_poll) {
+#ifndef S5_HOST_TEST
+    /* Defer poll self-heal while plugin loading/unloading owns s_hook_loading_owner */
+    if (from_poll && s_photo_loading_owner >= 0)
+        return;
+    if (*(const volatile uint32_t *)(uintptr_t)S5_PB3_BASE_ADDR != S5_PB3_LOAD_MAGIC)
+        return;
+    const volatile uint16_t *p = (const volatile uint16_t *)(uintptr_t)S5_VA_PB3_EXIF_SW_CALL;
+    uint32_t w = (uint32_t)p[0] | ((uint32_t)p[1] << 16);
+    if (w != S5_PB3_EXIF_SW_STOCK)
+        return;
+
+    if (s_hk_exif_sw != S5_HOOK_INVALID_ID) {
+        (void)s5_hook_remove(s_hk_exif_sw);
+        s_hk_exif_sw = S5_HOOK_INVALID_ID;
+    }
+    int32_t saved_owner = s_photo_loading_owner;
+    s5_hook_set_loading_owner(-1);
+    (void)s5_hook_bl(S5_VA_PB3_EXIF_SW_CALL, (void *)photo_hook_exif_sw,
+                     &s_hk_exif_sw, (void **)&s_next_exif_sw);
+    s5_hook_set_loading_owner(saved_owner);
+#else
+    (void)from_poll;
+#endif
+}
+
+void s5_photo_poll_heal(void) {
+    photo_poll_heal_internal(1);
+}
+
 static int photo_ensure_hooks_unlocked(void) {
+    photo_poll_heal_internal(0);
     if (s_hooks_installed)
         return 0;
 
@@ -255,43 +448,60 @@ static int photo_ensure_hooks_unlocked(void) {
 
 void s5_photo_init(void) {
     __builtin_memset(s_slots, 0, sizeof(s_slots));
+    __builtin_memset(s_exif_sw_buf, 0, sizeof(s_exif_sw_buf));
     s_cdu_lock.next       = 0u;
     s_cdu_lock.now        = 0u;
     s5_cdu_tracker_reset(&s_cdu_tracker);
     s_active_count        = 0u;
     s_dag_refcount        = 0u;
+    s_exif_cb_count       = 0u;
     s_dag_ser_hits        = 0u;
     s_cfg_gen             = 1u;
+    s_exif_sw_pub         = 0u;
+    s_exif_dyn_raw[0]     = '\0';
+    s_exif_dyn_clean[0]   = '\0';
+    s_pass._slot          = -1;
     s_photo_loading_owner = -1;
     s_hooks_installed     = 0u;
     s_hk_cdu_a            = S5_HOOK_INVALID_ID;
     s_hk_cdu_b            = S5_HOOK_INVALID_ID;
     s_hk_dag_norm         = S5_HOOK_INVALID_ID;
     s_hk_dag_alt          = S5_HOOK_INVALID_ID;
+    s_hk_exif_sw          = S5_HOOK_INVALID_ID;
     s_next_cdu_a          = 0;
     s_next_cdu_b          = 0;
     s_next_dag_norm       = 0;
     s_next_dag_alt        = 0;
+    s_next_exif_sw        = 0;
 #ifdef S5_HOST_TEST
     s_host_fp_cb          = 0;
     s_host_fp_ctx         = 0;
 #endif
+    photo_poll_heal_internal(0);
 }
 
 void s5_photo_shutdown(void) {
     s5_cdu_lock_acquire(&s_cdu_lock, &s_photo_mini_api);
     __builtin_memset(s_slots, 0, sizeof(s_slots));
-    s_active_count    = 0u;
-    s_dag_refcount    = 0u;
+    s_active_count      = 0u;
+    s_dag_refcount      = 0u;
+    s_exif_cb_count     = 0u;
+    s_exif_sw_pub       = 0u;
+    s_exif_dyn_raw[0]   = '\0';
+    s_exif_dyn_clean[0] = '\0';
+    s5_dmb_sy();
+    s_pass._slot      = -1;
     s_hooks_installed = 0u;
     s_hk_cdu_a        = S5_HOOK_INVALID_ID;
     s_hk_cdu_b        = S5_HOOK_INVALID_ID;
     s_hk_dag_norm     = S5_HOOK_INVALID_ID;
     s_hk_dag_alt      = S5_HOOK_INVALID_ID;
+    s_hk_exif_sw      = S5_HOOK_INVALID_ID;
     s_next_cdu_a      = 0;
     s_next_cdu_b      = 0;
     s_next_dag_norm   = 0;
     s_next_dag_alt    = 0;
+    s_next_exif_sw    = 0;
     s5_cdu_lock_release(&s_cdu_lock);
 }
 
@@ -300,7 +510,7 @@ void s5_photo_set_loading_owner(int32_t owner_slot) {
 }
 
 S5PhotoHandle s5_photo_register(const S5PhotoEffectSpec *spec) {
-    if (!spec || !spec->process)
+    if (!spec)
         return S5_PHOTO_INVALID_HANDLE;
 
     int32_t owner = s_photo_loading_owner;
@@ -309,17 +519,21 @@ S5PhotoHandle s5_photo_register(const S5PhotoEffectSpec *spec) {
         owner = s5_plugin_find_owner_by_pc((uintptr_t)__builtin_return_address(0));
 #endif
 
-    if (photo_ensure_hooks_unlocked() != 0)
+    /* Always keep the PB3 EXIF hook self-healed; only install CDU/DAG hooks if a
+     * pixel-processing callback (`spec->process != 0`) is registered. */
+    s5_photo_poll_heal();
+    if (spec->process != 0 && photo_ensure_hooks_unlocked() != 0)
         return S5_PHOTO_INVALID_HANDLE;
 
     S5PhotoHandle out = S5_PHOTO_INVALID_HANDLE;
     s5_cdu_lock_acquire(&s_cdu_lock, &s_photo_mini_api);
     for (uint32_t i = 0u; i < S5_PHOTO_MAX_EFFECTS; ++i) {
         if (!s_slots[i].used) {
-            s_slots[i].used       = 1u;
-            s_slots[i].active     = 1u;
-            s_slots[i].owner_slot = (int8_t)owner;
-            s_slots[i].spec       = *spec;
+            s_slots[i].used         = 1u;
+            s_slots[i].active       = 1u;
+            s_slots[i].owner_slot   = (int8_t)owner;
+            s_slots[i].spec         = *spec;
+            s_slots[i].exif_note[0] = '\0';
             photo_recalc_counts_locked();
             s_cfg_gen++;
             out = (S5PhotoHandle)i;
@@ -342,8 +556,11 @@ int s5_photo_unregister(S5PhotoHandle h) {
     s_slots[h].active       = 0u;
     s_slots[h].owner_slot   = -1;
     s_slots[h].spec.process = 0;
+    s_slots[h].spec.on_exif = 0;
     s_slots[h].spec.ctx     = 0;
+    s_slots[h].exif_note[0] = '\0';
     photo_recalc_counts_locked();
+    photo_rebuild_exif_locked();
     s_cfg_gen++;
     s5_cdu_lock_release(&s_cdu_lock);
     return 0;
@@ -361,6 +578,7 @@ int s5_photo_set_active(S5PhotoHandle h, int active) {
     if (s_slots[h].active != next) {
         s_slots[h].active = next;
         photo_recalc_counts_locked();
+        photo_rebuild_exif_locked();
         s_cfg_gen++;
     }
     s5_cdu_lock_release(&s_cdu_lock);
@@ -383,12 +601,15 @@ void s5_photo_release_owner(int32_t owner_slot) {
             s_slots[i].active       = 0u;
             s_slots[i].owner_slot   = -1;
             s_slots[i].spec.process = 0;
+            s_slots[i].spec.on_exif = 0;
             s_slots[i].spec.ctx     = 0;
+            s_slots[i].exif_note[0] = '\0';
             changed = 1;
         }
     }
     if (changed) {
         photo_recalc_counts_locked();
+        photo_rebuild_exif_locked();
         s_cfg_gen++;
     }
     s5_cdu_lock_release(&s_cdu_lock);
@@ -398,6 +619,19 @@ uint32_t s5_photo_get_dag_stats(uint32_t *out_refcount) {
     if (out_refcount)
         *out_refcount = s_dag_refcount;
     return s_dag_ser_hits;
+}
+
+int s5_photo_set_exif(S5PhotoHandle h, const char *note) {
+    if (h < 0 || (uint32_t)h >= S5_PHOTO_MAX_EFFECTS)
+        return -1;
+    s5_cdu_lock_acquire(&s_cdu_lock, &s_photo_mini_api);
+    if (!s_slots[h].used) {
+        s5_cdu_lock_release(&s_cdu_lock);
+        return -1;
+    }
+    photo_set_exif_locked((int32_t)h, note);
+    s5_cdu_lock_release(&s_cdu_lock);
+    return 0;
 }
 
 #ifdef S5_HOST_TEST
@@ -415,5 +649,9 @@ uint32_t s5_photo_test_dag_dispatch(void *ctx, uint32_t *out_count) {
     uint32_t added = s5_still_dag_serialize_cdu(ctx, out_count);
     s_dag_ser_hits += added;
     return added;
+}
+
+const char *s5_photo_test_get_exif_sw(uint32_t *out_len) {
+    return photo_resolve_exif_sw(out_len);
 }
 #endif

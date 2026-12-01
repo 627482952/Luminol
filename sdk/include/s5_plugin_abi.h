@@ -7,6 +7,7 @@
 #include "s5_kv_abi.h"
 #include "s5_heap_abi.h"
 #include "s5_photo_abi.h"
+#include "s5_fs_abi.h"
 
 /* ============================================================================
  * Lumix DC-S5 Relocatable Plugin ABI ("S5P1" / Core API v2) — Strictly Explicit LIST.TXT Only
@@ -54,6 +55,16 @@
 #define S5_PLG_ERR_RELOC          5u
 #define S5_PLG_ERR_INIT           6u
 #define S5_PLG_UNLOADED           7u
+
+/* Streaming File I/O flags & seek origins (compatible with Panasonic FS whence 1/2/4) */
+#ifndef S5_FOPEN_READ
+#define S5_FOPEN_READ    0u
+#define S5_FOPEN_WRITE   1u
+#define S5_FOPEN_MKDIR   2u
+#define S5_SEEK_SET      0u
+#define S5_SEEK_CUR      1u
+#define S5_SEEK_END      2u
+#endif
 
 /* 32-byte header at offset 0 of every *.s5p file:
  *   [S5PluginHeader (32 B)] [payload (payload_size B, 4B-aligned)] [relocs (reloc_count * 4 B)]
@@ -137,12 +148,21 @@ typedef struct {
     void       *(*heap_alloc)(uint32_t size, uint32_t align);
     void        (*heap_free)(void *ptr);
     void        (*heap_get_stats)(S5HeapStats *out_stats);
-    /* Core Photo Processing Pipeline Service (unified CDU + 8-slot LRU + topological Still-DAG) */
+    /* Core Photo Processing Pipeline Service (unified CDU + 8-slot LRU + topological Still-DAG + EXIF) */
     S5PhotoHandle (*photo_register)(const S5PhotoEffectSpec *spec);
     int           (*photo_unregister)(S5PhotoHandle h);
     int           (*photo_set_active)(S5PhotoHandle h, int active);
     void          (*photo_notify_cfg_changed)(S5PhotoHandle h);
     uint32_t      (*photo_get_dag_stats)(uint32_t *out_refcount);
+    int           (*photo_set_exif)(S5PhotoHandle h, const char *note);
+    /* Streaming Filesystem I/O + Seek (zero 16 MiB buffer copy; hardware whence mapped 1/2/4) */
+    int           (*file_open)(const char *path, uint32_t flags, uint32_t *out_fd);
+    uint32_t      (*file_read)(uint32_t fd, void *dst, uint32_t len);
+    int           (*file_write)(uint32_t fd, const void *data, uint32_t len);
+    int           (*file_seek)(uint32_t fd, int32_t offset, uint32_t whence);
+    void          (*file_close)(uint32_t fd);
+    /* Native Directory Enumeration (FAT32 + exFAT streaming via 0x065D3C72/0x065D3D62) */
+    int           (*dir_list)(const char *dir_path, s5_dir_cb cb, void *ctx);
 } S5CoreApi;
 
 typedef int  (*s5_plugin_init_fn)(const S5CoreApi *api); /* return 0=ok */

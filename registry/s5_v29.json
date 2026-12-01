@@ -87,6 +87,8 @@
     { "name": "s5_fw_fs_write",           "domain": "program",   "addr": "0x067302D4", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "uint32_t fd, const void *buf, uint32_t flags, uint32_t len, uint32_t z, uint32_t *out_stat", "group": "fs" },
     { "name": "s5_fw_fs_close",           "domain": "program",   "addr": "0x067DA160", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "uint32_t fd, uint32_t flags", "group": "fs" },
     { "name": "s5_fw_fs_mkdir",           "domain": "program",   "addr": "0x065C6CFC", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "const char *path", "group": "fs" },
+    { "name": "s5_fw_fs_find_first",      "domain": "program",   "addr": "0x065D3C72", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "uint32_t drv, void *spec_20b, uint32_t *out_handle, void *out_entries, uint32_t *out_count, void *reserved_zero, uint32_t *out_extra", "group": "fs" },
+    { "name": "s5_fw_fs_find_close",      "domain": "program",   "addr": "0x065D3D62", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "uint32_t handle, uint32_t extra", "group": "fs" },
 
     { "name": "s5_fw_egl_get_error",        "domain": "program",   "addr": "0x064C0D74", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "void", "group": "gfx" },
     { "name": "s5_fw_egl_terminate",        "domain": "program",   "addr": "0x064C111C", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "uint32_t dpy", "group": "gfx" },
@@ -209,6 +211,7 @@
     { "id": "pb1_page_compose_1",         "domain": "postboot1", "addr": "0x0728962E", "kind": "bl_callsite",     "expected_target": "0x072890D8" },
     { "id": "osd_get_char_prologue",      "domain": "postboot1", "addr": "0x073636AC", "kind": "inline_prologue", "expected_hex": "70b50446" },
     { "id": "osd_get_str_prologue",       "domain": "postboot1", "addr": "0x073636F2", "kind": "inline_prologue", "expected_hex": "70b50446" },
-    { "id": "pb3_jpeg_desc_call",         "domain": "postboot3", "addr": "0x877537A2", "kind": "bl_callsite",     "expected_target": "0x87864ACC" }
+    { "id": "pb3_jpeg_desc_call",         "domain": "postboot3", "addr": "0x877537A2", "kind": "bl_callsite",     "expected_target": "0x87864ACC" },
+    { "id": "pb3_exif_sw_call",           "domain": "postboot3", "addr": "0x078B25EA", "kind": "bl_callsite",     "expected_target": "0x078B043E", "note": "07_postboot3 IFD0 Software (0x0131) handler 0x078B25D8 string getter BL (stock bytes fd f7 28 ff)" }
   ]
 }
