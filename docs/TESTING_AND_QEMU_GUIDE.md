@@ -67,8 +67,8 @@ flowchart TB
 3. **活体 DRAM 完整性校验（L3，6 处锚点）**：
    - 完整 287 任务与 960×640 原厂界面启动稳定后，`test_pvc03v_fullchain.py` 通过 `QmpUnixClient.read_phys_u32()` 校验物理 DRAM 中的 **Safe-Updater v2.1 门禁 (`0x070F8000`)、Stage-1 引导器 (`0x070FA000`)、两处触发 BL (`0x064759C6` / `0x06642F5C`)、机身显示版本 (`0x063B0000`) 及 `plugin_arena_2` (`0x070DD000` 全 `0xFF`)** 与预期逐字一致，确认冷启动全过程零覆写。
 4. **256 KiB `MOD_CODE` 水位预警与原生 FDL 零字体依赖**：
-   - `S5_DK.BIN` 已全面切换至官方 `05_postboot1` FDL 矢量字库（0 TTF 构建依赖，载荷 ~39 KB，含 `.bss` 共 ~127 KB）；
-   - `tools/build_devkit.py` 与 `tools/doctor.py` 均显式汇报 `S5_DK.BIN` 距 `256 KiB` 槽位上限的精确剩余字节（当前余量 ~134 KB），并在 `< 16 KB` 时给出告警，同时审计 `.s5p` 静态 `.bss > 64 KiB` 膨胀风险。
+   - `S5_DK.BIN` 已全面切换至官方 `05_postboot1` FDL 矢量字库（0 TTF 构建依赖，载荷 ~39 KB，含 `.bss` 共 ~134 KB）；
+   - `tools/build_devkit.py` 与 `tools/doctor.py` 均显式汇报 `S5_DK.BIN` 距 `256 KiB` 槽位上限的精确剩余字节（当前余量 ~128 KB），并在 `< 16 KB` 时给出告警，同时审计 `.s5p` 静态 `.bss > 64 KiB` 膨胀风险。
 
 ---
 
