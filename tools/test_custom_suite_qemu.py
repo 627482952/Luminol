@@ -4,7 +4,7 @@ r"""Real Cortex-A7 QEMU End-to-End Verification for the Migrated Luminol Custom 
 Tests the REAL compiled ARMv7 Thumb-2 S5_DK.BIN + all 6 plugins simultaneously against
 real stock MC801 V2.90 03_program.bin + 05_postboot1.bin + 07_postboot3.bin:
 
-  1. Full 6-Plugin Simultaneous Boot (lut17, og260, wfm, cinhud, safefmt, dgo):
+  1. Full 6-Plugin Simultaneous Boot (lut17, og260, wfm, cinhud, safefmt, dualiso):
      - Verifies LIST.TXT loads all 6 plugins cleanly (loaded_count == 6, 0 errors),
        hook budget fits within limits, and Luminol menu renders cleanly with 0 VG leaks.
   2. og260.s5p (Real Stock 7-Hook Execution + 265M Bitrate + VBV2 Sync & Restore):
@@ -21,12 +21,12 @@ real stock MC801 V2.90 03_program.bin + 05_postboot1.bin + 07_postboot3.bin:
      - Verifies live battery voltage (7.82V), NTC Table-B thermistors (S/B + HOT alert),
        REC red border + timer, FDL vector text rendering, 0 OpenVG state leaks, and
        strict auto-hide in Photo standby / Stock Menu / Playback.
-  5. dgo.s5p (Manual Dual Native ISO RMW + Live Corner Badge + Pure-RAM Restore):
+  5. dualiso.s5p (Manual Dual Native ISO RMW + Live Corner Badge + Pure-RAM Restore):
      - Verifies 0x063029D0/D1 high-nibble override (LOW/HIGH) strictly preserves low nibbles,
        corner badge renders cleanly, and unload/dram_sleep restores exact original bytes.
-  6. wfm.s5p (Real Stock 0x0678D93E Hardware Opacity 25/50/75/100% Override):
+  6. wfm.s5p (Real Stock 0x0678D93E Hardware Opacity 50/75/100% Override):
      - Executes real stock 0x0678D93E into BL hooks 0x0678DA14 (WFM) & 0x0678D9AC (VSC)
-       to verify cfg[0x20] opacity override (25%, 50%, 75%, 100%) and clean unload restore.
+       to verify cfg[0x20] opacity override (50%, 75%, 100%) and clean unload restore.
 """
 
 from __future__ import annotations
@@ -138,7 +138,7 @@ def main() -> None:
     ledger_addr = int(exp["g_plugin_ledger"], 16)
     unload_fn = int(exp["s5_plugin_unload"], 16) | 1
 
-    plugins = ["lut17.s5p", "og260.s5p", "wfm.s5p", "cinhud.s5p", "safefmt.s5p", "dgo.s5p"]
+    plugins = ["lut17.s5p", "og260.s5p", "wfm.s5p", "cinhud.s5p", "safefmt.s5p", "dualiso.s5p"]
 
     with tempfile.TemporaryDirectory(prefix="s5-custom-qemu-") as td:
         td_path = Path(td)
@@ -430,19 +430,19 @@ def main() -> None:
             print(f"[PASS] Test 4 (cinhud.s5p): REC red frame + NTC Table-B status bar (fdl={fd_rec}) + HOT + auto-hide OK")
 
             # ------------------------------------------------------------------
-            # Test 5: dgo.s5p — Dual Native ISO RMW + Corner Badge + Pure-RAM Restore
+            # Test 5: dualiso.s5p — Dual Native ISO RMW + Corner Badge + Pure-RAM Restore
             # ------------------------------------------------------------------
-            # Open Luminol, switch L1 tab to "准DGO" (tab index 5: 0=lut17,1=og260,2=wfm,3=cinhud,4=safefmt,5=dgo)
+            # Open Luminol, switch L1 tab to "双原生ISO" (tab index 5: 0=lut17,1=og260,2=wfm,3=cinhud,4=safefmt,5=dualiso)
             set_lv_state(g, video=True, rec=False)
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             key(0)
-            # Move focus left to L1 rail (from LIST -> L1), step down 5 times to 准DGO, then right into LIST
+            # Move focus left to L1 rail (from LIST -> L1), step down 5 times to 双原生ISO, then right into LIST
             key(K_LEFT); key(0)
             key(K_LEFT); key(0)  # in case lut17 has L2 rail
             for _ in range(5):
                 key(K_DOWN); key(0)
             key(K_RIGHT); key(0)
-            # Row 0 of 准DGO: 双原生ISO锁定 (0=AUTO -> 1=LOW -> 2=HIGH)
+            # Row 0 of 双原生ISO: 双原生ISO锁定 (0=AUTO -> 1=LOW -> 2=HIGH)
             key(K_CENTER); key(0)
             b_low = g.rmem(VA_DISO_REC_U8, 2)
             assert b_low == bytes([0x15, 0x1A]), f"Expected LOW RMW 0x15/0x1A, got {b_low.hex()}"
@@ -454,11 +454,11 @@ def main() -> None:
             # Verify Live View renders top-right HIGH* corner badge
             pd_dgo, fd_dgo = render_lv()
             tr_px = int((canvas.fb[58:92, 840:948, :3].max(axis=2) > 0.01).sum())
-            assert tr_px > 50 and fd_dgo > 0, f"DGO corner badge missing in top-right (px={tr_px})"
-            print(f"[PASS] Test 5 (dgo.s5p): Dual ISO RMW 0x15/0x1A & 0x25/0x2A (low nibbles intact) + corner badge OK")
+            assert tr_px > 50 and fd_dgo > 0, f"Dual ISO corner badge missing in top-right (px={tr_px})"
+            print(f"[PASS] Test 5 (dualiso.s5p): Dual ISO RMW 0x15/0x1A & 0x25/0x2A (low nibbles intact) + corner badge OK")
 
             # ------------------------------------------------------------------
-            # Test 6: wfm.s5p — Real Stock 0x0678D93E Hardware Opacity Override
+            # Test 6: wfm.s5p — Real Stock 0x0678D93E Hardware Opacity Override (50/75/100%)
             # ------------------------------------------------------------------
             # Default opacity = 75% (0x4B)
             wfm_cfg_log.clear()
@@ -477,8 +477,8 @@ def main() -> None:
             key(K_RIGHT); key(0)
             for _ in range(5):
                 key(K_DOWN); key(0)
-            key(K_CENTER); key(0)  # 75% -> 100%
-            key(K_CENTER); key(0)  # 100% -> 25%
+            key(K_CENTER); key(0)  # 75% (1) -> 100% (2)
+            key(K_CENTER); key(0)  # 100% (2) -> 50% (0)
             key(K_BACK)
 
             wfm_cfg_log.clear()
@@ -486,8 +486,8 @@ def main() -> None:
             vq.run_thumb(g, VA_AVIO_WFM_HELPER, sp0, {RET_TRAP}, h, r0=1, r1=448, r2=384, r3=488, lr=RET_TRAP)
             g.wmem(sp0, struct.pack("<I", 198))
             vq.run_thumb(g, VA_AVIO_WFM_HELPER, sp0, {RET_TRAP}, h, r0=2, r1=672, r2=384, r3=264, lr=RET_TRAP)
-            assert wfm_cfg_log == [("WFM", 25), ("VSC", 25)], f"Expected 25% WFM+VSC opacity override, got {wfm_cfg_log}"
-            print("[PASS] Test 6 (wfm.s5p HW Opacity): real stock 0x0678D93E -> cfg[0x20] = 75% -> 25% (WFM & VSC) OK")
+            assert wfm_cfg_log == [("WFM", 50), ("VSC", 50)], f"Expected 50% WFM+VSC opacity override, got {wfm_cfg_log}"
+            print("[PASS] Test 6 (wfm.s5p HW Opacity): real stock 0x0678D93E -> cfg[0x20] = 75% -> 50% (WFM & VSC) OK")
 
             # ------------------------------------------------------------------
             # Test 7: Clean Hot-Unload & Stock Byte-for-Byte Restoration
@@ -500,8 +500,8 @@ def main() -> None:
             unload_plugin("safefmt.s5p")
             assert g.rmem(VA_FMT_BL, 4) == stock_fmt_bl, "0x063EAE94 not restored on safefmt unload!"
 
-            unload_plugin("dgo.s5p")
-            assert g.rmem(VA_DISO_REC_U8, 2) == bytes([0x05, 0x0A]), "0x063029D0/D1 not restored on dgo unload!"
+            unload_plugin("dualiso.s5p")
+            assert g.rmem(VA_DISO_REC_U8, 2) == bytes([0x05, 0x0A]), "0x063029D0/D1 not restored on dualiso unload!"
 
             unload_plugin("wfm.s5p")
             assert g.rmem(VA_PB1_WFM_BL, 4) == stock_pb1_wfm_bl, "0x0727BEC2 not restored!"

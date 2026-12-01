@@ -80,11 +80,10 @@
 #define WFM_GATE_ALL_MODES        1
 #define WFM_GATE_COUNT            2u
 
-#define WFM_OPA_25                0
-#define WFM_OPA_50                1
-#define WFM_OPA_75                2
-#define WFM_OPA_100               3
-#define WFM_OPA_COUNT             4u
+#define WFM_OPA_50                0
+#define WFM_OPA_75                1
+#define WFM_OPA_100               2
+#define WFM_OPA_COUNT             3u
 
 /* Exterior graticule RGBA8 colors (0xRRGGBBAA; zero interior fill!) */
 #define COL_SCOPE_BD              0xBFD9E6A6u /* Cool cyan-white 65% 1px perimeter & minor ticks */
@@ -144,11 +143,13 @@ static const char *const WFM_GATE_LABELS[WFM_GATE_COUNT] = {
     "仅视频/录影", "拍照+视频常显",
 };
 
+/* Hardware opacity levels (real-HW verified: reg val 0 / <50% blanks the HW scope completely,
+ * leaving only the OpenVG exterior frame; 50%/75%/100% are the 3 visible hardware levels). */
 static const char *const WFM_OPA_LABELS[WFM_OPA_COUNT] = {
-    "25% (极透)", "50% (半透)", "75% (原厂)", "100% (实心)",
+    "50% (半透)", "75% (原厂)", "100% (实心)",
 };
 
-static const uint8_t WFM_OPA_PCT[WFM_OPA_COUNT] = { 25u, 50u, 75u, 100u };
+static const uint8_t WFM_OPA_PCT[WFM_OPA_COUNT] = { 50u, 75u, 100u };
 
 /* Strict alignment-safe MMIO/RAM accessors (-mno-unaligned-access clean for 2B-aligned Thumb VAs) */
 static inline uint8_t wfm_rd8(uint32_t va) {
@@ -499,7 +500,7 @@ static void wfm_set_graticule(void *ctx, int32_t v) {
 }
 
 static void wfm_set_opacity(void *ctx, int32_t v) {
-    if (v < WFM_OPA_25) v = WFM_OPA_25;
+    if (v < WFM_OPA_50) v = WFM_OPA_50;
     if (v >= (int32_t)WFM_OPA_COUNT) v = (int32_t)(WFM_OPA_COUNT - 1u);
     *(int32_t *)ctx = v;
     wfm_sync_ui_and_commit();

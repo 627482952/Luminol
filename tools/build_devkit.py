@@ -482,7 +482,7 @@ def main() -> None:
             "# wfm.s5p\n"
             "# cinhud.s5p\n"
             "# safefmt.s5p\n"
-            "# dgo.s5p\n"
+            "# dualiso.s5p\n"
             "# sfx.s5p\n"
             "# menu_bg.s5p\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
