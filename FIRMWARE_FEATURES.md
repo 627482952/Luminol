@@ -125,4 +125,4 @@ Offset  Size  Field          说明
 2. **Gate 2 — 保护区越界审计**：全部 ROM 补丁严格避开 48/49 个核心保护区（含通道 4、校准、RTOS 内核）。
 3. **Gate 3 — 二进制代码卫生审计**：强制校验 `Zero-FPU`（Core/Loader 零浮点指令）、`Zero-ARM-BLX`、`max_stack <= 1,024 B` 及槽位体积上限。
 4. **Gate 4 — Safe-Updater v2.1 全量审计**：调用 `safe-updater/tools/verify_s5_v29_flash_safety.mjs --strict` 校验全部 48 分区、23 硬锁分区、外层 CRC32 与 `0x070F8000` 门禁哈希。
-5. **Gate 5 — QEMU 虚拟主板闭环验证**（`--verify-qemu` / `--all-tests`）：详见 [`docs/TESTING_AND_QEMU_GUIDE.md`](docs/TESTING_AND_QEMU_GUIDE.md)。
+5. **Gate 5 — QEMU 虚拟主板闭环验证**（默认执行；`--all-tests` 追加 L2/L3 套件）：详见 [`docs/TESTING_AND_QEMU_GUIDE.md`](docs/TESTING_AND_QEMU_GUIDE.md)。
