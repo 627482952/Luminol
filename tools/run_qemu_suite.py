@@ -6,7 +6,7 @@ Suites:
     - core   : tools/verify_qemu.py           (14 core/UI/KV/EGL/warm-reboot scenarios)
     - neon   : tools/test_neon_qemu.py        (15 NEON/VFPv4-D32 tests)
     - vpatch : tools/test_vpatch_qemu.py      (6 video spec/bitrate/sanitizer tests)
-    - lut17  : tools/test_lut17_qemu.py       (5 pixel-exact 17^3 LUT + date-stamp tests)
+    - lut17  : tools/test_lut17_qemu.py       (8 pixel-exact 17^3/33^3 LUT, dedup, estimate-pass + date-stamp tests)
   L3 Full-Chain Hardware (-M pvc03v -smp 4):
     - pvc03v : tools/test_pvc03v_fullchain.py (loader1->program->RTOS->960x640 GUI + DRAM/NAND audit)
 
@@ -49,7 +49,7 @@ SUITE_META = (
     ("core",   "L2", "~18s", "14 core/UI/KV/EGL/Safe-Gate/warm-reboot scenarios"),
     ("neon",   "L2", " ~3s", "15 NEON/VFPv4-D32 tests (UI + postboot3 + single-step)"),
     ("vpatch", "L2", " ~3s", "6 video spec/bitrate/6K-guard/0x066B777E sanitizer tests"),
-    ("lut17",  "L2", "~16s", "5 pixel-exact 17^3 LUT + Pass-2 dedup + date-stamp tests"),
+    ("lut17",  "L2", "~16s", "8 pixel-exact 17^3/33^3 LUT + Pass-2 dedup + estimate-pass + date-stamp tests"),
     ("sfx",    "L2", " ~5s", "5 28-slot custom WAV SFX + 3.50 MiB PB3 cave + 48kHz streaming + warm-reboot tests"),
     ("menubg", "L2", " ~4s", "5 1.42 MiB PB3 cave zero-copy OpenVG menu wallpaper + make_bg.py + hot-unload tests"),
     ("lidareye","L2"," ~4s", "5 LidarEye (lidareye.s5p) 09_postboot5 S5D gate bypass + USB/PTP spoof tests"),

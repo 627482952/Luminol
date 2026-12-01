@@ -350,7 +350,7 @@ static void log_u8_dec(char *buf, uint32_t *pos, uint32_t cap, uint8_t v) {
 }
 
 static void log_hex4(char *buf, uint32_t *pos, uint32_t cap, uint16_t v) {
-    static const char HEX[16] = "0123456789ABCDEF";
+    static const char HEX[] = "0123456789ABCDEF";
     for (int i = 3; i >= 0 && *pos + 1u < cap; --i)
         buf[(*pos)++] = HEX[(v >> (i * 4)) & 0xFu];
     buf[*pos] = '\0';

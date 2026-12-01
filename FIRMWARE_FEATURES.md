@@ -15,7 +15,7 @@
 | **核心运行时** (`A:\S5_DK.BIN`) | `payload ≈ 39,104 B` + `bss ≈ 88,212 B` = `127,316 / 262,144 B`（含 `s5_heap` 与 USB-C PTP DevLink 运行时，余量 `~134 KiB`）；官方原生 FDL 矢量字库（0 TTF 依赖）；`Zero-FPU` / `Zero-ARM-BLX` / `max_stack <= 1,024 B` |
 | **插件竞技场与托管动态 DRAM 堆** | 3 段 Best-Fit **可合并**插件竞技场总容量 **`1,012 KiB`** = Arena 0 `0x07205000` (`392K`) + Arena 1 `0x07140000` (`512K`) + Arena 2 `0x070DD000` (`108K`)；独立 **`256 KiB` DevLink 暂存区**（`0x071C0000`，详见 [`docs/DEVLINK_USB_PTP.md`](docs/DEVLINK_USB_PTP.md)）；**Core 托管 `16 MiB` Bank-0 Cached 动态 DRAM 堆**（按需向官方 `0x067E2E80` 批发 1 句柄，带 `0x07200000` `"S5HP"` 热重启防泄漏守卫，QEMU/早启动自动回退 `4.92 MiB` `07_postboot3` 尾洞 `0x079FC000..0x07EE6FFF`）；最多 `16` 个并发插件 |
 | **运行时防火墙** (`s5_redlines.h`) | **`49` 个不可 Hook 红线区间**（47 固件红线 + `0x070F8000` 门禁 + `0x070FA000` Loader）；动态 Hook 上限 `32` 站 / `64` 节点 |
-| **自动化验证矩阵** | `doctor.py` 12 项体检 + 9 大 QEMU 套件（L2: `core` 14 / `neon` 15 / `vpatch` 6 / `lut17` 6 / `sfx` 6 / `devlink` 10 / `menubg` 5；L3: `pvc03v` 6 实机锚点 + `deploy`） |
+| **自动化验证矩阵** | `doctor.py` 12 项体检 + 9 大 QEMU 套件（L2: `core` 14 / `neon` 15 / `vpatch` 6 / `lut17` 8 / `sfx` 6 / `devlink` 10 / `menubg` 5；L3: `pvc03v` 6 实机锚点 + `deploy`） |
 
 ---
 
@@ -125,4 +125,4 @@ Offset  Size  Field          说明
 2. **Gate 2 — 保护区越界审计**：全部 ROM 补丁严格避开 48/49 个核心保护区（含通道 4、校准、RTOS 内核）。
 3. **Gate 3 — 二进制代码卫生审计**：强制校验 `Zero-FPU`（Core/Loader 零浮点指令）、`Zero-ARM-BLX`、`max_stack <= 1,024 B` 及槽位体积上限。
 4. **Gate 4 — Safe-Updater v2.1 全量审计**：调用 `safe-updater/tools/verify_s5_v29_flash_safety.mjs --strict` 校验全部 48 分区、23 硬锁分区、外层 CRC32 与 `0x070F8000` 门禁哈希。
-5. **Gate 5 — QEMU 虚拟主板闭环验证**（`--verify-qemu` / `--all-tests`）：详见 [`docs/TESTING_AND_QEMU_GUIDE.md`](docs/TESTING_AND_QEMU_GUIDE.md)。
+5. **Gate 5 — QEMU 虚拟主板闭环验证**（默认执行；`--all-tests` 追加 L2/L3 套件）：详见 [`docs/TESTING_AND_QEMU_GUIDE.md`](docs/TESTING_AND_QEMU_GUIDE.md)。
