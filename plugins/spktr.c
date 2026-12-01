@@ -22,6 +22,7 @@
  */
 #include "s5_plugin_abi.h"
 #include "s5_prof.h"
+#include "common/s5_photo_cdu.h"
 #include <arm_neon.h>
 
 #include "spktr_inc/spktr_fmt.h"
@@ -136,10 +137,10 @@ typedef int32_t (*rtos_tslp_tsk_fn)(int32_t tmout_ms);
 typedef int32_t (*rtos_get_pri_fn)(int32_t tid, uint32_t *p_pri);
 typedef int32_t (*rtos_ter_tsk_fn)(int32_t tid);
 
-/* Persistent user configuration (stored in A/B KV blob "cfg", 112 B; migrates SPK3 104B / SPK2 80B) */
-#define SPK_CFG_MAGIC_V2 0x324B5053u /* "SPK2" (legacy 80 B) */
-#define SPK_CFG_MAGIC_V3 0x334B5053u /* "SPK3" (legacy 104 B) */
-#define SPK_CFG_MAGIC    0x344B5053u /* "SPK4" (+ hsp_mode & hsp_lsb_msb) */
+/* Persistent user configuration (stored in A/B KV blob "cfg", clean v2 SPK6 schema) */
+#define SPK_CFG_MAGIC    0x364B5053u /* "SPK6" (Full upstream spektrafilm physical parity) */
+
+static const uint16_t SPK_FMT_MM_X10[4] = { 160u, 240u, 350u, 600u };
 
 typedef struct {
     uint32_t magic;
@@ -149,36 +150,47 @@ typedef struct {
     int32_t  scan_film;        /* 0=Neg->Print, 1=Direct Film/Slide Scan */
     int32_t  input_cs;         /* 0=Auto(0x08CC1864), 1=V-Log, 2=sRGB/709, 3=HLG */
     int32_t  lv_sync;          /* 0=OFF, 1=ON (Live View 9^3 0xBEEF preview) */
-    int32_t  grid_mode;        /* 0=17^3 (fast), 1=33^3 (high precision) */
-    int32_t  gc_mode;          /* 0=Oklch, 1=ACES-RGC, 2=Off */
+    int32_t  grid_mode;        /* 0=17^3 Fast, 1=33^3 High (default!) */
+    int32_t  gc_mode;          /* 0=CAM16-UCS (default!), 1=Oklch, 2=ACES-RGC, 3=Off */
+    int32_t  film_fmt;         /* 0=16mm, 1=24mm Half, 2=35mm FF (default!), 3=60mm MF */
     int32_t  ev_x10;           /* -20..+20 (-2.0..+2.0 EV) */
     int32_t  film_gamma;       /* 70..150 (0.70..1.50) */
     int32_t  y_shift;          /* -40..+40 CC */
     int32_t  m_shift;          /* -40..+40 CC */
-    int32_t  preflash_pct;     /* 0..100 (0..0.10) */
+    int32_t  print_exp_x10;    /* -20..+20 (-2.0..+2.0 EV print exposure) */
+    int32_t  print_gamma;      /* 70..150 (s023 global print gamma) */
+    int32_t  print_gamma_fast; /* 70..150 (s023 fast/toe sub-layer gamma) */
+    int32_t  print_gamma_slow; /* 70..150 (s023 slow/shoulder sub-layer gamma) */
+    int32_t  preflash_pct;     /* 0..100 (0..0.10 neutral preflash) */
     int32_t  dev_exhaust;      /* 0..100 % */
     int32_t  dir_pct;          /* 0..150 % */
-    int32_t  hal_pct;          /* 0..100 % */
-    int32_t  grain_pct;        /* 0..100 % */
+    int32_t  glare_x100;       /* 0..200 (0.00%..2.00%, def 3 = 0.03% upstream!) */
+    int32_t  scatter_pct;      /* 0..200 % (100 = 1.0x upstream in-emulsion scatter) */
+    int32_t  hal_pct;          /* 0..300 % (100 = 1.0x stock physical halation) */
+    int32_t  boost_ev_x10;     /* 0..60 (0.0..6.0 EV highlight reconstruction) */
+    int32_t  grain_pct;        /* 0..200 % (100 = 1.0x physical stock+format grain) */
     int32_t  grain_cloud;      /* 0=Fine(1x), 1=DyeCloud(3x3) */
-    int32_t  usm_pct;          /* 0..100 % */
-    /* SPK3 extensions */
+    int32_t  usm_pct;          /* 0..100 % (70 = 0.70 upstream scanner USM default!) */
     int32_t  sel_recipe;                     /* Selected recipe index (0..SPK_MAX_RECIPES-1) */
     char     active_recipe[SPK_RCP_NAME_MAX]; /* Active recipe name (written to EXIF!) */
-    /* SPK4 extensions (Auto JPG / 10-bit HEVC .HSP dual pipeline) */
     int32_t  hsp_mode;         /* 0=Off, 1=Probe, 2=SDR-HLG, 3=HDR-Film */
     int32_t  hsp_lsb_msb;      /* 0=LSB-first, 1=MSB-first (8+2 2-bit bit-order) */
+    int32_t  diff_family;      /* 0=Off, 1=Glimmerglass, 2=Black Pro-Mist, 3=Pro-Mist, 4=CineBloom */
+    int32_t  diff_strength;    /* 0=1/8, 1=1/4, 2=1/2, 3=1, 4=2 */
+    int32_t  diff_scale;       /* 50..200 % (spatial_scale 0.5..2.0) */
+    int32_t  diff_warmth;      /* -100..+100 (-1.00..+1.00 additive warmth bias) */
 } SpkUserCfg;
 
 /* Unified 3-Core SMP Job Descriptor */
 enum {
     SPK_JOB_BAKE_LUT        = 1u,
-    SPK_JOB_HAL_EXTRACT     = 2u,
-    SPK_JOB_RENDER_17       = 3u,
-    SPK_JOB_RENDER_33       = 4u,
-    SPK_JOB_BAKE_LUT10      = 5u,
-    SPK_JOB_HAL_EXTRACT_HSP = 6u,
-    SPK_JOB_RENDER_HSP10    = 7u,
+    SPK_JOB_OPT_EXTRACT     = 2u,
+    SPK_JOB_OPT_SOLVE       = 3u,
+    SPK_JOB_RENDER_17       = 4u,
+    SPK_JOB_RENDER_33       = 5u,
+    SPK_JOB_BAKE_LUT10      = 6u,
+    SPK_JOB_OPT_EXTRACT_HSP = 7u,
+    SPK_JOB_RENDER_HSP10    = 8u,
 };
 
 typedef struct {
@@ -201,6 +213,11 @@ typedef struct {
     int               y_cached;
     int               c_cached;
     int               is_nv16;
+    uint32_t          phys_row0; /* First physical frame row of active slice (0..phys_h-1) */
+    uint32_t          phys_step; /* Physical row increment per slice row (1 full, k strided) */
+    uint32_t          phys_h;    /* Full physical frame height (for seamless optical map) */
+    uint32_t          dith_mul;  /* 2x2 Bayer physical row parity: (row * dith_mul + dith_add) & 1 */
+    uint32_t          dith_add;
     /* 10-bit HSP 8+2 Split-Plane fields */
     uint32_t          yl_va;
     uint32_t          cl_va;
@@ -209,22 +226,22 @@ typedef struct {
     int               cl_cached;
     int               hsp_c_signed;
     int               hsp_msb_first;
-    /* Spatial FX fields */
-    int               do_hal;
-    uint16_t          hal_w_q8[3];
-    int32_t           hal_thresh;
-    int32_t           grain_amp;
+    /* Linear-irradiance Optics (Diffusion + Scatter + Halation + Boost) & Post-LUT FX */
+    int               do_opt;
+    SpkOptPlan        opt_plan;
+    int32_t           grain_scale_pct;
     int               grain_3x3;
     int32_t           usm_q8;
     uint32_t          seed_base;
 } SpkSmpJob;
 
 /* ============================================================================
- * Minimal Static BSS (~12 KB in RWX Arena; large ~318 KB buffers on Managed Heap)
+ * Minimal Static BSS (~13 KB in RWX Arena; large ~4.3 MiB buffers on Managed Heap)
  * ============================================================================ */
 
 static const S5CoreApi *s_api           = 0;
 static S5KvHandle       s_kv            = S5_KV_INVALID_HANDLE;
+static S5UiHandle       s_vlog_hud      = S5_UI_INVALID_HANDLE;
 static cdu_enc_fn       s_orig_cdu_a    = 0;
 static cdu_enc_fn       s_orig_cdu_b    = 0;
 static lv_style_fn      s_orig_lv_hlg   = 0;
@@ -266,15 +283,16 @@ static char             s_rename_buf[SPK_RCP_NAME_MAX];
 static int32_t          s_rename_pos   = 0;
 
 /* ============================================================================
- * Managed Dynamic DRAM Heap Block (~318 KB via api->heap_alloc, 64B aligned)
+ * Managed Dynamic DRAM Heap Block (~4.28 MiB via api->heap_alloc, 64B aligned)
  *
  * Keeps spktr.s5p static .bss tiny (~12 KB in RWX Arena, zero Gate 3 warning!)
- * while placing spectral assets, 33^3 LUT, and 24MP spatial scratch buffers in
- * Luminol's 16 MiB Bank-0 Cached Managed DRAM Heap (auto-reclaimed on unload).
+ * while placing spectral assets, 33^3 LUT, 24MP spatial scratch, and 420x280
+ * float32 linear-irradiance optical diffusion/halation buffers in Luminol's
+ * 16 MiB Bank-0 Cached Managed DRAM Heap (4.92 MiB PB3 fallback in QEMU).
  * ============================================================================ */
 
 typedef struct __attribute__((aligned(64))) {
-    /* Active spectral assets (~51.4 KB) */
+    /* Active spectral assets (~90 KB) */
     SpkCoreFile  core        __attribute__((aligned(64)));
     SpkFilmFile  film        __attribute__((aligned(64)));
     SpkPrintFile print       __attribute__((aligned(64)));
@@ -282,23 +300,34 @@ typedef struct __attribute__((aligned(64))) {
     /* Active baked Direct-YCbCr LUT tables (~148.7 KB) */
     uint32_t     lut_ycbcr[SPK_YCBCR33_NODES] __attribute__((aligned(64)));
     uint8_t      lut17_y[SPK_YCBCR17_NODES]   __attribute__((aligned(64)));
-    /* 24MP Spatial effect buffers (~117 KB) */
-    uint8_t      hal_buf[SPK_HAL_H][SPK_HAL_W][3] __attribute__((aligned(64)));
-    int8_t       row_noise[3][SPK_MAX_ROW_W]      __attribute__((aligned(64)));
-    uint8_t      row_usm[3][SPK_MAX_ROW_W]        __attribute__((aligned(64)));
+    /* Fast 1D Linear Transfer-Function LUTs (~7.1 KB) */
+    float        opt_dec_u8[256]                  __attribute__((aligned(64)));
+    float        opt_enc_srgb[513]                __attribute__((aligned(64)));
+    float        opt_dec_u10[1024]                __attribute__((aligned(64)));
+    uint8_t      opt_tf_cs;                       /* Cached CS for opt_dec_u8 (0xFF=uninit) */
+    uint8_t      opt_tf_pad[63];
+    /* 3-Core Lock-Free Linear Irradiance Optical Planes (420x280x3 x3 = ~4.04 MiB) */
+    float        opt_line[3][SPK_OPT_MAX_DIM]     __attribute__((aligned(64)));
+    float        opt_src[3][SPK_OPT_MAX_PIX]      __attribute__((aligned(64)));
+    float        opt_acc[3][SPK_OPT_MAX_PIX]      __attribute__((aligned(64)));
+    float        opt_tmp[3][SPK_OPT_MAX_PIX]      __attribute__((aligned(64)));
 } SpkHeapBuf;
 
 static SpkHeapBuf *s_hb = 0;
 
-#define s_core      (s_hb->core)
-#define s_film      (s_hb->film)
-#define s_print     (s_hb->print)
-#define s_ctx       (s_hb->ctx)
-#define s_lut_ycbcr (s_hb->lut_ycbcr)
-#define s_lut17_y   (s_hb->lut17_y)
-#define s_hal_buf   (s_hb->hal_buf)
-#define s_row_noise (s_hb->row_noise)
-#define s_row_usm   (s_hb->row_usm)
+#define s_core         (s_hb->core)
+#define s_film         (s_hb->film)
+#define s_print        (s_hb->print)
+#define s_ctx          (s_hb->ctx)
+#define s_lut_ycbcr    (s_hb->lut_ycbcr)
+#define s_lut17_y      (s_hb->lut17_y)
+#define s_opt_dec_u8   (s_hb->opt_dec_u8)
+#define s_opt_enc_srgb (s_hb->opt_enc_srgb)
+#define s_opt_dec_u10  (s_hb->opt_dec_u10)
+#define s_opt_line     (s_hb->opt_line)
+#define s_opt_src      (s_hb->opt_src)
+#define s_opt_acc      (s_hb->opt_acc)
+#define s_opt_tmp      (s_hb->opt_tmp)
 
 /* Live View 9^3 0xBEEF hardware LUT stays in static RWX Arena (2.9 KB, 32B aligned) */
 static uint16_t         s_beef9[SPK_BEEF9_WORDS]      __attribute__((aligned(32)));
@@ -327,12 +356,20 @@ static uint32_t         s_saved_slot1        = 0u;
 static uint32_t         s_lv_apply_hits      = 0u;
 static uint32_t         s_lv_defer_hits      = 0u;
 static uint32_t         s_last_bake_ms       = 0u;
-static uint32_t         s_last_cdu_ms  = 0u;
-static uint32_t         s_cdu_hits     = 0u;
-static uint32_t         s_prev_y_va    = 0u;
-static uint32_t         s_prev_c_va    = 0u;
-static uint32_t         s_prev_w       = 0u;
-static uint32_t         s_prev_h       = 0u;
+static uint32_t         s_last_cdu_ms       = 0u;
+static uint32_t         s_cdu_hits          = 0u;
+static uint32_t         s_cfg_gen           = 1u;
+static S5CduLock        s_cdu_lock;
+static S5CduTracker     s_cdu_tracker;
+static S5CduPlan        s_cdu_plan;
+/* Pass-1 -> Pass-2 optical field cache (avoids mixing graded/ungraded rows on Pass 2!) */
+static uint32_t         s_opt_cache_y_va    = 0u;
+static uint32_t         s_opt_cache_c_va    = 0u;
+static uint32_t         s_opt_cache_w       = 0u;
+static uint32_t         s_opt_cache_cfg_gen = 0u;
+static uint32_t         s_opt_cache_seed    = 0u;
+static SpkOptPlan       s_opt_cache_plan;
+static uint8_t          s_opt_cache_valid   = 0u;
 
 static uint8_t          s_smp_state   = 0u; /* 0=uninit, 1=ready, 2=single-core */
 static uint8_t          s_smp_workers = 0u;
@@ -464,27 +501,7 @@ static inline void dcache_clean_span(uint32_t addr, uint32_t span) {
         __asm__ volatile("mcr p15, 0, %0, c7, c10, 1" :: "r"(p) : "memory");
 }
 
-static uint32_t cdu_addr_to_cpu_va(uint32_t addr, uint32_t bytes, int *out_cached) {
-    if (bytes == 0u || bytes > 64u * 1024u * 1024u || (addr & 31u))
-        return 0u;
-    if (addr >= 0x06000000u && addr < 0x40000000u && addr <= 0x40000000u - bytes) {
-        *out_cached = 1;
-        return addr;
-    }
-    if (addr >= 0x40000000u && addr < 0x80000000u && addr <= 0x80000000u - bytes) {
-        *out_cached = 0;
-        return addr + 0x80000000u;
-    }
-    if (addr >= 0x86000000u && addr < 0xC0000000u && addr <= 0xC0000000u - bytes) {
-        *out_cached = 1;
-        return addr - 0x80000000u;
-    }
-    if (addr >= 0xC0000000u && addr <= 0xFFFFFFFFu - bytes) {
-        *out_cached = 0;
-        return addr;
-    }
-    return 0u;
-}
+/* CDU DRAM address translation provided by sdk/include/common/s5_photo_cdu.h */
 
 /* ============================================================================
  * Verified DC-S5 9^3 0xBEEF Octant Permutation + Live View Hardware Sync
@@ -988,7 +1005,7 @@ static inline uint8x16_t neon_even4_33(const uint32_t *lut4, const uint16_t *idx
 }
 
 __attribute__((optimize("O3"), noinline))
-static void render_row_lut17_neon(uint8_t *y_row, int8_t *c_row, uint32_t w, uint32_t row, int do_chroma) {
+static void render_row_lut17_neon(uint8_t *y_row, int8_t *c_row, uint32_t w, uint32_t odd, int do_chroma) {
     const uint32_t *const lut4 = s_lut_ycbcr;
     const uint8_t  *const luty = s_lut17_y;
     static const uint8_t BCAST_01[8] = { 0, 0, 0, 0, 1, 1, 1, 1 };
@@ -996,8 +1013,8 @@ static void render_row_lut17_neon(uint8_t *y_row, int8_t *c_row, uint32_t w, uin
     const uint8x8_t tbl_01 = vld1_u8(BCAST_01);
     const uint8x8_t tbl_23 = vld1_u8(BCAST_23);
 
-    uint32_t d0 = (row & 1u) ? 14u : 2u;
-    uint32_t d1 = (row & 1u) ?  6u : 10u;
+    uint32_t d0 = (odd & 1u) ? 14u : 2u;
+    uint32_t d1 = (odd & 1u) ?  6u : 10u;
     const uint16x8_t vd0 = vdupq_n_u16((uint16_t)d0);
     const uint16x8_t vd1 = vdupq_n_u16((uint16_t)d1);
 
@@ -1090,15 +1107,15 @@ static void render_row_lut17_neon(uint8_t *y_row, int8_t *c_row, uint32_t w, uin
 }
 
 __attribute__((optimize("O3"), noinline))
-static void render_row_lut33_neon(uint8_t *y_row, int8_t *c_row, uint32_t w, uint32_t row, int do_chroma) {
+static void render_row_lut33_neon(uint8_t *y_row, int8_t *c_row, uint32_t w, uint32_t odd, int do_chroma) {
     const uint32_t *const lut4 = s_lut_ycbcr;
     static const uint8_t BCAST_01[8] = { 0, 0, 0, 0, 1, 1, 1, 1 };
     static const uint8_t BCAST_23[8] = { 2, 2, 2, 2, 3, 3, 3, 3 };
     const uint8x8_t tbl_01 = vld1_u8(BCAST_01);
     const uint8x8_t tbl_23 = vld1_u8(BCAST_23);
 
-    uint32_t d0 = (row & 1u) ? 7u : 1u;
-    uint32_t d1 = (row & 1u) ? 3u : 5u;
+    uint32_t d0 = (odd & 1u) ? 7u : 1u;
+    uint32_t d1 = (odd & 1u) ? 3u : 5u;
     const uint16x8_t vd0 = vdupq_n_u16((uint16_t)d0);
     const uint16x8_t vd1 = vdupq_n_u16((uint16_t)d1);
 
@@ -1196,57 +1213,118 @@ static void render_row_lut33_neon(uint8_t *y_row, int8_t *c_row, uint32_t w, uin
 
 /* Process a 16-row strip on core slot `worker_slot` (0=main, 1/2=SMP workers) */
 static void process_render_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot, int is_33) {
+    (void)worker_slot;
     uint32_t w = s_job.w;
     uint32_t span = (w + 31u) & ~31u;
-    int8_t  *prev_n = s_row_noise[worker_slot];
-    uint8_t *prev_y = s_row_usm[worker_slot];
-    int can_post = (w <= SPK_MAX_ROW_W) && (s_job.grain_amp > 0 || s_job.usm_q8 > 0);
+    int can_post = (w <= SPK_MAX_ROW_W) && (s_job.grain_scale_pct > 0 || s_job.usm_q8 > 0);
 
+    if (!s_job.is_nv16) {
+        /* NV12 (4:2:0) Fused Row-Pair Path:
+         * Both even & odd Y rows share one CbCr row. Applying optics to BOTH rows + shared C
+         * BEFORE running the 3D LUT eliminates odd/even scanline chroma mismatch striping! */
+        for (uint32_t row = r0; row + 1u < r1; row += 2u) {
+            uint32_t y0_va = s_job.y_va + row * s_job.ys;
+            uint32_t y1_va = y0_va + s_job.ys;
+            uint32_t c_va  = s_job.c_va + (row >> 1) * s_job.cs;
+
+            if (s_job.y_cached) {
+                dcache_clean_inv_span(y0_va, span);
+                dcache_clean_inv_span(y1_va, span);
+            }
+            if (s_job.c_cached)
+                dcache_clean_inv_span(c_va, span);
+            if (s_job.y_cached || s_job.c_cached)
+                __asm__ volatile("dsb sy" ::: "memory");
+
+            uint8_t *y0 = (uint8_t *)(uintptr_t)y0_va;
+            uint8_t *y1 = (uint8_t *)(uintptr_t)y1_va;
+            int8_t  *cr = (int8_t  *)(uintptr_t)c_va;
+            uint32_t pr0 = s_job.phys_row0 + row * s_job.phys_step;
+            uint32_t pr1 = pr0 + s_job.phys_step;
+            uint32_t odd0 = (row * s_job.dith_mul + s_job.dith_add) & 1u;
+            uint32_t odd1 = ((row + 1u) * s_job.dith_mul + s_job.dith_add) & 1u;
+
+            if (s_job.do_opt) {
+                spk_opt_apply_rowpair_nv12(y0, y1, cr, w, pr0, pr1, s_job.phys_h,
+                                           &s_job.opt_plan,
+                                           s_opt_acc[0], s_opt_acc[1], s_opt_acc[2],
+                                           s_opt_dec_u8, s_opt_enc_srgb);
+            }
+
+            if (is_33) {
+                render_row_lut33_neon(y0, cr, w, odd0, 0);
+                render_row_lut33_neon(y1, cr, w, odd1, 1);
+            } else {
+                render_row_lut17_neon(y0, cr, w, odd0, 0);
+                render_row_lut17_neon(y1, cr, w, odd1, 1);
+            }
+
+            if (can_post) {
+                spk_post_grain_usm_row(y0, cr, 0, w, pr0, s_job.seed_base,
+                                       s_ctx.grain_y_sig, s_ctx.grain_cb_sig, s_ctx.grain_cr_sig,
+                                       s_job.grain_scale_pct, s_job.grain_3x3, s_job.usm_q8, 0, 0);
+                spk_post_grain_usm_row(y1, cr, 1, w, pr1, s_job.seed_base,
+                                       s_ctx.grain_y_sig, s_ctx.grain_cb_sig, s_ctx.grain_cr_sig,
+                                       s_job.grain_scale_pct, s_job.grain_3x3, s_job.usm_q8, 0, 0);
+            }
+
+            if (s_job.y_cached) {
+                dcache_clean_span(y0_va, span);
+                dcache_clean_span(y1_va, span);
+            }
+            if (s_job.c_cached)
+                dcache_clean_span(c_va, span);
+        }
+        return;
+    }
+
+    /* NV16 (4:2:2) Row Path (each Y row owns its dedicated CbCr row) */
     for (uint32_t row = r0; row < r1; ++row) {
         uint32_t y_row_va = s_job.y_va + row * s_job.ys;
-        uint32_t c_row_idx = s_job.is_nv16 ? row : (row >> 1);
-        uint32_t c_row_va = s_job.c_va + c_row_idx * s_job.cs;
-        /* For NV12 (4:2:0), update chroma on the odd row AFTER both Y rows read original chroma! */
-        int do_chroma = s_job.is_nv16 ? 1 : ((row & 1u) != 0u);
+        uint32_t c_row_va = s_job.c_va + row * s_job.cs;
 
         if (s_job.y_cached) dcache_clean_inv_span(y_row_va, span);
-        if (s_job.c_cached && (s_job.is_nv16 || (row & 1u) == 0u))
-            dcache_clean_inv_span(c_row_va, span);
+        if (s_job.c_cached) dcache_clean_inv_span(c_row_va, span);
         if (s_job.y_cached || s_job.c_cached)
             __asm__ volatile("dsb sy" ::: "memory");
 
         uint8_t *y_row = (uint8_t *)(uintptr_t)y_row_va;
         int8_t  *c_row = (int8_t  *)(uintptr_t)c_row_va;
+        uint32_t phys_row = s_job.phys_row0 + row * s_job.phys_step;
+        uint32_t odd      = (row * s_job.dith_mul + s_job.dith_add) & 1u;
 
-        /* 1. Pre-LUT Halation & In-Emulsion Scatter injection */
-        if (s_job.do_hal)
-            spk_hal_inject_row(y_row, c_row, do_chroma, w, row, s_job.h, s_hal_buf, s_job.hal_w_q8);
+        /* 1. Pre-LUT Film-Emulsion-Space Linear Optics (Boost + Diffusion + Scatter + Halation) */
+        if (s_job.do_opt) {
+            spk_opt_apply_row_u8(y_row, c_row, 1, w, phys_row, s_job.phys_h,
+                                 &s_job.opt_plan,
+                                 s_opt_acc[0], s_opt_acc[1], s_opt_acc[2],
+                                 s_opt_dec_u8, s_opt_enc_srgb);
+        }
 
         /* 2. Direct-YCbCr 17^3 or 33^3 NEON Tetrahedral LUT + 2x2 Bayer Dither */
         if (is_33)
-            render_row_lut33_neon(y_row, c_row, w, row, do_chroma);
+            render_row_lut33_neon(y_row, c_row, w, odd, 1);
         else
-            render_row_lut17_neon(y_row, c_row, w, row, do_chroma);
+            render_row_lut17_neon(y_row, c_row, w, odd, 1);
 
-        /* 3. Post-LUT Dye-Cloud Film Grain + Scanner USM */
+        /* 3. Post-LUT Symmetric Physical Dye-Cloud Grain + Symmetric Scanner USM */
         if (can_post) {
-            spk_post_grain_usm_row(y_row, c_row, do_chroma, w, row, s_job.seed_base,
-                                   s_job.grain_amp, s_job.grain_3x3, s_job.usm_q8,
-                                   prev_n, prev_y, (row > r0) ? 1 : 0);
+            spk_post_grain_usm_row(y_row, c_row, 1, w, phys_row, s_job.seed_base,
+                                   s_ctx.grain_y_sig, s_ctx.grain_cb_sig, s_ctx.grain_cr_sig,
+                                   s_job.grain_scale_pct, s_job.grain_3x3, s_job.usm_q8, 0, 0);
         }
 
         if (s_job.y_cached) dcache_clean_span(y_row_va, span);
-        if (s_job.c_cached && do_chroma) dcache_clean_span(c_row_va, span);
+        if (s_job.c_cached) dcache_clean_span(c_row_va, span);
     }
 }
 
 /* Process a 16-row strip (8 row-pairs) of 10-bit 8+2 Split-Plane 4:2:0 (.HSP) on worker_slot */
 static void process_hsp_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot) {
+    (void)worker_slot;
     uint32_t w = s_job.w;
     uint32_t span_m = (w + 31u) & ~31u;
     uint32_t span_l = ((w >> 2) + 31u) & ~31u;
-    int8_t  *prev_n = s_row_noise[worker_slot];
-    uint8_t *prev_y = s_row_usm[worker_slot];
 
     for (uint32_t row = r0; row + 1u < r1; row += 2u) {
         uint32_t crow = row >> 1;
@@ -1271,9 +1349,10 @@ static void process_hsp_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot) {
             (uint8_t *)(uintptr_t)cl_va,
             w, row, s_job.h, s_lut_ycbcr,
             s_job.hsp_c_signed, s_job.hsp_msb_first,
-            s_job.do_hal, s_hal_buf, s_job.hal_w_q8,
-            s_job.grain_amp, s_job.grain_3x3, s_job.usm_q8,
-            s_job.seed_base, prev_n, prev_y, (row > r0) ? 1 : 0);
+            s_job.do_opt, &s_job.opt_plan,
+            s_opt_acc[0], s_opt_acc[1], s_opt_acc[2], s_opt_dec_u10,
+            s_ctx.grain_y_sig, s_ctx.grain_cb_sig, s_ctx.grain_cr_sig,
+            s_job.grain_scale_pct, s_job.grain_3x3, s_job.usm_q8, s_job.seed_base);
 
         if (s_job.y_cached)  { dcache_clean_span(ym0_va, span_m); dcache_clean_span(ym1_va, span_m); }
         if (s_job.c_cached)  { dcache_clean_span(cm_va,  span_m); }
@@ -1301,25 +1380,39 @@ static void smp_run_work_loop(uint32_t worker_slot) {
             if (cr_i >= 33u) break;
             bake_ycbcr10_slice(cr_i, &s_job.bake_p);
         }
-    } else if (kind == SPK_JOB_HAL_EXTRACT) {
+    } else if (kind == SPK_JOB_OPT_EXTRACT) {
+        uint32_t oh = s_job.opt_plan.opt_h;
         for (;;) {
             uint32_t by0 = s5_atomic_fetch_add_u32(&s_job.next_idx, 8u);
-            if (by0 >= SPK_HAL_H) break;
+            if (by0 >= oh) break;
             uint32_t by1 = by0 + 8u;
-            if (by1 > SPK_HAL_H) by1 = SPK_HAL_H;
-            spk_hal_extract_rows(s_hal_buf, s_job.y_va, s_job.c_va,
-                                 s_job.w, s_job.h, s_job.ys, s_job.cs,
-                                 s_job.is_nv16, by0, by1, s_job.hal_thresh);
+            if (by1 > oh) by1 = oh;
+            spk_opt_extract_rows_u8(&s_job.opt_plan,
+                                    s_opt_src[0], s_opt_src[1], s_opt_src[2],
+                                    s_job.y_va, s_job.c_va,
+                                    s_job.w, s_job.h, s_job.ys, s_job.cs,
+                                    s_job.is_nv16, s_opt_dec_u8, by0, by1);
         }
-    } else if (kind == SPK_JOB_HAL_EXTRACT_HSP) {
+    } else if (kind == SPK_JOB_OPT_EXTRACT_HSP) {
+        uint32_t oh = s_job.opt_plan.opt_h;
         for (;;) {
             uint32_t by0 = s5_atomic_fetch_add_u32(&s_job.next_idx, 8u);
-            if (by0 >= SPK_HAL_H) break;
+            if (by0 >= oh) break;
             uint32_t by1 = by0 + 8u;
-            if (by1 > SPK_HAL_H) by1 = SPK_HAL_H;
-            spk_hal_extract_rows_hsp(s_hal_buf, s_job.y_va, s_job.c_va,
-                                     s_job.w, s_job.h, s_job.ys,
-                                     s_job.hsp_c_signed, by0, by1, s_job.hal_thresh);
+            if (by1 > oh) by1 = oh;
+            spk_opt_extract_rows_hsp10(&s_job.opt_plan,
+                                       s_opt_src[0], s_opt_src[1], s_opt_src[2],
+                                       s_job.y_va, s_job.c_va,
+                                       s_job.w, s_job.h, s_job.ys,
+                                       s_job.hsp_c_signed, s_opt_dec_u8, by0, by1);
+        }
+    } else if (kind == SPK_JOB_OPT_SOLVE) {
+        /* 3-Core Lock-Free Channel-Parallel Diffusion + 3-Bounce Halation (R / G / B) */
+        for (;;) {
+            uint32_t c = s5_atomic_fetch_add_u32(&s_job.next_idx, 1u);
+            if (c >= 3u) break;
+            spk_opt_solve_channel(&s_job.opt_plan, c,
+                                  s_opt_src[c], s_opt_tmp[c], s_opt_acc[c], s_opt_line[c]);
         }
     } else if (kind == SPK_JOB_RENDER_17 || kind == SPK_JOB_RENDER_33) {
         int is_33 = (kind == SPK_JOB_RENDER_33);
@@ -1461,10 +1554,13 @@ static int spk_ensure_heap(void) {
     SpkHeapBuf *p = (SpkHeapBuf *)s_api->heap_alloc((uint32_t)sizeof(SpkHeapBuf), 64u);
     if (!p)
         return 0;
+    /* Zero metadata + LUT prefix only (~245 KB); 4 MiB opt planes are overwritten per capture! */
     volatile uint32_t *w = (volatile uint32_t *)p;
-    uint32_t n32 = (uint32_t)sizeof(SpkHeapBuf) / 4u;
+    uint32_t zero_bytes = (uint32_t)((uintptr_t)&p->opt_line[0][0] - (uintptr_t)p);
+    uint32_t n32 = zero_bytes / 4u;
     for (uint32_t i = 0u; i < n32; ++i)
         w[i] = 0u;
+    p->opt_tf_cs = 0xFFu;
     s_hb = p;
     return 1;
 }
@@ -1525,29 +1621,52 @@ static int ensure_stock_assets_loaded(void) {
     return 1;
 }
 
+static int is_camera_vlog_active(void) {
+    uint8_t ps = *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE;
+    return (ps == 0x0Au || ps == 0x0Bu) ? 1 : 0;
+}
+
+static int is_camera_hlg_active(void) {
+    uint8_t ps = *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE;
+    return (ps == 0x0Cu || (ps >= 0x11u && ps <= 0x1Bu)) ? 1 : 0;
+}
+
 /* Resolve active camera Photo Style (RAM 0x08CC1864) -> engine input_cs (0=V-Log, 1=sRGB/709, 2=HLG) */
 static uint8_t resolve_effective_input_cs(void) {
     if (s_cfg.input_cs == 1) return 0u; /* Manual V-Log */
     if (s_cfg.input_cs == 2) return 1u; /* Manual sRGB/709 */
     if (s_cfg.input_cs == 3) return 2u; /* Manual HLG */
-    uint8_t ps = *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE;
-    if (ps == 0x0Au || ps == 0x0Bu) return 0u;                 /* V-Log */
-    if (ps == 0x0Cu || (ps >= 0x11u && ps <= 0x1Bu)) return 2u;/* HLG (Like2100 + HLG Photo 0x11..0x1B) */
-    return 1u;                                                 /* Standard / Natural / Flat / Like709 / Cinelike */
+    if (is_camera_vlog_active()) return 0u;
+    if (is_camera_hlg_active())  return 2u;
+    return 1u;                          /* Standard / Natural / Flat / Like709 / Cinelike */
+}
+
+static float active_film_format_mm(void) {
+    int32_t idx = spk_rcp_clamp(s_cfg.film_fmt, 0, 3);
+    return (float)SPK_FMT_MM_X10[idx] * 0.1f;
 }
 
 static void cfg_to_bake_params(SpkBakeParams *bp, uint8_t eff_cs) {
     spk_default_params(bp);
-    bp->input_cs         = eff_cs;
-    bp->scan_film        = (uint8_t)s_cfg.scan_film;
-    bp->gc_mode          = (uint8_t)s_cfg.gc_mode;
-    bp->ev_x10           = (int16_t)s_cfg.ev_x10;
-    bp->film_gamma_x100  = (int16_t)s_cfg.film_gamma;
-    bp->dir_pct          = (int16_t)s_cfg.dir_pct;
-    bp->y_shift          = (int16_t)s_cfg.y_shift;
-    bp->m_shift          = (int16_t)s_cfg.m_shift;
-    bp->preflash_pct     = (int16_t)s_cfg.preflash_pct;
-    bp->dev_exhaust_pct  = (int16_t)s_cfg.dev_exhaust;
+    bp->input_cs              = eff_cs;
+    bp->scan_film             = (uint8_t)s_cfg.scan_film;
+    bp->gc_mode               = (uint8_t)s_cfg.gc_mode;
+    bp->ev_x10                = (int16_t)s_cfg.ev_x10;
+    bp->film_gamma_x100       = (int16_t)s_cfg.film_gamma;
+    bp->dir_pct               = (int16_t)s_cfg.dir_pct;
+    bp->y_shift               = (int16_t)s_cfg.y_shift;
+    bp->m_shift               = (int16_t)s_cfg.m_shift;
+    bp->print_exp_x10         = (int16_t)s_cfg.print_exp_x10;
+    bp->print_exp_comp        = 1u;
+    bp->preflash_pct          = (int16_t)s_cfg.preflash_pct;
+    bp->preflash_y_shift      = 0;
+    bp->preflash_m_shift      = 0;
+    bp->print_gamma_x100      = (int16_t)s_cfg.print_gamma;
+    bp->print_gamma_fast_x100 = (int16_t)s_cfg.print_gamma_fast;
+    bp->print_gamma_slow_x100 = (int16_t)s_cfg.print_gamma_slow;
+    bp->dev_exhaust_pct       = (int16_t)s_cfg.dev_exhaust;
+    bp->glare_x100            = (int16_t)s_cfg.glare_x100;
+    bp->film_fmt_mm_x10       = SPK_FMT_MM_X10[spk_rcp_clamp(s_cfg.film_fmt, 0, 3)];
 }
 
 /* Re-bake LUTs from already-loaded RAM assets ONLY (zero SD I/O -> safe in CDU/HSP hot paths!)
@@ -1578,10 +1697,12 @@ static void rebake_from_ram(uint8_t eff_cs, uint8_t out_mode) {
         s_active_grid = 33u;
     }
 
-    s_baked_cs     = eff_cs;
-    s_lut_fmt      = out_mode;
-    s_ready        = 1u;
-    s_last_bake_ms = s5_prof_tick_ms() - t0;
+    s_baked_cs        = eff_cs;
+    s_lut_fmt         = out_mode;
+    s_ready           = 1u;
+    s_cfg_gen++;
+    s_opt_cache_valid = 0u;
+    s_last_bake_ms    = s5_prof_tick_ms() - t0;
 }
 
 static int rebuild_spectral_luts(void) {
@@ -1600,50 +1721,25 @@ static int rebuild_spectral_luts(void) {
  * CDU Hardware JPEG Encoder Hook (0x06890D38 / 0x0677A6E6 -> 0x068243C0)
  * ============================================================================ */
 
+static uint32_t spktr_cdu_fp_cb(void *ctx, int do_inv) {
+    const S5CduFrame *fr = (const S5CduFrame *)ctx;
+    return s5_cdu_sample_row0_fp(s_api, fr->y_va, fr->c_va, fr->raw.w,
+                                 fr->y_cached, fr->c_cached, do_inv);
+}
+
 static void process_cdu_frame(void *param) {
     maybe_ensure_exif_hook();
     maybe_ensure_hsp_hook();
     if (!s_cfg.enabled || !s_ready || !s_hb || !param) return;
 
-    const unsigned char *p = (const unsigned char *)param;
-    uint32_t y_addr = get32_le(p + 0x04);
-    uint32_t c_addr = get32_le(p + 0x08);
-    uint32_t w      = get32_le(p + 0x20);
-    uint32_t h      = get32_le(p + 0x24);
-    uint32_t ys     = get32_le(p + 0x28);
-    uint32_t cs     = get32_le(p + 0x2C);
-    uint32_t packed = get32_le(p + 0x3C);
-    uint32_t fmt_48 = get32_le(p + 0x48);
+    S5CduRawInfo raw;
+    s5_cdu_decode_raw(param, &raw);
 
-    if (packed != 0u || w < 16u || h < 16u || w > 8192u || h > 6144u || (w & 1u))
+    S5CduFrame fr;
+    if (s5_cdu_validate_and_map(&raw, 16u, 16u, &fr) != S5_CDU_MAP_OK) {
+        s5_cdu_tracker_clear_ch(&s_cdu_tracker, raw.ch);
         return;
-    if (ys < w || cs < w) return;
-
-    int is_nv16 = (fmt_48 != 0u);
-    uint32_t c_h = is_nv16 ? h : (h >> 1);
-    int y_cached = 0, c_cached = 0;
-    uint32_t y_va = cdu_addr_to_cpu_va(y_addr, ys * h, &y_cached);
-    uint32_t c_va = cdu_addr_to_cpu_va(c_addr, cs * c_h, &c_cached);
-    if (y_va == 0u || c_va == 0u) return;
-
-    /* Pass-2 rate-control deduplication (NEVER double-bake!) */
-    if (y_va == s_prev_y_va && c_va == s_prev_c_va && w == s_prev_w && h == s_prev_h)
-        return;
-    s_prev_y_va = y_va;
-    s_prev_c_va = c_va;
-    s_prev_w    = w;
-    s_prev_h    = h;
-
-    uint32_t t0 = s5_prof_tick_ms();
-    s_job.y_va     = y_va;
-    s_job.c_va     = c_va;
-    s_job.w        = w;
-    s_job.h        = h;
-    s_job.ys       = ys;
-    s_job.cs       = cs;
-    s_job.y_cached = y_cached;
-    s_job.c_cached = c_cached;
-    s_job.is_nv16  = is_nv16;
+    }
 
     /* Auto-detect JPG pipeline & track camera Photo Style changes (zero SD I/O!) */
     s_last_pipe = 1u;
@@ -1652,52 +1748,142 @@ static void process_cdu_frame(void *param) {
         rebake_from_ram(eff_cs, SPK_OUT_SRGB);
     }
 
-    /* Only run full spatial effects (halation/grain/USM) on real photos (w >= 640);
-     * tiny 160x120 EXIF thumbs get pure LUT only! */
-    int is_main_photo = (w >= 640u);
-    s_job.do_hal = (is_main_photo && s_cfg.hal_pct > 0) ? 1 : 0;
-    if (s_job.do_hal) {
-        /* Specular-only thresholds so normal white walls NEVER glow:
-         *   V-Log: 188 (~0.74 = +4.2 EV), HLG: 215, sRGB/709: 230 */
-        s_job.hal_thresh = (eff_cs == 0u) ? 188 : ((eff_cs == 2u) ? 215 : 230);
-        /* Stock-calibrated RGB halation strength (red-dominant from Fxx.SPF!) */
-        float scale = (float)s_cfg.hal_pct * 0.01f * 1.6f;
-        for (uint32_t c = 0u; c < 3u; ++c) {
-            float v = s_film.hal_rgb[c] * scale * 256.0f;
-            if (c == 0u && v < (float)s_cfg.hal_pct * 0.9f) v = (float)s_cfg.hal_pct * 0.9f;
-            if (v > 384.0f) v = 384.0f;
-            s_job.hal_w_q8[c] = (uint16_t)(v + 0.5f);
+    /* Plan exact-once per-row processing across DC-S5 V2.9 pure-JPEG rate-control
+     * decimated estimate Pass 1 + full Pass 2 (prevents 3-row banding & gray bottom edge!). */
+    s5_cdu_plan_pass(&s_cdu_tracker, &fr, s_cfg_gen, 1, spktr_cdu_fp_cb, &fr, &s_cdu_plan);
+    if (s_cdu_plan.action == S5_CDU_ACT_SKIP_DUP || s_cdu_plan.action == S5_CDU_ACT_SKIP_EST ||
+        s_cdu_plan.slice_count == 0u)
+        return;
+
+    uint32_t t0 = s5_prof_tick_ms();
+    int is_main_photo = (fr.raw.w >= 640u);
+
+    /* Optical Diffusion + Physical Halation:
+     *   - On Pass 1 (BAKE_EST) or BAKE_FULL: extract linear irradiance from raw ungraded rows
+     *     using full physical sensor height s_cdu_plan.phys_h, solve once into s_hb->opt_acc[3],
+     *     and cache for Pass 2.
+     *   - On Pass 2 (BAKE_REMAINDER): reuse cached s_hb->opt_acc[3] (ZERO graded/ungraded mixing,
+     *     100% seamless optical continuity across row phases, 2x faster!). If a concurrent burst
+     *     evicted the cache, re-extract cleanly from ungraded slice 0 (ph=1 raw ISP rows!). */
+    s_job.do_opt = 0;
+    if (is_main_photo &&
+        (s_cfg.hal_pct > 0 || s_cfg.scatter_pct > 0 || s_cfg.diff_family > 0 || s_cfg.boost_ev_x10 > 0)) {
+        int cache_hit = (s_cdu_plan.action == S5_CDU_ACT_BAKE_REMAINDER &&
+                         s_opt_cache_valid &&
+                         s_opt_cache_y_va == fr.y_va &&
+                         s_opt_cache_c_va == fr.c_va &&
+                         s_opt_cache_w == fr.raw.w &&
+                         s_opt_cache_cfg_gen == s_cfg_gen);
+        if (cache_hit) {
+            byte_copy(&s_job.opt_plan, &s_opt_cache_plan, (uint32_t)sizeof(SpkOptPlan));
+            s_job.do_opt = 1;
+        } else {
+            uint32_t cs_m = (eff_cs < SPK_NUM_INPUT_CS) ? eff_cs : 0u;
+            spk_opt_build_plan(&s_job.opt_plan, fr.raw.w, s_cdu_plan.phys_h, eff_cs,
+                               active_film_format_mm(),
+                               s_cfg.diff_family, s_cfg.diff_strength,
+                               s_cfg.diff_scale, s_cfg.diff_warmth,
+                               s_cfg.scatter_pct, s_film.scatter_core_um,
+                               s_film.scatter_tail_um, s_film.scatter_tail_w,
+                               s_cfg.hal_pct, s_film.hal_rgb, s_film.hal_sigma_um,
+                               s_cfg.boost_ev_x10,
+                               s_film.film_raw_mat[cs_m], s_film.film_raw_inv[cs_m]);
+            if (s_job.opt_plan.diff_active || s_job.opt_plan.scatter_active ||
+                s_job.opt_plan.hal_active || s_job.opt_plan.boost_active) {
+                s_job.do_opt = 1;
+                if (s_hb->opt_tf_cs != eff_cs) {
+                    spk_opt_build_tf_luts(eff_cs, s_opt_dec_u8,
+                                          (s_hb->opt_tf_cs == 0xFFu) ? s_opt_enc_srgb : 0,
+                                          (s_hb->opt_tf_cs == 0xFFu) ? s_opt_dec_u10 : 0);
+                    s_hb->opt_tf_cs = eff_cs;
+                }
+                if (s_job.opt_plan.lr_active || s_job.opt_plan.boost_active) {
+                    const S5CduSlice *ex = &s_cdu_plan.slices[0];
+                    s_job.y_va     = ex->y_va;
+                    s_job.c_va     = ex->c_va;
+                    s_job.w        = fr.raw.w;
+                    s_job.h        = ex->h;
+                    s_job.ys       = ex->ys;
+                    s_job.cs       = ex->cs;
+                    s_job.y_cached = fr.y_cached;
+                    s_job.c_cached = fr.c_cached;
+                    s_job.is_nv16  = fr.raw.is_nv16;
+                    if (fr.y_cached) s_api->dcache_clean_inv(fr.y_va, fr.y_bytes);
+                    if (fr.c_cached) s_api->dcache_clean_inv(fr.c_va, fr.c_bytes);
+                    if (fr.y_cached || fr.c_cached) __asm__ volatile("dsb sy" ::: "memory");
+                    smp_dispatch_job(SPK_JOB_OPT_EXTRACT);
+                    if (s_job.opt_plan.boost_active)
+                        spk_opt_prepare_boost(&s_job.opt_plan, s_opt_src[0], s_opt_src[1], s_opt_src[2]);
+                    if (s_job.opt_plan.lr_active)
+                        smp_dispatch_job(SPK_JOB_OPT_SOLVE);
+                }
+
+                s_opt_cache_y_va    = fr.y_va;
+                s_opt_cache_c_va    = fr.c_va;
+                s_opt_cache_w       = fr.raw.w;
+                s_opt_cache_cfg_gen = s_cfg_gen;
+                byte_copy(&s_opt_cache_plan, &s_job.opt_plan, (uint32_t)sizeof(SpkOptPlan));
+                s_opt_cache_valid   = 1u;
+            }
         }
-        /* Pass 1: Parallel 3-core highlight pyramid extraction + fast 3-pass box blur */
-        if (y_cached) s_api->dcache_clean_inv(y_va, ys * h);
-        smp_dispatch_job(SPK_JOB_HAL_EXTRACT);
-        uint32_t sig_sc = (s_film.flags & SPK_FLAG_CINE) ? 1u : 2u;
-        spk_hal_blur_pyramid(s_hal_buf, sig_sc);
     }
 
-    s_job.grain_amp = (is_main_photo && s_cfg.grain_pct > 0) ? ((s_cfg.grain_pct * 28) / 100) : 0;
-    s_job.grain_3x3 = s_cfg.grain_cloud ? 1 : 0;
-    s_job.usm_q8    = (is_main_photo && s_cfg.usm_pct > 0) ? ((s_cfg.usm_pct * 220) / 100) : 0;
-    s_job.seed_base = 0x53504B52u ^ (s_cdu_hits * 1664525u) ^ y_addr;
+    s_job.w               = fr.raw.w;
+    s_job.y_cached        = fr.y_cached;
+    s_job.c_cached        = fr.c_cached;
+    s_job.is_nv16         = fr.raw.is_nv16;
+    s_job.phys_h          = s_cdu_plan.phys_h;
+    s_job.grain_scale_pct = (is_main_photo && s_cfg.grain_pct > 0) ? s_cfg.grain_pct : 0;
+    s_job.grain_3x3       = s_cfg.grain_cloud ? 1 : 0;
+    s_job.usm_q8          = (is_main_photo && s_cfg.usm_pct > 0) ? ((s_cfg.usm_pct * 256) / 100) : 0;
 
-    /* Pass 2: 3-Core SMP 16-row fused Halation + NEON 17^3/33^3 LUT + Grain + USM */
-    smp_dispatch_job((s_active_grid == 33u) ? SPK_JOB_RENDER_33 : SPK_JOB_RENDER_17);
+    if (s_cdu_plan.action == S5_CDU_ACT_BAKE_REMAINDER &&
+        s_opt_cache_y_va == fr.y_va && s_opt_cache_c_va == fr.c_va) {
+        s_job.seed_base = s_opt_cache_seed;
+    } else {
+        s_job.seed_base  = 0x53504B52u ^ (s_cdu_hits * 1664525u) ^ fr.raw.y_addr;
+        s_opt_cache_seed = s_job.seed_base;
+    }
+
+    /* Render every planned slice (1 slice for FULL/EST, or ph=1..k-1 + phase-0 tail for REMAINDER) */
+    uint32_t render_kind = (s_active_grid == 33u) ? SPK_JOB_RENDER_33 : SPK_JOB_RENDER_17;
+    for (uint32_t si = 0u; si < s_cdu_plan.slice_count; ++si) {
+        const S5CduSlice *sl = &s_cdu_plan.slices[si];
+        s_job.y_va      = sl->y_va;
+        s_job.c_va      = sl->c_va;
+        s_job.h         = sl->h;
+        s_job.ys        = sl->ys;
+        s_job.cs        = sl->cs;
+        s_job.dith_mul  = sl->dith_mul;
+        s_job.dith_add  = sl->dith_add;
+        s_job.phys_row0 = sl->phys_row0;
+        s_job.phys_step = sl->phys_step;
+        smp_dispatch_job(render_kind);
+    }
 
     __asm__ volatile("dsb sy" ::: "memory");
-    s_cdu_hits++;
+    uint32_t post_fp = s5_cdu_sample_row0_fp(s_api, fr.y_va, fr.c_va, fr.raw.w,
+                                             fr.y_cached, fr.c_cached, 0);
+    s5_cdu_commit_pass(&s_cdu_tracker, &fr, &s_cdu_plan, s_cfg_gen, post_fp);
+    if (!fr.raw.decimated)
+        s_cdu_hits++;
     s_last_cdu_ms = s5_prof_tick_ms() - t0;
 }
 
 static uint32_t hook_cdu_enc_a(void *param) {
     s5_atomic_fetch_add_u32(&s_cdu_busy, 1u);
+    s5_cdu_lock_acquire(&s_cdu_lock, s_api);
     process_cdu_frame(param);
+    s5_cdu_lock_release(&s_cdu_lock);
     s5_atomic_fetch_add_u32(&s_cdu_busy, 0xFFFFFFFFu);
     return s_orig_cdu_a ? s_orig_cdu_a(param) : 0u;
 }
 
 static uint32_t hook_cdu_enc_b(void *param) {
     s5_atomic_fetch_add_u32(&s_cdu_busy, 1u);
+    s5_cdu_lock_acquire(&s_cdu_lock, s_api);
     process_cdu_frame(param);
+    s5_cdu_lock_release(&s_cdu_lock);
     s5_atomic_fetch_add_u32(&s_cdu_busy, 0xFFFFFFFFu);
     return s_orig_cdu_b ? s_orig_cdu_b(param) : 0u;
 }
@@ -1787,6 +1973,19 @@ static uint32_t format_exif_desc(char *buf, uint32_t cap) {
         str_append(buf, &p, cap, " M");
         if (s_cfg.m_shift >= 0) str_append(buf, &p, cap, "+");
         str_append_i32(buf, &p, cap, s_cfg.m_shift);
+        if (s_cfg.print_exp_x10 != 0) {
+            int32_t pe = s_cfg.print_exp_x10;
+            str_append(buf, &p, cap, " PE");
+            if (pe > 0) str_append(buf, &p, cap, "+");
+            else { str_append(buf, &p, cap, "-"); pe = -pe; }
+            str_append_u32(buf, &p, cap, (uint32_t)(pe / 10));
+            str_append(buf, &p, cap, ".");
+            str_append_u32(buf, &p, cap, (uint32_t)(pe % 10));
+        }
+        if (s_cfg.print_gamma != 100) {
+            str_append(buf, &p, cap, " PG");
+            str_append_i32(buf, &p, cap, s_cfg.print_gamma);
+        }
     }
     if (s_cfg.preflash_pct != 0) {
         str_append(buf, &p, cap, " PF");
@@ -1801,8 +2000,28 @@ static uint32_t format_exif_desc(char *buf, uint32_t cap) {
         str_append_i32(buf, &p, cap, s_cfg.dir_pct);
     }
 
-    str_append(buf, &p, cap, " | Hal");
+    str_append(buf, &p, cap, " | ");
+    str_append(buf, &p, cap, SPK_FMT_SLUGS[spk_rcp_clamp(s_cfg.film_fmt, 0, 3)]);
+    str_append(buf, &p, cap, " Sc");
+    str_append_i32(buf, &p, cap, s_cfg.scatter_pct);
+    str_append(buf, &p, cap, " Hal");
     str_append_i32(buf, &p, cap, s_cfg.hal_pct);
+    if (s_cfg.boost_ev_x10 > 0) {
+        str_append(buf, &p, cap, " HB");
+        str_append_i32(buf, &p, cap, s_cfg.boost_ev_x10);
+    }
+    if (s_cfg.diff_family >= 1 && s_cfg.diff_family <= 4) {
+        static const char *const DIFF_TAG[4] = { "Glim", "BPM", "PM", "CB" };
+        str_append(buf, &p, cap, " ");
+        str_append(buf, &p, cap, DIFF_TAG[s_cfg.diff_family - 1]);
+        str_append(buf, &p, cap, " ");
+        str_append(buf, &p, cap, SPK_DIFF_STR_SLUGS[spk_rcp_clamp(s_cfg.diff_strength, 0, 4)]);
+        if (s_cfg.diff_warmth != 0) {
+            str_append(buf, &p, cap, " W");
+            if (s_cfg.diff_warmth > 0) str_append(buf, &p, cap, "+");
+            str_append_i32(buf, &p, cap, s_cfg.diff_warmth);
+        }
+    }
     str_append(buf, &p, cap, " Gr");
     str_append_i32(buf, &p, cap, s_cfg.grain_pct);
     str_append(buf, &p, cap, " USM");
@@ -1986,10 +2205,10 @@ static void process_hsp_frame(void *param) {
 
     uint32_t c_h = h >> 1;
     int ym_c = 0, cm_c = 0, yl_c = 0, cl_c = 0;
-    uint32_t ym_va = cdu_addr_to_cpu_va(ym_pa, msb_s * h,   &ym_c);
-    uint32_t cm_va = cdu_addr_to_cpu_va(cm_pa, msb_s * c_h, &cm_c);
-    uint32_t yl_va = cdu_addr_to_cpu_va(yl_pa, lsb_s * h,   &yl_c);
-    uint32_t cl_va = cdu_addr_to_cpu_va(cl_pa, lsb_s * c_h, &cl_c);
+    uint32_t ym_va = s5_cdu_addr_to_cpu_va(ym_pa, msb_s * h,   &ym_c);
+    uint32_t cm_va = s5_cdu_addr_to_cpu_va(cm_pa, msb_s * c_h, &cm_c);
+    uint32_t yl_va = s5_cdu_addr_to_cpu_va(yl_pa, lsb_s * h,   &yl_c);
+    uint32_t cl_va = s5_cdu_addr_to_cpu_va(cl_pa, lsb_s * c_h, &cl_c);
     if (ym_va == 0u || cm_va == 0u || yl_va == 0u || cl_va == 0u) {
         hsp_log_probe_line(w, h, comp, msb_s, lsb_s, 0u, 0u);
         return;
@@ -2063,27 +2282,45 @@ static void process_hsp_frame(void *param) {
     s_job.hsp_msb_first = s_cfg.hsp_lsb_msb ? 1 : 0;
 
     int is_main_photo = (w >= 640u);
-    s_job.do_hal = (is_main_photo && s_cfg.hal_pct > 0) ? 1 : 0;
-    if (s_job.do_hal) {
-        /* HLG specular-only threshold: 215/255 (~84% HLG, strictly above BT.2408 75% diffuse white!) */
-        s_job.hal_thresh = 215;
-        float scale = (float)s_cfg.hal_pct * 0.01f * 1.6f;
-        for (uint32_t c = 0u; c < 3u; ++c) {
-            float v = s_film.hal_rgb[c] * scale * 256.0f;
-            if (c == 0u && v < (float)s_cfg.hal_pct * 0.9f) v = (float)s_cfg.hal_pct * 0.9f;
-            if (v > 384.0f) v = 384.0f;
-            s_job.hal_w_q8[c] = (uint16_t)(v + 0.5f);
+    s_job.do_opt = 0;
+    if (is_main_photo &&
+        (s_cfg.hal_pct > 0 || s_cfg.scatter_pct > 0 || s_cfg.diff_family > 0 || s_cfg.boost_ev_x10 > 0)) {
+        spk_opt_build_plan(&s_job.opt_plan, w, h, 2u, /* HLG linear */
+                           active_film_format_mm(),
+                           s_cfg.diff_family, s_cfg.diff_strength,
+                           s_cfg.diff_scale, s_cfg.diff_warmth,
+                           s_cfg.scatter_pct, s_film.scatter_core_um,
+                           s_film.scatter_tail_um, s_film.scatter_tail_w,
+                           s_cfg.hal_pct, s_film.hal_rgb, s_film.hal_sigma_um,
+                           s_cfg.boost_ev_x10,
+                           s_film.film_raw_mat[2], s_film.film_raw_inv[2]);
+        if (s_job.opt_plan.diff_active || s_job.opt_plan.scatter_active ||
+            s_job.opt_plan.hal_active || s_job.opt_plan.boost_active) {
+            s_job.do_opt = 1;
+            s_opt_cache_valid = 0u; /* HSP overwrites shared opt_acc[3] */
+            if (s_hb->opt_tf_cs != 2u) {
+                spk_opt_build_tf_luts(2u, s_opt_dec_u8,
+                                      (s_hb->opt_tf_cs == 0xFFu) ? s_opt_enc_srgb : 0,
+                                      (s_hb->opt_tf_cs == 0xFFu) ? s_opt_dec_u10 : 0);
+                s_hb->opt_tf_cs = 2u;
+            }
+            if (s_job.opt_plan.lr_active || s_job.opt_plan.boost_active) {
+                if (ym_c) s_api->dcache_clean_inv(ym_va, msb_s * h);
+                if (cm_c) s_api->dcache_clean_inv(cm_va, msb_s * c_h);
+                if (ym_c || cm_c) __asm__ volatile("dsb sy" ::: "memory");
+                smp_dispatch_job(SPK_JOB_OPT_EXTRACT_HSP);
+                if (s_job.opt_plan.boost_active)
+                    spk_opt_prepare_boost(&s_job.opt_plan, s_opt_src[0], s_opt_src[1], s_opt_src[2]);
+                if (s_job.opt_plan.lr_active)
+                    smp_dispatch_job(SPK_JOB_OPT_SOLVE);
+            }
         }
-        if (ym_c) s_api->dcache_clean_inv(ym_va, msb_s * h);
-        smp_dispatch_job(SPK_JOB_HAL_EXTRACT_HSP);
-        uint32_t sig_sc = (s_film.flags & SPK_FLAG_CINE) ? 1u : 2u;
-        spk_hal_blur_pyramid(s_hal_buf, sig_sc);
     }
 
-    s_job.grain_amp = (is_main_photo && s_cfg.grain_pct > 0) ? ((s_cfg.grain_pct * 28) / 100) : 0;
-    s_job.grain_3x3 = s_cfg.grain_cloud ? 1 : 0;
-    s_job.usm_q8    = (is_main_photo && s_cfg.usm_pct > 0) ? ((s_cfg.usm_pct * 220) / 100) : 0;
-    s_job.seed_base = 0x48535031u ^ (s_hsp_hits * 1664525u) ^ ym_pa;
+    s_job.grain_scale_pct = (is_main_photo && s_cfg.grain_pct > 0) ? s_cfg.grain_pct : 0;
+    s_job.grain_3x3       = s_cfg.grain_cloud ? 1 : 0;
+    s_job.usm_q8          = (is_main_photo && s_cfg.usm_pct > 0) ? ((s_cfg.usm_pct * 256) / 100) : 0;
+    s_job.seed_base       = 0x48535031u ^ (s_hsp_hits * 1664525u) ^ ym_pa;
 
     /* 3-Core SMP 16-row fused 10-bit Halation + 33^3 Packed 10:10:10 LUT + Grain + USM */
     smp_dispatch_job(SPK_JOB_RENDER_HSP10);
@@ -2184,7 +2421,9 @@ static int hook_hsp_send(void *param, void *res, void *cb) {
 
 static int hook_hsp_enc_start(void *this_obj, void *param) {
     s5_atomic_fetch_add_u32(&s_hsp_busy, 1u);
+    s5_cdu_lock_acquire(&s_cdu_lock, s_api);
     process_hsp_frame(param);
+    s5_cdu_lock_release(&s_cdu_lock);
     s5_atomic_fetch_add_u32(&s_hsp_busy, 0xFFFFFFFFu);
     return s_orig_hsp_enc ? s_orig_hsp_enc(this_obj, param) : 0;
 }
@@ -2247,59 +2486,85 @@ static void maybe_ensure_hsp_hook(void) {
  * ============================================================================ */
 
 static void cfg_set_defaults(void) {
-    s_cfg.magic        = SPK_CFG_MAGIC;
-    s_cfg.enabled      = 1;
-    s_cfg.film_idx     = 0;   /* Portra 400 */
-    s_cfg.print_idx    = 0;   /* Portra Endura */
-    s_cfg.scan_film    = 0;   /* Neg -> Print */
-    s_cfg.input_cs     = 0;   /* Auto-detect from camera Photo Style (0x08CC1864)! */
-    s_cfg.lv_sync      = 1;   /* Live View 9^3 ON */
-    s_cfg.grid_mode    = 0;   /* 17^3 fast default (switchable to 33^3!) */
-    s_cfg.gc_mode      = 0;   /* Oklch */
-    s_cfg.ev_x10       = 0;
-    s_cfg.film_gamma   = 100;
-    s_cfg.y_shift      = 0;
-    s_cfg.m_shift      = 0;
-    s_cfg.preflash_pct = 0;
-    s_cfg.dev_exhaust  = 0;
-    s_cfg.dir_pct      = 100;
-    s_cfg.hal_pct      = 20;
-    s_cfg.grain_pct    = 25;
-    s_cfg.grain_cloud  = 1;   /* 3x3 dye cloud */
-    s_cfg.usm_pct      = 20;
-    s_cfg.sel_recipe   = 0;
+    s_cfg.magic            = SPK_CFG_MAGIC;
+    s_cfg.enabled          = 1;
+    s_cfg.film_idx         = 0;   /* Portra 400 */
+    s_cfg.print_idx        = 0;   /* Portra Endura */
+    s_cfg.scan_film        = 0;   /* Neg -> Print */
+    s_cfg.input_cs         = 0;   /* Auto-detect from camera Photo Style (0x08CC1864) */
+    s_cfg.lv_sync          = 1;   /* Live View 9^3 ON */
+    s_cfg.grid_mode        = 1;   /* 33^3 High Precision default (eliminates V-Log shadow error!) */
+    s_cfg.gc_mode          = 0;   /* CAM16-UCS default (matches upstream spektrafilm!) */
+    s_cfg.film_fmt         = 2;   /* 35mm Full-Frame (35.0 mm) */
+    s_cfg.ev_x10           = 0;
+    s_cfg.film_gamma       = 100;
+    s_cfg.y_shift          = 0;
+    s_cfg.m_shift          = 0;
+    s_cfg.print_exp_x10    = 0;
+    s_cfg.print_gamma      = 100;
+    s_cfg.print_gamma_fast = 100;
+    s_cfg.print_gamma_slow = 100;
+    s_cfg.preflash_pct     = 0;
+    s_cfg.dev_exhaust      = 0;
+    s_cfg.dir_pct          = 100;
+    s_cfg.glare_x100       = 3;   /* 0.03% print viewing glare (upstream default!) */
+    s_cfg.scatter_pct      = 100; /* 100% = 1.0x physical in-emulsion scatter (upstream default!) */
+    s_cfg.hal_pct          = 100; /* 100% = 1.0x stock physical halation (upstream default!) */
+    s_cfg.boost_ev_x10     = 0;   /* 0.0 EV highlight boost */
+    s_cfg.grain_pct        = 100; /* 100% = 1.0x physical stock+format grain */
+    s_cfg.grain_cloud      = 1;   /* 3x3 symmetric physical dye cloud */
+    s_cfg.usm_pct          = 70;  /* 0.70 scanner USM (upstream default!) */
+    s_cfg.sel_recipe       = 0;
     for (uint32_t i = 0u; i < SPK_RCP_NAME_MAX; ++i) s_cfg.active_recipe[i] = '\0';
-    s_cfg.hsp_mode     = SPK_HSP_SDR_HLG; /* Auto 10-bit HEVC .HSP SDR-in-HLG by default! */
-    s_cfg.hsp_lsb_msb  = 0;               /* LSB-first 8+2 packing */
+    s_cfg.hsp_mode         = SPK_HSP_SDR_HLG; /* Auto 10-bit HEVC .HSP SDR-in-HLG */
+    s_cfg.hsp_lsb_msb      = 0;               /* LSB-first 8+2 packing */
+    s_cfg.diff_family      = SPK_DIFF_OFF;    /* Optical Diffusion Filter: Off by default */
+    s_cfg.diff_strength    = 2;               /* 1/2 stop (upstream default 0.5) */
+    s_cfg.diff_scale       = 100;             /* 100% spatial_scale = 1.0 */
+    s_cfg.diff_warmth      = 0;               /* +0.00 additive halo warmth bias */
 }
 
 static void cfg_sanitize(void) {
-    s_cfg.enabled      = s_cfg.enabled ? 1 : 0;
-    s_cfg.film_idx     = spk_rcp_clamp(s_cfg.film_idx, 0, 19);
-    s_cfg.print_idx    = spk_rcp_clamp(s_cfg.print_idx, 0, 7);
-    s_cfg.scan_film    = s_cfg.scan_film ? 1 : 0;
-    s_cfg.input_cs     = spk_rcp_clamp(s_cfg.input_cs, 0, 3);
-    s_cfg.lv_sync      = s_cfg.lv_sync ? 1 : 0;
-    s_cfg.grid_mode    = s_cfg.grid_mode ? 1 : 0;
-    s_cfg.gc_mode      = spk_rcp_clamp(s_cfg.gc_mode, 0, 2);
-    s_cfg.ev_x10       = spk_rcp_clamp(s_cfg.ev_x10, -20, 20);
-    s_cfg.film_gamma   = spk_rcp_clamp(s_cfg.film_gamma, 70, 150);
-    s_cfg.y_shift      = spk_rcp_clamp(s_cfg.y_shift, -40, 40);
-    s_cfg.m_shift      = spk_rcp_clamp(s_cfg.m_shift, -40, 40);
-    s_cfg.preflash_pct = spk_rcp_clamp(s_cfg.preflash_pct, 0, 100);
-    s_cfg.dev_exhaust  = spk_rcp_clamp(s_cfg.dev_exhaust, 0, 100);
-    s_cfg.dir_pct      = spk_rcp_clamp(s_cfg.dir_pct, 0, 150);
-    s_cfg.hal_pct      = spk_rcp_clamp(s_cfg.hal_pct, 0, 100);
-    s_cfg.grain_pct    = spk_rcp_clamp(s_cfg.grain_pct, 0, 100);
-    s_cfg.grain_cloud  = s_cfg.grain_cloud ? 1 : 0;
-    s_cfg.usm_pct      = spk_rcp_clamp(s_cfg.usm_pct, 0, 100);
-    s_cfg.sel_recipe   = spk_rcp_clamp(s_cfg.sel_recipe, 0, (int32_t)SPK_MAX_RECIPES - 1);
+    s_cfg.enabled          = s_cfg.enabled ? 1 : 0;
+    s_cfg.film_idx         = spk_rcp_clamp(s_cfg.film_idx, 0, 19);
+    s_cfg.print_idx        = spk_rcp_clamp(s_cfg.print_idx, 0, 7);
+    s_cfg.scan_film        = s_cfg.scan_film ? 1 : 0;
+    s_cfg.input_cs         = spk_rcp_clamp(s_cfg.input_cs, 0, 3);
+    s_cfg.lv_sync          = s_cfg.lv_sync ? 1 : 0;
+    s_cfg.grid_mode        = s_cfg.grid_mode ? 1 : 0;
+    s_cfg.gc_mode          = spk_rcp_clamp(s_cfg.gc_mode, 0, 3);
+    s_cfg.film_fmt         = spk_rcp_clamp(s_cfg.film_fmt, 0, 3);
+    s_cfg.ev_x10           = spk_rcp_clamp(s_cfg.ev_x10, -20, 20);
+    s_cfg.film_gamma       = spk_rcp_clamp(s_cfg.film_gamma, 70, 150);
+    s_cfg.y_shift          = spk_rcp_clamp(s_cfg.y_shift, -40, 40);
+    s_cfg.m_shift          = spk_rcp_clamp(s_cfg.m_shift, -40, 40);
+    s_cfg.print_exp_x10    = spk_rcp_clamp(s_cfg.print_exp_x10, -20, 20);
+    s_cfg.print_gamma      = spk_rcp_clamp(s_cfg.print_gamma, 70, 150);
+    s_cfg.print_gamma_fast = spk_rcp_clamp(s_cfg.print_gamma_fast, 70, 150);
+    s_cfg.print_gamma_slow = spk_rcp_clamp(s_cfg.print_gamma_slow, 70, 150);
+    s_cfg.preflash_pct     = spk_rcp_clamp(s_cfg.preflash_pct, 0, 100);
+    s_cfg.dev_exhaust      = spk_rcp_clamp(s_cfg.dev_exhaust, 0, 100);
+    s_cfg.dir_pct          = spk_rcp_clamp(s_cfg.dir_pct, 0, 150);
+    s_cfg.glare_x100       = spk_rcp_clamp(s_cfg.glare_x100, 0, 200);
+    s_cfg.scatter_pct      = spk_rcp_clamp(s_cfg.scatter_pct, 0, 200);
+    s_cfg.hal_pct          = spk_rcp_clamp(s_cfg.hal_pct, 0, 300);
+    s_cfg.boost_ev_x10     = spk_rcp_clamp(s_cfg.boost_ev_x10, 0, 60);
+    s_cfg.grain_pct        = spk_rcp_clamp(s_cfg.grain_pct, 0, 200);
+    s_cfg.grain_cloud      = s_cfg.grain_cloud ? 1 : 0;
+    s_cfg.usm_pct          = spk_rcp_clamp(s_cfg.usm_pct, 0, 100);
+    s_cfg.sel_recipe       = spk_rcp_clamp(s_cfg.sel_recipe, 0, (int32_t)SPK_MAX_RECIPES - 1);
     s_cfg.active_recipe[SPK_RCP_NAME_MAX - 1u] = '\0';
-    s_cfg.hsp_mode     = spk_rcp_clamp(s_cfg.hsp_mode, 0, 3);
-    s_cfg.hsp_lsb_msb  = s_cfg.hsp_lsb_msb ? 1 : 0;
+    s_cfg.hsp_mode         = spk_rcp_clamp(s_cfg.hsp_mode, 0, 3);
+    s_cfg.hsp_lsb_msb      = s_cfg.hsp_lsb_msb ? 1 : 0;
+    s_cfg.diff_family      = spk_rcp_clamp(s_cfg.diff_family, 0, 4);
+    s_cfg.diff_strength    = spk_rcp_clamp(s_cfg.diff_strength, 0, 4);
+    s_cfg.diff_scale       = spk_rcp_clamp(s_cfg.diff_scale, 50, 200);
+    s_cfg.diff_warmth      = spk_rcp_clamp(s_cfg.diff_warmth, -100, 100);
 }
 
 static void save_cfg(void) {
+    s_cfg_gen++;
+    s_opt_cache_valid = 0u;
     if (!s_api || s_kv == S5_KV_INVALID_HANDLE) return;
     s_cfg.magic = SPK_CFG_MAGIC;
     (void)s_api->kv_set_blob(s_kv, "cfg", &s_cfg, (uint32_t)sizeof(s_cfg));
@@ -2313,16 +2578,9 @@ static void load_cfg(void) {
     if (!s_api || s_kv == S5_KV_INVALID_HANDLE) return;
     SpkUserCfg tmp;
     uint32_t got = 0u;
-    if (s_api->kv_get_blob(s_kv, "cfg", &tmp, (uint32_t)sizeof(tmp), &got) == 0) {
-        if (got == (uint32_t)sizeof(tmp) && tmp.magic == SPK_CFG_MAGIC) {
-            byte_copy(&s_cfg, &tmp, (uint32_t)sizeof(s_cfg));
-        } else if (got == 104u && tmp.magic == SPK_CFG_MAGIC_V3) {
-            byte_copy(&s_cfg, &tmp, 104u);
-            s_cfg.magic = SPK_CFG_MAGIC;
-        } else if (got == 80u && tmp.magic == SPK_CFG_MAGIC_V2) {
-            byte_copy(&s_cfg, &tmp, 80u);
-            s_cfg.magic = SPK_CFG_MAGIC;
-        }
+    if (s_api->kv_get_blob(s_kv, "cfg", &tmp, (uint32_t)sizeof(tmp), &got) == 0 &&
+        got == (uint32_t)sizeof(tmp) && tmp.magic == SPK_CFG_MAGIC) {
+        byte_copy(&s_cfg, &tmp, (uint32_t)sizeof(s_cfg));
         cfg_sanitize();
     }
 }
@@ -2350,44 +2608,68 @@ static int spk_sd_write_cb(void *ctx, const void *src, uint32_t len) {
 static void rcp_from_cfg(SpkRecipe *r, const char *name) {
     spk_rcp_set_defaults(r);
     if (name && name[0]) spk_rcp_copy_str(r->name, sizeof(r->name), name);
-    r->film_idx     = (uint8_t)s_cfg.film_idx;
-    r->print_idx    = (uint8_t)s_cfg.print_idx;
-    r->scan_film    = (uint8_t)s_cfg.scan_film;
-    r->input_cs     = (uint8_t)s_cfg.input_cs;
-    r->gc_mode      = (uint8_t)s_cfg.gc_mode;
-    r->grid_mode    = (uint8_t)s_cfg.grid_mode;
-    r->grain_cloud  = (uint8_t)s_cfg.grain_cloud;
-    r->hal_pct      = (uint8_t)s_cfg.hal_pct;
-    r->grain_pct    = (uint8_t)s_cfg.grain_pct;
-    r->usm_pct      = (uint8_t)s_cfg.usm_pct;
-    r->preflash_pct = (uint8_t)s_cfg.preflash_pct;
-    r->dev_exhaust  = (uint8_t)s_cfg.dev_exhaust;
-    r->dir_pct      = (uint8_t)s_cfg.dir_pct;
-    r->ev_x10       = (int8_t)s_cfg.ev_x10;
-    r->y_shift      = (int8_t)s_cfg.y_shift;
-    r->m_shift      = (int8_t)s_cfg.m_shift;
-    r->film_gamma   = (uint8_t)s_cfg.film_gamma;
+    r->film_idx         = (uint8_t)s_cfg.film_idx;
+    r->print_idx        = (uint8_t)s_cfg.print_idx;
+    r->scan_film        = (uint8_t)s_cfg.scan_film;
+    r->input_cs         = (uint8_t)s_cfg.input_cs;
+    r->gc_mode          = (uint8_t)s_cfg.gc_mode;
+    r->grid_mode        = (uint8_t)s_cfg.grid_mode;
+    r->film_fmt         = (uint8_t)s_cfg.film_fmt;
+    r->grain_cloud      = (uint8_t)s_cfg.grain_cloud;
+    r->scatter_pct      = (uint8_t)s_cfg.scatter_pct;
+    r->hal_pct          = (uint16_t)s_cfg.hal_pct;
+    r->boost_ev_x10     = (uint8_t)s_cfg.boost_ev_x10;
+    r->grain_pct        = (uint8_t)s_cfg.grain_pct;
+    r->usm_pct          = (uint8_t)s_cfg.usm_pct;
+    r->preflash_pct     = (uint8_t)s_cfg.preflash_pct;
+    r->dev_exhaust      = (uint8_t)s_cfg.dev_exhaust;
+    r->dir_pct          = (uint8_t)s_cfg.dir_pct;
+    r->ev_x10           = (int8_t)s_cfg.ev_x10;
+    r->y_shift          = (int8_t)s_cfg.y_shift;
+    r->m_shift          = (int8_t)s_cfg.m_shift;
+    r->print_exp_x10    = (int8_t)s_cfg.print_exp_x10;
+    r->film_gamma       = (uint8_t)s_cfg.film_gamma;
+    r->print_gamma      = (uint8_t)s_cfg.print_gamma;
+    r->print_gamma_fast = (uint8_t)s_cfg.print_gamma_fast;
+    r->print_gamma_slow = (uint8_t)s_cfg.print_gamma_slow;
+    r->glare_x100       = (uint8_t)s_cfg.glare_x100;
+    r->diff_family      = (uint8_t)s_cfg.diff_family;
+    r->diff_strength    = (uint8_t)s_cfg.diff_strength;
+    r->diff_scale       = (uint8_t)s_cfg.diff_scale;
+    r->diff_warmth      = (int8_t)s_cfg.diff_warmth;
     spk_rcp_sanitize(r);
 }
 
 static void cfg_from_rcp(const SpkRecipe *r) {
-    s_cfg.film_idx     = (int32_t)r->film_idx;
-    s_cfg.print_idx    = (int32_t)r->print_idx;
-    s_cfg.scan_film    = (int32_t)r->scan_film;
-    s_cfg.input_cs     = (int32_t)r->input_cs;
-    s_cfg.gc_mode      = (int32_t)r->gc_mode;
-    s_cfg.grid_mode    = (int32_t)r->grid_mode;
-    s_cfg.grain_cloud  = (int32_t)r->grain_cloud;
-    s_cfg.hal_pct      = (int32_t)r->hal_pct;
-    s_cfg.grain_pct    = (int32_t)r->grain_pct;
-    s_cfg.usm_pct      = (int32_t)r->usm_pct;
-    s_cfg.preflash_pct = (int32_t)r->preflash_pct;
-    s_cfg.dev_exhaust  = (int32_t)r->dev_exhaust;
-    s_cfg.dir_pct      = (int32_t)r->dir_pct;
-    s_cfg.ev_x10       = (int32_t)r->ev_x10;
-    s_cfg.y_shift      = (int32_t)r->y_shift;
-    s_cfg.m_shift      = (int32_t)r->m_shift;
-    s_cfg.film_gamma   = (int32_t)r->film_gamma;
+    s_cfg.film_idx         = (int32_t)r->film_idx;
+    s_cfg.print_idx        = (int32_t)r->print_idx;
+    s_cfg.scan_film        = (int32_t)r->scan_film;
+    s_cfg.input_cs         = (int32_t)r->input_cs;
+    s_cfg.gc_mode          = (int32_t)r->gc_mode;
+    s_cfg.grid_mode        = (int32_t)r->grid_mode;
+    s_cfg.film_fmt         = (int32_t)r->film_fmt;
+    s_cfg.grain_cloud      = (int32_t)r->grain_cloud;
+    s_cfg.scatter_pct      = (int32_t)r->scatter_pct;
+    s_cfg.hal_pct          = (int32_t)r->hal_pct;
+    s_cfg.boost_ev_x10     = (int32_t)r->boost_ev_x10;
+    s_cfg.grain_pct        = (int32_t)r->grain_pct;
+    s_cfg.usm_pct          = (int32_t)r->usm_pct;
+    s_cfg.preflash_pct     = (int32_t)r->preflash_pct;
+    s_cfg.dev_exhaust      = (int32_t)r->dev_exhaust;
+    s_cfg.dir_pct          = (int32_t)r->dir_pct;
+    s_cfg.ev_x10           = (int32_t)r->ev_x10;
+    s_cfg.y_shift          = (int32_t)r->y_shift;
+    s_cfg.m_shift          = (int32_t)r->m_shift;
+    s_cfg.print_exp_x10    = (int32_t)r->print_exp_x10;
+    s_cfg.film_gamma       = (int32_t)r->film_gamma;
+    s_cfg.print_gamma      = (int32_t)r->print_gamma;
+    s_cfg.print_gamma_fast = (int32_t)r->print_gamma_fast;
+    s_cfg.print_gamma_slow = (int32_t)r->print_gamma_slow;
+    s_cfg.glare_x100       = (int32_t)r->glare_x100;
+    s_cfg.diff_family      = (int32_t)r->diff_family;
+    s_cfg.diff_strength    = (int32_t)r->diff_strength;
+    s_cfg.diff_scale       = (int32_t)r->diff_scale;
+    s_cfg.diff_warmth      = (int32_t)r->diff_warmth;
     spk_rcp_copy_str(s_cfg.active_recipe, sizeof(s_cfg.active_recipe), r->name);
     cfg_sanitize();
 }
@@ -2419,12 +2701,21 @@ static int rcp_same_recipe(const SpkRecipe *a, const SpkRecipe *b) {
     return spk_rcp_strieq(a->name, b->name) &&
            a->film_idx == b->film_idx && a->print_idx == b->print_idx &&
            a->scan_film == b->scan_film && a->input_cs == b->input_cs &&
-           a->gc_mode == b->gc_mode && a->ev_x10 == b->ev_x10 &&
+           a->gc_mode == b->gc_mode && a->grid_mode == b->grid_mode &&
+           a->film_fmt == b->film_fmt && a->ev_x10 == b->ev_x10 &&
            a->film_gamma == b->film_gamma && a->y_shift == b->y_shift &&
-           a->m_shift == b->m_shift && a->preflash_pct == b->preflash_pct &&
+           a->m_shift == b->m_shift && a->print_exp_x10 == b->print_exp_x10 &&
+           a->print_gamma == b->print_gamma &&
+           a->print_gamma_fast == b->print_gamma_fast &&
+           a->print_gamma_slow == b->print_gamma_slow &&
+           a->preflash_pct == b->preflash_pct &&
            a->dev_exhaust == b->dev_exhaust && a->dir_pct == b->dir_pct &&
-           a->hal_pct == b->hal_pct && a->grain_pct == b->grain_pct &&
-           a->grain_cloud == b->grain_cloud && a->usm_pct == b->usm_pct;
+           a->glare_x100 == b->glare_x100 && a->scatter_pct == b->scatter_pct &&
+           a->hal_pct == b->hal_pct && a->boost_ev_x10 == b->boost_ev_x10 &&
+           a->grain_pct == b->grain_pct && a->grain_cloud == b->grain_cloud &&
+           a->usm_pct == b->usm_pct &&
+           a->diff_family == b->diff_family && a->diff_strength == b->diff_strength &&
+           a->diff_scale == b->diff_scale && a->diff_warmth == b->diff_warmth;
 }
 
 static void rcp_make_unique_name(const char *base, char *out, uint32_t cap) {
@@ -2532,10 +2823,15 @@ static void build_rcp_slot_fname(char *out, uint32_t slot_1based) {
 static const char *const LBL_SCAN[2]  = { "Print", "Slide/Scan" };
 static const char *const LBL_CS[4]    = { "Auto", "V-Log", "sRGB/709", "HLG" };
 static const char *const LBL_GRID[2]  = { "17^3 Fast", "33^3 High" };
-static const char *const LBL_GC[3]    = { "Oklch", "ACES-RGC", "Off" };
+static const char *const LBL_GC[4]    = { "CAM16-UCS", "Oklch", "ACES-RGC", "Off" };
+static const char *const LBL_FMT[4]   = { "16mm Cine", "24mm Half", "35mm FF", "60mm MF" };
 static const char *const LBL_CLOUD[2] = { "Fine 1x", "Cloud 3x3" };
 static const char *const LBL_HSP[4]   = { "Off", "Probe", "SDR-HLG", "HDR-Film" };
 static const char *const LBL_LSB[2]   = { "LSB-first", "MSB-first" };
+static const char *const LBL_DIFF_FAM[5] = {
+    "Off", "Glimmerglass", "Black Pro-Mist", "Pro-Mist", "CineBloom"
+};
+static const char *const LBL_DIFF_STR[5] = { "1/8", "1/4", "1/2", "1", "2" };
 
 static const char *const LBL_FILMS[20] = {
     "Portra 400", "Portra 160", "Portra 800", "Portra800+1", "Portra800+2",
@@ -2548,6 +2844,50 @@ static const char *const LBL_PRINTS[8] = {
     "Portra Endr", "Supra Endr", "Ultra Endr", "Endr Prem",
     "Ektacolor", "Fuji Crystl", "Kodak 2383", "Kodak 2393",
 };
+
+/* Non-intrusive V-Log reminder: Live View HUD badge + toast when V-Log is not enabled */
+static void maybe_warn_not_vlog(void) {
+    if (!s_api || !s_api->ui_toast || !s_cfg.enabled)
+        return;
+    if (!is_camera_vlog_active()) {
+        if (is_camera_hlg_active() && s_cfg.hsp_mode >= SPK_HSP_SDR_HLG)
+            s_api->ui_toast("Note: HLG active (V-Log for JPG)", 2200u);
+        else
+            s_api->ui_toast("Warn: Set Photo Style -> V-Log!", 2600u);
+    }
+}
+
+static void vlog_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
+    (void)ctx;
+    if (!s_api || !s_cfg.enabled || !s_ready)
+        return;
+    if (s_api->ui_is_open && s_api->ui_is_open())
+        return;
+    uint8_t disp_mode = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_DISP_MODE;
+    if (disp_mode == 2u) /* Never draw over Playback */
+        return;
+    if (is_camera_vlog_active())
+        return;
+    if (!s_api->gfx_fill_rrect || !s_api->gfx_draw_text || !s_api->gfx_measure_text)
+        return;
+
+    int is_hlg_hsp = (is_camera_hlg_active() && s_cfg.hsp_mode >= SPK_HSP_SDR_HLG);
+    const char *msg = is_hlg_hsp ? "SPK: HLG 10b (V-Log for JPG)"
+                                 : "! SpektraFilm: Enable V-Log";
+    uint32_t bg_col = is_hlg_hsp ? 0x202020D8u : 0xF0AD14E8u;
+    uint8_t  fg_col = is_hlg_hsp ? S5_UI_COL_WHITE : S5_UI_COL_DARK;
+
+    int32_t tw = s_api->gfx_measure_text(1u, msg);
+    if (tw < 80) tw = 220;
+    int32_t bw = tw + 28;
+    int32_t bh = 34;
+    if (bw > surf_w - 24) bw = surf_w - 24;
+    int32_t bx = (surf_w - bw) / 2;
+    int32_t by = (surf_h >= 600) ? 16 : 10;
+
+    s_api->gfx_fill_rrect(bx, by, bw, bh, 8, bg_col);
+    s_api->gfx_draw_text(bx + 14, by + 6, 1u, fg_col, msg);
+}
 
 /* Generic UI callbacks (ctx points directly to &s_cfg.<field>!) */
 static int32_t cb_get_i32(void *ctx) {
@@ -2563,6 +2903,10 @@ static void cb_set_toggle(void *ctx, int32_t val) {
             rebake_from_ram(eff_cs, SPK_OUT_SRGB);
     }
     sync_liveview_isp();
+    if (s_vlog_hud != S5_UI_INVALID_HANDLE && s_api && s_api->ui_set_hud_visible)
+        (void)s_api->ui_set_hud_visible(s_vlog_hud, s_cfg.enabled ? 1 : 0);
+    if (s_cfg.enabled)
+        maybe_warn_not_vlog();
     if (s_api && s_api->ui_invalidate)
         s_api->ui_invalidate();
 }
@@ -2576,6 +2920,7 @@ static void cb_set_film(void *ctx, int32_t val) {
     s_cfg.active_recipe[0] = '\0'; /* Manual stock switch -> custom (clear recipe tag) */
     save_cfg();
     (void)rebuild_spectral_luts();
+    maybe_warn_not_vlog();
     s_api->ui_invalidate();
 }
 
@@ -2589,19 +2934,25 @@ static void cb_set_spectral(void *ctx, int32_t val) {
 static void cb_set_spatial(void *ctx, int32_t val) {
     if (ctx) *(int32_t *)ctx = val;
     save_cfg();
+    if (s_api && s_api->ui_invalidate)
+        s_api->ui_invalidate();
 }
 
 static void cb_action_rebake(void *ctx) {
     (void)ctx;
     if (rebuild_spectral_luts()) {
-        char msg[48]; uint32_t p = 0u;
-        msg[0] = '\0';
-        str_append(msg, &p, sizeof(msg), "Baked ");
-        str_append_u32(msg, &p, sizeof(msg), s_active_grid);
-        str_append(msg, &p, sizeof(msg), "^3 in ");
-        str_append_u32(msg, &p, sizeof(msg), s_last_bake_ms);
-        str_append(msg, &p, sizeof(msg), "ms");
-        s_api->ui_toast(msg, 1800u);
+        if (!is_camera_vlog_active()) {
+            maybe_warn_not_vlog();
+        } else {
+            char msg[48]; uint32_t p = 0u;
+            msg[0] = '\0';
+            str_append(msg, &p, sizeof(msg), "Baked ");
+            str_append_u32(msg, &p, sizeof(msg), s_active_grid);
+            str_append(msg, &p, sizeof(msg), "^3 in ");
+            str_append_u32(msg, &p, sizeof(msg), s_last_bake_ms);
+            str_append(msg, &p, sizeof(msg), "ms");
+            s_api->ui_toast(msg, 1800u);
+        }
     } else {
         s_api->ui_toast("Missing A:\\SPK\\CORE.SPK", 2200u);
     }
@@ -2629,6 +2980,18 @@ static void fmt_gamma(void *ctx, char *buf, uint32_t cap) {
     str_append_u32(buf, &p, cap, f);
 }
 
+static void fmt_glare(void *ctx, char *buf, uint32_t cap) {
+    int32_t val = cb_get_i32(ctx);
+    if (val < 0) val = 0;
+    uint32_t p = 0u; buf[0] = '\0';
+    str_append_u32(buf, &p, cap, (uint32_t)(val / 100));
+    str_append(buf, &p, cap, ".");
+    uint32_t f = (uint32_t)(val % 100);
+    if (f < 10u) str_append(buf, &p, cap, "0");
+    str_append_u32(buf, &p, cap, f);
+    str_append(buf, &p, cap, "%");
+}
+
 static void fmt_pct(void *ctx, char *buf, uint32_t cap) {
     int32_t val = cb_get_i32(ctx);
     uint32_t p = 0u; buf[0] = '\0';
@@ -2644,21 +3007,78 @@ static void fmt_cc(void *ctx, char *buf, uint32_t cap) {
     str_append(buf, &p, cap, " CC");
 }
 
+static void fmt_diff_warmth(void *ctx, char *buf, uint32_t cap) {
+    int32_t val = cb_get_i32(ctx);
+    uint32_t p = 0u; buf[0] = '\0';
+    if (val > 0) str_append(buf, &p, cap, "+");
+    else if (val < 0) { str_append(buf, &p, cap, "-"); val = -val; }
+    str_append_u32(buf, &p, cap, (uint32_t)(val / 100));
+    str_append(buf, &p, cap, ".");
+    uint32_t f = (uint32_t)(val % 100);
+    if (f < 10u) str_append(buf, &p, cap, "0");
+    str_append_u32(buf, &p, cap, f);
+}
+
+static void fmt_diff_info(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    uint32_t p = 0u; buf[0] = '\0';
+    if (s_cfg.diff_family < 1 || s_cfg.diff_family > 4) {
+        str_append(buf, &p, cap, "Off (No optical filter)");
+        return;
+    }
+    static const char *const TAG[4] = { "Glim", "BPM", "PM", "CB" };
+    int fam = s_cfg.diff_family - 1;
+    int st  = spk_rcp_clamp(s_cfg.diff_strength, 0, 4);
+    float ps    = spk_diff_compute_ps(s_cfg.diff_family, st);
+    float w_eff = spk_diff_effective_warmth(s_cfg.diff_family, s_cfg.diff_warmth);
+    int32_t ps_pct = (int32_t)(ps * 100.0f + 0.5f);
+    int32_t w_i100 = (int32_t)(w_eff * 100.0f + ((w_eff >= 0.0f) ? 0.5f : -0.5f));
+
+    str_append(buf, &p, cap, TAG[fam]);
+    str_append(buf, &p, cap, " ");
+    str_append(buf, &p, cap, LBL_DIFF_STR[st]);
+    str_append(buf, &p, cap, " p=");
+    str_append_i32(buf, &p, cap, ps_pct);
+    str_append(buf, &p, cap, "% W");
+    if (w_i100 >= 0) str_append(buf, &p, cap, "+");
+    else { str_append(buf, &p, cap, "-"); w_i100 = -w_i100; }
+    str_append_u32(buf, &p, cap, (uint32_t)(w_i100 / 100));
+    str_append(buf, &p, cap, ".");
+    uint32_t wf = (uint32_t)(w_i100 % 100);
+    if (wf < 10u) str_append(buf, &p, cap, "0");
+    str_append_u32(buf, &p, cap, wf);
+}
+
+static void fmt_vlog_check(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    uint32_t p = 0u; buf[0] = '\0';
+    if (is_camera_vlog_active()) {
+        str_append(buf, &p, cap, "V-Log ON (Optimal)");
+    } else if (is_camera_hlg_active()) {
+        str_append(buf, &p, cap, "HLG ON (Use V-Log for JPG)");
+    } else {
+        str_append(buf, &p, cap, "! OFF (Set V-Log!)");
+    }
+}
+
 static void fmt_status(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     uint32_t p = 0u; buf[0] = '\0';
     if (!s_core_ok) {
-        str_append(buf, &p, cap, "NO A:\\SPK\\CORE.SPK");
+        str_append(buf, &p, cap, "NO A:\\SPK\\CORE.SPK (v2)");
         return;
     }
     if (!s_ready) {
         str_append(buf, &p, cap, "ERR LOAD STOCK");
         return;
     }
+    if (!is_camera_vlog_active()) {
+        str_append(buf, &p, cap, "!NO-VLOG ");
+    }
     str_append_u32(buf, &p, cap, s_active_grid);
     str_append(buf, &p, cap, "^3 ");
     if (s_last_pipe == 2u) {
-        str_append(buf, &p, cap, "HSP10 ");
+        str_append(buf, &p, cap, "HSP ");
     } else {
         str_append(buf, &p, cap, (s_baked_cs == 0u) ? "VLG " : ((s_baked_cs == 2u) ? "HLG " : "709 "));
     }
@@ -2666,8 +3086,6 @@ static void fmt_status(void *ctx, char *buf, uint32_t cap) {
     str_append_u32(buf, &p, cap, s_cdu_hits);
     str_append(buf, &p, cap, " H=");
     str_append_u32(buf, &p, cap, s_hsp_hits);
-    str_append(buf, &p, cap, " E=");
-    str_append_u32(buf, &p, cap, s_exif_hits);
 }
 
 static void fmt_hsp_info(void *ctx, char *buf, uint32_t cap) {
@@ -2800,10 +3218,14 @@ static void cb_rcp_apply(void *ctx) {
     s_cfg.sel_recipe = idx;
     save_cfg();
     (void)rebuild_spectral_luts();
-    char msg[48]; uint32_t p = 0u; msg[0] = '\0';
-    str_append(msg, &p, sizeof(msg), "Applied: ");
-    str_append_n(msg, &p, sizeof(msg), s_recipes[idx].name, SPK_RCP_NAME_MAX);
-    s_api->ui_toast(msg, 1600u);
+    if (!is_camera_vlog_active()) {
+        maybe_warn_not_vlog();
+    } else {
+        char msg[48]; uint32_t p = 0u; msg[0] = '\0';
+        str_append(msg, &p, sizeof(msg), "Applied: ");
+        str_append_n(msg, &p, sizeof(msg), s_recipes[idx].name, SPK_RCP_NAME_MAX);
+        s_api->ui_toast(msg, 1600u);
+    }
     s_api->ui_invalidate();
 }
 
@@ -3279,6 +3701,46 @@ static void register_ui(void) {
         }
     }
 
+    /* Subpage C: Advanced Darkroom & Chemistry (7 items) */
+    S5UiHandle pg_dk2 = s_api->ui_create_page("More Darkroom", FOURCC_SPKR);
+    if (pg_dk2 != S5_UI_INVALID_HANDLE) {
+        S5UiItemSpec it;
+
+        ui_init_item(&it, 81u, S5_UI_INT, "Print Fast G", &s_cfg.print_gamma_fast);
+        it.int_min = 70; it.int_max = 150; it.int_step = 5; it.int_fast_step = 10;
+        it.set_val = cb_set_spectral; it.format_val = fmt_gamma;
+        s_api->ui_register_item(pg_dk2, &it);
+
+        ui_init_item(&it, 82u, S5_UI_INT, "Print Slow G", &s_cfg.print_gamma_slow);
+        it.int_min = 70; it.int_max = 150; it.int_step = 5; it.int_fast_step = 10;
+        it.set_val = cb_set_spectral; it.format_val = fmt_gamma;
+        s_api->ui_register_item(pg_dk2, &it);
+
+        ui_init_item(&it, 15u, S5_UI_INT, "Preflash", &s_cfg.preflash_pct);
+        it.int_min = 0; it.int_max = 100; it.int_step = 10; it.int_fast_step = 20;
+        it.set_val = cb_set_spectral; it.format_val = fmt_pct;
+        s_api->ui_register_item(pg_dk2, &it);
+
+        ui_init_item(&it, 16u, S5_UI_INT, "Dev Exhaust", &s_cfg.dev_exhaust);
+        it.int_min = 0; it.int_max = 100; it.int_step = 10; it.int_fast_step = 20;
+        it.set_val = cb_set_spectral; it.format_val = fmt_pct;
+        s_api->ui_register_item(pg_dk2, &it);
+
+        ui_init_item(&it, 17u, S5_UI_INT, "DIR Couplers", &s_cfg.dir_pct);
+        it.int_min = 0; it.int_max = 150; it.int_step = 10; it.int_fast_step = 20;
+        it.set_val = cb_set_spectral; it.format_val = fmt_pct;
+        s_api->ui_register_item(pg_dk2, &it);
+
+        ui_init_item(&it, 83u, S5_UI_INT, "Print Glare", &s_cfg.glare_x100);
+        it.int_min = 0; it.int_max = 200; it.int_step = 1; it.int_fast_step = 10;
+        it.set_val = cb_set_spectral; it.format_val = fmt_glare;
+        s_api->ui_register_item(pg_dk2, &it);
+
+        ui_init_item(&it, 5u, S5_UI_ENUM, "Input CS", &s_cfg.input_cs);
+        it.enum_labels = LBL_CS; it.enum_count = 4u; it.set_val = cb_set_spectral;
+        s_api->ui_register_item(pg_dk2, &it);
+    }
+
     /* L2 Tab 2: Stock & Pipeline (7 items) */
     S5UiHandle p1 = s_api->ui_add_l2_tab(l1, "Film Stock");
     if (p1 != S5_UI_INVALID_HANDLE) {
@@ -3300,8 +3762,8 @@ static void register_ui(void) {
         it.enum_labels = LBL_SCAN; it.enum_count = 2u; it.set_val = cb_set_spectral;
         s_api->ui_register_item(p1, &it);
 
-        ui_init_item(&it, 5u, S5_UI_ENUM, "Input CS", &s_cfg.input_cs);
-        it.enum_labels = LBL_CS; it.enum_count = 4u; it.set_val = cb_set_spectral;
+        ui_init_item(&it, 8u, S5_UI_ENUM, "Film Format", &s_cfg.film_fmt);
+        it.enum_labels = LBL_FMT; it.enum_count = 4u; it.set_val = cb_set_spectral;
         s_api->ui_register_item(p1, &it);
 
         ui_init_item(&it, 6u, S5_UI_TOGGLE, "LiveView LUT", &s_cfg.lv_sync);
@@ -3313,7 +3775,7 @@ static void register_ui(void) {
         s_api->ui_register_item(p1, &it);
     }
 
-    /* L2 Tab 2: Darkroom & Enlarger (7 items) */
+    /* L2 Tab 3: Darkroom & Enlarger (7 items) */
     S5UiHandle p2 = s_api->ui_add_l2_tab(l1, "Darkroom");
     if (p2 != S5_UI_INVALID_HANDLE) {
         S5UiItemSpec it;
@@ -3328,6 +3790,16 @@ static void register_ui(void) {
         it.set_val = cb_set_spectral; it.format_val = fmt_gamma;
         s_api->ui_register_item(p2, &it);
 
+        ui_init_item(&it, 18u, S5_UI_INT, "Print Exp EV", &s_cfg.print_exp_x10);
+        it.int_min = -20; it.int_max = 20; it.int_step = 2; it.int_fast_step = 5;
+        it.set_val = cb_set_spectral; it.format_val = fmt_ev;
+        s_api->ui_register_item(p2, &it);
+
+        ui_init_item(&it, 19u, S5_UI_INT, "Print Gamma", &s_cfg.print_gamma);
+        it.int_min = 70; it.int_max = 150; it.int_step = 5; it.int_fast_step = 10;
+        it.set_val = cb_set_spectral; it.format_val = fmt_gamma;
+        s_api->ui_register_item(p2, &it);
+
         ui_init_item(&it, 13u, S5_UI_INT, "Yellow CC", &s_cfg.y_shift);
         it.int_min = -40; it.int_max = 40; it.int_step = 5; it.int_fast_step = 10;
         it.set_val = cb_set_spectral; it.format_val = fmt_cc;
@@ -3338,34 +3810,35 @@ static void register_ui(void) {
         it.set_val = cb_set_spectral; it.format_val = fmt_cc;
         s_api->ui_register_item(p2, &it);
 
-        ui_init_item(&it, 15u, S5_UI_INT, "Preflash", &s_cfg.preflash_pct);
-        it.int_min = 0; it.int_max = 100; it.int_step = 10; it.int_fast_step = 20;
-        it.set_val = cb_set_spectral; it.format_val = fmt_pct;
-        s_api->ui_register_item(p2, &it);
-
-        ui_init_item(&it, 16u, S5_UI_INT, "Dev Exhaust", &s_cfg.dev_exhaust);
-        it.int_min = 0; it.int_max = 100; it.int_step = 10; it.int_fast_step = 20;
-        it.set_val = cb_set_spectral; it.format_val = fmt_pct;
-        s_api->ui_register_item(p2, &it);
-
-        ui_init_item(&it, 17u, S5_UI_INT, "DIR Couplers", &s_cfg.dir_pct);
-        it.int_min = 0; it.int_max = 150; it.int_step = 10; it.int_fast_step = 20;
-        it.set_val = cb_set_spectral; it.format_val = fmt_pct;
-        s_api->ui_register_item(p2, &it);
+        if (pg_dk2 != S5_UI_INVALID_HANDLE) {
+            ui_init_item(&it, 20u, S5_UI_SUBPAGE, "More Darkroom", 0);
+            it.get_val = 0; it.target_page = pg_dk2;
+            s_api->ui_register_item(p2, &it);
+        }
     }
 
-    /* L2 Tab 3: Spatial FX, Grid & Status (7 items) */
-    S5UiHandle p3 = s_api->ui_add_l2_tab(l1, "FX & Grid");
+    /* L2 Tab 4: Optics, Grain & Scanner (7 items) */
+    S5UiHandle p3 = s_api->ui_add_l2_tab(l1, "Optics & FX");
     if (p3 != S5_UI_INVALID_HANDLE) {
         S5UiItemSpec it;
 
-        ui_init_item(&it, 21u, S5_UI_INT, "Halation", &s_cfg.hal_pct);
-        it.int_min = 0; it.int_max = 100; it.int_step = 10; it.int_fast_step = 20;
+        ui_init_item(&it, 28u, S5_UI_INT, "Emul Scatter", &s_cfg.scatter_pct);
+        it.int_min = 0; it.int_max = 200; it.int_step = 10; it.int_fast_step = 25;
         it.set_val = cb_set_spatial; it.format_val = fmt_pct;
         s_api->ui_register_item(p3, &it);
 
+        ui_init_item(&it, 21u, S5_UI_INT, "Halation", &s_cfg.hal_pct);
+        it.int_min = 0; it.int_max = 300; it.int_step = 10; it.int_fast_step = 25;
+        it.set_val = cb_set_spatial; it.format_val = fmt_pct;
+        s_api->ui_register_item(p3, &it);
+
+        ui_init_item(&it, 29u, S5_UI_INT, "Hi-Boost EV", &s_cfg.boost_ev_x10);
+        it.int_min = 0; it.int_max = 60; it.int_step = 5; it.int_fast_step = 10;
+        it.set_val = cb_set_spatial; it.format_val = fmt_ev;
+        s_api->ui_register_item(p3, &it);
+
         ui_init_item(&it, 22u, S5_UI_INT, "Film Grain", &s_cfg.grain_pct);
-        it.int_min = 0; it.int_max = 100; it.int_step = 10; it.int_fast_step = 20;
+        it.int_min = 0; it.int_max = 200; it.int_step = 10; it.int_fast_step = 25;
         it.set_val = cb_set_spatial; it.format_val = fmt_pct;
         s_api->ui_register_item(p3, &it);
 
@@ -3374,27 +3847,28 @@ static void register_ui(void) {
         s_api->ui_register_item(p3, &it);
 
         ui_init_item(&it, 24u, S5_UI_INT, "Scanner USM", &s_cfg.usm_pct);
-        it.int_min = 0; it.int_max = 100; it.int_step = 20; it.int_fast_step = 20;
+        it.int_min = 0; it.int_max = 100; it.int_step = 10; it.int_fast_step = 20;
         it.set_val = cb_set_spatial; it.format_val = fmt_pct;
         s_api->ui_register_item(p3, &it);
 
-        ui_init_item(&it, 25u, S5_UI_ENUM, "LUT Grid", &s_cfg.grid_mode);
-        it.enum_labels = LBL_GRID; it.enum_count = 2u; it.set_val = cb_set_spectral;
-        s_api->ui_register_item(p3, &it);
-
-        ui_init_item(&it, 26u, S5_UI_ENUM, "Gamut Comp", &s_cfg.gc_mode);
-        it.enum_labels = LBL_GC; it.enum_count = 3u; it.set_val = cb_set_spectral;
-        s_api->ui_register_item(p3, &it);
-
         ui_init_item(&it, 27u, S5_UI_INFO, "Status", 0);
+        it.flags |= S5_UI_FLAG_LIVE; it.refresh_ms = 500u;
         it.get_val = 0; it.format_val = fmt_status;
         s_api->ui_register_item(p3, &it);
     }
 
-    /* L2 Tab 5: 10-bit HLG Photo (.HSP / HEVC Main10) Auto Pipeline */
-    S5UiHandle p4 = s_api->ui_add_l2_tab(l1, "HSP 10b");
+    /* L2 Tab 5: Grid, Gamut & 10-bit HLG Photo (.HSP) (7 items) */
+    S5UiHandle p4 = s_api->ui_add_l2_tab(l1, "Grid & HSP");
     if (p4 != S5_UI_INVALID_HANDLE) {
         S5UiItemSpec it;
+
+        ui_init_item(&it, 25u, S5_UI_ENUM, "LUT Grid", &s_cfg.grid_mode);
+        it.enum_labels = LBL_GRID; it.enum_count = 2u; it.set_val = cb_set_spectral;
+        s_api->ui_register_item(p4, &it);
+
+        ui_init_item(&it, 26u, S5_UI_ENUM, "Gamut Comp", &s_cfg.gc_mode);
+        it.enum_labels = LBL_GC; it.enum_count = 4u; it.set_val = cb_set_spectral;
+        s_api->ui_register_item(p4, &it);
 
         ui_init_item(&it, 61u, S5_UI_ENUM, "HSP 10-bit", &s_cfg.hsp_mode);
         it.enum_labels = LBL_HSP; it.enum_count = 4u; it.set_val = cb_set_spatial;
@@ -3411,6 +3885,39 @@ static void register_ui(void) {
         ui_init_item(&it, 64u, S5_UI_INFO, "HSP Info", 0);
         it.get_val = 0; it.format_val = fmt_hsp_info;
         s_api->ui_register_item(p4, &it);
+
+        ui_init_item(&it, 65u, S5_UI_INFO, "V-Log Check", 0);
+        it.flags |= S5_UI_FLAG_LIVE; it.refresh_ms = 500u;
+        it.get_val = 0; it.format_val = fmt_vlog_check;
+        s_api->ui_register_item(p4, &it);
+    }
+
+    /* L2 Tab 6: Optical Diffusion Filters (Glimmerglass, Black Pro-Mist, Pro-Mist, CineBloom) */
+    S5UiHandle p5 = s_api->ui_add_l2_tab(l1, "Diffusion");
+    if (p5 != S5_UI_INVALID_HANDLE) {
+        S5UiItemSpec it;
+
+        ui_init_item(&it, 71u, S5_UI_ENUM, "Filter", &s_cfg.diff_family);
+        it.enum_labels = LBL_DIFF_FAM; it.enum_count = 5u; it.set_val = cb_set_spatial;
+        s_api->ui_register_item(p5, &it);
+
+        ui_init_item(&it, 72u, S5_UI_ENUM, "Strength", &s_cfg.diff_strength);
+        it.enum_labels = LBL_DIFF_STR; it.enum_count = 5u; it.set_val = cb_set_spatial;
+        s_api->ui_register_item(p5, &it);
+
+        ui_init_item(&it, 73u, S5_UI_INT, "Size Scale", &s_cfg.diff_scale);
+        it.int_min = 50; it.int_max = 200; it.int_step = 10; it.int_fast_step = 25;
+        it.set_val = cb_set_spatial; it.format_val = fmt_pct;
+        s_api->ui_register_item(p5, &it);
+
+        ui_init_item(&it, 74u, S5_UI_INT, "Halo Warmth", &s_cfg.diff_warmth);
+        it.int_min = -100; it.int_max = 100; it.int_step = 10; it.int_fast_step = 25;
+        it.set_val = cb_set_spatial; it.format_val = fmt_diff_warmth;
+        s_api->ui_register_item(p5, &it);
+
+        ui_init_item(&it, 75u, S5_UI_INFO, "Filter Info", 0);
+        it.get_val = 0; it.format_val = fmt_diff_info;
+        s_api->ui_register_item(p5, &it);
     }
 }
 
@@ -3421,9 +3928,11 @@ static void register_ui(void) {
 static void spktr_on_deinit(void) {
     s_cfg.enabled = 0;
     s_cfg.lv_sync = 0;
-    s_ready       = 0u;
-    s_beef_ready  = 0u;
-    s_core_ok     = 0u;
+    s_ready           = 0u;
+    s_beef_ready      = 0u;
+    s_core_ok         = 0u;
+    s_opt_cache_valid = 0u;
+    s5_cdu_tracker_reset(&s_cdu_tracker);
     __asm__ volatile("dmb sy" ::: "memory");
 
     /* 1. Drain any in-flight CDU JPEG or 10-bit HSP encode pass */
@@ -3469,7 +3978,11 @@ static void spktr_on_deinit(void) {
         s_w_tid[1]    = 0;
     }
 
-    /* 3. Restore stock Live View ISP 0xBEEF slot pointer and turn off LV LUT */
+    /* 3. Hide V-Log reminder HUD & restore stock Live View ISP 0xBEEF slot pointer */
+    if (s_vlog_hud != S5_UI_INVALID_HANDLE && s_api && s_api->ui_set_hud_visible) {
+        (void)s_api->ui_set_hud_visible(s_vlog_hud, 0);
+        s_vlog_hud = S5_UI_INVALID_HANDLE;
+    }
     sync_liveview_isp();
 
     /* 4. Release managed DRAM heap block (~318 KB) cleanly */
@@ -3527,7 +4040,22 @@ int s5_plugin_init(const S5CoreApi *api) {
     (void)rcp_load_library_sd(1);
     register_ui();
 
-    api->log_str("[spktr] SpektraFilm engine init ok\n");
+    /* Register Live View V-Log reminder HUD (auto-hides in Playback, Menu, or when V-Log is ON) */
+    if (api->ui_register_hud && api->ui_set_hud_visible) {
+        S5UiHudSpec hud;
+        hud.plugin_fourcc = FOURCC_SPKR;
+        hud.name          = "SPK_VLOG";
+        hud.refresh_ms    = 500u;
+        hud.reserved      = 0u;
+        hud.ctx           = 0;
+        hud.on_render     = vlog_hud_render;
+        hud.on_key        = 0;
+        s_vlog_hud = api->ui_register_hud(&hud);
+        if (s_vlog_hud != S5_UI_INVALID_HANDLE)
+            (void)api->ui_set_hud_visible(s_vlog_hud, s_cfg.enabled ? 1 : 0);
+    }
+
+    api->log_str("[spktr] SpektraFilm v2 engine init ok\n");
     api->trace_push('S');
     return 0;
 }

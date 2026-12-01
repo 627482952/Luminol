@@ -6,6 +6,7 @@
 
 /* ============================================================================
  * 10-bit HLG Photo (.HSP / HEVC Main10) 8+2 Split-Plane 4:2:0 Engine
+ * Full Physical Parity with upstream andreavolpato/spektrafilm
  *
  * Firmware-verified on Panasonic Lumix DC-S5 (MC801 V2.9) 07_postboot3.bin:
  *   - Dispatch hook: 0x078D3DC8 (ScoCmd_EncodeYcToHlg encoder entry)
@@ -93,9 +94,7 @@ static inline uint32_t spk_clamp_u10_i32(int32_t v) {
 #endif
 }
 
-/* Auto-detect whether C_MSB plane uses unsigned 0x80-centered or Milbeaut signed 0x00-centered chroma.
- * Across 64 samples of any natural image, >90% of unsigned chroma falls in [64..191],
- * whereas Milbeaut signed chroma clusters near 0 (0..45 and 210..255). */
+/* Auto-detect whether C_MSB plane uses unsigned 0x80-centered or Milbeaut signed 0x00-centered chroma. */
 static inline uint8_t spk_hsp_detect_c_signed(const uint8_t *c_msb, uint32_t w, uint32_t c_h, uint32_t msb_s) {
     uint32_t in_mid = 0u;
     uint32_t total = 0u;
@@ -177,179 +176,430 @@ static inline uint32_t spk_lut33_eval_u10_y(const uint32_t *p_uv, uint32_t y10,
     return (v0 * (32u - w1) + v1 * (w1 - w2) + v2 * (w2 - w3) + v3 * w3 + 16u) >> 5;
 }
 
-/* Extract specular highlight energy from 10-bit HLG (MSB planes, 4:2:0, BT.2020) into s_hal_buf.
- * Operates in parallel across 3 cores on disjoint pyramid rows [by0..by1). */
-static void spk_hal_extract_rows_hsp(uint8_t hal_buf[SPK_HAL_H][SPK_HAL_W][3],
-                                     uint32_t ym_va, uint32_t cm_va,
-                                     uint32_t w, uint32_t h, uint32_t msb_s,
-                                     int c_is_signed, uint32_t by0, uint32_t by1,
-                                     int32_t thresh_y8) {
-    for (uint32_t by = by0; by < by1 && by < SPK_HAL_H; ++by) {
-        uint32_t sy_base = (by * h) / SPK_HAL_H;
-        uint32_t sy_step = h / (SPK_HAL_H * 2u);
-        if (sy_step < 1u) sy_step = 1u;
-        uint32_t sy0 = sy_base;
-        uint32_t sy1 = (sy_base + sy_step < h) ? (sy_base + sy_step) : sy_base;
+/* Full-block Linear Irradiance area-average downsample from 10-bit HLG (MSB planes, BT.2020).
+ * Converts linear BT.2020 RGB -> Film Emulsion Raw if plan->use_raw_mat != 0.
+ * Operates in parallel across 3 cores on disjoint optical rows [by0..by1). */
+static void spk_opt_extract_rows_hsp10(const SpkOptPlan *plan,
+                                       float *opt_r, float *opt_g, float *opt_b,
+                                       uint32_t ym_va, uint32_t cm_va,
+                                       uint32_t w, uint32_t h, uint32_t msb_s,
+                                       int c_is_signed, const float dec_u8_hlg[256],
+                                       uint32_t by0, uint32_t by1) {
+    uint32_t ow = plan->opt_w;
+    uint32_t oh = plan->opt_h;
+    int use_mat = (plan->use_raw_mat != 0u);
+    uint32_t step_y = (h / oh >= 4u) ? 2u : 1u;
+    uint32_t step_x = 2u;
 
-        const uint8_t *yr0 = (const uint8_t *)(uintptr_t)(ym_va + sy0 * msb_s);
-        const uint8_t *yr1 = (const uint8_t *)(uintptr_t)(ym_va + sy1 * msb_s);
-        const uint8_t *cr0 = (const uint8_t *)(uintptr_t)(cm_va + (sy0 >> 1) * msb_s);
-        const uint8_t *cr1 = (const uint8_t *)(uintptr_t)(cm_va + (sy1 >> 1) * msb_s);
+    for (uint32_t by = by0; by < by1 && by < oh; ++by) {
+        uint32_t sy0 = (by * h) / oh;
+        uint32_t sy1 = ((by + 1u) * h) / oh;
+        if (sy1 <= sy0) sy1 = sy0 + 1u;
+        if (sy1 > h) sy1 = h;
+        uint32_t row_off = by * ow;
 
-        for (uint32_t bx = 0u; bx < SPK_HAL_W; ++bx) {
-            uint32_t sx0 = ((bx * w) / SPK_HAL_W) & ~1u;
-            uint32_t sx1 = (sx0 + (w / (SPK_HAL_W * 2u))) & ~1u;
-            if (sx1 >= w) sx1 = sx0;
+        for (uint32_t bx = 0u; bx < ow; ++bx) {
+            uint32_t sx0 = ((bx * w) / ow) & ~1u;
+            uint32_t sx1 = (((bx + 1u) * w) / ow + 1u) & ~1u;
+            if (sx1 <= sx0) sx1 = sx0 + 2u;
+            if (sx1 > w) sx1 = w;
 
-            int32_t acc_r = 0, acc_g = 0, acc_b = 0;
-            const uint8_t *ys_p[2] = { yr0, yr1 };
-            const uint8_t *cs_p[2] = { cr0, cr1 };
-            uint32_t       xs_p[2] = { sx0, sx1 };
-            for (uint32_t ry = 0u; ry < 2u; ++ry) {
-                for (uint32_t rx = 0u; rx < 2u; ++rx) {
-                    uint32_t sx = xs_p[rx];
-                    int32_t yv = (int32_t)ys_p[ry][sx];
-                    if (yv <= thresh_y8) continue;
-                    int32_t cb = c_is_signed ? (int32_t)(int8_t)cs_p[ry][sx]
-                                             : ((int32_t)cs_p[ry][sx] - 128);
-                    int32_t cr = c_is_signed ? (int32_t)(int8_t)cs_p[ry][sx + 1u]
-                                             : ((int32_t)cs_p[ry][sx + 1u] - 128);
+            float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+            uint32_t cnt = 0u;
+            for (uint32_t sy = sy0; sy < sy1; sy += step_y) {
+                const uint8_t *yr = (const uint8_t *)(uintptr_t)(ym_va + sy * msb_s);
+                const uint8_t *cr = (const uint8_t *)(uintptr_t)(cm_va + (sy >> 1) * msb_s);
+                for (uint32_t sx = sx0; sx < sx1; sx += step_x) {
+                    int32_t yv = (int32_t)yr[sx];
+                    int32_t cb = c_is_signed ? (int32_t)(int8_t)cr[sx]
+                                             : ((int32_t)cr[sx] - 128);
+                    int32_t cv = c_is_signed ? (int32_t)(int8_t)cr[sx + 1u]
+                                             : ((int32_t)cr[sx + 1u] - 128);
                     /* BT.2020 NCL fast integer RGB */
-                    int32_t r = yv + ((378 * cr) >> 8);
-                    int32_t g = yv - ((42 * cb + 146 * cr) >> 8);
-                    int32_t b = yv + ((482 * cb) >> 8);
-                    int32_t er = r - thresh_y8;
-                    int32_t eg = g - thresh_y8;
-                    int32_t eb = b - thresh_y8;
-                    /* HLG specular range above 215 spans 40 codes (vs 67 in V-Log); >> 3 normalizes to 0..200 */
-                    if (er > 0) acc_r += (er * er) >> 3;
-                    if (eg > 0) acc_g += (eg * eg) >> 3;
-                    if (eb > 0) acc_b += (eb * eb) >> 3;
+                    uint32_t r = spk_clamp_u8_i32(yv + ((378 * cv + 128) >> 8));
+                    uint32_t g = spk_clamp_u8_i32(yv - ((42 * cb + 146 * cv + 128) >> 8));
+                    uint32_t b = spk_clamp_u8_i32(yv + ((482 * cb + 128) >> 8));
+                    sr += dec_u8_hlg[r];
+                    sg += dec_u8_hlg[g];
+                    sb += dec_u8_hlg[b];
+                    cnt++;
                 }
             }
-            hal_buf[by][bx][0] = spk_clamp_u8_i32(acc_r >> 2);
-            hal_buf[by][bx][1] = spk_clamp_u8_i32(acc_g >> 2);
-            hal_buf[by][bx][2] = spk_clamp_u8_i32(acc_b >> 2);
+            float inv = (cnt > 0u) ? (1.0f / (float)cnt) : 0.0f;
+            float r_avg = sr * inv;
+            float g_avg = sg * inv;
+            float b_avg = sb * inv;
+            if (use_mat) {
+                spk_mat3_mul_clamp0(plan->film_raw_mat, r_avg, g_avg, b_avg,
+                                    &r_avg, &g_avg, &b_avg);
+            }
+            opt_r[row_off + bx] = r_avg;
+            opt_g[row_off + bx] = g_avg;
+            opt_b[row_off + bx] = b_avg;
         }
     }
 }
 
-/* Bilinear sample from 200x134x3 halation pyramid -> BT.2020 10-bit (dY, dCb, dCr) */
-static inline void spk_hal_sample_u10(const uint8_t hal_buf[SPK_HAL_H][SPK_HAL_W][3],
-                                      uint32_t by0, uint32_t by1, uint32_t wy0, uint32_t wy1,
-                                      uint32_t fx_q16, const uint16_t hal_w_q8[3],
-                                      int32_t *out_dy, int32_t *out_dcb, int32_t *out_dcr) {
-    uint32_t bx0 = fx_q16 >> 16;
-    uint32_t bx1 = (bx0 + 1u < SPK_HAL_W) ? (bx0 + 1u) : bx0;
-    uint32_t wx1 = (fx_q16 >> 8) & 0xFFu;
-    uint32_t wx0 = 256u - wx1;
-
-    const uint8_t *p00 = hal_buf[by0][bx0];
-    const uint8_t *p01 = hal_buf[by0][bx1];
-    const uint8_t *p10 = hal_buf[by1][bx0];
-    const uint8_t *p11 = hal_buf[by1][bx1];
-
-    uint32_t hr = ((p00[0] * wx0 + p01[0] * wx1) * wy0 + (p10[0] * wx0 + p11[0] * wx1) * wy1) >> 16;
-    uint32_t hg = ((p00[1] * wx0 + p01[1] * wx1) * wy0 + (p10[1] * wx0 + p11[1] * wx1) * wy1) >> 16;
-    uint32_t hb = ((p00[2] * wx0 + p01[2] * wx1) * wy0 + (p10[2] * wx0 + p11[2] * wx1) * wy1) >> 16;
-
-    if ((hr | hg | hb) == 0u) {
-        *out_dy = 0; *out_dcb = 0; *out_dcr = 0;
-        return;
+/* Decode 10-bit BT.2020 HLG pixel -> Linear -> Film Emulsion Raw -> Boost */
+static inline void spk_opt_decode_px_u10(int32_t yv, int32_t dr_c, int32_t dg_c, int32_t db_c,
+                                         const SpkOptPlan *plan, const float dec_u10[1024],
+                                         float out_e[3]) {
+    float r = dec_u10[spk_clamp_u10_i32(yv + dr_c)];
+    float g = dec_u10[spk_clamp_u10_i32(yv - dg_c)];
+    float b = dec_u10[spk_clamp_u10_i32(yv + db_c)];
+    if (plan->use_raw_mat) {
+        spk_mat3_mul_clamp0(plan->film_raw_mat, r, g, b, &r, &g, &b);
     }
-
-    /* Scale 8-bit pyramid glow to 10-bit domain (x4) */
-    int32_t dr = (int32_t)((hr * hal_w_q8[0]) >> 6);
-    int32_t dg = (int32_t)((hg * hal_w_q8[1]) >> 6);
-    int32_t db = (int32_t)((hb * hal_w_q8[2]) >> 6);
-
-    /* BT.2020 NCL RGB -> YCbCr delta */
-    *out_dy  = (67 * dr + 174 * dg + 15 * db) >> 8;
-    *out_dcb = (-36 * dr - 92 * dg + 128 * db) >> 8;
-    *out_dcr = (128 * dr - 118 * dg - 10 * db) >> 8;
+    if (plan->boost_active) {
+        r = spk_boost_scalar(r, plan);
+        g = spk_boost_scalar(g, plan);
+        b = spk_boost_scalar(b, plan);
+    }
+    out_e[0] = r;
+    out_e[1] = g;
+    out_e[2] = b;
 }
 
-/* 10-bit silver-halide luma grain envelope (Q8 in 0..256): peaks in midtones (Y10 ~ 400..560) */
-static inline int32_t spk_grain_env10_q8(uint32_t y10) {
-    uint32_t y8 = y10 >> 2;
-    uint32_t t = (y8 * (268u - y8)) >> 6;
-    return (t > 256u) ? 256 : (int32_t)t;
+/* Encode Film Emulsion Raw -> Linear BT.2020 -> 10-bit HLG [0..1023] */
+static inline void spk_opt_encode_px_u10(float er, float eg, float eb,
+                                         const SpkOptPlan *plan,
+                                         float *out_r, float *out_g, float *out_b) {
+    if (plan->use_raw_mat) {
+        spk_mat3_mul_clamp0(plan->film_raw_inv, er, eg, eb, &er, &eg, &eb);
+    }
+    *out_r = spk_encode_hlg(er) * 1023.0f;
+    *out_g = spk_encode_hlg(eg) * 1023.0f;
+    *out_b = spk_encode_hlg(eb) * 1023.0f;
 }
 
-/* Process a 2-row (pair) 4:2:0 10-bit 8+2 Split-Plane band (4 pixels wide per step!).
- * Fuses: Pre-LUT 10-bit Halation -> 33^3 Packed 10:10:10 Tetrahedral LUT -> 10-bit Grain & USM.
- * Stack footprint < 256 B (strictly Gate 3 <= 1024 B safe!). */
-static void spk_hsp_process_rowpair(uint8_t *ym0, uint8_t *ym1, uint8_t *cm,
-                                    uint8_t *yl0, uint8_t *yl1, uint8_t *cl,
-                                    uint32_t w, uint32_t row0, uint32_t h,
-                                    const uint32_t *lut33_u10,
-                                    int c_is_signed, int msb_first,
-                                    int do_hal, const uint8_t hal_buf[SPK_HAL_H][SPK_HAL_W][3],
-                                    const uint16_t hal_w_q8[3],
-                                    int32_t grain_amp, int grain_3x3, int32_t usm_q8,
-                                    uint32_t seed_base,
-                                    int8_t *prev_noise, uint8_t *prev_y, int has_prev) {
-    /* Halation vertical bilinear coords for this row pair */
-    uint32_t by0 = 0u, by1 = 0u, wy0 = 256u, wy1 = 0u, dx_q8 = 0u, fx_q16 = 0u;
-    if (do_hal) {
-        uint32_t fy_q8 = (h > 1u) ? ((row0 * ((SPK_HAL_H - 1u) << 8)) / (h - 1u)) : 0u;
-        by0 = fy_q8 >> 8;
-        by1 = (by0 + 1u < SPK_HAL_H) ? (by0 + 1u) : by0;
-        wy1 = fy_q8 & 0xFFu;
-        wy0 = 256u - wy1;
-        dx_q8 = (w > 1u) ? (((SPK_HAL_W - 1u) << 16) / (w - 1u)) : 0u;
+/* Exact 10-bit BT.2020 HLG Emulsion-Space Optical Injection on one 2x2 block (direct path) */
+static inline void spk_opt_apply_block_u10(uint32_t *y00, uint32_t *y01,
+                                           uint32_t *y10, uint32_t *y11,
+                                           uint32_t *cb10, uint32_t *cr10,
+                                           const SpkOptPlan *plan,
+                                           float ara, float aga, float aba,
+                                           float arb, float agb, float abb,
+                                           const float dec_u10[1024]) {
+    int32_t cb = (int32_t)(*cb10) - 512;
+    int32_t cr = (int32_t)(*cr10) - 512;
+    int32_t dr_c = (378 * cr + 128) >> 8;
+    int32_t dg_c = (42 * cb + 146 * cr + 128) >> 8;
+    int32_t db_c = (482 * cb + 128) >> 8;
+
+    float c0r = plan->direct_m[0] + plan->hf_k[0][0];
+    float c0g = plan->direct_m[1] + plan->hf_k[1][0];
+    float c0b = plan->direct_m[2] + plan->hf_k[2][0];
+
+    uint32_t *ys[4] = { y00, y01, y10, y11 };
+    float r_sum = 0.0f, g_sum = 0.0f, b_sum = 0.0f;
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        float e[3];
+        spk_opt_decode_px_u10((int32_t)(*ys[k]), dr_c, dg_c, db_c, plan, dec_u10, e);
+        float ar = (k < 2u) ? ara : arb;
+        float ag = (k < 2u) ? aga : agb;
+        float ab = (k < 2u) ? aba : abb;
+        float ro, go, bo;
+        spk_opt_encode_px_u10(c0r * e[0] + ar, c0g * e[1] + ag, c0b * e[2] + ab,
+                              plan, &ro, &go, &bo);
+        *ys[k] = spk_clamp_u10_i32((int32_t)(0.262700f * ro + 0.678000f * go + 0.059300f * bo + 0.5f));
+        r_sum += ro; g_sum += go; b_sum += bo;
+    }
+    float rm = 0.25f * r_sum;
+    float gm = 0.25f * g_sum;
+    float bm = 0.25f * b_sum;
+    *cb10 = spk_clamp_u10_i32((int32_t)(-0.139630f * rm - 0.360370f * gm + 0.500000f * bm + 512.5f));
+    *cr10 = spk_clamp_u10_i32((int32_t)( 0.500000f * rm - 0.459786f * gm - 0.040214f * bm + 512.5f));
+}
+
+/* Unpack a 2x2 block at even column xo from unmodified 10-bit 8+2 planes into Film Raw + Boost */
+static inline void spk_hsp_decode_pair_u10(const uint8_t *ym0, const uint8_t *ym1, const uint8_t *cm,
+                                           const uint8_t *yl0, const uint8_t *yl1, const uint8_t *cl,
+                                           uint32_t xo, int c_is_signed, int msb_first,
+                                           const SpkOptPlan *plan, const float dec_u10[1024],
+                                           float a0[3], float a1[3], float b0[3], float b1[3]) {
+    uint32_t lx  = xo >> 2;
+    uint32_t ci  = (xo & 2u);
+    uint32_t yl0_u[4], yl1_u[4], cl_u[4];
+    spk_unpack_lsb4(yl0[lx], msb_first, yl0_u);
+    spk_unpack_lsb4(yl1[lx], msb_first, yl1_u);
+    spk_unpack_lsb4(cl[lx],  msb_first, cl_u);
+
+    uint32_t cb_m = c_is_signed ? (uint32_t)(cm[xo] ^ 0x80u) : (uint32_t)cm[xo];
+    uint32_t cr_m = c_is_signed ? (uint32_t)(cm[xo + 1u] ^ 0x80u) : (uint32_t)cm[xo + 1u];
+    int32_t cb = (int32_t)((cb_m << 2) | cl_u[ci]) - 512;
+    int32_t cr = (int32_t)((cr_m << 2) | cl_u[ci + 1u]) - 512;
+    int32_t dr_c = (378 * cr + 128) >> 8;
+    int32_t dg_c = (42 * cb + 146 * cr + 128) >> 8;
+    int32_t db_c = (482 * cb + 128) >> 8;
+
+    int32_t y00 = (int32_t)(((uint32_t)ym0[xo]      << 2) | yl0_u[ci]);
+    int32_t y01 = (int32_t)(((uint32_t)ym0[xo + 1u] << 2) | yl0_u[ci + 1u]);
+    int32_t y10 = (int32_t)(((uint32_t)ym1[xo]      << 2) | yl1_u[ci]);
+    int32_t y11 = (int32_t)(((uint32_t)ym1[xo + 1u] << 2) | yl1_u[ci + 1u]);
+
+    spk_opt_decode_px_u10(y00, dr_c, dg_c, db_c, plan, dec_u10, a0);
+    spk_opt_decode_px_u10(y01, dr_c, dg_c, db_c, plan, dec_u10, a1);
+    spk_opt_decode_px_u10(y10, dr_c, dg_c, db_c, plan, dec_u10, b0);
+    spk_opt_decode_px_u10(y11, dr_c, dg_c, db_c, plan, dec_u10, b1);
+}
+
+/* Post-LUT 10-bit Symmetric 5-Tap USM [1,4,6,4,1]/16 + Coordinate-Hashed 3x3 Dye-Cloud Grain.
+ * Completely stateless, zero strip seams, zero asymmetric avg00/01/10/11 bias, stack < 128 B! */
+static void spk_hsp_post_row_u10(uint8_t *ym, uint8_t *yl, uint8_t *cm, uint8_t *cl,
+                                 int do_chroma, uint32_t w, uint32_t phys_row,
+                                 int c_is_signed, int msb_first,
+                                 const uint8_t *grain_y_sig,
+                                 const uint8_t *grain_cb_sig,
+                                 const uint8_t *grain_cr_sig,
+                                 int32_t grain_scale_pct, int grain_3x3,
+                                 int32_t usm_q8, uint32_t seed_base) {
+    uint32_t w4 = w & ~3u;
+    if (w4 < 4u) return;
+
+    /* 1. Exact symmetric 5-tap horizontal Gaussian [1, 4, 6, 4, 1]/16 USM in native 10-bit */
+    if (usm_q8 > 0) {
+        uint32_t lsb0[4];
+        spk_unpack_lsb4(yl[0], msb_first, lsb0);
+        int32_t cur[4] = {
+            (int32_t)(((uint32_t)ym[0] << 2) | lsb0[0]),
+            (int32_t)(((uint32_t)ym[1] << 2) | lsb0[1]),
+            (int32_t)(((uint32_t)ym[2] << 2) | lsb0[2]),
+            (int32_t)(((uint32_t)ym[3] << 2) | lsb0[3]),
+        };
+        int32_t ym1 = cur[0];
+        int32_t ym2 = cur[1];
+
+        for (uint32_t x = 0u; x < w4; x += 4u) {
+            uint32_t lx = x >> 2;
+            int32_t nxt[4];
+            if (x + 4u < w4) {
+                uint32_t lsb_n[4];
+                spk_unpack_lsb4(yl[lx + 1u], msb_first, lsb_n);
+                nxt[0] = (int32_t)(((uint32_t)ym[x + 4u] << 2) | lsb_n[0]);
+                nxt[1] = (int32_t)(((uint32_t)ym[x + 5u] << 2) | lsb_n[1]);
+                nxt[2] = (int32_t)(((uint32_t)ym[x + 6u] << 2) | lsb_n[2]);
+                nxt[3] = (int32_t)(((uint32_t)ym[x + 7u] << 2) | lsb_n[3]);
+            } else {
+                /* Reflect right boundary */
+                nxt[0] = cur[3];
+                nxt[1] = cur[2];
+                nxt[2] = cur[1];
+                nxt[3] = cur[0];
+            }
+
+            int32_t b0 = (ym2    + 4 * ym1    + 6 * cur[0] + 4 * cur[1] + cur[2] + 8) >> 4;
+            int32_t b1 = (ym1    + 4 * cur[0] + 6 * cur[1] + 4 * cur[2] + cur[3] + 8) >> 4;
+            int32_t b2 = (cur[0] + 4 * cur[1] + 6 * cur[2] + 4 * cur[3] + nxt[0] + 8) >> 4;
+            int32_t b3 = (cur[1] + 4 * cur[2] + 6 * cur[3] + 4 * nxt[0] + nxt[1] + 8) >> 4;
+
+            uint32_t o0 = spk_clamp_u10_i32(cur[0] + (((cur[0] - b0) * usm_q8 + 128) >> 8));
+            uint32_t o1 = spk_clamp_u10_i32(cur[1] + (((cur[1] - b1) * usm_q8 + 128) >> 8));
+            uint32_t o2 = spk_clamp_u10_i32(cur[2] + (((cur[2] - b2) * usm_q8 + 128) >> 8));
+            uint32_t o3 = spk_clamp_u10_i32(cur[3] + (((cur[3] - b3) * usm_q8 + 128) >> 8));
+
+            ym[x]      = (uint8_t)(o0 >> 2);
+            ym[x + 1u] = (uint8_t)(o1 >> 2);
+            ym[x + 2u] = (uint8_t)(o2 >> 2);
+            ym[x + 3u] = (uint8_t)(o3 >> 2);
+            yl[lx]     = spk_pack_lsb4(o0 & 3u, o1 & 3u, o2 & 3u, o3 & 3u, msb_first);
+
+            ym2 = cur[2]; ym1 = cur[3];
+            cur[0] = nxt[0]; cur[1] = nxt[1]; cur[2] = nxt[2]; cur[3] = nxt[3];
+        }
     }
 
-    uint32_t st0 = seed_base ^ (row0 * 2654435761u) ^ 0x9E3779B9u;
-    uint32_t st1 = seed_base ^ ((row0 + 1u) * 2654435761u) ^ 0x9E3779B9u;
-    if (st0 == 0u) st0 = 0x12345678u;
-    if (st1 == 0u) st1 = 0x87654321u;
+    /* 2. Deterministic Physical 10-bit Silver-Halide Dye-Cloud Grain (>> 18 = 4x 8-bit >> 20) */
+    if (grain_scale_pct <= 0) return;
+    if (grain_scale_pct > 400) grain_scale_pct = 400;
 
-    int32_t n_prev0 = 0, n_prev1 = 0;
-    int32_t left0 = 0, left1 = 0;
-    int can_post = (w <= SPK_MAX_ROW_W) && (grain_amp > 0 || usm_q8 > 0);
+    int32_t scale_k = grain_3x3
+                    ? ((grain_scale_pct * 209 + 50) / 100)
+                    : ((grain_scale_pct * 1254 + 50) / 100);
 
-    /* Process 4 pixels wide x 2 rows high per iteration (= 1 Y_LSB byte/row + 1 C_LSB byte!) */
-    for (uint32_t x = 0u; x + 4u <= w; x += 4u) {
+    uint32_t seed_y = seed_base ^ 0x9E3779B9u;
+    int32_t c_m1 = grain_3x3 ? spk_hash_col3(seed_y, 0xFFFFFFFFu, phys_row) : 0;
+    int32_t c_0  = grain_3x3 ? spk_hash_col3(seed_y, 0u, phys_row) : 0;
+
+    for (uint32_t x = 0u; x < w4; x += 4u) {
         uint32_t lx = x >> 2;
-        uint32_t yl0_u[4], yl1_u[4], cl_u[4];
-        spk_unpack_lsb4(yl0[lx], msb_first, yl0_u);
-        spk_unpack_lsb4(yl1[lx], msb_first, yl1_u);
-        spk_unpack_lsb4(cl[lx],  msb_first, cl_u);
+        uint32_t lsb[4], out_l[4];
+        spk_unpack_lsb4(yl[lx], msb_first, lsb);
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            uint32_t xi = x + k;
+            int32_t g;
+            if (grain_3x3) {
+                int32_t c_p1 = spk_hash_col3(seed_y, xi + 1u, phys_row);
+                g = c_m1 + 2 * c_0 + c_p1;
+                c_m1 = c_0; c_0 = c_p1;
+            } else {
+                g = spk_hash_tri(seed_y, xi, phys_row);
+            }
+            uint32_t y10  = ((uint32_t)ym[xi] << 2) | lsb[k];
+            uint32_t y8   = y10 >> 2;
+            int32_t sig_y = grain_y_sig ? (int32_t)grain_y_sig[y8]
+                                        : ((spk_grain_env_q8(y8) * 100) >> 8);
+            int32_t dy    = (g * sig_y * scale_k + 131072) >> 18;
+            uint32_t oy   = spk_clamp_u10_i32((int32_t)y10 + dy);
+            ym[xi]        = (uint8_t)(oy >> 2);
+            out_l[k]      = oy & 3u;
+        }
+        yl[lx] = spk_pack_lsb4(out_l[0], out_l[1], out_l[2], out_l[3], msb_first);
+    }
 
-        uint32_t out_yl0[4], out_yl1[4], out_cl[4];
+    if (do_chroma && cm && cl) {
+        uint32_t seed_cb = seed_base ^ 0x51F15E11u;
+        uint32_t seed_cr = seed_base ^ 0xA2D37B4Du;
+        uint32_t cy      = phys_row >> 1;
+        int32_t cb_m1 = grain_3x3 ? spk_hash_col3(seed_cb, 0xFFFFFFFFu, cy) : 0;
+        int32_t cb_0  = grain_3x3 ? spk_hash_col3(seed_cb, 0u, cy) : 0;
+        int32_t cr_m1 = grain_3x3 ? spk_hash_col3(seed_cr, 0xFFFFFFFFu, cy) : 0;
+        int32_t cr_0  = grain_3x3 ? spk_hash_col3(seed_cr, 0u, cy) : 0;
 
-        /* Two 2x2 chroma blocks: sub=0 covers [x+0, x+1], sub=1 covers [x+2, x+3] */
+        for (uint32_t x = 0u; x < w4; x += 4u) {
+            uint32_t lx = x >> 2;
+            uint32_t cl_u[4], out_cl[4];
+            spk_unpack_lsb4(cl[lx], msb_first, cl_u);
+            for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                uint32_t xo = x + sub * 2u;
+                uint32_t cx = xo >> 1;
+                uint32_t ci = sub * 2u;
+                int32_t g_cb, g_cr;
+                if (grain_3x3) {
+                    int32_t cb_p1 = spk_hash_col3(seed_cb, cx + 1u, cy);
+                    int32_t cr_p1 = spk_hash_col3(seed_cr, cx + 1u, cy);
+                    g_cb = cb_m1 + 2 * cb_0 + cb_p1;
+                    g_cr = cr_m1 + 2 * cr_0 + cr_p1;
+                    cb_m1 = cb_0; cb_0 = cb_p1;
+                    cr_m1 = cr_0; cr_0 = cr_p1;
+                } else {
+                    g_cb = spk_hash_tri(seed_cb, cx, cy);
+                    g_cr = spk_hash_tri(seed_cr, cx, cy);
+                }
+
+                uint32_t y8     = ((uint32_t)ym[xo] + (uint32_t)ym[xo + 1u]) >> 1;
+                int32_t sig_cb  = grain_cb_sig ? (int32_t)grain_cb_sig[y8]
+                                               : ((spk_grain_env_q8(y8) * 32) >> 8);
+                int32_t sig_cr  = grain_cr_sig ? (int32_t)grain_cr_sig[y8]
+                                               : ((spk_grain_env_q8(y8) * 20) >> 8);
+                uint32_t cb_m = c_is_signed ? (uint32_t)(cm[xo] ^ 0x80u) : (uint32_t)cm[xo];
+                uint32_t cr_m = c_is_signed ? (uint32_t)(cm[xo + 1u] ^ 0x80u) : (uint32_t)cm[xo + 1u];
+                uint32_t cb10 = (cb_m << 2) | cl_u[ci];
+                uint32_t cr10 = (cr_m << 2) | cl_u[ci + 1u];
+
+                int32_t dcb = (g_cb * sig_cb * scale_k + 131072) >> 18;
+                int32_t dcr = (g_cr * sig_cr * scale_k + 131072) >> 18;
+                uint32_t ocb = spk_clamp_u10_i32((int32_t)cb10 + dcb);
+                uint32_t ocr = spk_clamp_u10_i32((int32_t)cr10 + dcr);
+
+                uint8_t ocb_m = (uint8_t)(ocb >> 2);
+                uint8_t ocr_m = (uint8_t)(ocr >> 2);
+                cm[xo]         = c_is_signed ? (uint8_t)(ocb_m ^ 0x80u) : ocb_m;
+                cm[xo + 1u]    = c_is_signed ? (uint8_t)(ocr_m ^ 0x80u) : ocr_m;
+                out_cl[ci]     = ocb & 3u;
+                out_cl[ci + 1u] = ocr & 3u;
+            }
+            cl[lx] = spk_pack_lsb4(out_cl[0], out_cl[1], out_cl[2], out_cl[3], msb_first);
+        }
+    }
+}
+
+/* Evaluate 5-tap HF + LR additive field for one 10-bit 2-pixel pair from rolling window w[6][3] */
+static SPK_NOINLINE void spk_opt_eval_hf_pair_u10(const SpkOptPlan *plan,
+                                                  const float w[6][3],
+                                                  float ar, float ag, float ab,
+                                                  uint32_t *y_out0, uint32_t *y_out1,
+                                                  float *r_sum, float *g_sum, float *b_sum) {
+    float c0r = plan->direct_m[0] + plan->hf_k[0][0];
+    float c0g = plan->direct_m[1] + plan->hf_k[1][0];
+    float c0b = plan->direct_m[2] + plan->hf_k[2][0];
+    float c1r = plan->hf_k[0][1], c1g = plan->hf_k[1][1], c1b = plan->hf_k[2][1];
+    float c2r = plan->hf_k[0][2], c2g = plan->hf_k[1][2], c2b = plan->hf_k[2][2];
+
+    float ro, go, bo;
+    spk_opt_encode_px_u10(
+        c0r * w[2][0] + c1r * (w[1][0] + w[3][0]) + c2r * (w[0][0] + w[4][0]) + ar,
+        c0g * w[2][1] + c1g * (w[1][1] + w[3][1]) + c2g * (w[0][1] + w[4][1]) + ag,
+        c0b * w[2][2] + c1b * (w[1][2] + w[3][2]) + c2b * (w[0][2] + w[4][2]) + ab,
+        plan, &ro, &go, &bo);
+    *y_out0 = spk_clamp_u10_i32((int32_t)(0.262700f * ro + 0.678000f * go + 0.059300f * bo + 0.5f));
+    *r_sum += ro; *g_sum += go; *b_sum += bo;
+
+    spk_opt_encode_px_u10(
+        c0r * w[3][0] + c1r * (w[2][0] + w[4][0]) + c2r * (w[1][0] + w[5][0]) + ar,
+        c0g * w[3][1] + c1g * (w[2][1] + w[4][1]) + c2g * (w[1][1] + w[5][1]) + ag,
+        c0b * w[3][2] + c1b * (w[2][2] + w[4][2]) + c2b * (w[1][2] + w[5][2]) + ab,
+        plan, &ro, &go, &bo);
+    *y_out1 = spk_clamp_u10_i32((int32_t)(0.262700f * ro + 0.678000f * go + 0.059300f * bo + 0.5f));
+    *r_sum += ro; *g_sum += go; *b_sum += bo;
+}
+
+/* Pre-LUT 10-bit HF Optics + 33^3 Packed 10:10:10 LUT pass for a rowpair (stack <= 320 B!) */
+static SPK_NOINLINE void spk_hsp_opt_lut_hf_rowpair(uint8_t *ym0, uint8_t *ym1, uint8_t *cm,
+                                                    uint8_t *yl0, uint8_t *yl1, uint8_t *cl,
+                                                    uint32_t w4, uint32_t row0, uint32_t h,
+                                                    const uint32_t *lut33_u10,
+                                                    int c_is_signed, int msb_first,
+                                                    const SpkOptPlan *plan,
+                                                    const float *acc_r, const float *acc_g, const float *acc_b,
+                                                    const float dec_u10[1024]) {
+    uint32_t ow = plan->opt_w;
+    uint32_t oh = plan->opt_h;
+    int do_lr = (plan->lr_active && acc_r && acc_g && acc_b) ? 1 : 0;
+
+    uint32_t r0a = 0u, r1a = 0u, r0b = 0u, r1b = 0u;
+    float wy0a = 1.0f, wy1a = 0.0f, wy0b = 1.0f, wy1b = 0.0f;
+    if (do_lr) {
+        spk_opt_calc_y_coord(row0,      h, ow, oh, &r0a, &r1a, &wy0a, &wy1a);
+        spk_opt_calc_y_coord(row0 + 1u, h, ow, oh, &r0b, &r1b, &wy0b, &wy1b);
+    }
+    float dx = (w4 > 1u) ? ((float)ow / (float)w4) : 0.0f;
+    float fx = dx - 0.5f;
+
+    /* Rolling 6-element windows: [0]=m2, [1]=m1, [2]=e0, [3]=e1, [4]=p2, [5]=p3 */
+    float wa[6][3], wb[6][3];
+    spk_hsp_decode_pair_u10(ym0, ym1, cm, yl0, yl1, cl, 0u,
+                            c_is_signed, msb_first, plan, dec_u10, wa[2], wa[3], wb[2], wb[3]);
+    for (uint32_t c = 0u; c < 3u; ++c) {
+        wa[1][c] = wa[2][c]; wa[0][c] = wa[3][c];
+        wb[1][c] = wb[2][c]; wb[0][c] = wb[3][c];
+    }
+
+    for (uint32_t x = 0u; x < w4; x += 4u) {
+        uint32_t lx = x >> 2;
+        uint32_t out_y0[4], out_y1[4], out_c[4];
+
         for (uint32_t sub = 0u; sub < 2u; ++sub) {
             uint32_t xo = x + sub * 2u;
-            uint32_t c_idx = sub * 2u;
-
-            uint32_t cb_m = c_is_signed ? (uint32_t)(cm[xo] ^ 0x80u) : (uint32_t)cm[xo];
-            uint32_t cr_m = c_is_signed ? (uint32_t)(cm[xo + 1u] ^ 0x80u) : (uint32_t)cm[xo + 1u];
-            uint32_t cb10 = (cb_m << 2) | cl_u[c_idx];
-            uint32_t cr10 = (cr_m << 2) | cl_u[c_idx + 1u];
-
-            uint32_t y00 = ((uint32_t)ym0[xo]      << 2) | yl0_u[c_idx];
-            uint32_t y01 = ((uint32_t)ym0[xo + 1u] << 2) | yl0_u[c_idx + 1u];
-            uint32_t y10 = ((uint32_t)ym1[xo]      << 2) | yl1_u[c_idx];
-            uint32_t y11 = ((uint32_t)ym1[xo + 1u] << 2) | yl1_u[c_idx + 1u];
-
-            /* 1. Pre-LUT 10-bit Halation injection */
-            if (do_hal) {
-                int32_t dy, dcb, dcr;
-                spk_hal_sample_u10(hal_buf, by0, by1, wy0, wy1, fx_q16, hal_w_q8, &dy, &dcb, &dcr);
-                fx_q16 += dx_q8 * 2u;
-                if ((dy | dcb | dcr) != 0) {
-                    y00  = spk_clamp_u10_i32((int32_t)y00 + ((dy * (1023 - (int32_t)y00)) >> 10));
-                    y01  = spk_clamp_u10_i32((int32_t)y01 + ((dy * (1023 - (int32_t)y01)) >> 10));
-                    y10  = spk_clamp_u10_i32((int32_t)y10 + ((dy * (1023 - (int32_t)y10)) >> 10));
-                    y11  = spk_clamp_u10_i32((int32_t)y11 + ((dy * (1023 - (int32_t)y11)) >> 10));
-                    cb10 = spk_clamp_u10_i32((int32_t)cb10 + dcb);
-                    cr10 = spk_clamp_u10_i32((int32_t)cr10 + dcr);
+            uint32_t ci = sub * 2u;
+            if (xo + 2u < w4) {
+                spk_hsp_decode_pair_u10(ym0, ym1, cm, yl0, yl1, cl, xo + 2u,
+                                        c_is_signed, msb_first, plan, dec_u10, wa[4], wa[5], wb[4], wb[5]);
+            } else {
+                for (uint32_t c = 0u; c < 3u; ++c) {
+                    wa[4][c] = wa[3][c]; wa[5][c] = wa[2][c];
+                    wb[4][c] = wb[3][c]; wb[5][c] = wb[2][c];
                 }
             }
 
-            /* 2. 33^3 Packed 10:10:10 Tetrahedral LUT lookup (native 10-bit precision!) */
+            float ara = 0.0f, aga = 0.0f, aba = 0.0f;
+            float arb = 0.0f, agb = 0.0f, abb = 0.0f;
+            if (do_lr) {
+                spk_opt_sample_acc(ow, r0a, r1a, wy0a, wy1a, fx, acc_r, acc_g, acc_b, &ara, &aga, &aba);
+                spk_opt_sample_acc(ow, r0b, r1b, wy0b, wy1b, fx, acc_r, acc_g, acc_b, &arb, &agb, &abb);
+            }
+            fx += dx * 2.0f;
+
+            uint32_t y00, y01, y10, y11;
+            float r_sum = 0.0f, g_sum = 0.0f, b_sum = 0.0f;
+            spk_opt_eval_hf_pair_u10(plan, wa, ara, aga, aba, &y00, &y01, &r_sum, &g_sum, &b_sum);
+            spk_opt_eval_hf_pair_u10(plan, wb, arb, agb, abb, &y10, &y11, &r_sum, &g_sum, &b_sum);
+
+            float rm = 0.25f * r_sum;
+            float gm = 0.25f * g_sum;
+            float bm = 0.25f * b_sum;
+            uint32_t cb10 = spk_clamp_u10_i32((int32_t)(-0.139630f * rm - 0.360370f * gm + 0.500000f * bm + 512.5f));
+            uint32_t cr10 = spk_clamp_u10_i32((int32_t)( 0.500000f * rm - 0.459786f * gm - 0.040214f * bm + 512.5f));
+
             const uint32_t *p_uv = lut33_u10 + (cr10 >> 5) * 1089u + (cb10 >> 5) * 33u;
             uint32_t cbw = (cb10 & 31u) + (cb10 >= 1008u ? 1u : 0u);
             uint32_t crw = (cr10 & 31u) + (cr10 >= 1008u ? 1u : 0u);
@@ -358,90 +608,153 @@ static void spk_hsp_process_rowpair(uint8_t *ym0, uint8_t *ym1, uint8_t *cm,
             uint32_t y_avg = (y00 + y01 + y10 + y11 + 2u) >> 2;
             uint32_t oy_tmp, ocb, ocr;
             spk_lut33_eval_u10_ycc(p_uv, y_avg, cbw, crw, cb_ge_cr, &oy_tmp, &ocb, &ocr);
-            uint32_t oy00 = spk_lut33_eval_u10_y(p_uv, y00, cbw, crw, cb_ge_cr);
-            uint32_t oy01 = spk_lut33_eval_u10_y(p_uv, y01, cbw, crw, cb_ge_cr);
-            uint32_t oy10 = spk_lut33_eval_u10_y(p_uv, y10, cbw, crw, cb_ge_cr);
-            uint32_t oy11 = spk_lut33_eval_u10_y(p_uv, y11, cbw, crw, cb_ge_cr);
+            out_y0[ci]      = spk_lut33_eval_u10_y(p_uv, y00, cbw, crw, cb_ge_cr);
+            out_y0[ci + 1u] = spk_lut33_eval_u10_y(p_uv, y01, cbw, crw, cb_ge_cr);
+            out_y1[ci]      = spk_lut33_eval_u10_y(p_uv, y10, cbw, crw, cb_ge_cr);
+            out_y1[ci + 1u] = spk_lut33_eval_u10_y(p_uv, y11, cbw, crw, cb_ge_cr);
+            out_c[ci]       = ocb;
+            out_c[ci + 1u]  = ocr;
 
-            /* 3. Post-LUT 10-bit Scanner USM + Dye-Cloud Film Grain */
-            if (can_post) {
-                if (usm_q8 > 0) {
-                    int32_t up0 = has_prev ? ((int32_t)prev_y[xo] << 2) : (int32_t)oy00;
-                    int32_t up1 = has_prev ? ((int32_t)prev_y[xo + 1u] << 2) : (int32_t)oy01;
-                    if (xo == 0u) { left0 = (int32_t)oy00; left1 = (int32_t)oy10; }
-                    int32_t avg00 = (left0 + 2 * (int32_t)oy00 + (int32_t)oy01 + 2 * up0) / 6;
-                    int32_t avg01 = ((int32_t)oy00 + 2 * (int32_t)oy01 + (int32_t)oy11 + 2 * up1) / 6;
-                    int32_t avg10 = (left1 + 2 * (int32_t)oy10 + (int32_t)oy11 + 2 * (int32_t)oy00) / 6;
-                    int32_t avg11 = ((int32_t)oy10 + 3 * (int32_t)oy11 + 2 * (int32_t)oy01) / 6;
-                    left0 = (int32_t)oy01;
-                    left1 = (int32_t)oy11;
-                    prev_y[xo]      = (uint8_t)(oy10 >> 2);
-                    prev_y[xo + 1u] = (uint8_t)(oy11 >> 2);
-                    oy00 = spk_clamp_u10_i32((int32_t)oy00 + ((((int32_t)oy00 - avg00) * usm_q8) >> 8));
-                    oy01 = spk_clamp_u10_i32((int32_t)oy01 + ((((int32_t)oy01 - avg01) * usm_q8) >> 8));
-                    oy10 = spk_clamp_u10_i32((int32_t)oy10 + ((((int32_t)oy10 - avg10) * usm_q8) >> 8));
-                    oy11 = spk_clamp_u10_i32((int32_t)oy11 + ((((int32_t)oy11 - avg11) * usm_q8) >> 8));
-                }
-                if (grain_amp > 0) {
-                    uint32_t r0 = spk_xorshift32(&st0);
-                    uint32_t r1 = spk_xorshift32(&st0);
-                    uint32_t r2 = spk_xorshift32(&st1);
-                    uint32_t r3 = spk_xorshift32(&st1);
-                    int32_t g00 = (int32_t)((r0 & 0x7Fu) + ((r0 >> 8) & 0x7Fu)) - 127;
-                    int32_t g01 = (int32_t)((r1 & 0x7Fu) + ((r1 >> 8) & 0x7Fu)) - 127;
-                    int32_t g10 = (int32_t)((r2 & 0x7Fu) + ((r2 >> 8) & 0x7Fu)) - 127;
-                    int32_t g11 = (int32_t)((r3 & 0x7Fu) + ((r3 >> 8) & 0x7Fu)) - 127;
-                    if (grain_3x3) {
-                        int32_t u0 = has_prev ? (int32_t)prev_noise[xo] : g00;
-                        int32_t u1 = has_prev ? (int32_t)prev_noise[xo + 1u] : g01;
-                        int32_t f00 = (n_prev0 + 2 * g00 + g01 + 2 * u0) / 6;
-                        int32_t f01 = (g00 + 2 * g01 + u1) >> 2;
-                        int32_t f10 = (n_prev1 + 2 * g10 + g11 + 2 * g00) / 6;
-                        int32_t f11 = (g10 + 2 * g11 + g01) >> 2;
-                        prev_noise[xo]      = (int8_t)g10;
-                        prev_noise[xo + 1u] = (int8_t)g11;
-                        n_prev0 = g01; n_prev1 = g11;
-                        g00 = f00; g01 = f01; g10 = f10; g11 = f11;
-                    }
-                    /* 10-bit grain amplitude (>> 12 vs 8-bit >> 14 = exact 4x scaling with sub-8-bit smoothness!) */
-                    int32_t e00 = spk_grain_env10_q8(oy00);
-                    int32_t e01 = spk_grain_env10_q8(oy01);
-                    int32_t e10 = spk_grain_env10_q8(oy10);
-                    int32_t e11 = spk_grain_env10_q8(oy11);
-                    oy00 = spk_clamp_u10_i32((int32_t)oy00 + ((g00 * grain_amp * e00) >> 12));
-                    oy01 = spk_clamp_u10_i32((int32_t)oy01 + ((g01 * grain_amp * e01) >> 12));
-                    oy10 = spk_clamp_u10_i32((int32_t)oy10 + ((g10 * grain_amp * e10) >> 12));
-                    oy11 = spk_clamp_u10_i32((int32_t)oy11 + ((g11 * grain_amp * e11) >> 12));
-
-                    /* Subtle 10-bit CMY dye-cloud chroma grain */
-                    int32_t cg_cb = (int32_t)(((r0 >> 16) & 0x7Fu) + ((r0 >> 24) & 0x7Fu)) - 127;
-                    int32_t cg_cr = (int32_t)(((r1 >> 16) & 0x7Fu) + ((r1 >> 24) & 0x7Fu)) - 127;
-                    ocb = spk_clamp_u10_i32((int32_t)ocb + ((cg_cb * grain_amp * e00) >> 14));
-                    ocr = spk_clamp_u10_i32((int32_t)ocr + ((cg_cr * grain_amp * e00) >> 14));
-                }
+            for (uint32_t c = 0u; c < 3u; ++c) {
+                wa[0][c] = wa[2][c]; wa[1][c] = wa[3][c]; wa[2][c] = wa[4][c]; wa[3][c] = wa[5][c];
+                wb[0][c] = wb[2][c]; wb[1][c] = wb[3][c]; wb[2][c] = wb[4][c]; wb[3][c] = wb[5][c];
             }
-
-            /* 4. Split back to 8-bit MSB + 2-bit LSB */
-            ym0[xo]      = (uint8_t)(oy00 >> 2);
-            ym0[xo + 1u] = (uint8_t)(oy01 >> 2);
-            ym1[xo]      = (uint8_t)(oy10 >> 2);
-            ym1[xo + 1u] = (uint8_t)(oy11 >> 2);
-            out_yl0[c_idx]      = oy00 & 3u;
-            out_yl0[c_idx + 1u] = oy01 & 3u;
-            out_yl1[c_idx]      = oy10 & 3u;
-            out_yl1[c_idx + 1u] = oy11 & 3u;
-
-            uint8_t ocb_m = (uint8_t)(ocb >> 2);
-            uint8_t ocr_m = (uint8_t)(ocr >> 2);
-            cm[xo]      = c_is_signed ? (uint8_t)(ocb_m ^ 0x80u) : ocb_m;
-            cm[xo + 1u] = c_is_signed ? (uint8_t)(ocr_m ^ 0x80u) : ocr_m;
-            out_cl[c_idx]      = ocb & 3u;
-            out_cl[c_idx + 1u] = ocr & 3u;
         }
 
-        yl0[lx] = spk_pack_lsb4(out_yl0[0], out_yl0[1], out_yl0[2], out_yl0[3], msb_first);
-        yl1[lx] = spk_pack_lsb4(out_yl1[0], out_yl1[1], out_yl1[2], out_yl1[3], msb_first);
-        cl[lx]  = spk_pack_lsb4(out_cl[0],  out_cl[1],  out_cl[2],  out_cl[3],  msb_first);
+        /* Write all 4 pixels after both lookaheads have completed */
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            ym0[x + k] = (uint8_t)(out_y0[k] >> 2);
+            ym1[x + k] = (uint8_t)(out_y1[k] >> 2);
+            uint8_t cm_v = (uint8_t)(out_c[k] >> 2);
+            cm[x + k] = c_is_signed ? (uint8_t)(cm_v ^ 0x80u) : cm_v;
+        }
+        yl0[lx] = spk_pack_lsb4(out_y0[0] & 3u, out_y0[1] & 3u, out_y0[2] & 3u, out_y0[3] & 3u, msb_first);
+        yl1[lx] = spk_pack_lsb4(out_y1[0] & 3u, out_y1[1] & 3u, out_y1[2] & 3u, out_y1[3] & 3u, msb_first);
+        cl[lx]  = spk_pack_lsb4(out_c[0]  & 3u, out_c[1]  & 3u, out_c[2]  & 3u, out_c[3]  & 3u, msb_first);
+    }
+}
+
+/* Process a 2-row (pair) 4:2:0 10-bit 8+2 Split-Plane band (4 pixels wide per step!).
+ * Fuses: Pre-LUT 10-bit Emulsion-Space Optics (Boost + Diff + Scatter + Halation)
+ *     -> 33^3 Packed 10:10:10 Tetrahedral LUT
+ *     -> Post-LUT 10-bit Symmetric 5-Tap USM & Deterministic 3x3 Dye-Cloud Film Grain.
+ * Completely stateless (zero prev_noise/prev_y seams), stack <= 384 B (Gate 3 <= 1024 B safe!). */
+static void spk_hsp_process_rowpair(uint8_t *ym0, uint8_t *ym1, uint8_t *cm,
+                                    uint8_t *yl0, uint8_t *yl1, uint8_t *cl,
+                                    uint32_t w, uint32_t row0, uint32_t h,
+                                    const uint32_t *lut33_u10,
+                                    int c_is_signed, int msb_first,
+                                    int do_opt, const SpkOptPlan *opt_plan,
+                                    const float *acc_r, const float *acc_g, const float *acc_b,
+                                    const float dec_u10[1024],
+                                    const uint8_t *grain_y_sig,
+                                    const uint8_t *grain_cb_sig,
+                                    const uint8_t *grain_cr_sig,
+                                    int32_t grain_scale_pct, int grain_3x3,
+                                    int32_t usm_q8, uint32_t seed_base) {
+    uint32_t w4 = w & ~3u;
+    if (w4 < 4u) return;
+
+    if (do_opt && opt_plan && opt_plan->hf_active) {
+        spk_hsp_opt_lut_hf_rowpair(ym0, ym1, cm, yl0, yl1, cl, w4, row0, h,
+                                   lut33_u10, c_is_signed, msb_first,
+                                   opt_plan, acc_r, acc_g, acc_b, dec_u10);
+    } else {
+        uint32_t ow = 1u, r0a = 0u, r1a = 0u, r0b = 0u, r1b = 0u;
+        float wy0a = 1.0f, wy1a = 0.0f, wy0b = 1.0f, wy1b = 0.0f;
+        float dx = 0.0f, fx = 0.0f;
+        int do_lr = 0;
+        if (do_opt && opt_plan) {
+            ow = opt_plan->opt_w;
+            uint32_t oh = opt_plan->opt_h;
+            do_lr = (opt_plan->lr_active && acc_r && acc_g && acc_b) ? 1 : 0;
+            if (do_lr) {
+                spk_opt_calc_y_coord(row0,      h, ow, oh, &r0a, &r1a, &wy0a, &wy1a);
+                spk_opt_calc_y_coord(row0 + 1u, h, ow, oh, &r0b, &r1b, &wy0b, &wy1b);
+            }
+            dx = (w4 > 1u) ? ((float)ow / (float)w4) : 0.0f;
+            fx = dx - 0.5f;
+        }
+
+        for (uint32_t x = 0u; x < w4; x += 4u) {
+            uint32_t lx = x >> 2;
+            uint32_t yl0_u[4], yl1_u[4], cl_u[4];
+            spk_unpack_lsb4(yl0[lx], msb_first, yl0_u);
+            spk_unpack_lsb4(yl1[lx], msb_first, yl1_u);
+            spk_unpack_lsb4(cl[lx],  msb_first, cl_u);
+
+            uint32_t out_yl0[4], out_yl1[4], out_cl[4];
+
+            for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                uint32_t xo = x + sub * 2u;
+                uint32_t ci = sub * 2u;
+
+                uint32_t cb_m = c_is_signed ? (uint32_t)(cm[xo] ^ 0x80u) : (uint32_t)cm[xo];
+                uint32_t cr_m = c_is_signed ? (uint32_t)(cm[xo + 1u] ^ 0x80u) : (uint32_t)cm[xo + 1u];
+                uint32_t cb10 = (cb_m << 2) | cl_u[ci];
+                uint32_t cr10 = (cr_m << 2) | cl_u[ci + 1u];
+
+                uint32_t y00 = ((uint32_t)ym0[xo]      << 2) | yl0_u[ci];
+                uint32_t y01 = ((uint32_t)ym0[xo + 1u] << 2) | yl0_u[ci + 1u];
+                uint32_t y10 = ((uint32_t)ym1[xo]      << 2) | yl1_u[ci];
+                uint32_t y11 = ((uint32_t)ym1[xo + 1u] << 2) | yl1_u[ci + 1u];
+
+                if (do_opt && opt_plan) {
+                    float ara = 0.0f, aga = 0.0f, aba = 0.0f;
+                    float arb = 0.0f, agb = 0.0f, abb = 0.0f;
+                    if (do_lr) {
+                        spk_opt_sample_acc(ow, r0a, r1a, wy0a, wy1a, fx, acc_r, acc_g, acc_b, &ara, &aga, &aba);
+                        spk_opt_sample_acc(ow, r0b, r1b, wy0b, wy1b, fx, acc_r, acc_g, acc_b, &arb, &agb, &abb);
+                    }
+                    fx += dx * 2.0f;
+                    spk_opt_apply_block_u10(&y00, &y01, &y10, &y11, &cb10, &cr10,
+                                            opt_plan, ara, aga, aba, arb, agb, abb, dec_u10);
+                }
+
+                const uint32_t *p_uv = lut33_u10 + (cr10 >> 5) * 1089u + (cb10 >> 5) * 33u;
+                uint32_t cbw = (cb10 & 31u) + (cb10 >= 1008u ? 1u : 0u);
+                uint32_t crw = (cr10 & 31u) + (cr10 >= 1008u ? 1u : 0u);
+                int cb_ge_cr = (cbw >= crw);
+
+                uint32_t y_avg = (y00 + y01 + y10 + y11 + 2u) >> 2;
+                uint32_t oy_tmp, ocb, ocr;
+                spk_lut33_eval_u10_ycc(p_uv, y_avg, cbw, crw, cb_ge_cr, &oy_tmp, &ocb, &ocr);
+                uint32_t oy00 = spk_lut33_eval_u10_y(p_uv, y00, cbw, crw, cb_ge_cr);
+                uint32_t oy01 = spk_lut33_eval_u10_y(p_uv, y01, cbw, crw, cb_ge_cr);
+                uint32_t oy10 = spk_lut33_eval_u10_y(p_uv, y10, cbw, crw, cb_ge_cr);
+                uint32_t oy11 = spk_lut33_eval_u10_y(p_uv, y11, cbw, crw, cb_ge_cr);
+
+                ym0[xo]      = (uint8_t)(oy00 >> 2);
+                ym0[xo + 1u] = (uint8_t)(oy01 >> 2);
+                ym1[xo]      = (uint8_t)(oy10 >> 2);
+                ym1[xo + 1u] = (uint8_t)(oy11 >> 2);
+                out_yl0[ci]      = oy00 & 3u;
+                out_yl0[ci + 1u] = oy01 & 3u;
+                out_yl1[ci]      = oy10 & 3u;
+                out_yl1[ci + 1u] = oy11 & 3u;
+
+                uint8_t ocb_m = (uint8_t)(ocb >> 2);
+                uint8_t ocr_m = (uint8_t)(ocr >> 2);
+                cm[xo]         = c_is_signed ? (uint8_t)(ocb_m ^ 0x80u) : ocb_m;
+                cm[xo + 1u]    = c_is_signed ? (uint8_t)(ocr_m ^ 0x80u) : ocr_m;
+                out_cl[ci]     = ocb & 3u;
+                out_cl[ci + 1u] = ocr & 3u;
+            }
+
+            yl0[lx] = spk_pack_lsb4(out_yl0[0], out_yl0[1], out_yl0[2], out_yl0[3], msb_first);
+            yl1[lx] = spk_pack_lsb4(out_yl1[0], out_yl1[1], out_yl1[2], out_yl1[3], msb_first);
+            cl[lx]  = spk_pack_lsb4(out_cl[0],  out_cl[1],  out_cl[2],  out_cl[3],  msb_first);
+        }
+    }
+
+    /* Post-LUT 10-bit Symmetric 5-Tap USM & Deterministic 3x3 Dye-Cloud Grain */
+    if (usm_q8 > 0 || grain_scale_pct > 0) {
+        spk_hsp_post_row_u10(ym0, yl0, cm, cl, 1, w4, row0, c_is_signed, msb_first,
+                             grain_y_sig, grain_cb_sig, grain_cr_sig,
+                             grain_scale_pct, grain_3x3, usm_q8, seed_base);
+        spk_hsp_post_row_u10(ym1, yl1, 0,  0,  0, w4, row0 + 1u, c_is_signed, msb_first,
+                             grain_y_sig, grain_cb_sig, grain_cr_sig,
+                             grain_scale_pct, grain_3x3, usm_q8, seed_base);
     }
 }
 

@@ -142,4 +142,84 @@ static inline float spk_norm_cdf(float z) {
     return 0.5f * (1.0f + spk_erff(z * 0.7071067812f));
 }
 
+/* ============================================================================
+ * Zero-Libm Trig Primitives for Exact CIECAM16-UCS (sin, cos, atan2, < 1e-6 err)
+ * ============================================================================ */
+
+#define SPK_PI       3.14159265358979323846f
+#define SPK_TWO_PI   6.28318530717958647692f
+#define SPK_HALF_PI  1.57079632679489661923f
+#define SPK_INV_2PI  0.15915494309189533577f
+
+/* Range-reduced minimax sin(x) and cos(x) in radians (< 2e-7 abs err) */
+static inline void spk_sincosf(float x, float *out_sin, float *out_cos) {
+    /* Reduce x into [-pi, pi] */
+    float k = x * SPK_INV_2PI;
+    int32_t ki = (int32_t)(k + (k >= 0.0f ? 0.5f : -0.5f));
+    float r = x - (float)ki * SPK_TWO_PI;
+    /* Reduce into [-pi/2, pi/2] tracking cosine sign */
+    float csign = 1.0f;
+    if (r > SPK_HALF_PI) {
+        r = SPK_PI - r;
+        csign = -1.0f;
+    } else if (r < -SPK_HALF_PI) {
+        r = -SPK_PI - r;
+        csign = -1.0f;
+    }
+    float r2 = r * r;
+    /* Degree-9 sin polynomial on [-pi/2, pi/2] */
+    float s = 2.75573192e-6f;
+    s = s * r2 - 1.98412698e-4f;
+    s = s * r2 + 8.33333333e-3f;
+    s = s * r2 - 1.66666667e-1f;
+    s = r + r * r2 * s;
+    /* Degree-8 cos polynomial on [-pi/2, pi/2] */
+    float c = 2.48015873e-5f;
+    c = c * r2 - 1.38888889e-3f;
+    c = c * r2 + 4.16666667e-2f;
+    c = c * r2 - 5.00000000e-1f;
+    c = (1.0f + r2 * c) * csign;
+    if (out_sin) *out_sin = s;
+    if (out_cos) *out_cos = c;
+}
+
+static inline float spk_sinf(float x) {
+    float s;
+    spk_sincosf(x, &s, 0);
+    return s;
+}
+
+static inline float spk_cosf(float x) {
+    float c;
+    spk_sincosf(x, 0, &c);
+    return c;
+}
+
+/* Accurate atan(z) for |z| <= 1 via degree-9 odd minimax polynomial (< 2e-6 abs err) */
+static inline float spk_atan_unit(float z) {
+    float z2 = z * z;
+    float p = 0.0208351f;
+    p = p * z2 - 0.0851330f;
+    p = p * z2 + 0.1801410f;
+    p = p * z2 - 0.3302995f;
+    p = p * z2 + 0.9998660f;
+    return z * p;
+}
+
+/* Full-quadrant atan2(y, x) in [-pi, pi] */
+static inline float spk_atan2f(float y, float x) {
+    if (x == 0.0f && y == 0.0f) return 0.0f;
+    float ax = spk_absf(x);
+    float ay = spk_absf(y);
+    float a;
+    if (ax >= ay) {
+        a = spk_atan_unit(ay / ax);
+    } else {
+        a = SPK_HALF_PI - spk_atan_unit(ax / ay);
+    }
+    if (x < 0.0f) a = SPK_PI - a;
+    if (y < 0.0f) a = -a;
+    return a;
+}
+
 #endif /* SPKTR_MATH_H */

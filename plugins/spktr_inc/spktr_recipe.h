@@ -29,20 +29,31 @@ typedef struct {
     uint8_t print_idx;                  /* 0..7 */
     uint8_t scan_film;                  /* 0=Print, 1=Slide/Scan */
     uint8_t input_cs;                   /* 0=Auto, 1=V-Log, 2=sRGB/709, 3=HLG */
-    uint8_t gc_mode;                    /* 0=Oklch, 1=ACES-RGC, 2=Off */
+    uint8_t gc_mode;                    /* 0=CAM16-UCS, 1=Oklch, 2=ACES-RGC, 3=Off */
     uint8_t grid_mode;                  /* 0=17^3, 1=33^3 */
-    uint8_t grain_cloud;                /* 0=Fine 1x, 1=Cloud 3x3 */
-    uint8_t hal_pct;                    /* 0..100 */
-    uint8_t grain_pct;                  /* 0..100 */
-    uint8_t usm_pct;                    /* 0..100 */
-    uint8_t preflash_pct;               /* 0..100 */
-    uint8_t dev_exhaust;                /* 0..100 */
-    uint8_t dir_pct;                    /* 0..150 */
+    uint8_t film_fmt;                   /* 0=16mm, 1=24mm, 2=35mm, 3=60mm */
     int8_t  ev_x10;                     /* -20..+20 */
+    uint8_t film_gamma;                 /* 70..150 */
+    uint8_t dir_pct;                    /* 0..150 */
     int8_t  y_shift;                    /* -40..+40 */
     int8_t  m_shift;                    /* -40..+40 */
-    uint8_t film_gamma;                 /* 70..150 */
-    uint8_t reserved[3];
+    int8_t  print_exp_x10;              /* -20..+20 */
+    uint8_t print_gamma;                /* 70..150 */
+    uint8_t print_gamma_fast;           /* 70..150 */
+    uint8_t print_gamma_slow;           /* 70..150 */
+    uint8_t preflash_pct;               /* 0..100 */
+    uint8_t dev_exhaust;                /* 0..100 */
+    uint8_t glare_x100;                 /* 0..200 (3 = 0.03% lens glare) */
+    uint8_t scatter_pct;                /* 0..200 (100 = 1.0x emulsion scatter) */
+    uint16_t hal_pct;                   /* 0..300 (100 = 1.0x physical stock default) */
+    uint8_t boost_ev_x10;               /* 0..60 (0.0..6.0 EV highlight boost) */
+    uint8_t grain_pct;                  /* 0..200 (100 = 1.0x physical stock+format default) */
+    uint8_t grain_cloud;                /* 0=Fine 1x, 1=Cloud 3x3 */
+    uint8_t usm_pct;                    /* 0..100 (70 = 0.70 upstream default) */
+    uint8_t diff_family;                /* 0=Off, 1=Glimmerglass, 2=BPM, 3=Pro-Mist, 4=CineBloom */
+    uint8_t diff_strength;              /* 0=1/8, 1=1/4, 2=1/2, 3=1, 4=2 */
+    uint8_t diff_scale;                 /* 50..200 % */
+    int8_t  diff_warmth;                /* -100..+100 (-1.00..+1.00 bias) */
 } SpkRecipe;
 
 /* Streaming I/O callbacks (0 = ok, non-zero = error) */
@@ -97,7 +108,12 @@ static const char *const SPK_PRINT_SHORT[8] = {
 };
 
 static const char *const SPK_CS_SLUGS[4] = { "auto", "vlog", "srgb709", "hlg" };
-static const char *const SPK_GC_SLUGS[3] = { "oklch", "aces_rgc", "off" };
+static const char *const SPK_GC_SLUGS[4] = { "cam16ucs", "oklch", "aces_rgc", "off" };
+static const char *const SPK_FMT_SLUGS[4] = { "16mm", "24mm", "35mm", "60mm" };
+static const char *const SPK_DIFF_SLUGS[5] = {
+    "off", "glimmerglass", "black_pro_mist", "pro_mist", "cinebloom",
+};
+static const char *const SPK_DIFF_STR_SLUGS[5] = { "1/8", "1/4", "1/2", "1", "2" };
 
 /* ============================================================================
  * Small ASCII / Clamp / Recipe Helpers
@@ -159,46 +175,70 @@ static inline void spk_rcp_set_defaults(SpkRecipe *r) {
     uint8_t *p = (uint8_t *)r;
     for (uint32_t i = 0u; i < (uint32_t)sizeof(*r); ++i) p[i] = 0u;
     spk_rcp_copy_str(r->name, sizeof(r->name), "Custom");
-    r->film_idx     = 0u;
-    r->print_idx    = 0u;
-    r->scan_film    = 0u;
-    r->input_cs     = 0u;
-    r->gc_mode      = 0u;
-    r->grid_mode    = 0u;
-    r->grain_cloud  = 1u;
-    r->hal_pct      = 20u;
-    r->grain_pct    = 25u;
-    r->usm_pct      = 20u;
-    r->preflash_pct = 0u;
-    r->dev_exhaust  = 0u;
-    r->dir_pct      = 100u;
-    r->ev_x10       = 0;
-    r->y_shift      = 0;
-    r->m_shift      = 0;
-    r->film_gamma   = 100u;
+    r->film_idx         = 0u;
+    r->print_idx        = 0u;
+    r->scan_film        = 0u;
+    r->input_cs         = 0u;   /* auto */
+    r->gc_mode          = 0u;   /* cam16ucs */
+    r->grid_mode        = 1u;   /* 33^3 High Precision */
+    r->film_fmt         = 2u;   /* 35mm */
+    r->ev_x10           = 0;
+    r->film_gamma       = 100u;
+    r->dir_pct          = 100u;
+    r->y_shift          = 0;
+    r->m_shift          = 0;
+    r->print_exp_x10    = 0;
+    r->print_gamma      = 100u;
+    r->print_gamma_fast = 100u;
+    r->print_gamma_slow = 100u;
+    r->preflash_pct     = 0u;
+    r->dev_exhaust      = 0u;
+    r->glare_x100       = 3u;   /* 0.03% upstream default */
+    r->scatter_pct      = 100u; /* 1.0x upstream default */
+    r->hal_pct          = 100u; /* 1.0x upstream default */
+    r->boost_ev_x10     = 0u;   /* 0.0 EV */
+    r->grain_pct        = 100u; /* 1.0x physical stock+format default */
+    r->grain_cloud      = 1u;   /* 3x3 dye cloud */
+    r->usm_pct          = 70u;  /* 0.70 upstream default */
+    r->diff_family      = 0u;   /* Off */
+    r->diff_strength    = 2u;   /* 1/2 */
+    r->diff_scale       = 100u; /* 100% */
+    r->diff_warmth      = 0;    /* 0.00 bias */
 }
 
 static inline void spk_rcp_sanitize(SpkRecipe *r) {
     spk_rcp_trim_trailing(r->name);
     if (!r->name[0]) spk_rcp_copy_str(r->name, sizeof(r->name), "Recipe");
     spk_rcp_trim_trailing(r->author);
-    r->film_idx     = (uint8_t)spk_rcp_clamp(r->film_idx, 0, 19);
-    r->print_idx    = (uint8_t)spk_rcp_clamp(r->print_idx, 0, 7);
-    r->scan_film    = r->scan_film ? 1u : 0u;
-    r->input_cs     = (uint8_t)spk_rcp_clamp(r->input_cs, 0, 3);
-    r->gc_mode      = (uint8_t)spk_rcp_clamp(r->gc_mode, 0, 2);
-    r->grid_mode    = r->grid_mode ? 1u : 0u;
-    r->grain_cloud  = r->grain_cloud ? 1u : 0u;
-    r->hal_pct      = (uint8_t)spk_rcp_clamp(r->hal_pct, 0, 100);
-    r->grain_pct    = (uint8_t)spk_rcp_clamp(r->grain_pct, 0, 100);
-    r->usm_pct      = (uint8_t)spk_rcp_clamp(r->usm_pct, 0, 100);
-    r->preflash_pct = (uint8_t)spk_rcp_clamp(r->preflash_pct, 0, 100);
-    r->dev_exhaust  = (uint8_t)spk_rcp_clamp(r->dev_exhaust, 0, 100);
-    r->dir_pct      = (uint8_t)spk_rcp_clamp(r->dir_pct, 0, 150);
-    r->ev_x10       = (int8_t)spk_rcp_clamp(r->ev_x10, -20, 20);
-    r->y_shift      = (int8_t)spk_rcp_clamp(r->y_shift, -40, 40);
-    r->m_shift      = (int8_t)spk_rcp_clamp(r->m_shift, -40, 40);
-    r->film_gamma   = (uint8_t)spk_rcp_clamp(r->film_gamma, 70, 150);
+    r->film_idx         = (uint8_t)spk_rcp_clamp(r->film_idx, 0, 19);
+    r->print_idx        = (uint8_t)spk_rcp_clamp(r->print_idx, 0, 7);
+    r->scan_film        = r->scan_film ? 1u : 0u;
+    r->input_cs         = (uint8_t)spk_rcp_clamp(r->input_cs, 0, 3);
+    r->gc_mode          = (uint8_t)spk_rcp_clamp(r->gc_mode, 0, 3);
+    r->grid_mode        = r->grid_mode ? 1u : 0u;
+    r->film_fmt         = (uint8_t)spk_rcp_clamp(r->film_fmt, 0, 3);
+    r->ev_x10           = (int8_t)spk_rcp_clamp(r->ev_x10, -20, 20);
+    r->film_gamma       = (uint8_t)spk_rcp_clamp(r->film_gamma, 70, 150);
+    r->dir_pct          = (uint8_t)spk_rcp_clamp(r->dir_pct, 0, 150);
+    r->y_shift          = (int8_t)spk_rcp_clamp(r->y_shift, -40, 40);
+    r->m_shift          = (int8_t)spk_rcp_clamp(r->m_shift, -40, 40);
+    r->print_exp_x10    = (int8_t)spk_rcp_clamp(r->print_exp_x10, -20, 20);
+    r->print_gamma      = (uint8_t)spk_rcp_clamp(r->print_gamma, 70, 150);
+    r->print_gamma_fast = (uint8_t)spk_rcp_clamp(r->print_gamma_fast, 70, 150);
+    r->print_gamma_slow = (uint8_t)spk_rcp_clamp(r->print_gamma_slow, 70, 150);
+    r->preflash_pct     = (uint8_t)spk_rcp_clamp(r->preflash_pct, 0, 100);
+    r->dev_exhaust      = (uint8_t)spk_rcp_clamp(r->dev_exhaust, 0, 100);
+    r->glare_x100       = (uint8_t)spk_rcp_clamp(r->glare_x100, 0, 200);
+    r->scatter_pct      = (uint8_t)spk_rcp_clamp(r->scatter_pct, 0, 200);
+    r->hal_pct          = (uint16_t)spk_rcp_clamp(r->hal_pct, 0, 300);
+    r->boost_ev_x10     = (uint8_t)spk_rcp_clamp(r->boost_ev_x10, 0, 60);
+    r->grain_pct        = (uint8_t)spk_rcp_clamp(r->grain_pct, 0, 200);
+    r->grain_cloud      = r->grain_cloud ? 1u : 0u;
+    r->usm_pct          = (uint8_t)spk_rcp_clamp(r->usm_pct, 0, 100);
+    r->diff_family      = (uint8_t)spk_rcp_clamp(r->diff_family, 0, 4);
+    r->diff_strength    = (uint8_t)spk_rcp_clamp(r->diff_strength, 0, 4);
+    r->diff_scale       = (uint8_t)spk_rcp_clamp(r->diff_scale, 50, 200);
+    r->diff_warmth      = (int8_t)spk_rcp_clamp(r->diff_warmth, -100, 100);
 }
 
 static inline int spk_rcp_find_film(const char *s) {
@@ -232,15 +272,32 @@ static inline int spk_rcp_find_cs(const char *s) {
 
 static inline int spk_rcp_find_gc(const char *s) {
     if (!s || !s[0]) return -1;
-    if (spk_rcp_norm_eq(s, "oklch")) return 0;
-    if (spk_rcp_norm_eq(s, "acesrgc") || spk_rcp_norm_eq(s, "aces")) return 1;
-    if (spk_rcp_norm_eq(s, "off") || spk_rcp_norm_eq(s, "none")) return 2;
+    if (spk_rcp_norm_eq(s, "cam16ucs") || spk_rcp_norm_eq(s, "cam16")) return 0;
+    if (spk_rcp_norm_eq(s, "oklch")) return 1;
+    if (spk_rcp_norm_eq(s, "acesrgc") || spk_rcp_norm_eq(s, "aces")) return 2;
+    if (spk_rcp_norm_eq(s, "off") || spk_rcp_norm_eq(s, "none")) return 3;
+    return -1;
+}
+
+static inline int spk_rcp_find_fmt(const char *s) {
+    if (!s || !s[0]) return -1;
+    if (spk_rcp_norm_eq(s, "16mm") || spk_rcp_norm_eq(s, "16") ||
+        spk_rcp_norm_eq(s, "s16") || spk_rcp_norm_eq(s, "super16")) return 0;
+    if (spk_rcp_norm_eq(s, "24mm") || spk_rcp_norm_eq(s, "24") ||
+        spk_rcp_norm_eq(s, "half") || spk_rcp_norm_eq(s, "halfframe") ||
+        spk_rcp_norm_eq(s, "apsc")) return 1;
+    if (spk_rcp_norm_eq(s, "35mm") || spk_rcp_norm_eq(s, "35") ||
+        spk_rcp_norm_eq(s, "135") || spk_rcp_norm_eq(s, "fullframe") ||
+        spk_rcp_norm_eq(s, "ff")) return 2;
+    if (spk_rcp_norm_eq(s, "60mm") || spk_rcp_norm_eq(s, "60") ||
+        spk_rcp_norm_eq(s, "mf") || spk_rcp_norm_eq(s, "mediumformat") ||
+        spk_rcp_norm_eq(s, "120")) return 3;
     return -1;
 }
 
 static inline void spk_rcp_init_starters(SpkRecipe *out, uint32_t *out_cnt) {
     if (!out || !out_cnt) return;
-    /* Starter 1: Kodak Portra 400 Natural */
+    /* Starter 1: Kodak Portra 400 Natural (v2 best-practice physical defaults) */
     spk_rcp_set_defaults(&out[0]);
     spk_rcp_copy_str(out[0].name, sizeof(out[0].name), "Portra 400 Std");
     out[0].film_idx = 0u; out[0].print_idx = 0u;
@@ -250,13 +307,12 @@ static inline void spk_rcp_init_starters(SpkRecipe *out, uint32_t *out_cnt) {
     spk_rcp_copy_str(out[1].name, sizeof(out[1].name), "Gold 200 Warm");
     out[1].film_idx = 6u; out[1].print_idx = 4u;
     out[1].ev_x10 = 2; out[1].y_shift = 5; out[1].m_shift = -5;
-    out[1].hal_pct = 20u; out[1].grain_pct = 30u;
 
     /* Starter 3: Vision3 500T -> Kodak 2383 Cine */
     spk_rcp_set_defaults(&out[2]);
     spk_rcp_copy_str(out[2].name, sizeof(out[2].name), "Cine 500T 2383");
     out[2].film_idx = 12u; out[2].print_idx = 6u;
-    out[2].film_gamma = 105u; out[2].hal_pct = 30u; out[2].grain_pct = 30u;
+    out[2].film_gamma = 105u;
 
     *out_cnt = 3u;
 }
@@ -444,6 +500,14 @@ static int spk_jr_skip_value(SpkJsonRdr *r) {
     }
 }
 
+static inline int spk_rcp_parse_pct_or_dec(const char *val, int32_t *out_val) {
+    int has_dot = 0;
+    for (uint32_t k = 0u; val[k]; ++k) {
+        if (val[k] == '.') { has_dot = 1; break; }
+    }
+    return spk_rcp_parse_fixed(val, has_dot ? 2u : 0u, out_val);
+}
+
 static void spk_rcp_apply_kv(SpkRecipe *rcp, const char *key, const char *val, int is_str, int *got_any) {
     int32_t iv = 0;
     if (spk_rcp_strieq(key, "name") && is_str) {
@@ -491,14 +555,29 @@ static void spk_rcp_apply_kv(SpkRecipe *rcp, const char *key, const char *val, i
             int idx = spk_rcp_find_gc(val);
             if (idx >= 0) { rcp->gc_mode = (uint8_t)idx; *got_any = 1; }
         } else if (spk_rcp_parse_fixed(val, 0u, &iv)) {
-            rcp->gc_mode = (uint8_t)spk_rcp_clamp(iv, 0, 2); *got_any = 1;
+            rcp->gc_mode = (uint8_t)spk_rcp_clamp(iv, 0, 3); *got_any = 1;
         }
     } else if (spk_rcp_strieq(key, "grid_mode") || spk_rcp_strieq(key, "lut_grid")) {
         if (is_str) {
             rcp->grid_mode = (spk_rcp_strieq(val, "33") || spk_rcp_strieq(val, "33^3") ||
                               spk_rcp_strieq(val, "high")) ? 1u : 0u;
+            *got_any = 1;
         } else if (spk_rcp_parse_fixed(val, 0u, &iv)) {
             rcp->grid_mode = (iv == 1 || iv == 33) ? 1u : 0u;
+            *got_any = 1;
+        }
+    } else if (spk_rcp_strieq(key, "film_format") || spk_rcp_strieq(key, "film_fmt") ||
+               spk_rcp_strieq(key, "format")) {
+        if (is_str) {
+            int idx = spk_rcp_find_fmt(val);
+            if (idx >= 0) { rcp->film_fmt = (uint8_t)idx; *got_any = 1; }
+        } else if (spk_rcp_parse_fixed(val, 0u, &iv)) {
+            if (iv == 16) iv = 0;
+            else if (iv == 24) iv = 1;
+            else if (iv == 35) iv = 2;
+            else if (iv == 60) iv = 3;
+            rcp->film_fmt = (uint8_t)spk_rcp_clamp(iv, 0, 3);
+            *got_any = 1;
         }
     } else if (spk_rcp_strieq(key, "ev_x10")) {
         if (!is_str && spk_rcp_parse_fixed(val, 0u, &iv)) {
@@ -509,17 +588,16 @@ static void spk_rcp_apply_kv(SpkRecipe *rcp, const char *key, const char *val, i
             rcp->ev_x10 = (int8_t)spk_rcp_clamp(iv, -20, 20); *got_any = 1;
         }
     } else if (spk_rcp_strieq(key, "film_gamma")) {
-        if (!is_str) {
-            /* Accept either 105 (percent) or 1.05 (decimal) */
-            int has_dot = 0;
-            for (uint32_t k = 0u; val[k]; ++k) if (val[k] == '.') has_dot = 1;
-            if (spk_rcp_parse_fixed(val, has_dot ? 2u : 0u, &iv)) {
-                rcp->film_gamma = (uint8_t)spk_rcp_clamp(iv, 70, 150); *got_any = 1;
-            }
+        if (!is_str && spk_rcp_parse_pct_or_dec(val, &iv)) {
+            rcp->film_gamma = (uint8_t)spk_rcp_clamp(iv, 70, 150); *got_any = 1;
         }
     } else if (spk_rcp_strieq(key, "gamma")) {
         if (!is_str && spk_rcp_parse_fixed(val, 2u, &iv)) {
             rcp->film_gamma = (uint8_t)spk_rcp_clamp(iv, 70, 150); *got_any = 1;
+        }
+    } else if (spk_rcp_strieq(key, "dir_pct") || spk_rcp_strieq(key, "dir")) {
+        if (!is_str && spk_rcp_parse_pct_or_dec(val, &iv)) {
+            rcp->dir_pct = (uint8_t)spk_rcp_clamp(iv, 0, 150); *got_any = 1;
         }
     } else if (spk_rcp_strieq(key, "y_shift") || spk_rcp_strieq(key, "yellow_cc")) {
         if (!is_str && spk_rcp_parse_fixed(val, 0u, &iv)) {
@@ -529,6 +607,27 @@ static void spk_rcp_apply_kv(SpkRecipe *rcp, const char *key, const char *val, i
         if (!is_str && spk_rcp_parse_fixed(val, 0u, &iv)) {
             rcp->m_shift = (int8_t)spk_rcp_clamp(iv, -40, 40); *got_any = 1;
         }
+    } else if (spk_rcp_strieq(key, "print_exp_x10")) {
+        if (!is_str && spk_rcp_parse_fixed(val, 0u, &iv)) {
+            rcp->print_exp_x10 = (int8_t)spk_rcp_clamp(iv, -20, 20); *got_any = 1;
+        }
+    } else if (spk_rcp_strieq(key, "print_ev") || spk_rcp_strieq(key, "print_exposure") ||
+               spk_rcp_strieq(key, "print_exp")) {
+        if (!is_str && spk_rcp_parse_fixed(val, 1u, &iv)) {
+            rcp->print_exp_x10 = (int8_t)spk_rcp_clamp(iv, -20, 20); *got_any = 1;
+        }
+    } else if (spk_rcp_strieq(key, "print_gamma")) {
+        if (!is_str && spk_rcp_parse_pct_or_dec(val, &iv)) {
+            rcp->print_gamma = (uint8_t)spk_rcp_clamp(iv, 70, 150); *got_any = 1;
+        }
+    } else if (spk_rcp_strieq(key, "print_gamma_fast")) {
+        if (!is_str && spk_rcp_parse_pct_or_dec(val, &iv)) {
+            rcp->print_gamma_fast = (uint8_t)spk_rcp_clamp(iv, 70, 150); *got_any = 1;
+        }
+    } else if (spk_rcp_strieq(key, "print_gamma_slow")) {
+        if (!is_str && spk_rcp_parse_pct_or_dec(val, &iv)) {
+            rcp->print_gamma_slow = (uint8_t)spk_rcp_clamp(iv, 70, 150); *got_any = 1;
+        }
     } else if (spk_rcp_strieq(key, "preflash_pct") || spk_rcp_strieq(key, "preflash")) {
         if (!is_str && spk_rcp_parse_fixed(val, 0u, &iv)) {
             rcp->preflash_pct = (uint8_t)spk_rcp_clamp(iv, 0, 100); *got_any = 1;
@@ -537,30 +636,76 @@ static void spk_rcp_apply_kv(SpkRecipe *rcp, const char *key, const char *val, i
         if (!is_str && spk_rcp_parse_fixed(val, 0u, &iv)) {
             rcp->dev_exhaust = (uint8_t)spk_rcp_clamp(iv, 0, 100); *got_any = 1;
         }
-    } else if (spk_rcp_strieq(key, "dir_pct") || spk_rcp_strieq(key, "dir")) {
+    } else if (spk_rcp_strieq(key, "glare_x100")) {
         if (!is_str && spk_rcp_parse_fixed(val, 0u, &iv)) {
-            rcp->dir_pct = (uint8_t)spk_rcp_clamp(iv, 0, 150); *got_any = 1;
+            rcp->glare_x100 = (uint8_t)spk_rcp_clamp(iv, 0, 200); *got_any = 1;
+        }
+    } else if (spk_rcp_strieq(key, "glare") || spk_rcp_strieq(key, "lens_glare")) {
+        if (!is_str && spk_rcp_parse_fixed(val, 2u, &iv)) {
+            rcp->glare_x100 = (uint8_t)spk_rcp_clamp(iv, 0, 200); *got_any = 1;
+        }
+    } else if (spk_rcp_strieq(key, "scatter_pct") || spk_rcp_strieq(key, "scatter") ||
+               spk_rcp_strieq(key, "emulsion_scatter")) {
+        if (!is_str && spk_rcp_parse_pct_or_dec(val, &iv)) {
+            rcp->scatter_pct = (uint8_t)spk_rcp_clamp(iv, 0, 200); *got_any = 1;
         }
     } else if (spk_rcp_strieq(key, "hal_pct") || spk_rcp_strieq(key, "halation")) {
+        if (!is_str && spk_rcp_parse_pct_or_dec(val, &iv)) {
+            rcp->hal_pct = (uint16_t)spk_rcp_clamp(iv, 0, 300); *got_any = 1;
+        }
+    } else if (spk_rcp_strieq(key, "boost_ev_x10")) {
         if (!is_str && spk_rcp_parse_fixed(val, 0u, &iv)) {
-            rcp->hal_pct = (uint8_t)spk_rcp_clamp(iv, 0, 100); *got_any = 1;
+            rcp->boost_ev_x10 = (uint8_t)spk_rcp_clamp(iv, 0, 60); *got_any = 1;
+        }
+    } else if (spk_rcp_strieq(key, "boost_ev") || spk_rcp_strieq(key, "highlight_boost")) {
+        if (!is_str && spk_rcp_parse_fixed(val, 1u, &iv)) {
+            rcp->boost_ev_x10 = (uint8_t)spk_rcp_clamp(iv, 0, 60); *got_any = 1;
+        }
+    } else if (spk_rcp_strieq(key, "diff_family") || spk_rcp_strieq(key, "diffusion_filter")) {
+        if (is_str) {
+            if (spk_rcp_norm_eq(val, "off") || spk_rcp_norm_eq(val, "none")) { rcp->diff_family = 0u; *got_any = 1; }
+            else if (spk_rcp_norm_eq(val, "glimmerglass") || spk_rcp_norm_eq(val, "glim")) { rcp->diff_family = 1u; *got_any = 1; }
+            else if (spk_rcp_norm_eq(val, "blackpromist") || spk_rcp_norm_eq(val, "bpm")) { rcp->diff_family = 2u; *got_any = 1; }
+            else if (spk_rcp_norm_eq(val, "promist") || spk_rcp_norm_eq(val, "pm")) { rcp->diff_family = 3u; *got_any = 1; }
+            else if (spk_rcp_norm_eq(val, "cinebloom") || spk_rcp_norm_eq(val, "cb")) { rcp->diff_family = 4u; *got_any = 1; }
+        } else if (spk_rcp_parse_fixed(val, 0u, &iv)) {
+            rcp->diff_family = (uint8_t)spk_rcp_clamp(iv, 0, 4); *got_any = 1;
+        }
+    } else if (spk_rcp_strieq(key, "diff_strength") || spk_rcp_strieq(key, "diffusion_strength")) {
+        if (is_str) {
+            if (spk_rcp_norm_eq(val, "1/8")) { rcp->diff_strength = 0u; *got_any = 1; }
+            else if (spk_rcp_norm_eq(val, "1/4")) { rcp->diff_strength = 1u; *got_any = 1; }
+            else if (spk_rcp_norm_eq(val, "1/2")) { rcp->diff_strength = 2u; *got_any = 1; }
+            else if (spk_rcp_norm_eq(val, "1"))   { rcp->diff_strength = 3u; *got_any = 1; }
+            else if (spk_rcp_norm_eq(val, "2"))   { rcp->diff_strength = 4u; *got_any = 1; }
+        } else if (spk_rcp_parse_fixed(val, 0u, &iv)) {
+            rcp->diff_strength = (uint8_t)spk_rcp_clamp(iv, 0, 4); *got_any = 1;
+        }
+    } else if (spk_rcp_strieq(key, "diff_scale") || spk_rcp_strieq(key, "diffusion_scale")) {
+        if (!is_str && spk_rcp_parse_fixed(val, 0u, &iv)) {
+            rcp->diff_scale = (uint8_t)spk_rcp_clamp(iv, 50, 200); *got_any = 1;
+        }
+    } else if (spk_rcp_strieq(key, "diff_warmth") || spk_rcp_strieq(key, "diffusion_warmth")) {
+        if (!is_str && spk_rcp_parse_fixed(val, 0u, &iv)) {
+            rcp->diff_warmth = (int8_t)spk_rcp_clamp(iv, -100, 100); *got_any = 1;
         }
     } else if (spk_rcp_strieq(key, "grain_pct") || spk_rcp_strieq(key, "grain")) {
-        if (!is_str && spk_rcp_parse_fixed(val, 0u, &iv)) {
-            rcp->grain_pct = (uint8_t)spk_rcp_clamp(iv, 0, 100); *got_any = 1;
+        if (!is_str && spk_rcp_parse_pct_or_dec(val, &iv)) {
+            rcp->grain_pct = (uint8_t)spk_rcp_clamp(iv, 0, 200); *got_any = 1;
         }
     } else if (spk_rcp_strieq(key, "grain_cloud") || spk_rcp_strieq(key, "grain_type")) {
         if (is_str) {
             rcp->grain_cloud = (spk_rcp_norm_eq(val, "fine") || spk_rcp_norm_eq(val, "fine1x")) ? 0u : 1u;
+            *got_any = 1;
         } else if (spk_rcp_strieq(val, "true")) {
-            rcp->grain_cloud = 1u;
+            rcp->grain_cloud = 1u; *got_any = 1;
         } else if (spk_rcp_strieq(val, "false")) {
-            rcp->grain_cloud = 0u;
+            rcp->grain_cloud = 0u; *got_any = 1;
         } else if (spk_rcp_parse_fixed(val, 0u, &iv)) {
-            rcp->grain_cloud = iv ? 1u : 0u;
+            rcp->grain_cloud = iv ? 1u : 0u; *got_any = 1;
         }
     } else if (spk_rcp_strieq(key, "usm_pct") || spk_rcp_strieq(key, "usm")) {
-        if (!is_str && spk_rcp_parse_fixed(val, 0u, &iv)) {
+        if (!is_str && spk_rcp_parse_pct_or_dec(val, &iv)) {
             rcp->usm_pct = (uint8_t)spk_rcp_clamp(iv, 0, 100); *got_any = 1;
         }
     }
@@ -628,8 +773,8 @@ static uint32_t spk_jr_parse_recipe_array(SpkJsonRdr *r, SpkRecipe *out, uint32_
 
 /* Top-level universal JSON recipe loader:
  *   Supports:
- *     1. Library object: { "schema":"spktr-recipes-v1", "recipes": [ {...}, ... ] }
- *     2. Single recipe : { "schema":"spktr-recipe-v1", "name":"...", "film":"...", ... }
+ *     1. Library object: { "schema":"spktr-recipes-v2", "recipes": [ {...}, ... ] }
+ *     2. Single recipe : { "schema":"spktr-recipe-v2", "name":"...", "film":"...", ... }
  *     3. Bare array    : [ {...}, ... ]
  * Returns number of valid recipes parsed (0..max_out). */
 static uint32_t spk_json_parse_recipes(spk_json_read_fn read_fn, void *io_ctx,
@@ -764,29 +909,42 @@ static void spk_jw_write_recipe_body(SpkJsonWtr *w, const SpkRecipe *r, int with
     const char *film_s  = SPK_FILM_SLUGS[spk_rcp_clamp(r->film_idx, 0, 19)];
     const char *print_s = SPK_PRINT_SLUGS[spk_rcp_clamp(r->print_idx, 0, 7)];
     const char *cs_s    = SPK_CS_SLUGS[spk_rcp_clamp(r->input_cs, 0, 3)];
-    const char *gc_s    = SPK_GC_SLUGS[spk_rcp_clamp(r->gc_mode, 0, 2)];
+    const char *gc_s    = SPK_GC_SLUGS[spk_rcp_clamp(r->gc_mode, 0, 3)];
+    const char *fmt_s   = SPK_FMT_SLUGS[spk_rcp_clamp(r->film_fmt, 0, 3)];
 
     spk_jw_raw(w, "{");
-    if (with_schema) spk_jw_kv_str(w, "schema", "spktr-recipe-v1", 1);
+    if (with_schema) spk_jw_kv_str(w, "schema", "spktr-recipe-v2", 1);
     spk_jw_kv_str(w, "name", r->name, 1);
     if (r->author[0]) spk_jw_kv_str(w, "author", r->author, 1);
     spk_jw_kv_str(w, "film", film_s, 1);
     spk_jw_kv_str(w, "print", print_s, 1);
     spk_jw_kv_str(w, "process", r->scan_film ? "scan" : "print", 1);
     spk_jw_kv_str(w, "input_cs", cs_s, 1);
-    spk_jw_kv_i32(w, "ev_x10", r->ev_x10, 1);
-    spk_jw_kv_i32(w, "film_gamma", r->film_gamma, 1);
-    spk_jw_kv_i32(w, "y_shift", r->y_shift, 1);
-    spk_jw_kv_i32(w, "m_shift", r->m_shift, 1);
-    spk_jw_kv_i32(w, "preflash_pct", r->preflash_pct, 1);
-    spk_jw_kv_i32(w, "dev_exhaust", r->dev_exhaust, 1);
-    spk_jw_kv_i32(w, "dir_pct", r->dir_pct, 1);
     spk_jw_kv_str(w, "gc_mode", gc_s, 1);
     spk_jw_kv_str(w, "lut_grid", r->grid_mode ? "33" : "17", 1);
+    spk_jw_kv_str(w, "film_format", fmt_s, 1);
+    spk_jw_kv_i32(w, "ev_x10", r->ev_x10, 1);
+    spk_jw_kv_i32(w, "film_gamma", r->film_gamma, 1);
+    spk_jw_kv_i32(w, "dir_pct", r->dir_pct, 1);
+    spk_jw_kv_i32(w, "y_shift", r->y_shift, 1);
+    spk_jw_kv_i32(w, "m_shift", r->m_shift, 1);
+    spk_jw_kv_i32(w, "print_exp_x10", r->print_exp_x10, 1);
+    spk_jw_kv_i32(w, "print_gamma", r->print_gamma, 1);
+    spk_jw_kv_i32(w, "print_gamma_fast", r->print_gamma_fast, 1);
+    spk_jw_kv_i32(w, "print_gamma_slow", r->print_gamma_slow, 1);
+    spk_jw_kv_i32(w, "preflash_pct", r->preflash_pct, 1);
+    spk_jw_kv_i32(w, "dev_exhaust", r->dev_exhaust, 1);
+    spk_jw_kv_i32(w, "glare_x100", r->glare_x100, 1);
+    spk_jw_kv_i32(w, "scatter_pct", r->scatter_pct, 1);
     spk_jw_kv_i32(w, "hal_pct", r->hal_pct, 1);
+    spk_jw_kv_i32(w, "boost_ev_x10", r->boost_ev_x10, 1);
     spk_jw_kv_i32(w, "grain_pct", r->grain_pct, 1);
     spk_jw_kv_str(w, "grain_type", r->grain_cloud ? "cloud" : "fine", 1);
-    spk_jw_kv_i32(w, "usm_pct", r->usm_pct, 0);
+    spk_jw_kv_i32(w, "usm_pct", r->usm_pct, 1);
+    spk_jw_kv_str(w, "diffusion_filter", SPK_DIFF_SLUGS[spk_rcp_clamp(r->diff_family, 0, 4)], 1);
+    spk_jw_kv_str(w, "diffusion_strength", SPK_DIFF_STR_SLUGS[spk_rcp_clamp(r->diff_strength, 0, 4)], 1);
+    spk_jw_kv_i32(w, "diffusion_scale", r->diff_scale, 1);
+    spk_jw_kv_i32(w, "diffusion_warmth", r->diff_warmth, 0);
     spk_jw_raw(w, "}");
 }
 
@@ -796,7 +954,7 @@ static int spk_json_write_library(spk_json_write_fn write_fn, void *io_ctx,
                                   const SpkRecipe *list, uint32_t count) {
     if (!write_fn || !io_buf || io_buf_cap < 64u) return -1;
     SpkJsonWtr w = { write_fn, io_ctx, io_buf, io_buf_cap, 0u, 0 };
-    spk_jw_raw(&w, "{\n  \"schema\": \"spktr-recipes-v1\",\n  \"recipes\": [\n");
+    spk_jw_raw(&w, "{\n  \"schema\": \"spktr-recipes-v2\",\n  \"recipes\": [\n");
     for (uint32_t i = 0u; i < count; ++i) {
         spk_jw_raw(&w, "    ");
         spk_jw_write_recipe_body(&w, &list[i], 0);

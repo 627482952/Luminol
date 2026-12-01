@@ -93,7 +93,11 @@ def main() -> None:
                 "gamma": 1.05,
                 "y_shift": 10,
                 "m_shift": -5,
-                "hal_pct": 25,
+                "hal_pct": 100,
+                "diffusion_filter": "black_pro_mist",
+                "diffusion_strength": "1/2",
+                "diffusion_scale": 100,
+                "diffusion_warmth": 15,
                 "grain_pct": 30,
                 "grain_type": "cloud",
                 "usm_pct": 20,
@@ -154,12 +158,12 @@ def main() -> None:
             for va, exp_b in stock_sites.items():
                 assert g.rmem(va, 4) != exp_b, f"Hook not live @ 0x{va:08X}!"
             arena_used = led.get("arena_used", led.get("arena_used_bytes", 0))
-            assert arena_used < 96 * 1024, (
-                f"Expected spktr.s5p + v_patch.s5p RWX arena footprint < 96 KiB after heap migration, got {arena_used} B!"
+            assert arena_used < 128 * 1024, (
+                f"Expected spktr.s5p + v_patch.s5p RWX arena footprint < 128 KiB (v2 CAM16-UCS+HF+NV12+HUD), got {arena_used} B!"
             )
             print(
                 f"[PASS] 1. Arena Load & ARMv7 Spectral Bake: spktr.s5p + v_patch.s5p loaded "
-                f"(arena_used={arena_used} B, ~318 KB on Managed DRAM Heap!), "
+                f"(arena_used={arena_used} B, ~4.3 MiB on Managed DRAM Heap!), "
                 f"lv_lut_apply={c['lv_lut_apply']}, QEMU wall={t_bake_ms:.0f} ms"
             )
 
@@ -171,7 +175,7 @@ def main() -> None:
             c_img = np.zeros((hh, cs), dtype=np.uint8)
             g.wmem(y_va, y_img.tobytes())
             g.wmem(c_va, c_img.tobytes())
-            cdu_p = bytearray(0x60)
+            cdu_p = bytearray(0x80)
             struct.pack_into("<I", cdu_p, 0x04, y_va)
             struct.pack_into("<I", cdu_p, 0x08, c_va)
             struct.pack_into("<I", cdu_p, 0x20, w)
@@ -189,14 +193,19 @@ def main() -> None:
             c_out1 = np.frombuffer(g.rmem(c_va, hh * cs), dtype=np.int8).reshape(hh, cs)
             bg_y_mean = float(np.mean(y_out1[4:16, 16:128]))
             bg_y_std = float(np.std(y_out1[4:16, 16:128]))
-            cr_near = float(np.mean(c_out1[28:36, 285:299:2]))
+            # Portra 400 physical sigma=65 um (~1.2 px on 640px wide, 3-bounce ~1.2..2.1 px):
+            # sample 1..5 px outside highlight edge (x=295..299) vs far neutral field (x=17..65).
+            cr_near = float(np.mean(c_out1[28:36, 295:300:2]))
             cr_far = float(np.mean(c_out1[28:36, 17:65:2]))
+            cr_core = float(np.mean(c_out1[28:36, 309:331:2]))
+            p400_dcr = cr_near - cr_far
             assert 155.0 <= bg_y_mean <= 185.0, f"Unexpected Portra 400 V-Log midgray Y={bg_y_mean:.2f}"
             assert bg_y_std > 0.5, f"Expected film grain variance > 0.5, got {bg_y_std:.3f}"
-            assert cr_near > cr_far + 0.3, f"Expected red halation glow: cr_near={cr_near:.2f} vs cr_far={cr_far:.2f}"
+            assert p400_dcr > 0.25, f"Expected physical Portra 400 near-edge red halation: cr_near={cr_near:.2f} vs cr_far={cr_far:.2f}"
+            assert abs(cr_core) < 5.0, f"Highlight core turned pink (non-physical chroma-only bug!): cr_core={cr_core:.2f}"
             print(
                 f"[PASS] 2. Live ARMv7 CDU 640x64 NV16 Render: Portra 400 midY={bg_y_mean:.1f} "
-                f"(grain std={bg_y_std:.2f}), halation dCr=+{cr_near - cr_far:.2f}"
+                f"(grain std={bg_y_std:.2f}), phys hal dCr=+{p400_dcr:.2f}, white-core Cr={cr_core:+.2f}"
             )
 
             # 3. Pass-2 Rate-Control Deduplication
@@ -206,7 +215,130 @@ def main() -> None:
             assert np.array_equal(y_out1, y_out2), "Pass-2 deduplication failed!"
             print("[PASS] 3. CDU Pass-2 Rate-Control Deduplication: 100% bit-exact skip")
 
+            # 2B. Live CDU Site B NV12 (4:2:0) Row-Pair Optical Parity (zero odd/even scanline striping!)
+            y_nv12_va, c_nv12_va = 0x0E150000, 0x0E168000
+            y_nv12_in = np.full((hh, ys), 128, dtype=np.uint8)
+            y_nv12_in[24:40, 300:340] = 250
+            c_nv12_in = np.zeros((hh // 2, cs), dtype=np.uint8)
+            g.wmem(y_nv12_va, y_nv12_in.tobytes())
+            g.wmem(c_nv12_va, c_nv12_in.tobytes())
+            cdu_nv12 = bytearray(0x80)
+            struct.pack_into("<I", cdu_nv12, 0x04, y_nv12_va)
+            struct.pack_into("<I", cdu_nv12, 0x08, c_nv12_va)
+            struct.pack_into("<I", cdu_nv12, 0x20, w)
+            struct.pack_into("<I", cdu_nv12, 0x24, hh)
+            struct.pack_into("<I", cdu_nv12, 0x28, ys)
+            struct.pack_into("<I", cdu_nv12, 0x2C, cs)
+            struct.pack_into("<I", cdu_nv12, 0x3C, 0)
+            struct.pack_into("<I", cdu_nv12, 0x48, 0)  # NV12 4:2:0!
+            g.wmem(p_va, bytes(cdu_nv12))
+            run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
+            y_nv12_out = np.frombuffer(g.rmem(y_nv12_va, hh * ys), dtype=np.uint8).reshape(hh, ys)
+            c_nv12_out = np.frombuffer(g.rmem(c_nv12_va, (hh // 2) * cs), dtype=np.int8).reshape(hh // 2, cs)
+            nv12_even_y = float(np.mean(y_nv12_out[26:38:2, 294:300]))
+            nv12_odd_y  = float(np.mean(y_nv12_out[27:39:2, 294:300]))
+            nv12_cr_near = float(np.mean(c_nv12_out[14:18, 295:300:2]))
+            nv12_cr_far  = float(np.mean(c_nv12_out[14:18, 17:65:2]))
+            assert abs(nv12_even_y - nv12_odd_y) < 1.0, (
+                f"NV12 odd/even scanline striping detected! even={nv12_even_y:.2f} odd={nv12_odd_y:.2f}"
+            )
+            assert (nv12_cr_near - nv12_cr_far) > 0.25, (
+                f"NV12 halation missing: near={nv12_cr_near:.2f} vs far={nv12_cr_far:.2f}"
+            )
+            print(
+                f"[PASS] 2B. Live ARMv7 CDU 640x64 NV12 (4:2:0) Row-Pair Parity: "
+                f"even/odd edge dY={nv12_even_y - nv12_odd_y:+.2f}, hal dCr=+{nv12_cr_near - nv12_cr_far:.2f}"
+            )
+
+            # 3B. Pure-JPEG Rate-Control Decimated Estimate Pass (Gray Bottom Edge Fix via s5_photo_cdu.h!):
+            #   (a) k=3 MCU-8 up estimate (640x24 @ stride=1920, hw_is_est=1) -> full (640x64 @ stride=640)
+            #       on tightly-packed Y|C + optical halation continuity + exact retry skip
+            #   (b) DRAM pool reuse on SAME (y_va, c_va) with k=2 estimate + full pass
+            #   (c) Dual-channel CH 0 / CH 1 burst interleave + 160x120 EXIF thumb in between
+            def run_cdu_shot(yv, cv, ww, hgt, yst, cst, ch=0, is_est=False):
+                cp = bytearray(0x80)
+                struct.pack_into("<I", cp, 0x00, ch)
+                struct.pack_into("<I", cp, 0x04, yv)
+                struct.pack_into("<I", cp, 0x08, cv)
+                struct.pack_into("<I", cp, 0x20, ww)
+                struct.pack_into("<I", cp, 0x24, hgt)
+                struct.pack_into("<I", cp, 0x28, yst)
+                struct.pack_into("<I", cp, 0x2C, cst)
+                struct.pack_into("<I", cp, 0x3C, 0)
+                struct.pack_into("<I", cp, 0x48, 1)  # NV16
+                if is_est:
+                    struct.pack_into("<I", cp, 0x58, 1)
+                    struct.pack_into("<I", cp, 0x74, 0xFFFFFFFF)
+                g.wmem(p_va, bytes(cp))
+                run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
+
+            # (a) Tightly-packed k=3 MCU-8 up: full h=64 -> ((64//3)+7)&~7 = 24 (row 22*3=66 would enter C -> clamped to 22!)
+            y_rc_va = 0x0E100000
+            c_rc_va = y_rc_va + hh * ys  # tightly packed right after Y!
+            g.wmem(y_rc_va, y_img.tobytes())
+            g.wmem(c_rc_va, c_img.tobytes())
+            run_cdu_shot(y_rc_va, c_rc_va, w, 24, ys * 3, cs * 3, ch=0, is_est=True)
+            y_est1 = np.frombuffer(g.rmem(y_rc_va, hh * ys), dtype=np.uint8).reshape(hh, ys)
+            c_est1 = np.frombuffer(g.rmem(c_rc_va, hh * cs), dtype=np.int8).reshape(hh, cs)
+            # Phase-0 rows (0,3,6..63) MUST be graded in Pass 1; phases 1 & 2 MUST still be pristine raw 128!
+            assert float(np.mean(y_est1[0:18:3, 16:128])) > 155.0, "Pass 1 k=3 did not grade phase-0 rows!"
+            assert np.all(y_est1[1:18:3, 16:128] == 128) and np.all(y_est1[2:18:3, 16:128] == 128), \
+                "Pass 1 k=3 touched non-phase-0 rows!"
+            # Tight-pack clamp check: C row 0 must be valid graded chroma (NOT clobbered by Y overflow!)
+            assert float(np.mean(np.abs(c_est1[0, 16:128]))) < 15.0, "Tight-pack MCU-8 clamp failed into C plane!"
+
+            # Pass 2: full 640x64 frame -> MUST bake ONLY remaining phases 1 & 2 (ZERO 3-row banding!)
+            run_cdu_shot(y_rc_va, c_rc_va, w, hh, ys, cs, ch=0, is_est=False)
+            y_rc_full = np.frombuffer(g.rmem(y_rc_va, hh * ys), dtype=np.uint8).reshape(hh, ys)
+            c_rc_full = np.frombuffer(g.rmem(c_rc_va, hh * cs), dtype=np.int8).reshape(hh, cs)
+            ph_means = [float(np.mean(y_rc_full[ph:24:3, 16:128])) for ph in range(3)]
+            band_spread = max(ph_means) - min(ph_means)
+            assert band_spread < 1.0, f"3-row banding detected after est+full! phase means={ph_means}"
+            # Verify optical halation is seamless across ALL 3 phases near highlight (x=295..299)
+            rc_cr_near = float(np.mean(c_rc_full[28:36, 295:300:2]))
+            rc_cr_far  = float(np.mean(c_rc_full[28:36, 17:65:2]))
+            assert rc_cr_near > rc_cr_far + 0.25, f"Halation lost across est+full: near={rc_cr_near:.2f} vs far={rc_cr_far:.2f}"
+
+            # Replay Pass 2 AND Pass 1 -> 100% bit-exact skip!
+            run_cdu_shot(y_rc_va, c_rc_va, w, hh, ys, cs, ch=0, is_est=False)
+            run_cdu_shot(y_rc_va, c_rc_va, w, 24, ys * 3, cs * 3, ch=0, is_est=False)
+            assert np.array_equal(np.frombuffer(g.rmem(y_rc_va, hh * ys), dtype=np.uint8).reshape(hh, ys), y_rc_full), \
+                "Replay after est+full modified pixels!"
+
+            # (b) DRAM pool reuse on SAME (y_rc_va, c_rc_va) with k=2 estimate + full pass
+            g.wmem(y_rc_va, y_img.tobytes())
+            g.wmem(c_rc_va, c_img.tobytes())
+            run_cdu_shot(y_rc_va, c_rc_va, w, 32, ys * 2, cs * 2, ch=0, is_est=True)
+            run_cdu_shot(y_rc_va, c_rc_va, w, hh, ys, cs, ch=0, is_est=False)
+            y_k2 = np.frombuffer(g.rmem(y_rc_va, hh * ys), dtype=np.uint8).reshape(hh, ys)
+            k2_spread = abs(float(np.mean(y_k2[0:24:2, 16:128])) - float(np.mean(y_k2[1:24:2, 16:128])))
+            assert 155.0 <= float(np.mean(y_k2[0:24, 16:128])) <= 185.0 and k2_spread < 1.0, \
+                f"DRAM pool reuse k=2 failed! spread={k2_spread:.2f}"
+
+            # (c) Dual-channel CH 0 / CH 1 burst interleave + 160x120 EXIF thumb between CH 1 Pass 1 and Pass 2!
+            ya_va, ca_va = 0x0E100000, 0x0E118000
+            yb_va, cb_va = 0x0E130000, 0x0E148000
+            yt_va, ct_va = 0x0E158000, 0x0E15E000
+            g.wmem(ya_va, y_img.tobytes()); g.wmem(ca_va, c_img.tobytes())
+            g.wmem(yb_va, y_img.tobytes()); g.wmem(cb_va, c_img.tobytes())
+            g.wmem(yt_va, np.full((120, 256), 128, dtype=np.uint8).tobytes())
+            g.wmem(ct_va, np.zeros((120, 256), dtype=np.uint8).tobytes())
+            run_cdu_shot(ya_va, ca_va, w, 24, ys * 3, cs * 3, ch=0, is_est=True)
+            run_cdu_shot(yb_va, cb_va, w, 24, ys * 3, cs * 3, ch=1, is_est=True)
+            run_cdu_shot(ya_va, ca_va, w, hh, ys, cs, ch=0, is_est=False)
+            run_cdu_shot(yt_va, ct_va, 160, 120, 256, 256, ch=0, is_est=False)  # EXIF thumb on CH 0!
+            run_cdu_shot(yb_va, cb_va, w, hh, ys, cs, ch=1, is_est=False)      # CH 1 Pass 2 (cache evicted -> raw slice fallback!)
+            y_ch1 = np.frombuffer(g.rmem(yb_va, hh * ys), dtype=np.uint8).reshape(hh, ys)
+            ch1_ph = [float(np.mean(y_ch1[ph:24:3, 16:128])) for ph in range(3)]
+            assert (max(ch1_ph) - min(ch1_ph)) < 1.0, f"Dual-CH burst CH 1 double-baked/banded! {ch1_ph}"
+            print(
+                f"[PASS] 3B. Pure-JPEG Rate-Control Estimate Pass (Gray-Border Fix): "
+                f"k=3 tight-pack spread={band_spread:.2f}, hal dCr=+{rc_cr_near - rc_cr_far:.2f}, "
+                f"pool-reuse k=2 spread={k2_spread:.2f}, CH0/CH1+thumb burst spread={max(ch1_ph)-min(ch1_ph):.2f}"
+            )
+
             # 4. Live Photo Style Auto-Switch (0x08CC1864: V-Log 0x0A -> Standard/Like709 0x01!)
+            calls_before_t4 = cdu_calls[0]
             g.wmem(0x08CC1864, b"\x01")
             y_va2, c_va2 = 0x0E160000, 0x0E180000
             y_sdr = np.full((hh, ys), 128, dtype=np.uint8)
@@ -217,7 +349,7 @@ def main() -> None:
             g.wmem(p_va, bytes(cdu_p))
             run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
             g.unbp(0x06890D3C)
-            assert cdu_calls[0] == 3
+            assert cdu_calls[0] == calls_before_t4 + 1
             y_sdr_out = np.frombuffer(g.rmem(y_va2, hh * ys), dtype=np.uint8).reshape(hh, ys)
             sdr_mid = float(np.mean(y_sdr_out[4:16, 16:128]))
             assert 115.0 <= sdr_mid <= 150.0, f"Auto sRGB/709 switch failed! midY={sdr_mid:.2f} (expected 115..150, not V-Log ~170)"
@@ -319,9 +451,10 @@ def main() -> None:
             hw, hhh, msb_s, lsb_s = 640, 64, 640, 256
             ym_va, cm_va, yl_va, cl_va, hp_va = 0x0E300000, 0x0E320000, 0x0E340000, 0x0E360000, 0x0E380000
             ym_in = np.full((hhh, msb_s), 128, dtype=np.uint8)
-            ym_in[24:40, 300:340] = 245  # specular highlight > 215/255 (84% HLG)
+            ym_in[22:42, 260:380] = 48   # dark shadow surround so 1.5% Portra 400 red halation has realistic SNR over 100% grain
+            ym_in[24:40, 300:340] = 255  # peak HLG specular highlight (3.0 linear vs 0.03 dark surround = 100x contrast)
             cm_in = np.full((hhh // 2, msb_s), 128, dtype=np.uint8)  # unsigned 0x80-centered neutral
-            yl_in = np.full((hhh, lsb_s), 0x55, dtype=np.uint8)      # [1,1,1,1] -> exact Y10 = 513
+            yl_in = np.full((hhh, lsb_s), 0x55, dtype=np.uint8)      # [1,1,1,1] -> exact Y10 = 513 on midgray
             cl_in = np.zeros((hhh // 2, lsb_s), dtype=np.uint8)      # [0,0,0,0] -> Cb10 = Cr10 = 512
             g.wmem(ym_va, ym_in.tobytes())
             g.wmem(cm_va, cm_in.tobytes())
@@ -375,12 +508,14 @@ def main() -> None:
             bg_y10_mean = float(np.mean(y10_out[4:16, 16:128]))
             bg_y10_std  = float(np.std(y10_out[4:16, 16:128]))
             lsb_unique  = len(np.unique(yl_bits[4:16, 16:128]))
-            cr10_near   = float(np.mean(c10_out[14:18, 285:299:2]))
-            cr10_far    = float(np.mean(c10_out[14:18, 17:65:2]))
+            cr10_near   = float(np.mean(np.concatenate([c10_out[13:19, 297:300:2], c10_out[13:19, 341:344:2]], axis=1)))
+            cr10_far    = float(np.mean(c10_out[13:19, 265:289:2]))
+            cr10_core   = float(np.mean(c10_out[14:18, 309:331:2]))
             assert 490.0 <= bg_y10_mean <= 565.0, f"Unexpected 10-bit HLG Portra 400 midY10={bg_y10_mean:.1f}"
             assert bg_y10_std > 2.0, f"Expected 10-bit grain std > 2.0, got {bg_y10_std:.2f}"
             assert lsb_unique >= 3, f"Expected true 10-bit 2-bit LSB utilization, unique={lsb_unique}"
-            assert cr10_near > cr10_far + 1.0, f"Expected 10-bit red halation: near={cr10_near:.1f} vs far={cr10_far:.1f}"
+            assert cr10_near > cr10_far + 2.0, f"Expected 10-bit physical red halation: near={cr10_near:.1f} vs far={cr10_far:.1f}"
+            assert abs(cr10_core - 512.0) < 20.0, f"10-bit highlight core turned pink: cr10_core={cr10_core:.1f}"
 
             # Verify yc_compress=1 safety skip (must leave pixels 100% untouched!)
             ym_c1 = np.full((hhh, msb_s), 77, dtype=np.uint8)
@@ -578,7 +713,7 @@ def main() -> None:
             press_key(0x10)      # CENTER: Import A:\SPK\IMPORT.JSN ("Sunny Gold")!
             assert "A:\\SPK\\RECIPES.JSN" in sd, "Import SD did not write A:\\SPK\\RECIPES.JSN!"
             lib_imp = json.loads(sd["A:\\SPK\\RECIPES.JSN"].decode("utf-8"))
-            assert lib_imp["schema"] == "spktr-recipes-v1"
+            assert lib_imp["schema"] == "spktr-recipes-v2", f"Unexpected schema: {lib_imp.get('schema')!r}"
             assert len(lib_imp["recipes"]) == 4, f"Expected 4 recipes after import, got {len(lib_imp['recipes'])}"
             assert lib_imp["recipes"][3]["name"] == "Sunny Gold"
             assert lib_imp["recipes"][3]["film"] == "kodak_gold_200"
@@ -595,6 +730,9 @@ def main() -> None:
             exif_applied = capture_exif_desc()
             assert exif_applied.startswith("SpektraFilm | [Sunny Gold] Gold 200 -> Ektacolor Edge"), (
                 f"Expected active recipe in EXIF, got: {exif_applied!r}"
+            )
+            assert "Hal100 BPM 1/2 W+15" in exif_applied, (
+                f"Expected Optical Diffusion + Halation tag in EXIF, got: {exif_applied!r}"
             )
 
             # Duplicate "Sunny Gold" (row 4: DOWN x3 from row 1) -> "Sunny Gold 2" (slot 5)
@@ -629,10 +767,117 @@ def main() -> None:
             press_key(0x10)      # CENTER: Export A:\SPK\R05.JSN!
             assert "A:\\SPK\\R05.JSN" in sd, "Export .JSN did not write A:\\SPK\\R05.JSN!"
             exp_obj = json.loads(sd["A:\\SPK\\R05.JSN"].decode("utf-8"))
-            assert exp_obj["schema"] == "spktr-recipe-v1" and exp_obj["name"] == "Tunny Gold 2"
+            assert exp_obj["schema"] == "spktr-recipe-v2" and exp_obj["name"] == "Tunny Gold 2"
+            assert exp_obj["diffusion_filter"] == "black_pro_mist" and exp_obj["diffusion_strength"] == "1/2"
+            assert exp_obj["diffusion_scale"] == 100 and exp_obj["diffusion_warmth"] == 15
+            assert exp_obj["hal_pct"] == 100
             print(
                 f"[PASS] 6. Recipes Tab #1 + SD JSON Import/Apply/Duplicate/Rename/Export + EXIF: "
                 f"\"{exif_applied}\" (RECIPES.JSN=5, R05.JSN={exp_obj['name']!r})"
+            )
+
+            # 6B. Live ARMv7 Optical Diffusion (Black Pro-Mist 1/2) + Gold 200 Physical Halation Physics Test!
+            # Active recipe is "Sunny Gold" (Gold 200 + Halation 100% + Black Pro-Mist 1/2 + Warmth +0.15, sRGB/709).
+            # (a) Specular white bar on dark background: verify wide optical bloom + warm chromatic halo + stronger Gold 200 halation!
+            y_opt_va, c_opt_va = 0x0E100000, 0x0E120000
+            y_dark = np.full((hh, ys), 32, dtype=np.uint8)
+            y_dark[24:40, 300:340] = 248  # bright specular highlight
+            g.wmem(y_opt_va, y_dark.tobytes())
+            g.wmem(c_opt_va, np.zeros((hh, cs), dtype=np.uint8).tobytes())
+            struct.pack_into("<I", cdu_p, 0x04, y_opt_va)
+            struct.pack_into("<I", cdu_p, 0x08, c_opt_va)
+            g.wmem(p_va, bytes(cdu_p))
+            g.bp(0x06890D3C)
+            run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
+            y_bpm = np.frombuffer(g.rmem(y_opt_va, hh * ys), dtype=np.uint8).reshape(hh, ys)
+            c_bpm = np.frombuffer(g.rmem(c_opt_va, hh * cs), dtype=np.int8).reshape(hh, cs)
+            y_bpm_far   = float(np.mean(y_bpm[28:36, 16:80]))
+            y_bpm_wide  = float(np.mean(y_bpm[28:36, 280:296]))
+            y_bpm_near  = float(np.mean(y_bpm[28:36, 294:300]))
+            y_bpm_core  = float(np.mean(y_bpm[28:36, 310:330]))
+            cr_bpm_far  = float(np.mean(c_bpm[28:36, 17:80:2]))
+            cr_bpm_halo = float(np.mean(c_bpm[28:36, 293:300:2]))
+            cr_bpm_near = float(np.mean(c_bpm[28:36, 295:300:2]))
+            assert y_bpm_wide > y_bpm_far + 0.9, (
+                f"Expected Black Pro-Mist wide optical bloom tail: wideY={y_bpm_wide:.2f} vs farY={y_bpm_far:.2f}"
+            )
+            assert y_bpm_near > y_bpm_far + 8.0, (
+                f"Expected Black Pro-Mist near halo bloom: nearY={y_bpm_near:.2f} vs farY={y_bpm_far:.2f}"
+            )
+            assert cr_bpm_halo > cr_bpm_far + 2.0, (
+                f"Expected Black Pro-Mist warm halo + Gold 200 halation: cr_halo={cr_bpm_halo:.2f} vs cr_far={cr_bpm_far:.2f}"
+            )
+            assert y_bpm_core > 200.0, f"Highlight core collapsed under BPM: coreY={y_bpm_core:.1f}"
+
+            # (b) Uniform flat gray wall under BPM 1/2 + Halation 100%: verify energy conservation (no shift vs Diffusion OFF)!
+            y_uni_va, c_uni_va = 0x0E160000, 0x0E180000
+            g.wmem(y_uni_va, np.full((hh, ys), 128, dtype=np.uint8).tobytes())
+            g.wmem(c_uni_va, np.zeros((hh, cs), dtype=np.uint8).tobytes())
+            struct.pack_into("<I", cdu_p, 0x04, y_uni_va)
+            struct.pack_into("<I", cdu_p, 0x08, c_uni_va)
+            g.wmem(p_va, bytes(cdu_p))
+            run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
+            y_uni_on = np.frombuffer(g.rmem(y_uni_va, hh * ys), dtype=np.uint8).reshape(hh, ys)
+            c_uni_on = np.frombuffer(g.rmem(c_uni_va, hh * cs), dtype=np.int8).reshape(hh, cs)
+            uni_on_y = float(np.mean(y_uni_on[16:48, 64:576]))
+            uni_on_cr = float(np.mean(c_uni_on[16:48, 65:576:2]))
+
+            # Navigate UI to L2[5] "Diffusion" -> toggle Filter to Off (from Black Pro-Mist=2 -> 1 -> 0) & compare uniform wall!
+            press_key(0x01)      # LEFT: pop "Recipe SD" back to Recipes list
+            press_key(0x01)      # LEFT: list -> L2 rail (on L2[0] "Recipes")
+            for _ in range(5):
+                press_key(0x08)  # DOWN x5 -> L2[5] "Diffusion"
+            press_key(0x02)      # RIGHT: enter "Diffusion" list (cursor=0: "Filter" = Black Pro-Mist [2])
+            press_key(0x00, 0xAB)  # DIAL_L: 2 -> 1 (Glimmerglass)
+            exif_glim = capture_exif_desc()
+            assert "Glim 1/2" in exif_glim, f"Expected Glimmerglass in EXIF after UI step, got: {exif_glim!r}"
+            press_key(0x00, 0xAB)  # DIAL_L: 1 -> 0 (Off)
+            exif_off = capture_exif_desc()
+            assert "Glim" not in exif_off and "BPM" not in exif_off, f"Expected Diffusion Off in EXIF, got: {exif_off!r}"
+
+            y_uni2_va, c_uni2_va = 0x0E1A0000, 0x0E1C0000
+            g.wmem(y_uni2_va, np.full((hh, ys), 128, dtype=np.uint8).tobytes())
+            g.wmem(c_uni2_va, np.zeros((hh, cs), dtype=np.uint8).tobytes())
+            struct.pack_into("<I", cdu_p, 0x04, y_uni2_va)
+            struct.pack_into("<I", cdu_p, 0x08, c_uni2_va)
+            g.wmem(p_va, bytes(cdu_p))
+            run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
+            y_uni_off = np.frombuffer(g.rmem(y_uni2_va, hh * ys), dtype=np.uint8).reshape(hh, ys)
+            c_uni_off = np.frombuffer(g.rmem(c_uni2_va, hh * cs), dtype=np.int8).reshape(hh, cs)
+            uni_off_y = float(np.mean(y_uni_off[16:48, 64:576]))
+            uni_off_cr = float(np.mean(c_uni_off[16:48, 65:576:2]))
+            assert abs(uni_on_y - uni_off_y) < 0.8 and abs(uni_on_cr - uni_off_cr) < 0.8, (
+                f"Uniform wall energy conservation failed! ON=({uni_on_y:.2f},{uni_on_cr:.2f}) vs OFF=({uni_off_y:.2f},{uni_off_cr:.2f})"
+            )
+
+            # (a2) Apples-to-apples V-Log specular comparison (Diffusion OFF, same Y=128 bg / Y=250 bar as Test 2 Portra 400!):
+            # Verify Gold 200 (hal_rgb=[0.08,0.02,0]) produces > 2.5x stronger near-edge red halation than Portra 400 ([0.015,0.005,0])!
+            g.wmem(0x08CC1864, b"\x0A")  # Photo Style = V-Log
+            y_vg_va, c_vg_va = 0x0E1D0000, 0x0E1E8000
+            y_vlog_bar = np.full((hh, ys), 128, dtype=np.uint8)
+            y_vlog_bar[24:40, 300:340] = 250
+            g.wmem(y_vg_va, y_vlog_bar.tobytes())
+            g.wmem(c_vg_va, np.zeros((hh, cs), dtype=np.uint8).tobytes())
+            struct.pack_into("<I", cdu_p, 0x04, y_vg_va)
+            struct.pack_into("<I", cdu_p, 0x08, c_vg_va)
+            g.wmem(p_va, bytes(cdu_p))
+            run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
+            g.unbp(0x06890D3C)
+            c_vg_out = np.frombuffer(g.rmem(c_vg_va, hh * cs), dtype=np.int8).reshape(hh, cs)
+            gold_vlog_dcr = float(np.mean(c_vg_out[28:36, 295:300:2])) - float(np.mean(c_vg_out[28:36, 17:65:2]))
+            assert gold_vlog_dcr > p400_dcr * 2.0, (
+                f"Expected V-Log Gold 200 halation > 2.0x Portra 400: gold={gold_vlog_dcr:.2f} vs p400={p400_dcr:.2f}"
+            )
+            g.wmem(0x08CC1864, b"\x01")  # Restore Standard/Like709
+
+            # Restore Black Pro-Mist (0 -> 1 -> 2) before reboot persistence test so Test 7 verifies SPK5 KV restore!
+            press_key(0x00, 0xAA)  # 0 -> 1 (Glimmerglass)
+            press_key(0x00, 0xAA)  # 1 -> 2 (Black Pro-Mist)
+            print(
+                f"[PASS] 6B. Optical Diffusion (BPM 1/2 + Glim) & Gold 200 Physical Halation: "
+                f"sRGB bloom wide/near dY=+{y_bpm_wide - y_bpm_far:.1f}/+{y_bpm_near - y_bpm_far:.1f} dCr=+{cr_bpm_halo - cr_bpm_far:.2f}, "
+                f"V-Log Gold200 dCr=+{gold_vlog_dcr:.2f} (vs P400 +{p400_dcr:.2f}, {gold_vlog_dcr/p400_dcr:.1f}x), "
+                f"flat-wall energy dY={uni_on_y - uni_off_y:+.2f} dCr={uni_on_cr - uni_off_cr:+.2f}"
             )
 
             # 7. Real Power Switch OFF (0x0644F9BE) -> Warm Reboot DevKit KV Persistence Check!
@@ -651,8 +896,8 @@ def main() -> None:
             assert exif_reboot.startswith("SpektraFilm | [Sunny Gold] Gold 200 -> Ektacolor Edge"), (
                 f"KV persistence across reboot failed! Got EXIF: {exif_reboot!r}"
             )
-            assert "EV+0.4" in exif_reboot and "Y+10" in exif_reboot, (
-                f"KV darkroom params not restored after reboot: {exif_reboot!r}"
+            assert "EV+0.4" in exif_reboot and "Y+10" in exif_reboot and "Hal100 BPM 1/2 W+15" in exif_reboot, (
+                f"KV darkroom/diffusion params not restored after reboot: {exif_reboot!r}"
             )
             # 8. Real Firmware 0x066AE6EC Live View ISP Sync & Toggle Survival (mirrors lut17 Scenario 7!)
             VA_LV_UPDATE_ALL = 0x066AE6EC
@@ -805,6 +1050,89 @@ def main() -> None:
             print(
                 f"[PASS] 8. Real 0x066AE6EC Live View ISP Sync & Toggle Survival: "
                 f"ISO-clobber=OK, HLG=OK, Playback-iso=OK, UI-OFF/ON(direct+suppressed)=OK, beef=0x{beef_ptr:08X}"
+            )
+
+            # 8H. V-Log Not-Enabled Live View HUD Reminder (draws in Live View when non-V-Log; hides in V-Log & Playback!)
+            from elftools.elf.elffile import ELFFile
+            core_syms: dict[str, int] = {}
+            with open(DEVKIT_ROOT / "build" / "s5_devkit_core.elf", "rb") as ef:
+                symtab = ELFFile(ef).get_section_by_name(".symtab")
+                for sym in symtab.iter_symbols():
+                    if sym.name in (
+                        "s5_ui_close",
+                        "s5_ui_render_active_huds",
+                        "s5_ui_gfx_fill_rrect",
+                        "s5_ui_gfx_draw_text",
+                        "s5_ui_gfx_measure_text",
+                    ):
+                        core_syms[sym.name] = sym["st_value"]
+            assert len(core_syms) == 5, f"Missing core UI symbols in s5_devkit_core.elf: {core_syms}"
+
+            # Close Luminol UI so HUD is allowed to render on Live View
+            run_thumb(g, core_syms["s5_ui_close"] & ~1, 0x0A002FF0, {RET_TRAP}, h, r0=0, lr=RET_TRAP)
+
+            hud_rrects: list[tuple[int, int, int, int, int]] = []
+            hud_texts: list[str] = []
+
+            def stub_measure(gg: GDB) -> None:
+                ptr = gg.rreg(1)
+                raw = gg.rmem(ptr, 64).split(b"\x00", 1)[0]
+                gg.wreg(0, len(raw) * 12)
+                gg.wreg(15, gg.rreg(14) & ~1)
+
+            def stub_rrect(gg: GDB) -> None:
+                sp = gg.rreg(13)
+                r_rad, rgba8 = struct.unpack("<iI", gg.rmem(sp, 8))
+                hud_rrects.append((gg.rreg(0), gg.rreg(1), gg.rreg(2), gg.rreg(3), rgba8))
+                gg.wreg(15, gg.rreg(14) & ~1)
+
+            def stub_text(gg: GDB) -> None:
+                sp = gg.rreg(13)
+                str_ptr = struct.unpack("<I", gg.rmem(sp, 4))[0]
+                txt = gg.rmem(str_ptr, 64).split(b"\x00", 1)[0].decode("ascii", errors="replace")
+                hud_texts.append(txt)
+                gg.wreg(15, gg.rreg(14) & ~1)
+
+            va_meas  = core_syms["s5_ui_gfx_measure_text"] & ~1
+            va_rrect = core_syms["s5_ui_gfx_fill_rrect"] & ~1
+            va_text  = core_syms["s5_ui_gfx_draw_text"] & ~1
+            va_rhuds = core_syms["s5_ui_render_active_huds"] & ~1
+            h[va_meas] = stub_measure; g.bp(va_meas)
+            h[va_rrect] = stub_rrect;  g.bp(va_rrect)
+            h[va_text] = stub_text;    g.bp(va_text)
+
+            # Case 1: Standard (0x00) in Live View -> MUST draw Amber V-Log warning badge!
+            g.wmem(0x08AA0CA7, b"\x01")
+            g.wmem(0x08CC1864, b"\x00")
+            run_thumb(g, va_rhuds, 0x0A002FF0, {RET_TRAP}, h, r0=1024, r1=768, lr=RET_TRAP)
+            assert len(hud_rrects) == 1 and hud_rrects[0][4] == 0xF0AD14E8, f"8H Standard rrect: {hud_rrects}"
+            assert hud_texts == ["! SpektraFilm: Enable V-Log"], f"8H Standard text: {hud_texts}"
+
+            # Case 2: HLG (0x0C) in Live View -> MUST draw dark HLG 10b informational badge!
+            hud_rrects.clear(); hud_texts.clear()
+            g.wmem(0x08CC1864, b"\x0C")
+            run_thumb(g, va_rhuds, 0x0A002FF0, {RET_TRAP}, h, r0=1024, r1=768, lr=RET_TRAP)
+            assert len(hud_rrects) == 1 and hud_rrects[0][4] == 0x202020D8, f"8H HLG rrect: {hud_rrects}"
+            assert hud_texts == ["SPK: HLG 10b (V-Log for JPG)"], f"8H HLG text: {hud_texts}"
+
+            # Case 3: V-Log (0x0A) in Live View -> MUST draw NOTHING!
+            hud_rrects.clear(); hud_texts.clear()
+            g.wmem(0x08CC1864, b"\x0A")
+            run_thumb(g, va_rhuds, 0x0A002FF0, {RET_TRAP}, h, r0=1024, r1=768, lr=RET_TRAP)
+            assert len(hud_rrects) == 0 and len(hud_texts) == 0, f"8H V-Log leaked HUD: {hud_texts}"
+
+            # Case 4: Playback mode (0x08AA0CA7 == 2) even on Standard (0x00) -> MUST draw NOTHING!
+            g.wmem(0x08AA0CA7, b"\x02")
+            g.wmem(0x08CC1864, b"\x00")
+            run_thumb(g, va_rhuds, 0x0A002FF0, {RET_TRAP}, h, r0=1024, r1=768, lr=RET_TRAP)
+            assert len(hud_rrects) == 0 and len(hud_texts) == 0, f"8H Playback leaked HUD: {hud_texts}"
+
+            g.wmem(0x08AA0CA7, b"\x01")
+            g.unbp(va_meas); g.unbp(va_rrect); g.unbp(va_text)
+            del h[va_meas]; del h[va_rrect]; del h[va_text]
+            print(
+                "[PASS] 8H. V-Log Not-Enabled Live View HUD Reminder: "
+                "Standard=AmberBadge, HLG=InfoBadge, V-Log=Hidden, Playback=Hidden"
             )
 
             # Clean final shutdown (also exercises spktr_on_deinit -> slot1 restore + all 9 hooks restored!)
