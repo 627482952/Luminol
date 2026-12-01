@@ -41,8 +41,11 @@
 将相机卡槽 1 的 SD 卡插入电脑（假设盘符为 `G:\`），在 Luminol 仓库根目录执行：
 
 ```powershell
-# 同步最新 MODS（含 flash.s5p 并自动更新 MODS\LIST.TXT）
+# 同步最新 S5_DK.BIN 与全部插件（默认保留你现有的 MODS\LIST.TXT 不覆盖）
 python tools\deploy_sd.py sync-mods --target G:\
+
+# 然后用文本编辑器打开 G:\MODS\LIST.TXT，取消 `# flash.s5p` 注释（或手动新增一行 `flash.s5p`）
+# （若是全新空卡需要自动生成默认清单，可追加 --update-list，再取消 `# flash.s5p` 注释）
 
 # 校验 SD 卡布局与文件名合规性
 python tools\deploy_sd.py audit --target G:\
@@ -76,6 +79,7 @@ python tools\deploy_sd.py audit --target G:\
 | **全部恢复原厂** | `执行` | 一键关闭所有模块、恢复默认参数并逐字节还原原厂指令 |
 
 > **修改设置后记得保存**：按 `Q` 或在「全局设置」保存配置到 SD 卡，下次开机将自动恢复你的设置与调校参数。
+> **恢复默认提示**：如需重置「参数调校」页中的数值参数，请使用插件内置的 **「重置参数默认」** 或 **「全部恢复原厂」**；Core 的「全局设置 → 恢复默认」会将所有 `S5_UI_INT` 数值项重置为 `int_min`（下限值）。
 
 ### 2. Fn2 实时预览必须配置的机身菜单
 
@@ -149,7 +153,8 @@ python tools\deploy_sd.py audit --target G:\
 ## 六、开发者指南：二次开发、修改与编译
 
 ### 1. 源码位置与架构红线
-- 插件源码：[plugins/flash.c](./flash.c)
+- 插件源码：[`plugins/flash.c`](../plugins/flash.c)
+- L2 QEMU 回归用例：[`tools/test_flash_qemu.py`](../tools/test_flash_qemu.py)
 - 编译产物：`out/mods/flash.s5p`
 - **关键架构约束（修改源码时严禁违反）**：
   1. **Zero-FPU / Zero-ARM-BLX**：禁止使用 `float`/`double` 及浮点指令，所有计算必须使用定点数/整数。
@@ -157,29 +162,24 @@ python tools\deploy_sd.py audit --target G:\
   3. **严禁触碰禁区**：绝对不写 `20_osdover`（`0x0F000000..0x0F9FFFFF`）及旧版代码洞（`0x06370000..0x06378FFF` / `0x8637xxxx`）。全部状态保存在插件自身 `.bss` 中。
   4. **16-bit 对齐写入**：MC801 固件多处 Thumb-2 Hook 地址满足 `VA % 4 == 2`（如 `0x064C90CA / 923E / 9346 / 93B6`），对 `0x86xxxxxx` 高别名区必须使用 `mem_write_u32_dual()` 按两个 `uint16_t` 拆分写入，禁止非对齐 32-bit `STR`。
   5. **双别名 + 无撕裂三步替换**：运行中热改 32-bit 指令（如 `0x06805A4C`、`0x06805A5E`）必须通过 `patch_staged_u32()` 以 `0xE000/0xE001` 过渡，并同步清理 D-Cache 与 SMP I-Cache。
-  6. **持久化键稳定性**：已有 UI 条目的 `item_id`（`1..7`, `20..25`, `30..36`）请勿随意重排，以免破坏用户 SD 卡中已保存的 `S5_UD_A/B.BIN` 配置；`S5_UI_INT` 的 `int_min/int_max` 为 `int16_t`（`-32768..32767`）。
-  7. **关机全量还原**：任何新增的直接字节补丁都必须在 `flash_hook_power_off()` 中还原为原厂字节。
+  6. **持久化键稳定性**：已有 UI 条目的 `item_id`（`1..7`, `20..26`, `30..36`）请勿随意重排，以免破坏用户 SD 卡中已保存的 `S5_UD_A/B.BIN` 配置；`S5_UI_INT` 的 `int_min/int_max` 为 `int16_t`（`-32768..32767`）。
+  7. **双保险全量还原（热卸载 + 关机）**：任何新增的直接字节补丁与延迟安装 Hook 都必须在幂等函数 `flash_restore_all()` 中还原/摘除，由 `api->register_deinit(flash_on_deinit)`（DevLink 热卸载）与 `0x0644F9BE`（`dram_sleep` 关机）共同保障。
 
-### 2. 环境准备与本地编译（Windows PowerShell 示例）
+### 2. 本地编译与测试
+工具链安装与完整编译环境说明见 [`docs/PLUGIN_LIFECYCLE_GUIDE.md`](PLUGIN_LIFECYCLE_GUIDE.md)。在仓库根目录运行：
 
-需提前准备：
-- Python 3.11+ 虚拟环境（安装 `capstone`、`pyelftools`、`Pillow`、`numpy`、`unicorn`）
-- `arm-none-eabi-gcc`（Arm GNU Toolchain 14.x）
-- 宿主机 `gcc`（Linux/macOS 自带，Windows 可用 WinLibs MinGW-w64）
+```bash
+# 编译 Core 与全部 .s5p 插件（自动运行 Gate 1~3 静态安全审计与宿主机单测）
+python3 tools/build_devkit.py --mod-only
 
-```powershell
-# 1. 将工具链加入当前终端 PATH（按实际解压路径修改）
-$env:PATH = "<path-to-mingw64>\bin;<path-to-arm-gnu-toolchain>\bin;" + $env:PATH
-
-# 2. 仅编译 Core 与全部 .s5p 插件（自动运行 Gate 1~3 静态安全审计与宿主机单测）
-python tools\build_devkit.py --mod-only
+# 运行闪光灯插件专属 L2 QEMU 回归（验证加载、4 模块启用与热卸载/关机 100% 字节还原）
+python3 tools/run_qemu_suite.py --only flash
 ```
 
 编译成功时 Gate 3 会输出类似审计结果：
 ```text
-[PASS] Gate 3 [plugin:flash.s5p]: payload=9628 B, bss=204 B, relocs=263, total=10712 B, Zero-FPU=OK, Zero-ARM-BLX=OK, max_stack=80 B
+[PASS] Gate 3 [plugin:flash.s5p]: payload=9936 B, bss=204 B, relocs=277, total=11076 B, Zero-FPU=OK, Zero-ARM-BLX=OK, max_stack=80 B
 ```
-生成的 `out\mods\flash.s5p` 即可通过 `python tools\deploy_sd.py sync-mods --target G:\` 写入 SD 卡实机测试。
 
 ### 3. 常用扩展修改点速查
 - **修改默认参数范围或步进**：编辑 `plugins/flash.c` 中 `s5_plugin_init()` 里的 `tune_items[]` 数组（`int_min / int_max / int_step / int_fast_step`）以及对应 `fl_set_*` 中的 `clamp_i32()` 上下限。

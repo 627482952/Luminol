@@ -22,6 +22,7 @@
  * SAFETY NOTICE: Disable TTL Delay Optimizer when shooting HSS (High-Speed Sync) to avoid overexposure!
  */
 #include "s5_plugin_abi.h"
+#include <stddef.h>
 
 #define FOURCC_FLSH                 0x48534C46u /* "FLSH" */
 
@@ -87,7 +88,6 @@
 #define ADDR_MB_FL_BASE             0x08B441ECu /* +0x22B mode(3=M), +0x231 done, +0x232 arm, +0x233 rdy, +0x597 exif */
 #define ADDR_MB_DIAG_HNDL           0x08C9AA98u /* u16 == 0x000C when external flash handle valid */
 #define ADDR_MB_FIRE_CFG            0x090C4B54u /* +0x18 u32 != 0 when M-mode fire pulse configured */
-#define FN_HW_TIMER                 0x066C19E3u /* uint32_t fn(void) 54/32 MHz hw timer */
 
 /* Module 4: Fn2 Ambient Exposure Live Preview */
 #define VA_FN2_DISPATCH_HOOK        0x066B1244u /* orig: 2d e9 fc 41 (push.w {r2-r8, lr}) */
@@ -1230,18 +1230,49 @@ static int fn2_apply(int32_t enable) {
 }
 
 /* ============================================================================
- * Power-Off / Warm-Boot Teardown Hook (0x0644F9BE dram_sleep)
- * Runs BEFORE Core's s5_hook_remove_all() so raw mid-function patches & sensor
- * tables are 100% restored to stock before LPDDR4 sleep!
+ * Lifecycle Teardown (DevLink Hot-Unload deinit + Warm-Reboot dram_sleep)
+ * Idempotent: safely restores all raw patches (TTL / FLASH120 / TBL0/18 / Fn2)
+ * and explicitly removes all lazily-installed hooks (8 MBURST + Fn2 dispatch).
  * ============================================================================ */
 
-static void flash_hook_power_off(void) {
+static volatile uint8_t s_deinited = 0u;
+
+static void flash_restore_all(int is_hot_unload) {
+    if (s_deinited)
+        return;
+    s_deinited   = 1u;
+    s_ttl_mode   = TTL_MODE_OFF;
+    s_ttl_compat = 0;
+    s_fps_mode   = FPS_MODE_STOCK60;
+    s_mburst_en  = 0;
+    s_fn2_en     = 0;
+
     (void)ttl_apply(TTL_MODE_OFF, 0);
     (void)fps_policy_apply(FPS_MODE_STOCK60);
     (void)mburst_apply(0);
     (void)fn2_apply(0);
-    if (s_next_pwr_off)
-        s_next_pwr_off();
+
+    if (is_hot_unload) {
+        if (s_api && s_id_pwr_off != S5_HOOK_INVALID_ID) {
+            (void)s_api->hook_remove(s_id_pwr_off);
+            s_id_pwr_off   = S5_HOOK_INVALID_ID;
+            s_next_pwr_off = 0;
+        }
+        /* Allow any in-flight Core 0/1/2 callbacks to drain before Arena zeroing */
+        if (s_api && s_api->yield_ms)
+            s_api->yield_ms(40u);
+    }
+}
+
+static void flash_on_deinit(void) {
+    flash_restore_all(1);
+}
+
+static void flash_hook_power_off(void) {
+    pwr_off_fn_t next_fn = s_next_pwr_off;
+    flash_restore_all(0);
+    if (next_fn)
+        next_fn();
 }
 
 /* ============================================================================
@@ -1300,8 +1331,11 @@ static void ttl_reset_tuning_defaults(void) {
 
 static void fl_set_ttl_mode(void *ctx, int32_t v) {
     if (v < TTL_MODE_OFF || v > TTL_MODE_STOCK_OPT) v = TTL_MODE_OFF;
+    int32_t prev = *(int32_t *)ctx;
     *(int32_t *)ctx = v;
     int ok = ttl_apply(v, s_ttl_compat);
+    if (!ok)
+        *(int32_t *)ctx = prev;
     if (s_api && s_api->ui_is_open()) {
         if (!ok) {
             s_api->ui_toast("TTL 补丁字节校验失败，已中止", 2200u);
@@ -1377,16 +1411,22 @@ static void fl_action_reset_params(void *ctx) {
 
 static void fl_set_fps_mode(void *ctx, int32_t v) {
     if (v < FPS_MODE_STOCK60 || v > FPS_MODE_LOCK_DFD120) v = FPS_MODE_STOCK60;
+    int32_t prev = *(int32_t *)ctx;
     *(int32_t *)ctx = v;
     int ok = fps_policy_apply(v);
+    if (!ok)
+        *(int32_t *)ctx = prev;
     if (s_api && s_api->ui_is_open() && !ok)
         s_api->ui_toast("帧率钩子校验失败，已中止", 2200u);
 }
 
 static void fl_set_mburst(void *ctx, int32_t v) {
+    int32_t prev = *(int32_t *)ctx;
     int32_t en = v ? 1 : 0;
     *(int32_t *)ctx = en;
     int ok = mburst_apply(en);
+    if (!ok)
+        *(int32_t *)ctx = prev;
     if (s_api && s_api->ui_is_open()) {
         if (!ok)
             s_api->ui_toast("M档连拍挂钩失败，已回滚", 2200u);
@@ -1396,9 +1436,12 @@ static void fl_set_mburst(void *ctx, int32_t v) {
 }
 
 static void fl_set_fn2(void *ctx, int32_t v) {
+    int32_t prev = *(int32_t *)ctx;
     int32_t en = v ? 1 : 0;
     *(int32_t *)ctx = en;
     int ok = fn2_apply(en);
+    if (!ok)
+        *(int32_t *)ctx = prev;
     if (s_api && s_api->ui_is_open()) {
         if (!ok)
             s_api->ui_toast("Fn2 预览挂钩失败，已回滚", 2200u);
@@ -1540,14 +1583,20 @@ int s5_plugin_init(const S5CoreApi *api) {
         return -1;
     s_api = api;
 
-    /* Initialize TTL defaults */
+    /* Initialize TTL & lifecycle defaults */
+    s_deinited          = 0u;
     s_ttl.pf_pwr        = TTL_PF_LOW;
+    s_ttl.tier          = 0xFFu;
     s_ttl.bright_min    = TTL_DEFAULT_BRIGHT_MIN;
     s_ttl.amb_thresh    = TTL_DEFAULT_AMB_THRESH;
     s_ttl.bounce_report = 1u;
     s_f120.active       = 0xFFu;
 
-    /* 1. Register mandatory power-off teardown hook FIRST (runs before Core's s5_hook_remove_all) */
+    /* 1. Register hot-unload deinit callback + warm-reboot dram_sleep hook (dual safety!) */
+    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
+        api->register_deinit) {
+        (void)api->register_deinit(flash_on_deinit);
+    }
     if (api->hook_inline(VA_POWER_OFF_DRAM_SLEEP, (void *)flash_hook_power_off,
                          &s_id_pwr_off, (void **)&s_next_pwr_off) != S5_HOOK_OK) {
         api->log_str("[flash] ERR: failed to hook power_off dram_sleep\n");
