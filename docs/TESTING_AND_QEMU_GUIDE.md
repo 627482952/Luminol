@@ -98,12 +98,12 @@ flowchart TB
    - 执行 `python3 tools/sdkgen.py`（校验 `registry/s5_v29.json` 内存地图互不重叠且不越界 47 处保护区）；
    - 拦截误提交的固件/媒体/构建产物、`MC801e.upd` 与非 FAT32 8.3 插件源码，并校验全部 Python 与 Node.js ESM 脚本语法。
 2. **`L1-L2 Build, Host Tests & ARMv7 Safety Audits`（`build-and-audit`）**：
-   - 执行 `python3 tools/build_devkit.py --no-firmware`（SSOT 代码生成 + Host 单测 + `arm-none-eabi-gcc` 全量交叉编译 `S5_DK.BIN`、全部 `plugins/*.c` 与 Stage-1 Loader，并强制通过 Zero-FPU/opt-in NEON、Zero-ARM-BLX、栈 `<= 1,024 B`、重定位与 8.3 审计）；
-   - 在 ASan + UBSan 下重跑 `tests/host_mock_test.c`，并执行 `python3 tools/doctor.py` 与 `deploy_sd.py` / `bake_s5l.py` / `make_bg.py` 离线冒烟测试；
-   - 自动输出 Core 内存余量与插件审计摘要表，并上传开源产物（`S5_DK.BIN`、`MODS/*.s5p`、`LIST.TXT`、`s5_devkit_loader.bin`）。
-3. **可选全量固件与 L2 QEMU 回归（`qemu-full`）**：
-   - 若维护者在仓库 Secrets 中配置了 `S5_OFFICIAL_FW_URL`（严格比对官方 V2.90 SHA-256），非 Fork 流水线将自动补跑底座打包、Safe-Updater `--strict` 与全部 L2 QEMU 套件，并上传已验证的底座固件与引导器产物（失败时自动上传 `build/qemu_failures/` 取证包）；未配置时自动跳过，不阻塞外部 PR。
+   - 执行 `python3 tools/build_devkit.py --no-firmware --sanitize-host`（SSOT 代码生成 + Host 单测与 ASan/UBSan 复测 + `arm-none-eabi-gcc` 全量交叉编译 `S5_DK.BIN`、全部 `plugins/*.c` 与 Stage-1 Loader，并强制通过 Zero-FPU/opt-in NEON、Zero-ARM-BLX、栈 `<= 1,024 B`、重定位与 8.3 审计）；
+   - 执行 `python3 tools/doctor.py` 与 `deploy_sd.py` / `bake_s5l.py` / `make_bg.py` 离线冒烟测试；
+   - 自动输出 Core 内存余量与插件审计摘要表，并上传带 1:1 `SHA256SUMS.txt` 的纯开源产物（`S5_DK.BIN`、`MODS/*.s5p`、`LIST.TXT`、`s5_devkit_loader.bin`、`mod_manifest.json`）。
+3. **可选全量固件与 L2 QEMU 验证门禁（`qemu-full`）**：
+   - 若维护者在仓库 Secrets 中配置了 `S5_OFFICIAL_FW_URL`（严格比对官方 V2.90 SHA-256），非 Fork 流水线将自动补跑底座打包、Safe-Updater `--strict` 与全部 L2 QEMU 套件（仅作验证门禁，不公开上传含原厂分区的底座固件；失败时自动上传 `build/qemu_failures/` 取证包）；未配置时自动跳过，不阻塞外部 PR。
 4. **`QEMU pvc03v Build Check`（`qemu-pvc03v.yml`）**：
    - 仅在 `qemu/**` 变更或手动触发时编译 QEMU 8.2.2 + `pvc03v` 机型，验证补丁集与机器模型可干净构建。
 5. **版本打包与可选发布流水线（`release.yml`）**：
-   - 支持手动触发（`workflow_dispatch`）或推送 `v*` 标签，统一打包 `luminol-sd-<tag>.zip`、`s5_devkit_loader.bin`、`mod_manifest.json`、`SHA256SUMS.txt` 以及（配置 `S5_OFFICIAL_FW_URL` Secret 并通过 Safe-Updater `--strict` 与全量 L2 QEMU 后）`S5___V29_DEVKIT_BASE.bin`；手动触发时默认仅上传 Actions Artifact，勾选 `publish_release`（或推送 `v*` 标签）才会同步创建/更新 GitHub Release。
+   - 支持手动触发（`workflow_dispatch`）或推送 `v*` 标签，统一打包纯开源产物 `luminol-sd-<tag>.zip`、`s5_devkit_loader.bin`、`mod_manifest.json` 与 1:1 `SHA256SUMS.txt`；若配置了 `S5_OFFICIAL_FW_URL` 则先跑完 5-Gate + Safe-Updater `--strict` + 全量 L2 QEMU 门禁，未配置时自动优雅降级为 `--no-firmware` 审计而不阻断发版。手动触发默认仅上传 Actions Artifact，勾选 `publish_release`（或推送 `v*` 标签）才会同步创建/更新 GitHub Release。
