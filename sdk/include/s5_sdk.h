@@ -6,6 +6,7 @@
 #include "s5_fw_api.h"
 #include "s5_redlines.h"
 #include "s5_hook.h"
+#include "s5_fs_abi.h"
 
 #define S5_OK        (0)
 #define S5_ERR_INVAL (-1)
@@ -26,20 +27,26 @@ void s5_dcache_clean_inv(uint32_t addr, uint32_t bytes);
 void s5_icache_sync_smp(uint32_t addr, uint32_t bytes);
 void s5_yield_ms(uint32_t ms);
 
+#define S5_FOPEN_READ    0u
+#define S5_FOPEN_WRITE   1u
+#define S5_FOPEN_MKDIR   2u
+
+#define S5_SEEK_SET      0u
+#define S5_SEEK_CUR      1u
+#define S5_SEEK_END      2u
+
 void s5_file_mkdir_parents(const char *path);
-int s5_file_stream_open(const char *path, int create_dirs, uint32_t *out_fd);
-int s5_file_stream_write(uint32_t fd, const void *data, uint32_t len);
+int  s5_file_open(const char *path, uint32_t flags, uint32_t *out_fd);
+int  s5_file_stream_open(const char *path, int create_dirs, uint32_t *out_fd);
+int  s5_file_stream_write(uint32_t fd, const void *data, uint32_t len);
 uint32_t s5_file_stream_read(uint32_t fd, void *dst, uint32_t len);
+int  s5_file_stream_seek(uint32_t fd, int32_t offset, uint32_t whence);
 void s5_file_stream_close(uint32_t fd);
 int s5_file_write_all(const char *path, const void *data, uint32_t len);
 int s5_file_read_chunk(const char *path, uint32_t offset, void *dst, uint32_t max_len,
                        uint32_t *out_read, uint32_t *out_eof);
 int s5_file_read_all(const char *path, void *dst, uint32_t max_len, uint32_t *out_read);
-int s5_file_validate_83(const char *path);
-int s5_file_open(const char *path, uint32_t write_mode, uint32_t *out_fd);
-int s5_file_read(uint32_t fd, void *dst, uint32_t len, uint32_t *out_read);
-int s5_file_write(uint32_t fd, const void *src, uint32_t len, uint32_t *out_written);
-int s5_file_close(uint32_t fd);
+int s5_dir_list(const char *dir_path, s5_dir_cb cb, void *ctx);
 
 void s5_gfx_rect_rgba8(int32_t x, int32_t y, int32_t w, int32_t h,
                        uint8_t r, uint8_t g, uint8_t b, uint8_t a);

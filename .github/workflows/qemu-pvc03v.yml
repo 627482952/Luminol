@@ -1,0 +1,62 @@
+name: QEMU pvc03v Build Check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'qemu/**'
+      - '.github/workflows/qemu-pvc03v.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'qemu/**'
+      - '.github/workflows/qemu-pvc03v.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-pvc03v:
+    name: Build QEMU 8.2.2 with pvc03v Machine
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install QEMU build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ninja-build pkg-config patch curl xz-utils \
+            python3 python3-venv python3-tomli \
+            libglib2.0-dev libpixman-1-dev libfdt-dev zlib1g-dev
+
+      - name: Cache QEMU 8.2.2 source tarball
+        id: qemu-cache
+        uses: actions/cache@v4
+        with:
+          path: build/qemu-8.2.2.tar.xz
+          key: qemu-src-8.2.2
+
+      - name: Download & extract QEMU 8.2.2 source
+        run: |
+          mkdir -p build
+          if [ ! -f build/qemu-8.2.2.tar.xz ]; then
+            curl -fsSL https://download.qemu.org/qemu-8.2.2.tar.xz -o build/qemu-8.2.2.tar.xz
+          fi
+          tar xf build/qemu-8.2.2.tar.xz -C build
+
+      - name: Patch and build qemu-system-arm with pvc03v
+        run: ./qemu/build_qemu.sh
+
+      - name: Verify pvc03v machine is registered
+        run: |
+          ./qemu/build/qemu-system-arm -version
+          ./qemu/build/qemu-system-arm -M help | grep -q "pvc03v"
+          echo "[PASS] qemu-system-arm compiled with -M pvc03v support"

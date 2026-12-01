@@ -34,6 +34,7 @@ flowchart TB
 | **构建 + 顺带跑全部 L2 插件套件** | `python3 tools/build_devkit.py --mod-only --with-plugin-tests` | `~50s` |
 | **发版 / 提 PR 前四层全量闭环** | `python3 tools/build_devkit.py --all-tests` 或 `python3 tools/run_qemu_suite.py --require-pvc03v` | `~55s` |
 | **仅检查文档链接与事实防漂移** | `python3 tools/check_docs.py` | `< 1s` |
+| **无官方固件包的 CI / 纯编译与静态门禁（L0–Gate 3）** | `python3 tools/build_devkit.py --no-firmware` | `~10s` |
 | **VNC 实时查看 960×640 原厂界面并按键交互** | `PVC03V_VNC=:1 ./qemu/run_full.sh /tmp/s5.uart`（配合 `./qemu/keys.py` / `./qemu/screen.py`） | 交互式 |
 
 ---
@@ -67,8 +68,8 @@ flowchart TB
 3. **活体 DRAM 完整性校验（L3，6 处锚点）**：
    - 完整 287 任务与 960×640 原厂界面启动稳定后，`test_pvc03v_fullchain.py` 通过 `QmpUnixClient.read_phys_u32()` 校验物理 DRAM 中的 **Safe-Updater v2.1 门禁 (`0x070F8000`)、Stage-1 引导器 (`0x070FA000`)、两处触发 BL (`0x064759C6` / `0x06642F5C`)、机身显示版本 (`0x063B0000`) 及 `plugin_arena_2` (`0x070DD000` 全 `0xFF`)** 与预期逐字一致，确认冷启动全过程零覆写。
 4. **256 KiB `MOD_CODE` 水位预警与原生 FDL 零字体依赖**：
-   - `S5_DK.BIN` 已全面切换至官方 `05_postboot1` FDL 矢量字库（0 TTF 构建依赖，载荷 ~39 KB，含 `.bss` 共 ~127 KB）；
-   - `tools/build_devkit.py` 与 `tools/doctor.py` 均显式汇报 `S5_DK.BIN` 距 `256 KiB` 槽位上限的精确剩余字节（当前余量 ~134 KB），并在 `< 16 KB` 时给出告警，同时审计 `.s5p` 静态 `.bss > 64 KiB` 膨胀风险。
+   - `S5_DK.BIN` 已全面切换至官方 `05_postboot1` FDL 矢量字库（0 TTF 构建依赖，载荷 ~39 KB，含 `.bss` 共 ~134 KB）；
+   - `tools/build_devkit.py` 与 `tools/doctor.py` 均显式汇报 `S5_DK.BIN` 距 `256 KiB` 槽位上限的精确剩余字节（当前余量 ~128 KB），并在 `< 16 KB` 时给出告警，同时审计 `.s5p` 静态 `.bss > 64 KiB` 膨胀风险。
 
 ---
 
@@ -85,3 +86,22 @@ flowchart TB
    - 终端直接打印 `Forensics bundle` 与 `Repro command`，可直接复制单跑定位。
 3. **实机边界声明**：
    - QEMU（包括 L2 与 L3）用于回归代码逻辑、内存布局、OpenVG 渲染、启动链稳定性与防变砖红线，**不能替代真机实测**（例如真实 Sensor/ISP、实际 SD 卡时序、电池供电与休眠唤醒硬件细节仍以真机验证为准）。
+
+---
+
+## 六、GitHub Actions CI 自动化门禁
+
+仓库在 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 与 [`.github/workflows/qemu-pvc03v.yml`](../.github/workflows/qemu-pvc03v.yml) 中配置了面向 PR 与 `main` 分支的持续集成流水线（不依赖专有官方固件即可完整运行核心静态与单测门禁）：
+
+1. **`L0 Docs, Hygiene & Syntax`（`lint-and-hygiene`）**：
+   - 执行 `python3 tools/check_docs.py`（断链、孤立文档与事实防漂移）；
+   - 执行 `python3 tools/sdkgen.py`（校验 `registry/s5_v29.json` 内存地图互不重叠且不越界 47 处保护区）；
+   - 拦截误提交的固件/媒体/构建产物、`MC801e.upd` 与非 FAT32 8.3 插件源码，并校验全部 Python 与 Node.js ESM 脚本语法。
+2. **`L1-L2 Build, Host Tests & ARMv7 Safety Audits`（`build-and-audit`）**：
+   - 执行 `python3 tools/build_devkit.py --no-firmware`（SSOT 代码生成 + Host 单测 + `arm-none-eabi-gcc` 全量交叉编译 `S5_DK.BIN`、全部 `plugins/*.c` 与 Stage-1 Loader，并强制通过 Zero-FPU/opt-in NEON、Zero-ARM-BLX、栈 `<= 1,024 B`、重定位与 8.3 审计）；
+   - 在 ASan + UBSan 下重跑 `tests/host_mock_test.c`，并执行 `python3 tools/doctor.py` 与 `deploy_sd.py` / `bake_s5l.py` / `make_bg.py` 离线冒烟测试；
+   - 自动输出 Core 内存余量与插件审计摘要表，并上传开源 SD 产物（`S5_DK.BIN`、`MODS/*.s5p`、`LIST.TXT`）。
+3. **可选全量固件与 L2 QEMU 回归（`qemu-full`）**：
+   - 若维护者在仓库 Secrets 中配置了 `S5_OFFICIAL_FW_URL`（严格比对官方 V2.90 SHA-256），非 Fork 流水线将自动补跑底座打包、Safe-Updater `--strict` 与全部 L2 QEMU 套件，失败时自动上传 `build/qemu_failures/` 取证包；未配置时自动跳过，不阻塞外部 PR。
+4. **`QEMU pvc03v Build Check`（`qemu-pvc03v.yml`）**：
+   - 仅在 `qemu/**` 变更或手动触发时编译 QEMU 8.2.2 + `pvc03v` 机型，验证补丁集与机器模型可干净构建。

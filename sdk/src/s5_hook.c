@@ -15,7 +15,12 @@
 #include "s5_sdk.h"
 
 #define TRAMP_SLOT_BYTES   32u
-#define POOL_MAX_SLOTS     64u
+#define POOL_MAX_SLOTS     128u
+
+_Static_assert(POOL_MAX_SLOTS * TRAMP_SLOT_BYTES <= S5_LOW_TRAMP_POOL_SIZE,
+               "POOL_MAX_SLOTS exceeds S5_LOW_TRAMP_POOL_SIZE");
+_Static_assert(POOL_MAX_SLOTS * TRAMP_SLOT_BYTES <= S5_HIGH_TRAMP_POOL_SIZE,
+               "POOL_MAX_SLOTS exceeds S5_HIGH_TRAMP_POOL_SIZE");
 
 typedef struct {
     uint8_t  in_use;
