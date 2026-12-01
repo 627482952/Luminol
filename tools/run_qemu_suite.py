@@ -50,11 +50,13 @@ SUITE_META = (
     ("fdl_cjk","L2", " ~6s", "5 real-stock 05_postboot1 FDL CJK non-CN auto-loader & sleep/wake tests"),
     ("neon",   "L2", " ~3s", "15 NEON/VFPv4-D32 tests (UI + postboot3 + single-step)"),
     ("vpatch", "L2", " ~3s", "6 video spec/bitrate/6K-guard/0x066B777E sanitizer tests"),
-    ("lut17",  "L2", "~16s", "8 pixel-exact 17^3/33^3 LUT + Pass-2 dedup + estimate-pass + date-stamp tests"),
+    ("vog260", "L2", " ~3s", "9 fused v_og260.s5p (64 MOV + 265M VBV2 + 400M ALL-I + v_patch guard) tests"),
+    ("lut17",  "L2", "~45s", "13 pixel-exact 17^3/33^3 LUT (NV16/NV12/Mono) + DAG + EXIF + .VLT/.CUB cache tests"),
     ("sfx",    "L2", " ~5s", "5 28-slot custom WAV SFX + 3.50 MiB PB3 cave + 48kHz streaming + warm-reboot tests"),
     ("flash",  "L2", " ~4s", "4 4-in-1 flash optimizer (TTL + FLASH120 + MBURST + Fn2) UI + hot-unload + warm-reboot tests"),
     ("menubg", "L2", " ~4s", "5 1.42 MiB PB3 cave zero-copy OpenVG menu wallpaper + make_bg.py + hot-unload tests"),
     ("wfm",    "L2", " ~3s", "5 Hardware Waveform & Vectorscope (wfm.s5p) AVIO_SetWfm + LCD/EVF + graticule tests"),
+    ("custom", "L2", " ~4s", "7 6-plugin custom suite (v_og260 + wfm + cinhud + safefmt + dualiso + lut17) tests"),
     ("lidareye","L2"," ~4s", "5 LidarEye (lidareye.s5p) 09_postboot5 S5D gate bypass + USB/PTP spoof tests"),
     ("devlink","L2", " ~4s", "7 USB-C PTP DevLink hot-reload/unload/MEM_READ/FILE_IO/09_postboot5 hook tests"),
     ("pvc03v", "L3", "~15s", "Full loader1->program->287-task RTOS->960x640 GUI + live DRAM/NAND audit"),
@@ -63,7 +65,7 @@ SUITE_META = (
 ALL_SUITES = tuple(s[0] for s in SUITE_META)
 TIER_MAP = {
     "all": ALL_SUITES,
-    "l2": ("core", "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "menubg", "wfm", "lidareye", "devlink"),
+    "l2": ("core", "fdl_cjk", "neon", "vpatch", "vog260", "lut17", "sfx", "flash", "menubg", "wfm", "custom", "lidareye", "devlink"),
     "l3": ("pvc03v", "deploy"),
 }
 
@@ -126,8 +128,12 @@ def _save_failure_bundle(
             "S5_DK.BIN": _sha256_if_exists(out_dir / "S5_DK.BIN"),
             "lut17.s5p": _sha256_if_exists(out_dir / "mods" / "lut17.s5p"),
             "v_patch.s5p": _sha256_if_exists(out_dir / "mods" / "v_patch.s5p"),
+            "v_og260.s5p": _sha256_if_exists(out_dir / "mods" / "v_og260.s5p"),
             "sfx.s5p": _sha256_if_exists(out_dir / "mods" / "sfx.s5p"),
             "wfm.s5p": _sha256_if_exists(out_dir / "mods" / "wfm.s5p"),
+            "cinhud.s5p": _sha256_if_exists(out_dir / "mods" / "cinhud.s5p"),
+            "safefmt.s5p": _sha256_if_exists(out_dir / "mods" / "safefmt.s5p"),
+            "dualiso.s5p": _sha256_if_exists(out_dir / "mods" / "dualiso.s5p"),
             "neontst.s5p": _sha256_if_exists(out_dir / "mods" / "neontst.s5p"),
         },
     }
@@ -151,6 +157,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_neon_qemu.py"), *common]
     if suite == "vpatch":
         return [sys.executable, str(TOOLS_DIR / "test_vpatch_qemu.py"), *common]
+    if suite == "vog260":
+        return [sys.executable, str(TOOLS_DIR / "test_vog260_qemu.py"), *common]
     if suite == "lut17":
         return [sys.executable, str(TOOLS_DIR / "test_lut17_qemu.py"), *common]
     if suite == "sfx":
@@ -161,6 +169,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_menubg_qemu.py"), *common]
     if suite == "wfm":
         return [sys.executable, str(TOOLS_DIR / "test_wfm_qemu.py"), *common]
+    if suite == "custom":
+        return [sys.executable, str(TOOLS_DIR / "test_custom_suite_qemu.py"), *common]
     if suite == "lidareye":
         return [sys.executable, str(TOOLS_DIR / "test_lidareye_qemu.py"), *common]
     if suite == "devlink":

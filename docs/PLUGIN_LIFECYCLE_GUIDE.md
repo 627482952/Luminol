@@ -286,11 +286,15 @@ SD 卡根目录 (A:\ 或 B:\)
 ├── S5_DK.LOG              # 核心启动自检日志
 └── MODS\
     ├── LIST.TXT           # 严格显式启用清单（行序 = init 序 = Hook 链序 = UI 序）
-    ├── lut17.s5p          # 默认启用：17³/33³ 直出 JPEG LUT + 实时监看同步 + 时间水印
-    ├── v_patch.s5p        # 默认启用：视频不限时 + 6K OG/5.9K/400M ALL-I 原地解锁
+    ├── lut17.s5p          # 默认启用：17³/33³ 直出 JPEG LUT（pri=222 3核SMP + 交错NEON + 黑白快路径）+ 实时监看 + 时间水印
+    ├── v_patch.s5p        # 默认启用：视频不限时 + 6K OG/5.9K/400M ALL-I 原地解锁（0 视频 Hook）
+    ├── v_og260.s5p        # 可选（与 v_patch 互斥）：融合版 64 项 MOV + 5.9K/5.4K 265M VBV2 + 400M ALL-I
     ├── sfx.s5p            # 可选（deploy_sd.py sync-mods --enable-sfx）：28 槽 48 kHz 提示音
     ├── menu_bg.s5p        # 可选：官方松下深色菜单 960x640 NEON 自定义壁纸
-    ├── wfm.s5p            # 可选（deploy_sd.py sync-mods --enable-wfm）：硬件波形图与矢量示波器
+    ├── wfm.s5p            # 可选（deploy_sd.py sync-mods --enable-wfm）：硬件波形图与矢量示波器（含硬件透明度）
+    ├── cinhud.s5p         # 可选：电影录制红框 + NTC 温度/状态栏 HUD
+    ├── safefmt.s5p        # 可选：仅清空 DCIM 的安全格式化（保护 SD 插件与 LUT）
+    ├── dualiso.s5p        # 可选：机内手动双原生 ISO 档位锁定
     ├── neontst.s5p        # 可选自检（默认注释）：SMP + NEON 硬件自检
     └── my_mod.s5p         # 只有显式写入 LIST.TXT 且满足 8.3 才会加载！
 ```

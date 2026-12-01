@@ -84,7 +84,9 @@ typedef struct {
     uint16_t  beef9[S5L_BEEF9_WORDS];      /* +0x0040 (2,944 B, 32B aligned, pristine 100%) */
     uint32_t  ycbcr[S5L_YCBCR33_NODES];    /* +0x0BC0 (143,748 B, active strength-blended) */
     uint32_t  ycbcr_raw[S5L_YCBCR33_NODES];/* +0x23D44 (143,748 B, pristine 100% cache) */
-    uint8_t   tail_pad64[56];              /* Pad total size to 64B D-Cache line alignment */
+    uint8_t   tail_pad64[56];              /* Pad to 64B D-Cache line alignment */
+    uint8_t   y17[S5L_YCBCR17_NODES] __attribute__((aligned(64))); /* 4.9 KB L1-hot 17^3 Y table */
+    uint8_t   tail_buf[IO_CHUNK_SIZE] __attribute__((aligned(64))); /* 4 KB rolling CRC32 tail window */
 } S5LLoadBuf;
 
 #define DIAG_RING_MAX 16u
@@ -160,17 +162,14 @@ static S5HookId         s_id_hlg        = S5_HOOK_INVALID_ID;
 static S5HookId         s_id_style      = S5_HOOK_INVALID_ID;
 static S5HookId         s_id_lv_apply   = S5_HOOK_INVALID_ID;
 
-/* Managed DRAM heap buffer for active 17^3 / 33^3 LUT (146.8 KB allocated lazily via api->heap_alloc
- * so lut17.s5p shrinks from 204 KB -> ~57 KB in RWX Arena, and consumes 0 B when no .S5L is loaded!) */
+/* Managed DRAM heap buffers (allocated lazily via api->heap_alloc so lut17.s5p stays ~73 KiB
+ * in RWX Arena 2 and consumes 0 B heap when no LUTs exist on SD!) */
 static S5LLoadBuf      *s_lut_buf     = 0;
+static S5LutEntry      *s_catalog     = 0;
 static S5LHeader        s_scan_hdr    __attribute__((aligned(64)));
-static uint8_t          s_io_buf[IO_CHUNK_SIZE]   __attribute__((aligned(64)));
-static uint8_t          s_tail_buf[IO_CHUNK_SIZE] __attribute__((aligned(64)));
+static uint8_t          s_io_buf[IO_CHUNK_SIZE]       __attribute__((aligned(64)));
 static uint16_t         s_beef_act[S5L_BEEF9_WORDS]   __attribute__((aligned(64)));
-static uint8_t          s_lut17_y[S5L_YCBCR17_NODES]  __attribute__((aligned(64)));
 static uint32_t         s_w_stk[2][1024]              __attribute__((aligned(64)));
-static char             s_log_buf[4096] __attribute__((aligned(64)));
-static S5LutEntry       s_catalog[MAX_SD_LUTS];
 static uint32_t         s_catalog_cnt = 0u;
 
 /* User-configurable settings (auto-persisted via DevKit UI KV) */
@@ -532,7 +531,7 @@ static void rebuild_active_lut(void) {
                 is_mono = 0;
             s_lut_buf->ycbcr[i] = v;
             if (grid == 17u)
-                s_lut17_y[i] = (uint8_t)(v & 0xFFu);
+                s_lut_buf->y17[i] = (uint8_t)(v & 0xFFu);
         }
         s_lut_is_mono = (uint8_t)is_mono;
         rebuild_beef9_active();
@@ -561,7 +560,7 @@ static void rebuild_active_lut(void) {
                 if ((outv & 0x00FFFF00u) != 0x00808000u)
                     is_mono = 0;
                 if (grid == 17u)
-                    s_lut17_y[idx] = (uint8_t)oy;
+                    s_lut_buf->y17[idx] = (uint8_t)oy;
                 s_lut_buf->ycbcr[idx++] = outv;
             }
         }
@@ -855,7 +854,21 @@ static int __attribute__((noinline)) probe_vlt_cube_header(const char *buf, uint
     return 1;
 }
 
+static int lut_ensure_catalog(void) {
+    if (s_catalog)
+        return 1;
+    if (!s_api ||
+        s_api->struct_size < (uint32_t)(offsetof(S5CoreApi, heap_alloc) + sizeof(s_api->heap_alloc)) ||
+        !s_api->heap_alloc) {
+        return 0;
+    }
+    s_catalog = (S5LutEntry *)s_api->heap_alloc((uint32_t)(sizeof(S5LutEntry) * MAX_SD_LUTS), 64u);
+    return (s_catalog != 0) ? 1 : 0;
+}
+
 static int catalog_contains(const char *fname) {
+    if (!s_catalog)
+        return 0;
     for (uint32_t i = 0u; i < s_catalog_cnt; ++i) {
         if (str_eq_ci(s_catalog[i].fname, fname))
             return 1;
@@ -888,6 +901,8 @@ static int __attribute__((noinline)) try_add_catalog_entry_ex(const char *raw_na
                 s_scan_hdr.magic == S5L_MAGIC &&
                 s_scan_hdr.version == S5L_VERSION &&
                 (s_scan_hdr.flags & (S5L_FLAG_YCBCR17 | S5L_FLAG_YCBCR33)) != 0u) {
+                if (!lut_ensure_catalog())
+                    return 0;
                 S5LutEntry *e = &s_catalog[s_catalog_cnt++];
                 str_copy(e->fname, norm, sizeof(e->fname));
                 e->drv  = drv;
@@ -908,10 +923,14 @@ static int __attribute__((noinline)) try_add_catalog_entry_ex(const char *raw_na
             } else {
                 (void)s_api->file_read_all(path, s_io_buf, 512u, &got);
             }
-            if (got > 0u && probe_vlt_cube_header((const char *)s_io_buf, got, norm, fmt, drv,
-                                                  &s_catalog[s_catalog_cnt])) {
-                s_catalog_cnt++;
-                return 1;
+            if (got > 0u) {
+                S5LutEntry tmp;
+                if (probe_vlt_cube_header((const char *)s_io_buf, got, norm, fmt, drv, &tmp)) {
+                    if (!lut_ensure_catalog())
+                        return 0;
+                    mem_copy_u8(&s_catalog[s_catalog_cnt++], &tmp, (uint32_t)sizeof(tmp));
+                    return 1;
+                }
             }
         }
     }
@@ -923,32 +942,42 @@ static int try_add_catalog_entry(const char *raw_name, int prefer_drv) {
 }
 
 static void scan_manifest_file(const char *path, int prefer_drv) {
-    uint32_t got = 0u;
-    if (s_api->file_read_all(path, s_log_buf, (uint32_t)(sizeof(s_log_buf) - 1u), &got) != 0 || got == 0u)
+    if (!s_api ||
+        s_api->struct_size < (uint32_t)(offsetof(S5CoreApi, heap_free) + sizeof(s_api->heap_free)) ||
+        !s_api->heap_alloc || !s_api->heap_free)
         return;
-    s_log_buf[got] = '\0';
+    char *mbuf = (char *)s_api->heap_alloc(4096u, 64u);
+    if (!mbuf)
+        return;
+    uint32_t got = 0u;
+    if (s_api->file_read_all(path, mbuf, 4095u, &got) != 0 || got == 0u) {
+        s_api->heap_free(mbuf);
+        return;
+    }
+    mbuf[got] = '\0';
 
     uint32_t i = 0u;
     while (i < got && s_catalog_cnt < MAX_SD_LUTS) {
-        while (i < got && (s_log_buf[i] == ' ' || s_log_buf[i] == '\t' || s_log_buf[i] == '\r' || s_log_buf[i] == '\n'))
+        while (i < got && (mbuf[i] == ' ' || mbuf[i] == '\t' || mbuf[i] == '\r' || mbuf[i] == '\n'))
             ++i;
         if (i >= got) break;
-        if (s_log_buf[i] == '#') {
-            while (i < got && s_log_buf[i] != '\n') ++i;
+        if (mbuf[i] == '#') {
+            while (i < got && mbuf[i] != '\n') ++i;
             continue;
         }
         char tok[S5_DIR_NAME_MAX];
         uint32_t t = 0u;
-        while (i < got && s_log_buf[i] != '\r' && s_log_buf[i] != '\n' &&
-               s_log_buf[i] != '#' && s_log_buf[i] != ' ' && s_log_buf[i] != '\t') {
-            if (t + 1u < sizeof(tok)) tok[t++] = s_log_buf[i];
+        while (i < got && mbuf[i] != '\r' && mbuf[i] != '\n' &&
+               mbuf[i] != '#' && mbuf[i] != ' ' && mbuf[i] != '\t') {
+            if (t + 1u < sizeof(tok)) tok[t++] = mbuf[i];
             ++i;
         }
         tok[t] = '\0';
-        while (i < got && s_log_buf[i] != '\n') ++i;
+        while (i < got && mbuf[i] != '\n') ++i;
         if (t >= 5u)
             (void)try_add_catalog_entry(tok, prefer_drv);
     }
+    s_api->heap_free(mbuf);
 }
 
 typedef struct {
@@ -1353,18 +1382,19 @@ static int __attribute__((noinline)) parse_vlt_cube_stream(const char *path, con
         s_parse.total_bytes += got;
 
         /* Maintain rolling last-4096-byte tail window in 1 sequential pass */
+        uint8_t *tbuf = s_lut_buf->tail_buf;
         if (got >= IO_CHUNK_SIZE) {
-            mem_copy_u8(s_tail_buf, s_io_buf + (got - IO_CHUNK_SIZE), IO_CHUNK_SIZE);
+            mem_copy_u8(tbuf, s_io_buf + (got - IO_CHUNK_SIZE), IO_CHUNK_SIZE);
             s_parse.tail_len = IO_CHUNK_SIZE;
         } else if (s_parse.tail_len + got <= IO_CHUNK_SIZE) {
-            mem_copy_u8(s_tail_buf + s_parse.tail_len, s_io_buf, got);
+            mem_copy_u8(tbuf + s_parse.tail_len, s_io_buf, got);
             s_parse.tail_len += got;
         } else {
             uint32_t shift = s_parse.tail_len + got - IO_CHUNK_SIZE;
             uint32_t keep  = s_parse.tail_len - shift;
             for (uint32_t k = 0u; k < keep; ++k)
-                s_tail_buf[k] = s_tail_buf[k + shift];
-            mem_copy_u8(s_tail_buf + keep, s_io_buf, got);
+                tbuf[k] = tbuf[k + shift];
+            mem_copy_u8(tbuf + keep, s_io_buf, got);
             s_parse.tail_len = IO_CHUNK_SIZE;
         }
 
@@ -1401,7 +1431,7 @@ static int __attribute__((noinline)) parse_vlt_cube_stream(const char *path, con
         out_meta->magic    = S5L_CACHE_MAGIC;
         out_meta->src_size = s_parse.total_bytes;
         out_meta->head_crc = s_parse.head_crc;
-        out_meta->tail_crc = calc_crc32(s_tail_buf, s_parse.tail_len);
+        out_meta->tail_crc = calc_crc32(s_lut_buf->tail_buf, s_parse.tail_len);
         out_meta->src_grid = s_parse.lut_n;
     }
     return 1;
@@ -1603,8 +1633,8 @@ static int __attribute__((noinline)) verify_source_matches_cache(const char *src
             uint32_t hg = s_api->file_read(sfd, s_io_buf, IO_CHUNK_SIZE);
             if (hg == IO_CHUNK_SIZE && calc_crc32(s_io_buf, IO_CHUNK_SIZE) == meta->head_crc &&
                 s_api->file_seek(sfd, -(int32_t)IO_CHUNK_SIZE, S5_SEEK_END) == 0) {
-                uint32_t tg = s_api->file_read(sfd, s_tail_buf, IO_CHUNK_SIZE);
-                if (tg == IO_CHUNK_SIZE && calc_crc32(s_tail_buf, IO_CHUNK_SIZE) == meta->tail_crc)
+                uint32_t tg = s_api->file_read(sfd, s_lut_buf->tail_buf, IO_CHUNK_SIZE);
+                if (tg == IO_CHUNK_SIZE && calc_crc32(s_lut_buf->tail_buf, IO_CHUNK_SIZE) == meta->tail_crc)
                     ok = 1;
             }
         }
@@ -1676,7 +1706,7 @@ static void __attribute__((noinline)) save_cached_s5l(const char *cache_path, ui
 
 static int __attribute__((noinline)) load_catalog_s5l(uint32_t idx_0based) {
     s_last_rebaked = 0u;
-    if (idx_0based >= s_catalog_cnt || !s_api) {
+    if (!s_catalog || idx_0based >= s_catalog_cnt || !s_api) {
         s_sd_err = 1u;
         return 0;
     }
@@ -1782,7 +1812,7 @@ static __attribute__((noinline)) void lut17_format_exif_note(int do_lut, int do_
             npos--;
         name[npos] = '\0';
 
-        if (npos == 0u && s_mode > 0 && (uint32_t)(s_mode - 1) < s_catalog_cnt) {
+        if (npos == 0u && s_catalog && s_mode > 0 && (uint32_t)(s_mode - 1) < s_catalog_cnt) {
             const char *fn = s_catalog[s_mode - 1].fname;
             for (uint32_t i = 0u; fn[i] != '\0' && fn[i] != '.' && npos + 1u < sizeof(name); ++i)
                 name[npos++] = fn[i];
@@ -2929,7 +2959,7 @@ static void lut17_bake_nv16_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
                                   uint8_t grid, uint8_t is_mono,
                                   Lut17StripProf *prof) {
     const uint32_t *const lut4 = s_lut_buf->ycbcr;
-    const uint8_t  *const luty = s_lut17_y;
+    const uint8_t  *const luty = s_lut_buf->y17;
     const int y_inv_only = lut17_row_can_inv_only(y_va, w, ys);
     const int c_inv_only = lut17_row_can_inv_only(c_va, w, cs);
 
@@ -2993,7 +3023,7 @@ static void lut17_bake_nv12_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
                                   uint8_t grid, uint8_t is_mono,
                                   Lut17StripProf *prof) {
     const uint32_t *const lut4 = s_lut_buf->ycbcr;
-    const uint8_t  *const luty = s_lut17_y;
+    const uint8_t  *const luty = s_lut_buf->y17;
     const int y_inv_only = lut17_row_can_inv_only(y_va, w, ys);
     const int c_inv_only = lut17_row_can_inv_only(c_va, w, cs);
 
@@ -3909,15 +3939,22 @@ static void lut17_on_deinit(void) {
     /* 4. Restore stock Live View ISP 0xBEEF pointer if previously redirected to s_beef_act */
     sync_liveview_isp();
 
-    /* 5. Release managed DRAM LUT buffer ONLY when both UI reconfig & SMP workers are 100% quiescent */
+    /* 5. Release managed DRAM heap buffers ONLY when both UI reconfig & SMP workers are 100% quiescent */
     s_lut_ready   = 0u;
     s_lut_is_mono = 0u;
     s5_dmb_sy();
-    if (s_reconfig_active == 0u && smp_rc == 0 && s_lut_buf && s_api &&
+    if (s_reconfig_active == 0u && smp_rc == 0 && s_api &&
         s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, heap_free) + sizeof(s_api->heap_free)) &&
         s_api->heap_free) {
-        s_api->heap_free(s_lut_buf);
-        s_lut_buf = 0;
+        if (s_lut_buf) {
+            s_api->heap_free(s_lut_buf);
+            s_lut_buf = 0;
+        }
+        if (s_catalog) {
+            s_api->heap_free(s_catalog);
+            s_catalog = 0;
+            s_catalog_cnt = 0u;
+        }
     }
 }
 
@@ -3942,8 +3979,9 @@ static void lut17_lv_lut_apply_hook(uint32_t slot, uint32_t lcd_en, uint32_t hdm
 static int flush_diag_log(void) {
     if (!s_api)
         return -1;
+    char *const s_log_buf = (char *)s_io_buf;
     uint32_t pos = 0u;
-    const uint32_t cap = (uint32_t)sizeof(s_log_buf);
+    const uint32_t cap = (uint32_t)sizeof(s_io_buf);
     uint32_t dag_ref = 0u;
     uint32_t dag_hits = (s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, photo_get_dag_stats) + sizeof(s_api->photo_get_dag_stats)) &&
                          s_api->photo_get_dag_stats)
