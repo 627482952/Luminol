@@ -126,19 +126,27 @@ typedef struct {
 } Lut17StripProf;
 
 typedef struct {
-    uint32_t        y_va;
-    uint32_t        c_va;
-    uint32_t        w;
-    uint32_t        ys;
-    uint32_t        cs;
-    int             y_cached;
-    int             c_cached;
-    int             use_dith;
-    uint32_t        dith_mul;
-    uint32_t        dith_add;
-    uint8_t         grid;
-    Lut17StripProf *main_prof;
-} S5LutStripCtx;
+    const S5PhotoSlice *slices;
+    uint32_t            slice_count;
+    uint32_t            strip_end[S5_PHOTO_MAX_SLICES];
+    uint32_t            w;
+    int                 y_cached;
+    int                 c_cached;
+    int                 use_dith;
+    uint8_t             grid;
+    uint8_t             is_nv16;
+    uint8_t             is_mono;
+    uint8_t             _pad;
+    Lut17StripProf     *main_prof;
+} S5LutDispatchCtx;
+
+/* Per-worker row counters isolated onto separate 64-byte Cortex-A7 cache lines (zero false sharing) */
+typedef struct {
+    uint32_t rows;
+    uint32_t _pad[15];
+} Lut17WorkerRows;
+
+static Lut17WorkerRows s_worker_rows[3] __attribute__((aligned(64)));
 
 /* ============================================================================
  * Persistent Static State (.bss — keeps RTOS stack tiny & hook next slots valid)
@@ -179,6 +187,7 @@ static int32_t          s_smp_en      = 1;   /* 3-Core SMP multi-threading (togg
 /* Runtime telemetry & shared Photo Pipeline SDK state (LV / SMP) */
 static uint8_t          s_lut_ready    = 0u;
 static uint8_t          s_lut_grid     = 17u; /* 17 or 33 */
+static uint8_t          s_lut_is_mono  = 0u;  /* 1 iff all active LUT nodes have Cb==128 && Cr==128 */
 static uint8_t          s_beef_ready   = 0u;
 static uint8_t          s_sd_err       = 0u;  /* 0=ok, 1=open fail, 2=hdr/size bad, 3=crc bad */
 static uint8_t          s_loaded_drv   = 0u;  /* 0='A', 1='B' */
@@ -194,6 +203,27 @@ static char             s_active_title[24];
 static S5ProfSession    s_cur_prof;
 static S5LvLutState     s_lv;
 static S5SmpPool        s_smp         __attribute__((aligned(64)));
+static volatile uint32_t s_unloading       = 0u;
+static volatile uint32_t s_reconfig_active = 0u;
+
+static inline int lut17_reconfig_enter(void) {
+    if (s_unloading)
+        return 0;
+    s5_atomic_fetch_add_u32(&s_reconfig_active, 1u);
+    s5_dmb_sy();
+    if (s_unloading) {
+        s5_atomic_fetch_add_u32(&s_reconfig_active, 0xFFFFFFFFu);
+        s5_dsb_sy();
+        return 0;
+    }
+    return 1;
+}
+
+static inline void lut17_reconfig_leave(void) {
+    s5_dmb_sy();
+    s5_atomic_fetch_add_u32(&s_reconfig_active, 0xFFFFFFFFu);
+    s5_dsb_sy();
+}
 
 /* Lock-free in-RAM diagnostic ring & hardware micro-profiler (flushed ONLY on UI click) */
 static Lut17DiagRec     s_diag_ring[DIAG_RING_MAX];
@@ -477,10 +507,12 @@ static void rebuild_beef9_active(void) {
 }
 
 /* Blend pristine s_lut_buf->ycbcr_raw -> active s_lut_buf->ycbcr according to s_strength (0..100%)
- * without mutating ycbcr_raw (zero SD re-read or .VLT/.CUBE re-bake on strength adjustment). */
+ * without mutating ycbcr_raw (zero SD re-read or .VLT/.CUBE re-bake on strength adjustment).
+ * Also detects 100% monochrome LUTs (all nodes Cb==128 && Cr==128) for bit-exact L1-only fast path. */
 static void rebuild_active_lut(void) {
     if (!s_lut_ready || !s_lut_buf) {
-        s_beef_ready = 0u;
+        s_beef_ready  = 0u;
+        s_lut_is_mono = 0u;
         return;
     }
 
@@ -490,15 +522,19 @@ static void rebuild_active_lut(void) {
 
     const uint32_t grid = (s_lut_grid == 33u) ? 33u : 17u;
     const uint32_t sh   = (grid == 33u) ? 3u : 4u;
+    int is_mono = 1;
 
     if (pct == 100) {
         const uint32_t nodes = grid * grid * grid;
         for (uint32_t i = 0u; i < nodes; ++i) {
             uint32_t v = s_lut_buf->ycbcr_raw[i];
+            if ((v & 0x00FFFF00u) != 0x00808000u)
+                is_mono = 0;
             s_lut_buf->ycbcr[i] = v;
             if (grid == 17u)
                 s_lut17_y[i] = (uint8_t)(v & 0xFFu);
         }
+        s_lut_is_mono = (uint8_t)is_mono;
         rebuild_beef9_active();
         return;
     }
@@ -521,12 +557,16 @@ static void rebuild_active_lut(void) {
                 uint32_t oy   = (ry * alpha + id_y * inv + 128u) >> 8;
                 uint32_t ocb  = (rcb * alpha + id_cb * inv + 128u) >> 8;
                 uint32_t ocr  = (rcr * alpha + id_cr * inv + 128u) >> 8;
+                uint32_t outv = (oy & 0xFFu) | ((ocb & 0xFFu) << 8) | ((ocr & 0xFFu) << 16);
+                if ((outv & 0x00FFFF00u) != 0x00808000u)
+                    is_mono = 0;
                 if (grid == 17u)
                     s_lut17_y[idx] = (uint8_t)oy;
-                s_lut_buf->ycbcr[idx++] = (oy & 0xFFu) | ((ocb & 0xFFu) << 8) | ((ocr & 0xFFu) << 16);
+                s_lut_buf->ycbcr[idx++] = outv;
             }
         }
     }
+    s_lut_is_mono = (uint8_t)is_mono;
     rebuild_beef9_active();
 }
 
@@ -1300,6 +1340,10 @@ static int __attribute__((noinline)) parse_vlt_cube_stream(const char *path, con
     str_copy(s_parse.title, e->title[0] ? e->title : e->fname, sizeof(s_parse.title));
 
     for (;;) {
+        if (s_unloading) {
+            s_parse.error = 1u;
+            break;
+        }
         uint32_t got = s_api->file_read(fd, s_io_buf, IO_CHUNK_SIZE);
         if (got == 0u)
             break;
@@ -1432,6 +1476,8 @@ static void __attribute__((noinline)) rebake_ycbcr_cr_range(const S5RebakeYcbcrC
     const uint32_t g2   = grid * grid;
 
     for (uint32_t cr_i = cr0; cr_i < cr1; ++cr_i) {
+        if (s_unloading)
+            return;
         int32_t cr_v = (int32_t)((cr_i * step > 255u) ? 255u : (cr_i * step)) - 128;
         for (uint32_t cb_i = 0u; cb_i < grid; ++cb_i) {
             int32_t cb_v = (int32_t)((cb_i * step > 255u) ? 255u : (cb_i * step)) - 128;
@@ -1685,6 +1731,10 @@ static int __attribute__((noinline)) load_catalog_s5l(uint32_t idx_0based) {
             if (s_api->heap_free)
                 s_api->heap_free(s_parse.rgb);
             s_parse.rgb = 0;
+            if (s_unloading) {
+                s_sd_err = 1u;
+                return 0;
+            }
             save_cached_s5l(cache_path, grid);
             s_last_rebaked = 1u;
         }
@@ -1693,9 +1743,8 @@ static int __attribute__((noinline)) load_catalog_s5l(uint32_t idx_0based) {
     s_sd_err = 0u;
     s_loaded_drv = e->drv;
     s_lut_grid = grid;
-    s_lut_ready = 1u;
-    /* NOTE: s_beef_ready is published ONLY by rebuild_beef9_active() AFTER s_beef_act
-     * is fully populated and D-Cache cleaned (never before!). */
+    /* NOTE: s_lut_ready is published AFTER rebuild_active_lut() populates ycbcr/s_lut17_y/s_lut_is_mono,
+     * and s_beef_ready is published ONLY by rebuild_beef9_active() AFTER D-Cache clean! */
     s_lut_buf->hdr.title[23] = '\0';
     str_copy(s_active_title, s_lut_buf->hdr.title[0] ? s_lut_buf->hdr.title : e->title, sizeof(s_active_title));
     return 1;
@@ -1796,6 +1845,7 @@ static void lut17_sync_photo_state(void) {
 static void apply_current_mode(void) {
     lut17_drain_cdu_for_reconfig();
     s_lut_ready    = 0u;
+    s_lut_is_mono  = 0u;
     s_beef_ready   = 0u;
     s_sd_err       = 0u;
     s_last_rebaked = 0u;
@@ -1822,7 +1872,9 @@ static void apply_current_mode(void) {
         s_mode = 1;
 
     if (load_catalog_s5l((uint32_t)(s_mode - 1))) {
+        s_lut_ready = 1u;
         rebuild_active_lut();
+        s5_dmb_sy();
     } else {
         s_lut_ready = 0u;
         str_copy(s_active_title, "SD加载失败", sizeof(s_active_title));
@@ -1968,18 +2020,40 @@ static inline void process_pair_ycbcr33(
 }
 
 /* ============================================================================
- * CDU Hardware JPEG Encoder Hooks (03_program @ 0x068243C0 callers A & B)
- * Supports BOTH NV16 (4:2:2, fmt_48!=0) and NV12 (4:2:0, fmt_48==0),
- * BOTH Bank 0 cached VA (per-row L1-hot cache sync) and Bank 1 uncached VA,
- * and automatic Pass-2 rate-control deduplication (NEVER double-bakes!).
+ * 64-Byte Cortex-A7 Strip-Batched D-Cache Maintenance (4x unrolled = 256 B/iter)
+ *   - DCIMVAC  (c7, c6, 1): Invalidate-only BEFORE reading DMA-written frames
+ *     when 64B-aligned inside stride (ZERO dirty writeback snoops across SCU!).
+ *   - DCCIMVAC (c7, c14, 1): Safe fallback ONLY if an unaligned synthetic span
+ *     could share a 64B line with adjacent non-frame data.
+ *   - DCCMVAC  (c7, c10, 1): Clean AFTER CPU writes so hardware CDU DMA reads
+ *     fresh pixels; 16x fewer global DSB SY barriers via strip batching.
  * ============================================================================ */
 
-/* Fast 4x-unrolled per-row L1/L2 D-Cache helpers (128 B/iter, avoids 16k dsb stalls) */
-static inline void dcache_clean_inv_span(uint32_t addr, uint32_t span) {
-    uint32_t p = addr & ~31u;
-    uint32_t end = p + span;
-    for (; p + 128u <= end; p += 128u) {
-        uint32_t p1 = p + 32u, p2 = p + 64u, p3 = p + 96u;
+static inline int lut17_row_can_inv_only(uint32_t va, uint32_t bytes, uint32_t stride) {
+    return ((va & 63u) == 0u && (stride & 63u) == 0u && ((bytes + 63u) & ~63u) <= stride) ? 1 : 0;
+}
+
+static inline void lut17_dcache_row_inv_nodsb(uint32_t va, uint32_t bytes) {
+    uint32_t p   = va & ~63u;
+    uint32_t end = (va + bytes + 63u) & ~63u;
+    for (; p + 256u <= end; p += 256u) {
+        uint32_t p1 = p + 64u, p2 = p + 128u, p3 = p + 192u;
+        __asm__ volatile(
+            "mcr p15, 0, %0, c7, c6, 1\n\t"
+            "mcr p15, 0, %1, c7, c6, 1\n\t"
+            "mcr p15, 0, %2, c7, c6, 1\n\t"
+            "mcr p15, 0, %3, c7, c6, 1"
+            :: "r"(p), "r"(p1), "r"(p2), "r"(p3) : "memory");
+    }
+    for (; p < end; p += 64u)
+        __asm__ volatile("mcr p15, 0, %0, c7, c6, 1" :: "r"(p) : "memory");
+}
+
+static inline void lut17_dcache_row_clean_inv_nodsb(uint32_t va, uint32_t bytes) {
+    uint32_t p   = va & ~63u;
+    uint32_t end = (va + bytes + 63u) & ~63u;
+    for (; p + 256u <= end; p += 256u) {
+        uint32_t p1 = p + 64u, p2 = p + 128u, p3 = p + 192u;
         __asm__ volatile(
             "mcr p15, 0, %0, c7, c14, 1\n\t"
             "mcr p15, 0, %1, c7, c14, 1\n\t"
@@ -1987,15 +2061,15 @@ static inline void dcache_clean_inv_span(uint32_t addr, uint32_t span) {
             "mcr p15, 0, %3, c7, c14, 1"
             :: "r"(p), "r"(p1), "r"(p2), "r"(p3) : "memory");
     }
-    for (; p < end; p += 32u)
+    for (; p < end; p += 64u)
         __asm__ volatile("mcr p15, 0, %0, c7, c14, 1" :: "r"(p) : "memory");
 }
 
-static inline void dcache_clean_span(uint32_t addr, uint32_t span) {
-    uint32_t p = addr & ~31u;
-    uint32_t end = p + span;
-    for (; p + 128u <= end; p += 128u) {
-        uint32_t p1 = p + 32u, p2 = p + 64u, p3 = p + 96u;
+static inline void lut17_dcache_row_clean_nodsb(uint32_t va, uint32_t bytes) {
+    uint32_t p   = va & ~63u;
+    uint32_t end = (va + bytes + 63u) & ~63u;
+    for (; p + 256u <= end; p += 256u) {
+        uint32_t p1 = p + 64u, p2 = p + 128u, p3 = p + 192u;
         __asm__ volatile(
             "mcr p15, 0, %0, c7, c10, 1\n\t"
             "mcr p15, 0, %1, c7, c10, 1\n\t"
@@ -2003,13 +2077,26 @@ static inline void dcache_clean_span(uint32_t addr, uint32_t span) {
             "mcr p15, 0, %3, c7, c10, 1"
             :: "r"(p), "r"(p1), "r"(p2), "r"(p3) : "memory");
     }
-    for (; p < end; p += 32u)
+    for (; p < end; p += 64u)
         __asm__ volatile("mcr p15, 0, %0, c7, c10, 1" :: "r"(p) : "memory");
 }
 
-/* Branchless 3-bit tetrahedron packed vertex offsets: low16 = off1, high16 = off2.
- * code = ((yw>=cbw)<<2) | ((cbw>=crw)<<1) | (yw>=crw) -> 100% bit-exact with scalar! */
-static const uint32_t TET_OFF[8] = {
+static inline void lut17_dcache_row_inv_safe(uint32_t va, uint32_t bytes, int inv_only) {
+    if (inv_only) lut17_dcache_row_inv_nodsb(va, bytes);
+    else          lut17_dcache_row_clean_inv_nodsb(va, bytes);
+}
+
+/* ============================================================================
+ * Interleaved 2-Pixel ARMv7-A NEON Kernels (17^3 & 33^3, NV16 & NV12)
+ *   - Combines V2's 2-pixel interleaved gathers & hidden vst1->ldrh
+ *     store-forwarding with Luminol's bit-exact 0..255 endpoints & 2x2 Bayer!
+ *   - Includes bit-exact Monochrome L1-only fast paths (0-LSB identical to color
+ *     when all active LUT nodes have Cb==128 && Cr==128, e.g. Tri-X B&W!).
+ *   - NV12 color kernels average row-0 & row-1 chroma via 1-cycle vhadd_u8
+ *     (0-LSB bit-exact to ((int32_t)ca + (int32_t)cb2) >> 1 for all int8 pairs).
+ * ============================================================================ */
+
+static const uint32_t TET17_OFF1[8] __attribute__((aligned(8))) = {
     (306u << 16) | 289u,
     (306u << 16) | 289u,
     (306u << 16) |  17u,
@@ -2020,539 +2107,1047 @@ static const uint32_t TET_OFF[8] = {
     ( 18u << 16) |   1u,
 };
 
-/* Helper: NEON 4-even-pixel gather directly into Q-regs via vld1q_lane_u32 (ZERO stack arrays!)
- * Returns packed 16 bytes: [Y0',Cb0',Cr0',0, Y1',Cb1',Cr1',0, Y2',Cb2',Cr2',0, Y3',Cb3',Cr3',0] */
-__attribute__((optimize("O3"), always_inline))
-static inline uint8x16_t neon_even4_interp(
-    const uint32_t *lut4, const uint16_t *idx, const uint8_t *cd,
-    uint8x8_t ek0, uint8x8_t ek1, uint8x8_t ek2, uint8x8_t ek3,
-    uint8x8_t tbl_lo, uint8x8_t tbl_hi, uint16x8_t vd0)
-{
-    uint32x4_t v0 = vdupq_n_u32(0u), v1 = vdupq_n_u32(0u);
-    uint32x4_t v2 = vdupq_n_u32(0u), v3 = vdupq_n_u32(0u);
-    const uint32_t *p;
-    uint32_t off;
-
-    p = lut4 + idx[0]; off = TET_OFF[cd[0]];
-    v0 = vld1q_lane_u32(p, v0, 0); v1 = vld1q_lane_u32(p + (off & 0xFFFFu), v1, 0);
-    v2 = vld1q_lane_u32(p + (off >> 16), v2, 0); v3 = vld1q_lane_u32(p + 307u, v3, 0);
-
-    p = lut4 + idx[1]; off = TET_OFF[cd[1]];
-    v0 = vld1q_lane_u32(p, v0, 1); v1 = vld1q_lane_u32(p + (off & 0xFFFFu), v1, 1);
-    v2 = vld1q_lane_u32(p + (off >> 16), v2, 1); v3 = vld1q_lane_u32(p + 307u, v3, 1);
-
-    p = lut4 + idx[2]; off = TET_OFF[cd[2]];
-    v0 = vld1q_lane_u32(p, v0, 2); v1 = vld1q_lane_u32(p + (off & 0xFFFFu), v1, 2);
-    v2 = vld1q_lane_u32(p + (off >> 16), v2, 2); v3 = vld1q_lane_u32(p + 307u, v3, 2);
-
-    p = lut4 + idx[3]; off = TET_OFF[cd[3]];
-    v0 = vld1q_lane_u32(p, v0, 3); v1 = vld1q_lane_u32(p + (off & 0xFFFFu), v1, 3);
-    v2 = vld1q_lane_u32(p + (off >> 16), v2, 3); v3 = vld1q_lane_u32(p + 307u, v3, 3);
-
-    uint8x16_t b0 = vreinterpretq_u8_u32(v0), b1 = vreinterpretq_u8_u32(v1);
-    uint8x16_t b2 = vreinterpretq_u8_u32(v2), b3 = vreinterpretq_u8_u32(v3);
-
-    uint16x8_t sl = vmull_u8(vget_low_u8(b0), vtbl1_u8(ek0, tbl_lo));
-    sl = vmlal_u8(sl, vget_low_u8(b1), vtbl1_u8(ek1, tbl_lo));
-    sl = vmlal_u8(sl, vget_low_u8(b2), vtbl1_u8(ek2, tbl_lo));
-    sl = vmlal_u8(sl, vget_low_u8(b3), vtbl1_u8(ek3, tbl_lo));
-
-    uint16x8_t sh = vmull_u8(vget_high_u8(b0), vtbl1_u8(ek0, tbl_hi));
-    sh = vmlal_u8(sh, vget_high_u8(b1), vtbl1_u8(ek1, tbl_hi));
-    sh = vmlal_u8(sh, vget_high_u8(b2), vtbl1_u8(ek2, tbl_hi));
-    sh = vmlal_u8(sh, vget_high_u8(b3), vtbl1_u8(ek3, tbl_hi));
-
-    return vcombine_u8(vshrn_n_u16(vaddq_u16(sl, vd0), 4),
-                       vshrn_n_u16(vaddq_u16(sh, vd0), 4));
-}
-
-__attribute__((optimize("O3"), hot, noinline))
-static void apply_lut17_nv16_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
-                                   uint32_t r_start, uint32_t r_end,
-                                   uint32_t ys, uint32_t cs,
-                                   int y_cached, int c_cached, int use_dith,
-                                   uint32_t dith_mul, uint32_t dith_add,
-                                   Lut17StripProf *prof) {
-    const uint32_t *const lut4 = s_lut_buf->ycbcr;
-    const uint8_t  *const luty = s_lut17_y;
-    const uint32_t span = (w + 31u) & ~31u;
-
-    static const uint8_t BCAST_01[8] = { 0, 0, 0, 0, 1, 1, 1, 1 };
-    static const uint8_t BCAST_23[8] = { 2, 2, 2, 2, 3, 3, 3, 3 };
-    const uint8x8_t tbl_01 = vld1_u8(BCAST_01);
-    const uint8x8_t tbl_23 = vld1_u8(BCAST_23);
-
-    for (uint32_t row = r_start; row < r_end; ++row) {
-        uint32_t t0 = prof ? s5_prof_cyc() : 0u;
-        uint32_t y_row_va = y_va + row * ys;
-        uint32_t c_row_va = c_va + row * cs;
-        if (y_cached) dcache_clean_inv_span(y_row_va, span);
-        if (c_cached) dcache_clean_inv_span(c_row_va, span);
-        if (y_cached || c_cached) __asm__ volatile("dsb sy" ::: "memory");
-        uint32_t t1 = prof ? s5_prof_cyc() : 0u;
-
-        uint8_t *y_row = (uint8_t *)(uintptr_t)y_row_va;
-        int8_t  *c_row = (int8_t  *)(uintptr_t)c_row_va;
-        uint32_t odd = (row * dith_mul + dith_add) & 1u;
-        uint32_t d0 = use_dith ? (odd ? 14u : 2u) : 8u;
-        uint32_t d1 = use_dith ? (odd ?  6u : 10u) : 8u;
-        const uint16x8_t vd0 = vdupq_n_u16((uint16_t)d0);
-        const uint16x8_t vd1 = vdupq_n_u16((uint16_t)d1);
-
-        uint32_t x = 0u;
-        for (; x + 16u <= w; x += 16u) {
-            __builtin_prefetch(y_row + x + 128u, 1, 0);
-            __builtin_prefetch(c_row + x + 128u, 1, 0);
-
-            /* 1. Hardware-deinterleave 16 Y + 16 CbCr bytes in 2 NEON ops */
-            uint8x8x2_t vy = vld2_u8(y_row + x);
-            uint8x8x2_t vc = vld2_u8((const uint8_t *)(c_row + x));
-            uint8x8_t vcb  = veor_u8(vc.val[0], vdup_n_u8(0x80u));
-            uint8x8_t vcr  = veor_u8(vc.val[1], vdup_n_u8(0x80u));
-
-            /* 2. Exact 0..16 weights + base UV index in NEON (1-cycle vmov.i8 constants) */
-            uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(15u)), vcge_u8(vcb, vdup_n_u8(248u)));
-            uint8x8_t crw = vsub_u8(vand_u8(vcr, vdup_n_u8(15u)), vcge_u8(vcr, vdup_n_u8(248u)));
-            uint8x8_t m_cb_cr = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
-            uint8x8_t cri = vshr_n_u8(vcr, 4);
-            uint16x8_t uv_base = vmlal_u8(vmlal_u8(vshll_n_u8(cri, 8), cri, vdup_n_u8(33u)),
-                                          vshr_n_u8(vcb, 4), vdup_n_u8(17u));
-
-            /* 3. Phase A: 8 ODD pixels FIRST (direct vld1_lane_u8 from 4.8 KB luty -> zero spills!) */
-            uint8x8_t out_y1;
-            {
-                uint8x8_t y1w = vsub_u8(vand_u8(vy.val[1], vdup_n_u8(15u)), vcge_u8(vy.val[1], vdup_n_u8(248u)));
-                uint8x8_t cd1_v = vorr_u8(vorr_u8(vand_u8(vcge_u8(y1w, cbw), vdup_n_u8(4u)), m_cb_cr),
-                                          vand_u8(vcge_u8(y1w, crw), vdup_n_u8(1u)));
-                uint8x8_t o_mx = vmax_u8(y1w, cbw), o_mn = vmin_u8(y1w, cbw);
-                uint8x8_t o_w1 = vmax_u8(o_mx, crw), o_t = vmin_u8(o_mx, crw);
-                uint8x8_t o_w2 = vmax_u8(o_mn, o_t), o_w3 = vmin_u8(o_mn, o_t);
-
-                uint16_t idx1[8];
-                uint8_t  cd1[8];
-                vst1q_u16(idx1, vaddw_u8(uv_base, vshr_n_u8(vy.val[1], 4)));
-                vst1_u8(cd1, cd1_v);
-
-                uint8x8_t q0 = vdup_n_u8(0u), q1 = vdup_n_u8(0u);
-                uint8x8_t q2 = vdup_n_u8(0u), q3 = vdup_n_u8(0u);
-                const uint8_t *po;
-                uint32_t off;
-                #define GATHER_ODD(L) \
-                    po = luty + idx1[L]; off = TET_OFF[cd1[L]]; \
-                    q0 = vld1_lane_u8(po, q0, L); q1 = vld1_lane_u8(po + (off & 0xFFFFu), q1, L); \
-                    q2 = vld1_lane_u8(po + (off >> 16), q2, L); q3 = vld1_lane_u8(po + 307u, q3, L)
-                GATHER_ODD(0); GATHER_ODD(1); GATHER_ODD(2); GATHER_ODD(3);
-                GATHER_ODD(4); GATHER_ODD(5); GATHER_ODD(6); GATHER_ODD(7);
-                #undef GATHER_ODD
-
-                uint16x8_t acc_o = vmull_u8(q0, vsub_u8(vdup_n_u8(16u), o_w1));
-                acc_o = vmlal_u8(acc_o, q1, vsub_u8(o_w1, o_w2));
-                acc_o = vmlal_u8(acc_o, q2, vsub_u8(o_w2, o_w3));
-                acc_o = vmlal_u8(acc_o, q3, o_w3);
-                out_y1 = vshrn_n_u16(vaddq_u16(acc_o, vd1), 4);
-            }
-
-            /* 4. Phase B: 8 EVEN pixels (4 at a time via vld1q_lane_u32 -> zero stack arrays!) */
-            uint8x8_t y0w = vsub_u8(vand_u8(vy.val[0], vdup_n_u8(15u)), vcge_u8(vy.val[0], vdup_n_u8(248u)));
-            uint8x8_t cd0_v = vorr_u8(vorr_u8(vand_u8(vcge_u8(y0w, cbw), vdup_n_u8(4u)), m_cb_cr),
-                                      vand_u8(vcge_u8(y0w, crw), vdup_n_u8(1u)));
-            uint8x8_t e_mx = vmax_u8(y0w, cbw), e_mn = vmin_u8(y0w, cbw);
-            uint8x8_t e_w1 = vmax_u8(e_mx, crw), e_t = vmin_u8(e_mx, crw);
-            uint8x8_t e_w2 = vmax_u8(e_mn, e_t), e_w3 = vmin_u8(e_mn, e_t);
-            uint8x8_t ek0  = vsub_u8(vdup_n_u8(16u), e_w1);
-            uint8x8_t ek1  = vsub_u8(e_w1, e_w2);
-            uint8x8_t ek2  = vsub_u8(e_w2, e_w3);
-            uint8x8_t ek3  = e_w3;
-
-            uint16_t idx0[8];
-            uint8_t  cd0[8];
-            vst1q_u16(idx0, vaddw_u8(uv_base, vshr_n_u8(vy.val[0], 4)));
-            vst1_u8(cd0, cd0_v);
-
-            uint8x16_t lo4 = neon_even4_interp(lut4, idx0, cd0, ek0, ek1, ek2, ek3, tbl_01, tbl_23, vd0);
-            uint8x16_t hi4 = neon_even4_interp(lut4, idx0 + 4, cd0 + 4,
-                                               vext_u8(ek0, ek0, 4), vext_u8(ek1, ek1, 4),
-                                               vext_u8(ek2, ek2, 4), vext_u8(ek3, ek3, 4),
-                                               tbl_01, tbl_23, vd0);
-
-            /* 5. Extract 8 Y0 / 8 Cb / 8 Cr in 3 single-cycle vuzp ops (zero vtbl4 tables!) */
-            uint8x16x2_t u0 = vuzpq_u8(lo4, hi4);  /* val[0]=Y0,Cr0..Y7,Cr7; val[1]=Cb0,0..Cb7,0 */
-            uint8x8x2_t ycr = vuzp_u8(vget_low_u8(u0.val[0]), vget_high_u8(u0.val[0]));
-            uint8x8x2_t cbz = vuzp_u8(vget_low_u8(u0.val[1]), vget_high_u8(u0.val[1]));
-
-            uint8x8x2_t y_out = {{ ycr.val[0], out_y1 }};
-            uint8x8x2_t c_out = {{ veor_u8(cbz.val[0], vdup_n_u8(0x80u)),
-                                   veor_u8(ycr.val[1], vdup_n_u8(0x80u)) }};
-            vst2_u8(y_row + x, y_out);
-            vst2_u8((uint8_t *)(c_row + x), c_out);
-        }
-
-        /* Scalar tail for widths not divisible by 16 (e.g. 1620 = 101*16 + 4) */
-        for (; x < w; x += 2u) {
-            uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
-            uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
-            const uint32_t *p_uv = lut4 + (cr_u >> 4) * 289u + (cb_u >> 4) * 17u;
-            uint32_t cb_w = (cb_u & 15u) + (cb_u >= 248u ? 1u : 0u);
-            uint32_t cr_w = (cr_u & 15u) + (cr_u >= 248u ? 1u : 0u);
-            process_pair_ycbcr17(p_uv, y_row[x], y_row[x + 1u], cb_w, cr_w,
-                                 cb_w >= cr_w, d0, d1, y_row + x, c_row + x);
-        }
-
-        uint32_t t2 = prof ? s5_prof_cyc() : 0u;
-        if (y_cached) dcache_clean_span(y_row_va, span);
-        if (c_cached) dcache_clean_span(c_row_va, span);
-        if (prof) {
-            uint32_t t3 = s5_prof_cyc();
-            prof->cyc_inv += (uint64_t)(uint32_t)(t1 - t0);
-            prof->cyc_pix += (uint64_t)(uint32_t)(t2 - t1);
-            prof->cyc_cln += (uint64_t)(uint32_t)(t3 - t2);
-        }
-    }
-}
-
-/* Branchless 3-bit tetrahedron vertex offsets for 33^3 (dY=1, dCb=33, dCr=1089, dDiag=1123) */
-static const uint32_t TET_OFF33[8] = {
-    (1122u << 16) | 1089u,
-    (1122u << 16) | 1089u,
-    (1122u << 16) |   33u,
-    (  34u << 16) |   33u,
-    (1090u << 16) | 1089u,
-    (1090u << 16) |    1u,
-    (  34u << 16) |    1u,
-    (  34u << 16) |    1u,
+static const uint32_t TET17_OFF4[8] __attribute__((aligned(8))) = {
+    ((306u * 4u) << 16) | (289u * 4u),
+    ((306u * 4u) << 16) | (289u * 4u),
+    ((306u * 4u) << 16) | ( 17u * 4u),
+    (( 18u * 4u) << 16) | ( 17u * 4u),
+    ((290u * 4u) << 16) | (289u * 4u),
+    ((290u * 4u) << 16) | (  1u * 4u),
+    (( 18u * 4u) << 16) | (  1u * 4u),
+    (( 18u * 4u) << 16) | (  1u * 4u),
 };
 
+static const uint32_t TET33_OFF4[8] __attribute__((aligned(8))) = {
+    ((1122u * 4u) << 16) | (1089u * 4u),
+    ((1122u * 4u) << 16) | (1089u * 4u),
+    ((1122u * 4u) << 16) | (  33u * 4u),
+    ((  34u * 4u) << 16) | (  33u * 4u),
+    ((1090u * 4u) << 16) | (1089u * 4u),
+    ((1090u * 4u) << 16) | (   1u * 4u),
+    ((  34u * 4u) << 16) | (   1u * 4u),
+    ((  34u * 4u) << 16) | (   1u * 4u),
+};
+
+/* Packed 24-byte stack struct: idx[8] (+0..+15) + cd[8] (+16..+23) -> 1 base GPR! */
+typedef struct {
+    uint16_t idx[8];
+    uint8_t  cd[8];
+} Lut17GatherBuf;
+
+/* Interleaved 2-pixel 4-corner 17^3 Y gather from 4.9 KB L1-resident s_lut17_y */
+#define LUT17_GATHER_Y17_PAIR(LUTY, TET1, GBUF, L0, L1, Q0, Q1, Q2, Q3) do { \
+    uint32_t _p0, _p1, _o0, _o1, _t; \
+    __asm__ volatile( \
+        "ldrh   %[_p0], [%[gb], #" #L0 " * 2]\n\t" \
+        "ldrh   %[_p1], [%[gb], #" #L1 " * 2]\n\t" \
+        "ldrb   %[_o0], [%[gb], #16 + " #L0 "]\n\t" \
+        "ldrb   %[_o1], [%[gb], #16 + " #L1 "]\n\t" \
+        "add    %[_p0], %[luty], %[_p0]\n\t" \
+        "add    %[_p1], %[luty], %[_p1]\n\t" \
+        "ldr    %[_o0], [%[tet], %[_o0], lsl #2]\n\t" \
+        "ldr    %[_o1], [%[tet], %[_o1], lsl #2]\n\t" \
+        "vld1.8 {%P[q0][" #L0 "]}, [%[_p0]]\n\t" \
+        "vld1.8 {%P[q0][" #L1 "]}, [%[_p1]]\n\t" \
+        "uxtah  %[_t],  %[_p0], %[_o0]\n\t" \
+        "add    %[_o0], %[_p0], %[_o0], lsr #16\n\t" \
+        "vld1.8 {%P[q1][" #L0 "]}, [%[_t]]\n\t" \
+        "uxtah  %[_t],  %[_p1], %[_o1]\n\t" \
+        "add    %[_o1], %[_p1], %[_o1], lsr #16\n\t" \
+        "vld1.8 {%P[q1][" #L1 "]}, [%[_t]]\n\t" \
+        "add    %[_p0], %[_p0], #307\n\t" \
+        "vld1.8 {%P[q2][" #L0 "]}, [%[_o0]]\n\t" \
+        "add    %[_p1], %[_p1], #307\n\t" \
+        "vld1.8 {%P[q2][" #L1 "]}, [%[_o1]]\n\t" \
+        "vld1.8 {%P[q3][" #L0 "]}, [%[_p0]]\n\t" \
+        "vld1.8 {%P[q3][" #L1 "]}, [%[_p1]]\n\t" \
+        : [_p0] "=&r"(_p0), [_p1] "=&r"(_p1), [_o0] "=&r"(_o0), [_o1] "=&r"(_o1), \
+          [_t] "=&r"(_t), \
+          [q0] "+w"(Q0), [q1] "+w"(Q1), [q2] "+w"(Q2), [q3] "+w"(Q3) \
+        : [luty] "r"(LUTY), [tet] "r"(TET1), [gb] "r"(&(GBUF)), \
+          "m"(GBUF) \
+    ); \
+} while (0)
+
+/* Interleaved 2-pixel 4-corner 17^3 YCbCr gather into lanes (0, 1) of d0..d3 (:32 aligned) */
+#define LUT17_GATHER_C17_PAIR(LUT4B, TET4, GBUF, I0, I1, D0, D1, D2, D3) do { \
+    uint32_t _p0, _p1, _o0, _o1, _t; \
+    __asm__ volatile( \
+        "ldrh    %[_p0], [%[gb], #" #I0 " * 2]\n\t" \
+        "ldrh    %[_p1], [%[gb], #" #I1 " * 2]\n\t" \
+        "ldrb    %[_o0], [%[gb], #16 + " #I0 "]\n\t" \
+        "ldrb    %[_o1], [%[gb], #16 + " #I1 "]\n\t" \
+        "add     %[_p0], %[lut4], %[_p0], lsl #2\n\t" \
+        "add     %[_p1], %[lut4], %[_p1], lsl #2\n\t" \
+        "ldr     %[_o0], [%[tet], %[_o0], lsl #2]\n\t" \
+        "ldr     %[_o1], [%[tet], %[_o1], lsl #2]\n\t" \
+        "vld1.32 {%P[d0][0]}, [%[_p0]:32]\n\t" \
+        "vld1.32 {%P[d0][1]}, [%[_p1]:32]\n\t" \
+        "uxtah   %[_t],  %[_p0], %[_o0]\n\t" \
+        "add     %[_o0], %[_p0], %[_o0], lsr #16\n\t" \
+        "vld1.32 {%P[d1][0]}, [%[_t]:32]\n\t" \
+        "uxtah   %[_t],  %[_p1], %[_o1]\n\t" \
+        "add     %[_o1], %[_p1], %[_o1], lsr #16\n\t" \
+        "vld1.32 {%P[d1][1]}, [%[_t]:32]\n\t" \
+        "add     %[_p0], %[_p0], #1228\n\t" \
+        "vld1.32 {%P[d2][0]}, [%[_o0]:32]\n\t" \
+        "add     %[_p1], %[_p1], #1228\n\t" \
+        "vld1.32 {%P[d2][1]}, [%[_o1]:32]\n\t" \
+        "vld1.32 {%P[d3][0]}, [%[_p0]:32]\n\t" \
+        "vld1.32 {%P[d3][1]}, [%[_p1]:32]\n\t" \
+        : [_p0] "=&r"(_p0), [_p1] "=&r"(_p1), [_o0] "=&r"(_o0), [_o1] "=&r"(_o1), \
+          [_t] "=&r"(_t), \
+          [d0] "+w"(D0), [d1] "+w"(D1), [d2] "+w"(D2), [d3] "+w"(D3) \
+        : [lut4] "r"(LUT4B), [tet] "r"(TET4), [gb] "r"(&(GBUF)), \
+          "m"(GBUF) \
+    ); \
+} while (0)
+
+/* Interleaved 2-pixel 4-corner 33^3 Y gather reading byte-0 (Y') directly from L1-warmed lut4
+ * (diag4 = 1123 * 4 = 4492 = 0x1100 + 0x8C: zero extra GPRs, zero duplicate 35 KB table!) */
+#define LUT17_GATHER_Y33_PAIR(LUT4B, TET4, GBUF, L0, L1, Q0, Q1, Q2, Q3) do { \
+    uint32_t _p0, _p1, _o0, _o1, _t; \
+    __asm__ volatile( \
+        "ldrh   %[_p0], [%[gb], #" #L0 " * 2]\n\t" \
+        "ldrh   %[_p1], [%[gb], #" #L1 " * 2]\n\t" \
+        "ldrb   %[_o0], [%[gb], #16 + " #L0 "]\n\t" \
+        "ldrb   %[_o1], [%[gb], #16 + " #L1 "]\n\t" \
+        "add    %[_p0], %[lut4], %[_p0], lsl #2\n\t" \
+        "add    %[_p1], %[lut4], %[_p1], lsl #2\n\t" \
+        "ldr    %[_o0], [%[tet], %[_o0], lsl #2]\n\t" \
+        "ldr    %[_o1], [%[tet], %[_o1], lsl #2]\n\t" \
+        "vld1.8 {%P[q0][" #L0 "]}, [%[_p0]]\n\t" \
+        "vld1.8 {%P[q0][" #L1 "]}, [%[_p1]]\n\t" \
+        "uxtah  %[_t],  %[_p0], %[_o0]\n\t" \
+        "add    %[_o0], %[_p0], %[_o0], lsr #16\n\t" \
+        "vld1.8 {%P[q1][" #L0 "]}, [%[_t]]\n\t" \
+        "uxtah  %[_t],  %[_p1], %[_o1]\n\t" \
+        "add    %[_o1], %[_p1], %[_o1], lsr #16\n\t" \
+        "vld1.8 {%P[q1][" #L1 "]}, [%[_t]]\n\t" \
+        "add    %[_p0], %[_p0], #0x1100\n\t" \
+        "vld1.8 {%P[q2][" #L0 "]}, [%[_o0]]\n\t" \
+        "add    %[_p1], %[_p1], #0x1100\n\t" \
+        "vld1.8 {%P[q2][" #L1 "]}, [%[_o1]]\n\t" \
+        "add    %[_p0], %[_p0], #0x8C\n\t" \
+        "add    %[_p1], %[_p1], #0x8C\n\t" \
+        "vld1.8 {%P[q3][" #L0 "]}, [%[_p0]]\n\t" \
+        "vld1.8 {%P[q3][" #L1 "]}, [%[_p1]]\n\t" \
+        : [_p0] "=&r"(_p0), [_p1] "=&r"(_p1), [_o0] "=&r"(_o0), [_o1] "=&r"(_o1), \
+          [_t] "=&r"(_t), \
+          [q0] "+w"(Q0), [q1] "+w"(Q1), [q2] "+w"(Q2), [q3] "+w"(Q3) \
+        : [lut4] "r"(LUT4B), [tet] "r"(TET4), [gb] "r"(&(GBUF)), \
+          "m"(GBUF) \
+    ); \
+} while (0)
+
+/* Interleaved 2-pixel 4-corner 33^3 YCbCr gather into lanes (0, 1) of d0..d3 (:32 aligned) */
+#define LUT17_GATHER_C33_PAIR(LUT4B, TET4, GBUF, I0, I1, D0, D1, D2, D3) do { \
+    uint32_t _p0, _p1, _o0, _o1, _t; \
+    __asm__ volatile( \
+        "ldrh    %[_p0], [%[gb], #" #I0 " * 2]\n\t" \
+        "ldrh    %[_p1], [%[gb], #" #I1 " * 2]\n\t" \
+        "ldrb    %[_o0], [%[gb], #16 + " #I0 "]\n\t" \
+        "ldrb    %[_o1], [%[gb], #16 + " #I1 "]\n\t" \
+        "add     %[_p0], %[lut4], %[_p0], lsl #2\n\t" \
+        "add     %[_p1], %[lut4], %[_p1], lsl #2\n\t" \
+        "ldr     %[_o0], [%[tet], %[_o0], lsl #2]\n\t" \
+        "ldr     %[_o1], [%[tet], %[_o1], lsl #2]\n\t" \
+        "vld1.32 {%P[d0][0]}, [%[_p0]:32]\n\t" \
+        "vld1.32 {%P[d0][1]}, [%[_p1]:32]\n\t" \
+        "uxtah   %[_t],  %[_p0], %[_o0]\n\t" \
+        "add     %[_o0], %[_p0], %[_o0], lsr #16\n\t" \
+        "vld1.32 {%P[d1][0]}, [%[_t]:32]\n\t" \
+        "uxtah   %[_t],  %[_p1], %[_o1]\n\t" \
+        "add     %[_o1], %[_p1], %[_o1], lsr #16\n\t" \
+        "vld1.32 {%P[d1][1]}, [%[_t]:32]\n\t" \
+        "add     %[_p0], %[_p0], #0x1100\n\t" \
+        "vld1.32 {%P[d2][0]}, [%[_o0]:32]\n\t" \
+        "add     %[_p1], %[_p1], #0x1100\n\t" \
+        "vld1.32 {%P[d2][1]}, [%[_o1]:32]\n\t" \
+        "add     %[_p0], %[_p0], #0x8C\n\t" \
+        "add     %[_p1], %[_p1], #0x8C\n\t" \
+        "vld1.32 {%P[d3][0]}, [%[_p0]:32]\n\t" \
+        "vld1.32 {%P[d3][1]}, [%[_p1]:32]\n\t" \
+        : [_p0] "=&r"(_p0), [_p1] "=&r"(_p1), [_o0] "=&r"(_o0), [_o1] "=&r"(_o1), \
+          [_t] "=&r"(_t), \
+          [d0] "+w"(D0), [d1] "+w"(D1), [d2] "+w"(D2), [d3] "+w"(D3) \
+        : [lut4] "r"(LUT4B), [tet] "r"(TET4), [gb] "r"(&(GBUF)), \
+          "m"(GBUF) \
+    ); \
+} while (0)
+
 __attribute__((optimize("O3"), always_inline))
-static inline uint8x16_t neon_even4_interp33(
-    const uint32_t *lut4, const uint16_t *idx, const uint8_t *cd,
-    uint8x8_t ek0, uint8x8_t ek1, uint8x8_t ek2, uint8x8_t ek3,
-    uint8x8_t tbl_lo, uint8x8_t tbl_hi, uint16x8_t vd0)
+static inline uint8x8_t lut17_neon_y8_interp17(
+    const uint8_t *luty, const uint32_t *tet1, uint8x8_t vy,
+    uint8x8_t cbw, uint8x8_t crw, uint8x8_t m_cb_cr,
+    uint16x8_t uv_base, uint16x8_t vd)
 {
-    uint32x4_t v0 = vdupq_n_u32(0u), v1 = vdupq_n_u32(0u);
-    uint32x4_t v2 = vdupq_n_u32(0u), v3 = vdupq_n_u32(0u);
-    const uint32_t *p;
-    uint32_t off;
+    Lut17GatherBuf gb;
+    vst1q_u16(gb.idx, vaddw_u8(uv_base, vshr_n_u8(vy, 4)));
 
-    p = lut4 + idx[0]; off = TET_OFF33[cd[0]];
-    v0 = vld1q_lane_u32(p, v0, 0); v1 = vld1q_lane_u32(p + (off & 0xFFFFu), v1, 0);
-    v2 = vld1q_lane_u32(p + (off >> 16), v2, 0); v3 = vld1q_lane_u32(p + 1123u, v3, 0);
+    uint8x8_t yw   = vsub_u8(vand_u8(vy, vdup_n_u8(15u)), vcge_u8(vy, vdup_n_u8(248u)));
+    uint8x8_t cd_v = vorr_u8(vorr_u8(vand_u8(vcge_u8(yw, cbw), vdup_n_u8(4u)), m_cb_cr),
+                             vand_u8(vcge_u8(yw, crw), vdup_n_u8(1u)));
+    vst1_u8(gb.cd, cd_v);
 
-    p = lut4 + idx[1]; off = TET_OFF33[cd[1]];
-    v0 = vld1q_lane_u32(p, v0, 1); v1 = vld1q_lane_u32(p + (off & 0xFFFFu), v1, 1);
-    v2 = vld1q_lane_u32(p + (off >> 16), v2, 1); v3 = vld1q_lane_u32(p + 1123u, v3, 1);
+    /* Hide vst1 -> ldrh store-buffer drain behind 9-op sorting & weight calculation */
+    uint8x8_t mx = vmax_u8(yw, cbw);
+    uint8x8_t mn = vmin_u8(yw, cbw);
+    uint8x8_t w1 = vmax_u8(mx, crw);
+    uint8x8_t t  = vmin_u8(mx, crw);
+    uint8x8_t w2 = vmax_u8(mn, t);
+    uint8x8_t w3 = vmin_u8(mn, t);
+    uint8x8_t k0 = vsub_u8(vdup_n_u8(16u), w1);
+    uint8x8_t k1 = vsub_u8(w1, w2);
+    uint8x8_t k2 = vsub_u8(w2, w3);
 
-    p = lut4 + idx[2]; off = TET_OFF33[cd[2]];
-    v0 = vld1q_lane_u32(p, v0, 2); v1 = vld1q_lane_u32(p + (off & 0xFFFFu), v1, 2);
-    v2 = vld1q_lane_u32(p + (off >> 16), v2, 2); v3 = vld1q_lane_u32(p + 1123u, v3, 2);
+    uint8x8_t q0 = vdup_n_u8(0u), q1 = vdup_n_u8(0u);
+    uint8x8_t q2 = vdup_n_u8(0u), q3 = vdup_n_u8(0u);
+    LUT17_GATHER_Y17_PAIR(luty, tet1, gb, 0, 1, q0, q1, q2, q3);
+    LUT17_GATHER_Y17_PAIR(luty, tet1, gb, 2, 3, q0, q1, q2, q3);
+    LUT17_GATHER_Y17_PAIR(luty, tet1, gb, 4, 5, q0, q1, q2, q3);
+    LUT17_GATHER_Y17_PAIR(luty, tet1, gb, 6, 7, q0, q1, q2, q3);
 
-    p = lut4 + idx[3]; off = TET_OFF33[cd[3]];
-    v0 = vld1q_lane_u32(p, v0, 3); v1 = vld1q_lane_u32(p + (off & 0xFFFFu), v1, 3);
-    v2 = vld1q_lane_u32(p + (off >> 16), v2, 3); v3 = vld1q_lane_u32(p + 1123u, v3, 3);
-
-    uint8x16_t b0 = vreinterpretq_u8_u32(v0), b1 = vreinterpretq_u8_u32(v1);
-    uint8x16_t b2 = vreinterpretq_u8_u32(v2), b3 = vreinterpretq_u8_u32(v3);
-
-    uint16x8_t sl = vmull_u8(vget_low_u8(b0), vtbl1_u8(ek0, tbl_lo));
-    sl = vmlal_u8(sl, vget_low_u8(b1), vtbl1_u8(ek1, tbl_lo));
-    sl = vmlal_u8(sl, vget_low_u8(b2), vtbl1_u8(ek2, tbl_lo));
-    sl = vmlal_u8(sl, vget_low_u8(b3), vtbl1_u8(ek3, tbl_lo));
-
-    uint16x8_t sh = vmull_u8(vget_high_u8(b0), vtbl1_u8(ek0, tbl_hi));
-    sh = vmlal_u8(sh, vget_high_u8(b1), vtbl1_u8(ek1, tbl_hi));
-    sh = vmlal_u8(sh, vget_high_u8(b2), vtbl1_u8(ek2, tbl_hi));
-    sh = vmlal_u8(sh, vget_high_u8(b3), vtbl1_u8(ek3, tbl_hi));
-
-    return vcombine_u8(vshrn_n_u16(vaddq_u16(sl, vd0), 3),
-                       vshrn_n_u16(vaddq_u16(sh, vd0), 3));
+    uint16x8_t acc = vmull_u8(q0, k0);
+    acc = vmlal_u8(acc, q1, k1);
+    acc = vmlal_u8(acc, q2, k2);
+    acc = vmlal_u8(acc, q3, w3);
+    return vshrn_n_u16(vaddq_u16(acc, vd), 4);
 }
 
-/* True 33^3 NEON 16-pixel NV16 strip kernel:
- * Runs EVEN pixels FIRST so their (cb_i, cr_i) lines warm L1 D-Cache, then ODD pixels read
- * byte-0 (Y') directly from s_lut_buf.ycbcr (zero 35 KB duplicate luty table!). */
+__attribute__((optimize("O3"), always_inline))
+static inline uint8x8_t lut17_neon_y8_interp33(
+    const uint8_t *lut4_b, const uint32_t *tet4, uint8x8_t vy,
+    uint8x8_t cbw, uint8x8_t crw, uint8x8_t m_cb_cr,
+    uint16x8_t uv_base, uint16x8_t vd)
+{
+    Lut17GatherBuf gb;
+    vst1q_u16(gb.idx, vaddw_u8(uv_base, vshr_n_u8(vy, 3)));
+
+    uint8x8_t yw   = vsub_u8(vand_u8(vy, vdup_n_u8(7u)), vcge_u8(vy, vdup_n_u8(252u)));
+    uint8x8_t cd_v = vorr_u8(vorr_u8(vand_u8(vcge_u8(yw, cbw), vdup_n_u8(4u)), m_cb_cr),
+                             vand_u8(vcge_u8(yw, crw), vdup_n_u8(1u)));
+    vst1_u8(gb.cd, cd_v);
+
+    uint8x8_t mx = vmax_u8(yw, cbw);
+    uint8x8_t mn = vmin_u8(yw, cbw);
+    uint8x8_t w1 = vmax_u8(mx, crw);
+    uint8x8_t t  = vmin_u8(mx, crw);
+    uint8x8_t w2 = vmax_u8(mn, t);
+    uint8x8_t w3 = vmin_u8(mn, t);
+    uint8x8_t k0 = vsub_u8(vdup_n_u8(8u), w1);
+    uint8x8_t k1 = vsub_u8(w1, w2);
+    uint8x8_t k2 = vsub_u8(w2, w3);
+
+    uint8x8_t q0 = vdup_n_u8(0u), q1 = vdup_n_u8(0u);
+    uint8x8_t q2 = vdup_n_u8(0u), q3 = vdup_n_u8(0u);
+    LUT17_GATHER_Y33_PAIR(lut4_b, tet4, gb, 0, 1, q0, q1, q2, q3);
+    LUT17_GATHER_Y33_PAIR(lut4_b, tet4, gb, 2, 3, q0, q1, q2, q3);
+    LUT17_GATHER_Y33_PAIR(lut4_b, tet4, gb, 4, 5, q0, q1, q2, q3);
+    LUT17_GATHER_Y33_PAIR(lut4_b, tet4, gb, 6, 7, q0, q1, q2, q3);
+
+    uint16x8_t acc = vmull_u8(q0, k0);
+    acc = vmlal_u8(acc, q1, k1);
+    acc = vmlal_u8(acc, q2, k2);
+    acc = vmlal_u8(acc, q3, w3);
+    return vshrn_n_u16(vaddq_u16(acc, vd), 3);
+}
+
+#define LUT17_EVEN2_INTERP17(LUT4B, TET4, GBUF, I0, I1, EK0, EK1, EK2, EK3, TBL, VD, D0, D1, D2, D3, OUT_D) do { \
+    LUT17_GATHER_C17_PAIR(LUT4B, TET4, GBUF, I0, I1, D0, D1, D2, D3); \
+    uint16x8_t _s = vmull_u8(vreinterpret_u8_u32(D0), vtbl1_u8(EK0, TBL)); \
+    _s = vmlal_u8(_s, vreinterpret_u8_u32(D1), vtbl1_u8(EK1, TBL)); \
+    _s = vmlal_u8(_s, vreinterpret_u8_u32(D2), vtbl1_u8(EK2, TBL)); \
+    _s = vmlal_u8(_s, vreinterpret_u8_u32(D3), vtbl1_u8(EK3, TBL)); \
+    (OUT_D) = vshrn_n_u16(vaddq_u16(_s, VD), 4); \
+} while (0)
+
+#define LUT17_EVEN2_INTERP33(LUT4B, TET4, GBUF, I0, I1, EK0, EK1, EK2, EK3, TBL, VD, D0, D1, D2, D3, OUT_D) do { \
+    LUT17_GATHER_C33_PAIR(LUT4B, TET4, GBUF, I0, I1, D0, D1, D2, D3); \
+    uint16x8_t _s = vmull_u8(vreinterpret_u8_u32(D0), vtbl1_u8(EK0, TBL)); \
+    _s = vmlal_u8(_s, vreinterpret_u8_u32(D1), vtbl1_u8(EK1, TBL)); \
+    _s = vmlal_u8(_s, vreinterpret_u8_u32(D2), vtbl1_u8(EK2, TBL)); \
+    _s = vmlal_u8(_s, vreinterpret_u8_u32(D3), vtbl1_u8(EK3, TBL)); \
+    (OUT_D) = vshrn_n_u16(vaddq_u16(_s, VD), 3); \
+} while (0)
+
+/* 8-pixel 17^3 YCbCr color gather + tetrahedral interpolation helper (returns unsigned Y/Cb/Cr) */
+__attribute__((optimize("O3"), always_inline))
+static inline void lut17_neon_ycbcr8_interp17(
+    const uint8_t *lut4_b, const uint32_t *tet4, uint8x8_t vy,
+    uint8x8_t cbw, uint8x8_t crw, uint8x8_t m_cb_cr,
+    uint16x8_t uv_base, uint32_t d,
+    uint8x8_t *out_y, uint8x8_t *out_cb_u8, uint8x8_t *out_cr_u8)
+{
+    static const uint8_t BCAST_01[8] __attribute__((aligned(8))) = { 0, 0, 0, 0, 1, 1, 1, 1 };
+    Lut17GatherBuf gb;
+    vst1q_u16(gb.idx, vaddw_u8(uv_base, vshr_n_u8(vy, 4)));
+
+    uint8x8_t yw   = vsub_u8(vand_u8(vy, vdup_n_u8(15u)), vcge_u8(vy, vdup_n_u8(248u)));
+    uint8x8_t cd_v = vorr_u8(vorr_u8(vand_u8(vcge_u8(yw, cbw), vdup_n_u8(4u)), m_cb_cr),
+                             vand_u8(vcge_u8(yw, crw), vdup_n_u8(1u)));
+    vst1_u8(gb.cd, cd_v);
+
+    uint8x8_t mx  = vmax_u8(yw, cbw), mn = vmin_u8(yw, cbw);
+    uint8x8_t w1  = vmax_u8(mx, crw), t  = vmin_u8(mx, crw);
+    uint8x8_t w2  = vmax_u8(mn, t),   w3 = vmin_u8(mn, t);
+    uint8x8_t ek0 = vsub_u8(vdup_n_u8(16u), w1);
+    uint8x8_t ek1 = vsub_u8(w1, w2);
+    uint8x8_t ek2 = vsub_u8(w2, w3);
+    uint8x8_t ek3 = w3;
+
+    const uint16x8_t vd    = vdupq_n_u16((uint16_t)d);
+    const uint8x8_t  v2    = vdup_n_u8(2u);
+    uint8x8_t        tbl   = vld1_u8(BCAST_01);
+    uint32x2_t td0 = vdup_n_u32(0u), td1 = vdup_n_u32(0u);
+    uint32x2_t td2 = vdup_n_u32(0u), td3 = vdup_n_u32(0u);
+    uint8x8_t r01, r23, r45, r67;
+    LUT17_EVEN2_INTERP17(lut4_b, tet4, gb, 0, 1, ek0, ek1, ek2, ek3, tbl, vd, td0, td1, td2, td3, r01);
+    tbl = vadd_u8(tbl, v2);
+    LUT17_EVEN2_INTERP17(lut4_b, tet4, gb, 2, 3, ek0, ek1, ek2, ek3, tbl, vd, td0, td1, td2, td3, r23);
+    tbl = vadd_u8(tbl, v2);
+    LUT17_EVEN2_INTERP17(lut4_b, tet4, gb, 4, 5, ek0, ek1, ek2, ek3, tbl, vd, td0, td1, td2, td3, r45);
+    tbl = vadd_u8(tbl, v2);
+    LUT17_EVEN2_INTERP17(lut4_b, tet4, gb, 6, 7, ek0, ek1, ek2, ek3, tbl, vd, td0, td1, td2, td3, r67);
+
+    uint8x16x2_t u0  = vuzpq_u8(vcombine_u8(r01, r23), vcombine_u8(r45, r67));
+    uint8x8x2_t  ycr = vuzp_u8(vget_low_u8(u0.val[0]), vget_high_u8(u0.val[0]));
+    uint8x8x2_t  cbz = vuzp_u8(vget_low_u8(u0.val[1]), vget_high_u8(u0.val[1]));
+    *out_y     = ycr.val[0];
+    *out_cb_u8 = cbz.val[0];
+    *out_cr_u8 = ycr.val[1];
+}
+
+/* 8-pixel 33^3 YCbCr color gather + tetrahedral interpolation helper (returns unsigned Y/Cb/Cr) */
+__attribute__((optimize("O3"), always_inline))
+static inline void lut17_neon_ycbcr8_interp33(
+    const uint8_t *lut4_b, const uint32_t *tet4, uint8x8_t vy,
+    uint8x8_t cbw, uint8x8_t crw, uint8x8_t m_cb_cr,
+    uint16x8_t uv_base, uint32_t d,
+    uint8x8_t *out_y, uint8x8_t *out_cb_u8, uint8x8_t *out_cr_u8)
+{
+    static const uint8_t BCAST_01[8] __attribute__((aligned(8))) = { 0, 0, 0, 0, 1, 1, 1, 1 };
+    Lut17GatherBuf gb;
+    vst1q_u16(gb.idx, vaddw_u8(uv_base, vshr_n_u8(vy, 3)));
+
+    uint8x8_t yw   = vsub_u8(vand_u8(vy, vdup_n_u8(7u)), vcge_u8(vy, vdup_n_u8(252u)));
+    uint8x8_t cd_v = vorr_u8(vorr_u8(vand_u8(vcge_u8(yw, cbw), vdup_n_u8(4u)), m_cb_cr),
+                             vand_u8(vcge_u8(yw, crw), vdup_n_u8(1u)));
+    vst1_u8(gb.cd, cd_v);
+
+    uint8x8_t mx  = vmax_u8(yw, cbw), mn = vmin_u8(yw, cbw);
+    uint8x8_t w1  = vmax_u8(mx, crw), t  = vmin_u8(mx, crw);
+    uint8x8_t w2  = vmax_u8(mn, t),   w3 = vmin_u8(mn, t);
+    uint8x8_t ek0 = vsub_u8(vdup_n_u8(8u), w1);
+    uint8x8_t ek1 = vsub_u8(w1, w2);
+    uint8x8_t ek2 = vsub_u8(w2, w3);
+    uint8x8_t ek3 = w3;
+
+    const uint16x8_t vd    = vdupq_n_u16((uint16_t)d);
+    const uint8x8_t  v2    = vdup_n_u8(2u);
+    uint8x8_t        tbl   = vld1_u8(BCAST_01);
+    uint32x2_t td0 = vdup_n_u32(0u), td1 = vdup_n_u32(0u);
+    uint32x2_t td2 = vdup_n_u32(0u), td3 = vdup_n_u32(0u);
+    uint8x8_t r01, r23, r45, r67;
+    LUT17_EVEN2_INTERP33(lut4_b, tet4, gb, 0, 1, ek0, ek1, ek2, ek3, tbl, vd, td0, td1, td2, td3, r01);
+    tbl = vadd_u8(tbl, v2);
+    LUT17_EVEN2_INTERP33(lut4_b, tet4, gb, 2, 3, ek0, ek1, ek2, ek3, tbl, vd, td0, td1, td2, td3, r23);
+    tbl = vadd_u8(tbl, v2);
+    LUT17_EVEN2_INTERP33(lut4_b, tet4, gb, 4, 5, ek0, ek1, ek2, ek3, tbl, vd, td0, td1, td2, td3, r45);
+    tbl = vadd_u8(tbl, v2);
+    LUT17_EVEN2_INTERP33(lut4_b, tet4, gb, 6, 7, ek0, ek1, ek2, ek3, tbl, vd, td0, td1, td2, td3, r67);
+
+    uint8x16x2_t u0  = vuzpq_u8(vcombine_u8(r01, r23), vcombine_u8(r45, r67));
+    uint8x8x2_t  ycr = vuzp_u8(vget_low_u8(u0.val[0]), vget_high_u8(u0.val[0]));
+    uint8x8x2_t  cbz = vuzp_u8(vget_low_u8(u0.val[1]), vget_high_u8(u0.val[1]));
+    *out_y     = ycr.val[0];
+    *out_cb_u8 = cbz.val[0];
+    *out_cr_u8 = ycr.val[1];
+}
+
+/* 16-pixel Interleaved NEON 17^3 NV16 (4:2:2) Color Row Baker (Bit-Exact 0..255 + 2x2 Bayer) */
 __attribute__((optimize("O3"), hot, noinline))
-static void apply_lut33_nv16_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
-                                   uint32_t r_start, uint32_t r_end,
-                                   uint32_t ys, uint32_t cs,
-                                   int y_cached, int c_cached, int use_dith,
-                                   uint32_t dith_mul, uint32_t dith_add,
-                                   Lut17StripProf *prof) {
+static void lut17_bake_row_nv16_17_neon(uint8_t *y_row, int8_t *c_row, uint32_t w,
+                                        const uint8_t *y17, const uint32_t *lut4,
+                                        uint32_t d0, uint32_t d1) {
+    const uint8_t  *lut4_b = (const uint8_t *)(const void *)lut4;
+    const uint32_t *tet1   = TET17_OFF1;
+    const uint32_t *tet4   = TET17_OFF4;
+
+    uint32_t x = 0u;
+    for (; x + 16u <= w; x += 16u) {
+        __builtin_prefetch(y_row + x + 128u, 1, 0);
+        __builtin_prefetch(c_row + x + 128u, 1, 0);
+
+        uint8x8x2_t vy = vld2_u8(y_row + x);
+        uint8x8x2_t vc = vld2_u8((const uint8_t *)(c_row + x));
+        uint8x8_t vcb  = veor_u8(vc.val[0], vdup_n_u8(0x80u));
+        uint8x8_t vcr  = veor_u8(vc.val[1], vdup_n_u8(0x80u));
+
+        uint8x8_t cbw     = vsub_u8(vand_u8(vcb, vdup_n_u8(15u)), vcge_u8(vcb, vdup_n_u8(248u)));
+        uint8x8_t crw     = vsub_u8(vand_u8(vcr, vdup_n_u8(15u)), vcge_u8(vcr, vdup_n_u8(248u)));
+        uint8x8_t m_cb_cr = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
+        uint8x8_t cri     = vshr_n_u8(vcr, 4);
+        uint16x8_t uv_base = vmlal_u8(vmlal_u8(vshll_n_u8(cri, 8), cri, vdup_n_u8(33u)),
+                                      vshr_n_u8(vcb, 4), vdup_n_u8(17u));
+
+        uint8x8_t out_y1 = lut17_neon_y8_interp17(y17, tet1, vy.val[1], cbw, crw, m_cb_cr,
+                                                  uv_base, vdupq_n_u16((uint16_t)d1));
+
+        uint8x8_t out_y0, out_cb, out_cr;
+        lut17_neon_ycbcr8_interp17(lut4_b, tet4, vy.val[0], cbw, crw, m_cb_cr,
+                                   uv_base, d0, &out_y0, &out_cb, &out_cr);
+
+        uint8x8x2_t y_out = {{ out_y0, out_y1 }};
+        uint8x8x2_t c_out = {{ veor_u8(out_cb, vdup_n_u8(0x80u)),
+                               veor_u8(out_cr, vdup_n_u8(0x80u)) }};
+        vst2_u8(y_row + x, y_out);
+        vst2_u8((uint8_t *)(c_row + x), c_out);
+    }
+
+    for (; x + 1u < w; x += 2u) {
+        uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
+        uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
+        const uint32_t *p_uv = lut4 + (cr_u >> 4) * 289u + (cb_u >> 4) * 17u;
+        uint32_t cb_w = (cb_u & 15u) + (cb_u >= 248u ? 1u : 0u);
+        uint32_t cr_w = (cr_u & 15u) + (cr_u >= 248u ? 1u : 0u);
+        process_pair_ycbcr17(p_uv, y_row[x], y_row[x + 1u], cb_w, cr_w,
+                             cb_w >= cr_w, d0, d1, y_row + x, c_row + x);
+    }
+}
+
+/* 16-pixel Interleaved NEON 17^3 NV16 Monochrome Fast Path (100% L1-hot 4.9 KB y17, 0-LSB exact!) */
+__attribute__((optimize("O3"), hot, noinline))
+static void lut17_bake_row_nv16_17_mono_neon(uint8_t *y_row, int8_t *c_row, uint32_t w,
+                                             const uint8_t *y17, const uint32_t *lut4,
+                                             uint32_t d0, uint32_t d1) {
+    const uint8x16_t vzero = vdupq_n_u8(0u);
+    const uint32_t  *tet1  = TET17_OFF1;
+
+    uint32_t x = 0u;
+    for (; x + 16u <= w; x += 16u) {
+        __builtin_prefetch(y_row + x + 128u, 1, 0);
+        __builtin_prefetch(c_row + x + 128u, 1, 0);
+
+        uint8x8x2_t vy = vld2_u8(y_row + x);
+        uint8x8x2_t vc = vld2_u8((const uint8_t *)(c_row + x));
+        uint8x8_t vcb  = veor_u8(vc.val[0], vdup_n_u8(0x80u));
+        uint8x8_t vcr  = veor_u8(vc.val[1], vdup_n_u8(0x80u));
+
+        uint8x8_t cbw     = vsub_u8(vand_u8(vcb, vdup_n_u8(15u)), vcge_u8(vcb, vdup_n_u8(248u)));
+        uint8x8_t crw     = vsub_u8(vand_u8(vcr, vdup_n_u8(15u)), vcge_u8(vcr, vdup_n_u8(248u)));
+        uint8x8_t m_cb_cr = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
+        uint8x8_t cri     = vshr_n_u8(vcr, 4);
+        uint16x8_t uv_base = vmlal_u8(vmlal_u8(vshll_n_u8(cri, 8), cri, vdup_n_u8(33u)),
+                                      vshr_n_u8(vcb, 4), vdup_n_u8(17u));
+
+        uint8x8_t out_y0 = lut17_neon_y8_interp17(y17, tet1, vy.val[0], cbw, crw, m_cb_cr,
+                                                  uv_base, vdupq_n_u16((uint16_t)d0));
+        uint8x8_t out_y1 = lut17_neon_y8_interp17(y17, tet1, vy.val[1], cbw, crw, m_cb_cr,
+                                                  uv_base, vdupq_n_u16((uint16_t)d1));
+        uint8x8x2_t y_out = {{ out_y0, out_y1 }};
+        vst2_u8(y_row + x, y_out);
+        vst1q_u8((uint8_t *)(c_row + x), vzero);
+    }
+
+    for (; x + 1u < w; x += 2u) {
+        uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
+        uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
+        const uint32_t *p_uv = lut4 + (cr_u >> 4) * 289u + (cb_u >> 4) * 17u;
+        uint32_t cb_w = (cb_u & 15u) + (cb_u >= 248u ? 1u : 0u);
+        uint32_t cr_w = (cr_u & 15u) + (cr_u >= 248u ? 1u : 0u);
+        process_pair_ycbcr17(p_uv, y_row[x], y_row[x + 1u], cb_w, cr_w,
+                             cb_w >= cr_w, d0, d1, y_row + x, c_row + x);
+    }
+}
+
+/* 16-pixel Interleaved NEON 33^3 NV16 (4:2:2) Color Row Baker (EVEN first to warm L1 lines!) */
+__attribute__((optimize("O3"), hot, noinline))
+static void lut17_bake_row_nv16_33_neon(uint8_t *y_row, int8_t *c_row, uint32_t w,
+                                        const uint32_t *lut4, uint32_t d0, uint32_t d1) {
+    const uint8_t  *lut4_b = (const uint8_t *)(const void *)lut4;
+    const uint32_t *tet4   = TET33_OFF4;
+
+    uint32_t x = 0u;
+    for (; x + 16u <= w; x += 16u) {
+        __builtin_prefetch(y_row + x + 128u, 1, 0);
+        __builtin_prefetch(c_row + x + 128u, 1, 0);
+
+        uint8x8x2_t vy = vld2_u8(y_row + x);
+        uint8x8x2_t vc = vld2_u8((const uint8_t *)(c_row + x));
+        uint8x8_t vcb  = veor_u8(vc.val[0], vdup_n_u8(0x80u));
+        uint8x8_t vcr  = veor_u8(vc.val[1], vdup_n_u8(0x80u));
+
+        uint8x8_t cbw     = vsub_u8(vand_u8(vcb, vdup_n_u8(7u)), vcge_u8(vcb, vdup_n_u8(252u)));
+        uint8x8_t crw     = vsub_u8(vand_u8(vcr, vdup_n_u8(7u)), vcge_u8(vcr, vdup_n_u8(252u)));
+        uint8x8_t m_cb_cr = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
+        uint8x8_t cri     = vshr_n_u8(vcr, 3);
+        uint8x8_t cbi     = vshr_n_u8(vcb, 3);
+        uint16x8_t uv_base = vmlal_u8(vmlal_u8(vshlq_n_u16(vmovl_u8(cri), 10),
+                                               cri, vdup_n_u8(65u)),
+                                      cbi, vdup_n_u8(33u));
+
+        /* Phase A: 8 EVEN pixels first (warms L1 cache lines for adjacent odd pixels) */
+        uint8x8_t out_y0, out_cb, out_cr;
+        lut17_neon_ycbcr8_interp33(lut4_b, tet4, vy.val[0], cbw, crw, m_cb_cr,
+                                   uv_base, d0, &out_y0, &out_cb, &out_cr);
+        uint8x8x2_t c_out = {{ veor_u8(out_cb, vdup_n_u8(0x80u)),
+                               veor_u8(out_cr, vdup_n_u8(0x80u)) }};
+        vst2_u8((uint8_t *)(c_row + x), c_out);
+
+        /* Phase B: 8 ODD pixels directly reading byte-0 (Y') of L1-warmed lut4 */
+        uint8x8_t out_y1 = lut17_neon_y8_interp33(lut4_b, tet4, vy.val[1], cbw, crw, m_cb_cr,
+                                                  uv_base, vdupq_n_u16((uint16_t)d1));
+        uint8x8x2_t y_out = {{ out_y0, out_y1 }};
+        vst2_u8(y_row + x, y_out);
+    }
+
+    for (; x + 1u < w; x += 2u) {
+        uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
+        uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
+        const uint32_t *p_uv = lut4 + (cr_u >> 3) * 1089u + (cb_u >> 3) * 33u;
+        uint32_t cb_w = (cb_u & 7u) + (cb_u >= 252u ? 1u : 0u);
+        uint32_t cr_w = (cr_u & 7u) + (cr_u >= 252u ? 1u : 0u);
+        process_pair_ycbcr33(p_uv, y_row[x], y_row[x + 1u], cb_w, cr_w,
+                             cb_w >= cr_w, d0, d1, y_row + x, c_row + x);
+    }
+}
+
+/* 16-pixel Interleaved NEON 33^3 NV16 Monochrome Fast Path (0-LSB bit-exact!) */
+__attribute__((optimize("O3"), hot, noinline))
+static void lut17_bake_row_nv16_33_mono_neon(uint8_t *y_row, int8_t *c_row, uint32_t w,
+                                             const uint32_t *lut4, uint32_t d0, uint32_t d1) {
+    const uint8x16_t vzero  = vdupq_n_u8(0u);
+    const uint8_t   *lut4_b = (const uint8_t *)(const void *)lut4;
+    const uint32_t  *tet4   = TET33_OFF4;
+
+    uint32_t x = 0u;
+    for (; x + 16u <= w; x += 16u) {
+        __builtin_prefetch(y_row + x + 128u, 1, 0);
+        __builtin_prefetch(c_row + x + 128u, 1, 0);
+
+        uint8x8x2_t vy = vld2_u8(y_row + x);
+        uint8x8x2_t vc = vld2_u8((const uint8_t *)(c_row + x));
+        uint8x8_t vcb  = veor_u8(vc.val[0], vdup_n_u8(0x80u));
+        uint8x8_t vcr  = veor_u8(vc.val[1], vdup_n_u8(0x80u));
+
+        uint8x8_t cbw     = vsub_u8(vand_u8(vcb, vdup_n_u8(7u)), vcge_u8(vcb, vdup_n_u8(252u)));
+        uint8x8_t crw     = vsub_u8(vand_u8(vcr, vdup_n_u8(7u)), vcge_u8(vcr, vdup_n_u8(252u)));
+        uint8x8_t m_cb_cr = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
+        uint8x8_t cri     = vshr_n_u8(vcr, 3);
+        uint8x8_t cbi     = vshr_n_u8(vcb, 3);
+        uint16x8_t uv_base = vmlal_u8(vmlal_u8(vshlq_n_u16(vmovl_u8(cri), 10),
+                                               cri, vdup_n_u8(65u)),
+                                      cbi, vdup_n_u8(33u));
+
+        uint8x8_t out_y0 = lut17_neon_y8_interp33(lut4_b, tet4, vy.val[0], cbw, crw, m_cb_cr,
+                                                  uv_base, vdupq_n_u16((uint16_t)d0));
+        uint8x8_t out_y1 = lut17_neon_y8_interp33(lut4_b, tet4, vy.val[1], cbw, crw, m_cb_cr,
+                                                  uv_base, vdupq_n_u16((uint16_t)d1));
+        uint8x8x2_t y_out = {{ out_y0, out_y1 }};
+        vst2_u8(y_row + x, y_out);
+        vst1q_u8((uint8_t *)(c_row + x), vzero);
+    }
+
+    for (; x + 1u < w; x += 2u) {
+        uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
+        uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
+        const uint32_t *p_uv = lut4 + (cr_u >> 3) * 1089u + (cb_u >> 3) * 33u;
+        uint32_t cb_w = (cb_u & 7u) + (cb_u >= 252u ? 1u : 0u);
+        uint32_t cr_w = (cr_u & 7u) + (cr_u >= 252u ? 1u : 0u);
+        process_pair_ycbcr33(p_uv, y_row[x], y_row[x + 1u], cb_w, cr_w,
+                             cb_w >= cr_w, d0, d1, y_row + x, c_row + x);
+    }
+}
+
+/* 32-pixel (2x16) Interleaved NEON 17^3 NV12 (4:2:0) Color 2-Row Baker (0-LSB exact row0+row1 chroma avg) */
+__attribute__((optimize("O3"), hot, noinline))
+static void lut17_bake_pair_nv12_17_neon(uint8_t *y0_row, uint8_t *y1_row, int8_t *c_row,
+                                         uint32_t w, const uint8_t *y17, const uint32_t *lut4,
+                                         uint32_t d0a, uint32_t d1a, uint32_t d0b, uint32_t d1b) {
+    const uint8_t  *lut4_b = (const uint8_t *)(const void *)lut4;
+    const uint32_t *tet1   = TET17_OFF1;
+    const uint32_t *tet4   = TET17_OFF4;
+
+    uint32_t x = 0u;
+    for (; x + 16u <= w; x += 16u) {
+        __builtin_prefetch(y0_row + x + 128u, 1, 0);
+        __builtin_prefetch(y1_row + x + 128u, 1, 0);
+        __builtin_prefetch(c_row  + x + 128u, 1, 0);
+
+        uint8x8x2_t vy0 = vld2_u8(y0_row + x);
+        uint8x8x2_t vy1 = vld2_u8(y1_row + x);
+        uint8x8x2_t vc  = vld2_u8((const uint8_t *)(c_row + x));
+        uint8x8_t vcb   = veor_u8(vc.val[0], vdup_n_u8(0x80u));
+        uint8x8_t vcr   = veor_u8(vc.val[1], vdup_n_u8(0x80u));
+
+        uint8x8_t cbw     = vsub_u8(vand_u8(vcb, vdup_n_u8(15u)), vcge_u8(vcb, vdup_n_u8(248u)));
+        uint8x8_t crw     = vsub_u8(vand_u8(vcr, vdup_n_u8(15u)), vcge_u8(vcr, vdup_n_u8(248u)));
+        uint8x8_t m_cb_cr = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
+        uint8x8_t cri     = vshr_n_u8(vcr, 4);
+        uint16x8_t uv_base = vmlal_u8(vmlal_u8(vshll_n_u8(cri, 8), cri, vdup_n_u8(33u)),
+                                      vshr_n_u8(vcb, 4), vdup_n_u8(17u));
+
+        /* Row 0: odd via L1 y17, even via YCbCr lut4 -> store y0_row immediately */
+        uint8x8_t out_y01 = lut17_neon_y8_interp17(y17, tet1, vy0.val[1], cbw, crw, m_cb_cr,
+                                                   uv_base, vdupq_n_u16((uint16_t)d1a));
+        uint8x8_t out_y00, cb0_u8, cr0_u8;
+        lut17_neon_ycbcr8_interp17(lut4_b, tet4, vy0.val[0], cbw, crw, m_cb_cr,
+                                   uv_base, d0a, &out_y00, &cb0_u8, &cr0_u8);
+        uint8x8x2_t y0_out = {{ out_y00, out_y01 }};
+        vst2_u8(y0_row + x, y0_out);
+
+        /* Row 1: odd via L1 y17, even via YCbCr lut4 -> store y1_row & averaged chroma */
+        uint8x8_t out_y11 = lut17_neon_y8_interp17(y17, tet1, vy1.val[1], cbw, crw, m_cb_cr,
+                                                   uv_base, vdupq_n_u16((uint16_t)d1b));
+        uint8x8_t out_y10, cb1_u8, cr1_u8;
+        lut17_neon_ycbcr8_interp17(lut4_b, tet4, vy1.val[0], cbw, crw, m_cb_cr,
+                                   uv_base, d0b, &out_y10, &cb1_u8, &cr1_u8);
+        uint8x8x2_t y1_out = {{ out_y10, out_y11 }};
+        vst2_u8(y1_row + x, y1_out);
+
+        /* vhadd_u8(u0, u1) ^ 0x80 == (int8_t)(((int32_t)s0 + (int32_t)s1) >> 1) bit-exact! */
+        uint8x8x2_t c_out = {{ veor_u8(vhadd_u8(cb0_u8, cb1_u8), vdup_n_u8(0x80u)),
+                               veor_u8(vhadd_u8(cr0_u8, cr1_u8), vdup_n_u8(0x80u)) }};
+        vst2_u8((uint8_t *)(c_row + x), c_out);
+    }
+
+    for (; x + 1u < w; x += 2u) {
+        uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
+        uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
+        const uint32_t *p_uv = lut4 + (cr_u >> 4) * 289u + (cb_u >> 4) * 17u;
+        uint32_t cb_w = (cb_u & 15u) + (cb_u >= 248u ? 1u : 0u);
+        uint32_t cr_w = (cr_u & 15u) + (cr_u >= 248u ? 1u : 0u);
+        int8_t ca[2], cb2[2];
+        process_pair_ycbcr17(p_uv, y0_row[x], y0_row[x + 1u], cb_w, cr_w,
+                             cb_w >= cr_w, d0a, d1a, y0_row + x, ca);
+        process_pair_ycbcr17(p_uv, y1_row[x], y1_row[x + 1u], cb_w, cr_w,
+                             cb_w >= cr_w, d0b, d1b, y1_row + x, cb2);
+        c_row[x]      = (int8_t)(((int32_t)ca[0] + (int32_t)cb2[0]) >> 1);
+        c_row[x + 1u] = (int8_t)(((int32_t)ca[1] + (int32_t)cb2[1]) >> 1);
+    }
+}
+
+/* 32-pixel (2x16) Interleaved NEON 17^3 NV12 Monochrome Fast Path (100% L1-hot 4.9 KB y17, 0-LSB exact!) */
+__attribute__((optimize("O3"), hot, noinline))
+static void lut17_bake_pair_nv12_17_mono_neon(uint8_t *y0_row, uint8_t *y1_row, int8_t *c_row,
+                                              uint32_t w, const uint8_t *y17, const uint32_t *lut4,
+                                              uint32_t d0a, uint32_t d1a, uint32_t d0b, uint32_t d1b) {
+    const uint8x16_t vzero = vdupq_n_u8(0u);
+    const uint32_t  *tet1  = TET17_OFF1;
+
+    uint32_t x = 0u;
+    for (; x + 16u <= w; x += 16u) {
+        __builtin_prefetch(y0_row + x + 128u, 1, 0);
+        __builtin_prefetch(y1_row + x + 128u, 1, 0);
+        __builtin_prefetch(c_row  + x + 128u, 1, 0);
+
+        uint8x8x2_t vy0 = vld2_u8(y0_row + x);
+        uint8x8x2_t vy1 = vld2_u8(y1_row + x);
+        uint8x8x2_t vc  = vld2_u8((const uint8_t *)(c_row + x));
+        uint8x8_t vcb   = veor_u8(vc.val[0], vdup_n_u8(0x80u));
+        uint8x8_t vcr   = veor_u8(vc.val[1], vdup_n_u8(0x80u));
+
+        uint8x8_t cbw     = vsub_u8(vand_u8(vcb, vdup_n_u8(15u)), vcge_u8(vcb, vdup_n_u8(248u)));
+        uint8x8_t crw     = vsub_u8(vand_u8(vcr, vdup_n_u8(15u)), vcge_u8(vcr, vdup_n_u8(248u)));
+        uint8x8_t m_cb_cr = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
+        uint8x8_t cri     = vshr_n_u8(vcr, 4);
+        uint16x8_t uv_base = vmlal_u8(vmlal_u8(vshll_n_u8(cri, 8), cri, vdup_n_u8(33u)),
+                                      vshr_n_u8(vcb, 4), vdup_n_u8(17u));
+
+        uint8x8_t out_y00 = lut17_neon_y8_interp17(y17, tet1, vy0.val[0], cbw, crw, m_cb_cr,
+                                                   uv_base, vdupq_n_u16((uint16_t)d0a));
+        uint8x8_t out_y01 = lut17_neon_y8_interp17(y17, tet1, vy0.val[1], cbw, crw, m_cb_cr,
+                                                   uv_base, vdupq_n_u16((uint16_t)d1a));
+        uint8x8x2_t y0_out = {{ out_y00, out_y01 }};
+        vst2_u8(y0_row + x, y0_out);
+
+        uint8x8_t out_y10 = lut17_neon_y8_interp17(y17, tet1, vy1.val[0], cbw, crw, m_cb_cr,
+                                                   uv_base, vdupq_n_u16((uint16_t)d0b));
+        uint8x8_t out_y11 = lut17_neon_y8_interp17(y17, tet1, vy1.val[1], cbw, crw, m_cb_cr,
+                                                   uv_base, vdupq_n_u16((uint16_t)d1b));
+        uint8x8x2_t y1_out = {{ out_y10, out_y11 }};
+        vst2_u8(y1_row + x, y1_out);
+        vst1q_u8((uint8_t *)(c_row + x), vzero);
+    }
+
+    for (; x + 1u < w; x += 2u) {
+        uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
+        uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
+        const uint32_t *p_uv = lut4 + (cr_u >> 4) * 289u + (cb_u >> 4) * 17u;
+        uint32_t cb_w = (cb_u & 15u) + (cb_u >= 248u ? 1u : 0u);
+        uint32_t cr_w = (cr_u & 15u) + (cr_u >= 248u ? 1u : 0u);
+        int8_t ca[2], cb2[2];
+        process_pair_ycbcr17(p_uv, y0_row[x], y0_row[x + 1u], cb_w, cr_w,
+                             cb_w >= cr_w, d0a, d1a, y0_row + x, ca);
+        process_pair_ycbcr17(p_uv, y1_row[x], y1_row[x + 1u], cb_w, cr_w,
+                             cb_w >= cr_w, d0b, d1b, y1_row + x, cb2);
+        c_row[x]      = (int8_t)(((int32_t)ca[0] + (int32_t)cb2[0]) >> 1);
+        c_row[x + 1u] = (int8_t)(((int32_t)ca[1] + (int32_t)cb2[1]) >> 1);
+    }
+}
+
+/* 32-pixel (2x16) Interleaved NEON 33^3 NV12 (4:2:0) Color 2-Row Baker (0-LSB exact row0+row1 chroma avg) */
+__attribute__((optimize("O3"), hot, noinline))
+static void lut17_bake_pair_nv12_33_neon(uint8_t *y0_row, uint8_t *y1_row, int8_t *c_row,
+                                         uint32_t w, const uint32_t *lut4,
+                                         uint32_t d0a, uint32_t d1a, uint32_t d0b, uint32_t d1b) {
+    const uint8_t  *lut4_b = (const uint8_t *)(const void *)lut4;
+    const uint32_t *tet4   = TET33_OFF4;
+
+    uint32_t x = 0u;
+    for (; x + 16u <= w; x += 16u) {
+        __builtin_prefetch(y0_row + x + 128u, 1, 0);
+        __builtin_prefetch(y1_row + x + 128u, 1, 0);
+        __builtin_prefetch(c_row  + x + 128u, 1, 0);
+
+        uint8x8x2_t vy0 = vld2_u8(y0_row + x);
+        uint8x8x2_t vy1 = vld2_u8(y1_row + x);
+        uint8x8x2_t vc  = vld2_u8((const uint8_t *)(c_row + x));
+        uint8x8_t vcb   = veor_u8(vc.val[0], vdup_n_u8(0x80u));
+        uint8x8_t vcr   = veor_u8(vc.val[1], vdup_n_u8(0x80u));
+
+        uint8x8_t cbw     = vsub_u8(vand_u8(vcb, vdup_n_u8(7u)), vcge_u8(vcb, vdup_n_u8(252u)));
+        uint8x8_t crw     = vsub_u8(vand_u8(vcr, vdup_n_u8(7u)), vcge_u8(vcr, vdup_n_u8(252u)));
+        uint8x8_t m_cb_cr = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
+        uint8x8_t cri     = vshr_n_u8(vcr, 3);
+        uint8x8_t cbi     = vshr_n_u8(vcb, 3);
+        uint16x8_t uv_base = vmlal_u8(vmlal_u8(vshlq_n_u16(vmovl_u8(cri), 10),
+                                               cri, vdup_n_u8(65u)),
+                                      cbi, vdup_n_u8(33u));
+
+        /* Row 0: even first (warms L1 lines), then odd -> store y0_row */
+        uint8x8_t out_y00, cb0_u8, cr0_u8;
+        lut17_neon_ycbcr8_interp33(lut4_b, tet4, vy0.val[0], cbw, crw, m_cb_cr,
+                                   uv_base, d0a, &out_y00, &cb0_u8, &cr0_u8);
+        uint8x8_t out_y01 = lut17_neon_y8_interp33(lut4_b, tet4, vy0.val[1], cbw, crw, m_cb_cr,
+                                                   uv_base, vdupq_n_u16((uint16_t)d1a));
+        uint8x8x2_t y0_out = {{ out_y00, out_y01 }};
+        vst2_u8(y0_row + x, y0_out);
+
+        /* Row 1: even first, then odd -> store y1_row & averaged chroma */
+        uint8x8_t out_y10, cb1_u8, cr1_u8;
+        lut17_neon_ycbcr8_interp33(lut4_b, tet4, vy1.val[0], cbw, crw, m_cb_cr,
+                                   uv_base, d0b, &out_y10, &cb1_u8, &cr1_u8);
+        uint8x8_t out_y11 = lut17_neon_y8_interp33(lut4_b, tet4, vy1.val[1], cbw, crw, m_cb_cr,
+                                                   uv_base, vdupq_n_u16((uint16_t)d1b));
+        uint8x8x2_t y1_out = {{ out_y10, out_y11 }};
+        vst2_u8(y1_row + x, y1_out);
+
+        uint8x8x2_t c_out = {{ veor_u8(vhadd_u8(cb0_u8, cb1_u8), vdup_n_u8(0x80u)),
+                               veor_u8(vhadd_u8(cr0_u8, cr1_u8), vdup_n_u8(0x80u)) }};
+        vst2_u8((uint8_t *)(c_row + x), c_out);
+    }
+
+    for (; x + 1u < w; x += 2u) {
+        uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
+        uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
+        const uint32_t *p_uv = lut4 + (cr_u >> 3) * 1089u + (cb_u >> 3) * 33u;
+        uint32_t cb_w = (cb_u & 7u) + (cb_u >= 252u ? 1u : 0u);
+        uint32_t cr_w = (cr_u & 7u) + (cr_u >= 252u ? 1u : 0u);
+        int8_t ca[2], cb2[2];
+        process_pair_ycbcr33(p_uv, y0_row[x], y0_row[x + 1u], cb_w, cr_w,
+                             cb_w >= cr_w, d0a, d1a, y0_row + x, ca);
+        process_pair_ycbcr33(p_uv, y1_row[x], y1_row[x + 1u], cb_w, cr_w,
+                             cb_w >= cr_w, d0b, d1b, y1_row + x, cb2);
+        c_row[x]      = (int8_t)(((int32_t)ca[0] + (int32_t)cb2[0]) >> 1);
+        c_row[x + 1u] = (int8_t)(((int32_t)ca[1] + (int32_t)cb2[1]) >> 1);
+    }
+}
+
+/* 32-pixel (2x16) Interleaved NEON 33^3 NV12 Monochrome Fast Path (0-LSB bit-exact!) */
+__attribute__((optimize("O3"), hot, noinline))
+static void lut17_bake_pair_nv12_33_mono_neon(uint8_t *y0_row, uint8_t *y1_row, int8_t *c_row,
+                                              uint32_t w, const uint32_t *lut4,
+                                              uint32_t d0a, uint32_t d1a, uint32_t d0b, uint32_t d1b) {
+    const uint8x16_t vzero  = vdupq_n_u8(0u);
+    const uint8_t   *lut4_b = (const uint8_t *)(const void *)lut4;
+    const uint32_t  *tet4   = TET33_OFF4;
+
+    uint32_t x = 0u;
+    for (; x + 16u <= w; x += 16u) {
+        __builtin_prefetch(y0_row + x + 128u, 1, 0);
+        __builtin_prefetch(y1_row + x + 128u, 1, 0);
+        __builtin_prefetch(c_row  + x + 128u, 1, 0);
+
+        uint8x8x2_t vy0 = vld2_u8(y0_row + x);
+        uint8x8x2_t vy1 = vld2_u8(y1_row + x);
+        uint8x8x2_t vc  = vld2_u8((const uint8_t *)(c_row + x));
+        uint8x8_t vcb   = veor_u8(vc.val[0], vdup_n_u8(0x80u));
+        uint8x8_t vcr   = veor_u8(vc.val[1], vdup_n_u8(0x80u));
+
+        uint8x8_t cbw     = vsub_u8(vand_u8(vcb, vdup_n_u8(7u)), vcge_u8(vcb, vdup_n_u8(252u)));
+        uint8x8_t crw     = vsub_u8(vand_u8(vcr, vdup_n_u8(7u)), vcge_u8(vcr, vdup_n_u8(252u)));
+        uint8x8_t m_cb_cr = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
+        uint8x8_t cri     = vshr_n_u8(vcr, 3);
+        uint8x8_t cbi     = vshr_n_u8(vcb, 3);
+        uint16x8_t uv_base = vmlal_u8(vmlal_u8(vshlq_n_u16(vmovl_u8(cri), 10),
+                                               cri, vdup_n_u8(65u)),
+                                      cbi, vdup_n_u8(33u));
+
+        uint8x8_t out_y00 = lut17_neon_y8_interp33(lut4_b, tet4, vy0.val[0], cbw, crw, m_cb_cr,
+                                                   uv_base, vdupq_n_u16((uint16_t)d0a));
+        uint8x8_t out_y01 = lut17_neon_y8_interp33(lut4_b, tet4, vy0.val[1], cbw, crw, m_cb_cr,
+                                                   uv_base, vdupq_n_u16((uint16_t)d1a));
+        uint8x8x2_t y0_out = {{ out_y00, out_y01 }};
+        vst2_u8(y0_row + x, y0_out);
+
+        uint8x8_t out_y10 = lut17_neon_y8_interp33(lut4_b, tet4, vy1.val[0], cbw, crw, m_cb_cr,
+                                                   uv_base, vdupq_n_u16((uint16_t)d0b));
+        uint8x8_t out_y11 = lut17_neon_y8_interp33(lut4_b, tet4, vy1.val[1], cbw, crw, m_cb_cr,
+                                                   uv_base, vdupq_n_u16((uint16_t)d1b));
+        uint8x8x2_t y1_out = {{ out_y10, out_y11 }};
+        vst2_u8(y1_row + x, y1_out);
+        vst1q_u8((uint8_t *)(c_row + x), vzero);
+    }
+
+    for (; x + 1u < w; x += 2u) {
+        uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
+        uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
+        const uint32_t *p_uv = lut4 + (cr_u >> 3) * 1089u + (cb_u >> 3) * 33u;
+        uint32_t cb_w = (cb_u & 7u) + (cb_u >= 252u ? 1u : 0u);
+        uint32_t cr_w = (cr_u & 7u) + (cr_u >= 252u ? 1u : 0u);
+        int8_t ca[2], cb2[2];
+        process_pair_ycbcr33(p_uv, y0_row[x], y0_row[x + 1u], cb_w, cr_w,
+                             cb_w >= cr_w, d0a, d1a, y0_row + x, ca);
+        process_pair_ycbcr33(p_uv, y1_row[x], y1_row[x + 1u], cb_w, cr_w,
+                             cb_w >= cr_w, d0b, d1b, y1_row + x, cb2);
+        c_row[x]      = (int8_t)(((int32_t)ca[0] + (int32_t)cb2[0]) >> 1);
+        c_row[x + 1u] = (int8_t)(((int32_t)ca[1] + (int32_t)cb2[1]) >> 1);
+    }
+}
+
+/* ============================================================================
+ * 16-Row Strip-Batched D-Cache + Unified Single-Barrier Multi-Slice SMP Engine
+ * ============================================================================ */
+
+static void lut17_bake_nv16_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
+                                  uint32_t r0, uint32_t r1,
+                                  uint32_t ys, uint32_t cs,
+                                  int y_cached, int c_cached, int use_dith,
+                                  uint32_t dith_mul, uint32_t dith_add,
+                                  uint8_t grid, uint8_t is_mono,
+                                  Lut17StripProf *prof) {
     const uint32_t *const lut4 = s_lut_buf->ycbcr;
-    const uint32_t span = (w + 31u) & ~31u;
+    const uint8_t  *const luty = s_lut17_y;
+    const int y_inv_only = lut17_row_can_inv_only(y_va, w, ys);
+    const int c_inv_only = lut17_row_can_inv_only(c_va, w, cs);
 
-    static const uint8_t BCAST_01[8] = { 0, 0, 0, 0, 1, 1, 1, 1 };
-    static const uint8_t BCAST_23[8] = { 2, 2, 2, 2, 3, 3, 3, 3 };
-    const uint8x8_t tbl_01 = vld1_u8(BCAST_01);
-    const uint8x8_t tbl_23 = vld1_u8(BCAST_23);
+    /* Strip-batched 64B DCIMVAC before ONE single DSB SY (16x fewer barriers!) */
+    uint32_t t0 = prof ? s5_prof_cyc() : 0u;
+    if (y_cached || c_cached) {
+        for (uint32_t row = r0; row < r1; ++row) {
+            if (y_cached) lut17_dcache_row_inv_safe(y_va + row * ys, w, y_inv_only);
+            if (c_cached) lut17_dcache_row_inv_safe(c_va + row * cs, w, c_inv_only);
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    uint32_t t1 = prof ? s5_prof_cyc() : 0u;
+    if (prof)
+        prof->cyc_inv += (uint64_t)(uint32_t)(t1 - t0);
 
-    for (uint32_t row = r_start; row < r_end; ++row) {
-        uint32_t t0 = prof ? s5_prof_cyc() : 0u;
+    const int is33 = (grid == 33u);
+    for (uint32_t row = r0; row < r1; ++row) {
         uint32_t y_row_va = y_va + row * ys;
         uint32_t c_row_va = c_va + row * cs;
-        if (y_cached) dcache_clean_inv_span(y_row_va, span);
-        if (c_cached) dcache_clean_inv_span(c_row_va, span);
-        if (y_cached || c_cached) __asm__ volatile("dsb sy" ::: "memory");
-        uint32_t t1 = prof ? s5_prof_cyc() : 0u;
+        uint32_t tp0 = prof ? s5_prof_cyc() : 0u;
 
-        uint8_t *y_row = (uint8_t *)(uintptr_t)y_row_va;
-        int8_t  *c_row = (int8_t  *)(uintptr_t)c_row_va;
         uint32_t odd = (row * dith_mul + dith_add) & 1u;
-        uint32_t d0 = use_dith ? (odd ? 7u : 1u) : 4u;
-        uint32_t d1 = use_dith ? (odd ? 3u : 5u) : 4u;
-        const uint16x8_t vd0 = vdupq_n_u16((uint16_t)d0);
-        const uint16x8_t vd1 = vdupq_n_u16((uint16_t)d1);
-
-        uint32_t x = 0u;
-        for (; x + 16u <= w; x += 16u) {
-            __builtin_prefetch(y_row + x + 128u, 1, 0);
-            __builtin_prefetch(c_row + x + 128u, 1, 0);
-
-            uint8x8x2_t vy = vld2_u8(y_row + x);
-            uint8x8x2_t vc = vld2_u8((const uint8_t *)(c_row + x));
-            uint8x8_t vcb  = veor_u8(vc.val[0], vdup_n_u8(0x80u));
-            uint8x8_t vcr  = veor_u8(vc.val[1], vdup_n_u8(0x80u));
-
-            /* Exact 0..8 weights + 33^3 base UV index (cri*1089 + cbi*33 <= 34782, fits u16!) */
-            uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(7u)), vcge_u8(vcb, vdup_n_u8(252u)));
-            uint8x8_t crw = vsub_u8(vand_u8(vcr, vdup_n_u8(7u)), vcge_u8(vcr, vdup_n_u8(252u)));
-            uint8x8_t m_cb_cr = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
-            uint8x8_t cri = vshr_n_u8(vcr, 3);
-            uint8x8_t cbi = vshr_n_u8(vcb, 3);
-            uint16x8_t uv_base = vmlal_u8(vmlal_u8(vshlq_n_u16(vmovl_u8(cri), 10),
-                                                   cri, vdup_n_u8(65u)),
-                                          cbi, vdup_n_u8(33u));
-
-            /* Phase A: 8 EVEN pixels FIRST (warms L1 lines for adjacent odd pixels!) */
-            uint8x8_t y0w = vsub_u8(vand_u8(vy.val[0], vdup_n_u8(7u)), vcge_u8(vy.val[0], vdup_n_u8(252u)));
-            uint8x8_t cd0_v = vorr_u8(vorr_u8(vand_u8(vcge_u8(y0w, cbw), vdup_n_u8(4u)), m_cb_cr),
-                                      vand_u8(vcge_u8(y0w, crw), vdup_n_u8(1u)));
-            uint8x8_t e_mx = vmax_u8(y0w, cbw), e_mn = vmin_u8(y0w, cbw);
-            uint8x8_t e_w1 = vmax_u8(e_mx, crw), e_t = vmin_u8(e_mx, crw);
-            uint8x8_t e_w2 = vmax_u8(e_mn, e_t), e_w3 = vmin_u8(e_mn, e_t);
-            uint8x8_t ek0  = vsub_u8(vdup_n_u8(8u), e_w1);
-            uint8x8_t ek1  = vsub_u8(e_w1, e_w2);
-            uint8x8_t ek2  = vsub_u8(e_w2, e_w3);
-            uint8x8_t ek3  = e_w3;
-
-            uint16_t idx0[8];
-            uint8_t  cd0[8];
-            vst1q_u16(idx0, vaddw_u8(uv_base, vshr_n_u8(vy.val[0], 3)));
-            vst1_u8(cd0, cd0_v);
-
-            uint8x16_t lo4 = neon_even4_interp33(lut4, idx0, cd0, ek0, ek1, ek2, ek3, tbl_01, tbl_23, vd0);
-            uint8x16_t hi4 = neon_even4_interp33(lut4, idx0 + 4, cd0 + 4,
-                                                 vext_u8(ek0, ek0, 4), vext_u8(ek1, ek1, 4),
-                                                 vext_u8(ek2, ek2, 4), vext_u8(ek3, ek3, 4),
-                                                 tbl_01, tbl_23, vd0);
-
-            /* Phase B: 8 ODD pixels directly reading byte-0 (Y') of L1-warmed lut4! */
-            uint8x8_t out_y1;
-            {
-                uint8x8_t y1w = vsub_u8(vand_u8(vy.val[1], vdup_n_u8(7u)), vcge_u8(vy.val[1], vdup_n_u8(252u)));
-                uint8x8_t cd1_v = vorr_u8(vorr_u8(vand_u8(vcge_u8(y1w, cbw), vdup_n_u8(4u)), m_cb_cr),
-                                          vand_u8(vcge_u8(y1w, crw), vdup_n_u8(1u)));
-                uint8x8_t o_mx = vmax_u8(y1w, cbw), o_mn = vmin_u8(y1w, cbw);
-                uint8x8_t o_w1 = vmax_u8(o_mx, crw), o_t = vmin_u8(o_mx, crw);
-                uint8x8_t o_w2 = vmax_u8(o_mn, o_t), o_w3 = vmin_u8(o_mn, o_t);
-
-                uint16_t idx1[8];
-                uint8_t  cd1[8];
-                vst1q_u16(idx1, vaddw_u8(uv_base, vshr_n_u8(vy.val[1], 3)));
-                vst1_u8(cd1, cd1_v);
-
-                uint8x8_t q0 = vdup_n_u8(0u), q1 = vdup_n_u8(0u);
-                uint8x8_t q2 = vdup_n_u8(0u), q3 = vdup_n_u8(0u);
-                const uint32_t *po;
-                uint32_t off;
-                #define GATHER_ODD33(L) \
-                    po = lut4 + idx1[L]; off = TET_OFF33[cd1[L]]; \
-                    q0 = vld1_lane_u8((const uint8_t *)po, q0, L); \
-                    q1 = vld1_lane_u8((const uint8_t *)(po + (off & 0xFFFFu)), q1, L); \
-                    q2 = vld1_lane_u8((const uint8_t *)(po + (off >> 16)), q2, L); \
-                    q3 = vld1_lane_u8((const uint8_t *)(po + 1123u), q3, L)
-                GATHER_ODD33(0); GATHER_ODD33(1); GATHER_ODD33(2); GATHER_ODD33(3);
-                GATHER_ODD33(4); GATHER_ODD33(5); GATHER_ODD33(6); GATHER_ODD33(7);
-                #undef GATHER_ODD33
-
-                uint16x8_t acc_o = vmull_u8(q0, vsub_u8(vdup_n_u8(8u), o_w1));
-                acc_o = vmlal_u8(acc_o, q1, vsub_u8(o_w1, o_w2));
-                acc_o = vmlal_u8(acc_o, q2, vsub_u8(o_w2, o_w3));
-                acc_o = vmlal_u8(acc_o, q3, o_w3);
-                out_y1 = vshrn_n_u16(vaddq_u16(acc_o, vd1), 3);
+        if (is33) {
+            uint32_t d0 = use_dith ? (odd ? 7u : 1u) : 4u;
+            uint32_t d1 = use_dith ? (odd ? 3u : 5u) : 4u;
+            if (is_mono) {
+                lut17_bake_row_nv16_33_mono_neon((uint8_t *)(uintptr_t)y_row_va,
+                                                 (int8_t  *)(uintptr_t)c_row_va, w, lut4, d0, d1);
+            } else {
+                lut17_bake_row_nv16_33_neon((uint8_t *)(uintptr_t)y_row_va,
+                                            (int8_t  *)(uintptr_t)c_row_va, w, lut4, d0, d1);
             }
-
-            uint8x16x2_t u0 = vuzpq_u8(lo4, hi4);
-            uint8x8x2_t ycr = vuzp_u8(vget_low_u8(u0.val[0]), vget_high_u8(u0.val[0]));
-            uint8x8x2_t cbz = vuzp_u8(vget_low_u8(u0.val[1]), vget_high_u8(u0.val[1]));
-
-            uint8x8x2_t y_out = {{ ycr.val[0], out_y1 }};
-            uint8x8x2_t c_out = {{ veor_u8(cbz.val[0], vdup_n_u8(0x80u)),
-                                   veor_u8(ycr.val[1], vdup_n_u8(0x80u)) }};
-            vst2_u8(y_row + x, y_out);
-            vst2_u8((uint8_t *)(c_row + x), c_out);
+        } else {
+            uint32_t d0 = use_dith ? (odd ? 14u : 2u) : 8u;
+            uint32_t d1 = use_dith ? (odd ?  6u : 10u) : 8u;
+            if (is_mono) {
+                lut17_bake_row_nv16_17_mono_neon((uint8_t *)(uintptr_t)y_row_va,
+                                                 (int8_t  *)(uintptr_t)c_row_va, w, luty, lut4, d0, d1);
+            } else {
+                lut17_bake_row_nv16_17_neon((uint8_t *)(uintptr_t)y_row_va,
+                                            (int8_t  *)(uintptr_t)c_row_va, w, luty, lut4, d0, d1);
+            }
         }
 
-        /* Scalar tail for widths not divisible by 16 (e.g. 1620 = 101*16 + 4) */
-        for (; x < w; x += 2u) {
-            uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
-            uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
-            const uint32_t *p_uv = lut4 + (cr_u >> 3) * 1089u + (cb_u >> 3) * 33u;
-            uint32_t cb_w = (cb_u & 7u) + (cb_u >= 252u ? 1u : 0u);
-            uint32_t cr_w = (cr_u & 7u) + (cr_u >= 252u ? 1u : 0u);
-            process_pair_ycbcr33(p_uv, y_row[x], y_row[x + 1u], cb_w, cr_w,
-                                 cb_w >= cr_w, d0, d1, y_row + x, c_row + x);
-        }
-
-        uint32_t t2 = prof ? s5_prof_cyc() : 0u;
-        if (y_cached) dcache_clean_span(y_row_va, span);
-        if (c_cached) dcache_clean_span(c_row_va, span);
+        uint32_t tp1 = prof ? s5_prof_cyc() : 0u;
+        if (y_cached) lut17_dcache_row_clean_nodsb(y_row_va, w);
+        if (c_cached) lut17_dcache_row_clean_nodsb(c_row_va, w);
         if (prof) {
-            uint32_t t3 = s5_prof_cyc();
-            prof->cyc_inv += (uint64_t)(uint32_t)(t1 - t0);
-            prof->cyc_pix += (uint64_t)(uint32_t)(t2 - t1);
-            prof->cyc_cln += (uint64_t)(uint32_t)(t3 - t2);
+            uint32_t tp2 = s5_prof_cyc();
+            prof->cyc_pix += (uint64_t)(uint32_t)(tp1 - tp0);
+            prof->cyc_cln += (uint64_t)(uint32_t)(tp2 - tp1);
         }
     }
 }
 
-static void lut17_smp_strip_cb(void *user_ctx, uint32_t r0, uint32_t r1, uint32_t worker_idx) {
-    const S5LutStripCtx *c = (const S5LutStripCtx *)user_ctx;
-    Lut17StripProf *prof = (worker_idx == 0u) ? c->main_prof : 0;
-    if (c->grid == 33u) {
-        apply_lut33_nv16_strip(c->y_va, c->c_va, c->w, r0, r1, c->ys, c->cs,
-                               c->y_cached, c->c_cached, c->use_dith,
-                               c->dith_mul, c->dith_add, prof);
-    } else {
-        apply_lut17_nv16_strip(c->y_va, c->c_va, c->w, r0, r1, c->ys, c->cs,
-                               c->y_cached, c->c_cached, c->use_dith,
-                               c->dith_mul, c->dith_add, prof);
-    }
-}
+static void lut17_bake_nv12_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
+                                  uint32_t r0, uint32_t r1,
+                                  uint32_t ys, uint32_t cs,
+                                  int y_cached, int c_cached, int use_dith,
+                                  uint8_t grid, uint8_t is_mono,
+                                  Lut17StripProf *prof) {
+    const uint32_t *const lut4 = s_lut_buf->ycbcr;
+    const uint8_t  *const luty = s_lut17_y;
+    const int y_inv_only = lut17_row_can_inv_only(y_va, w, ys);
+    const int c_inv_only = lut17_row_can_inv_only(c_va, w, cs);
 
-static void apply_lut17_nv16(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t h,
-                             uint32_t ys, uint32_t cs, int y_cached, int c_cached, int use_dith,
-                             uint32_t dith_mul, uint32_t dith_add,
-                             S5ProfSession *out_prof) {
-    Lut17StripProf sp = { 0u, 0u, 0u };
-    S5LutStripCtx ctx = {
-        .y_va = y_va, .c_va = c_va, .w = w, .ys = ys, .cs = cs,
-        .y_cached = y_cached, .c_cached = c_cached, .use_dith = use_dith,
-        .dith_mul = dith_mul, .dith_add = dith_add, .grid = s_lut_grid,
-        .main_prof = &sp,
-    };
-    S5SmpRunStats st;
-    uint32_t cur_core = s5_prof_core_id();
-    s5_smp_pool_run(&s_smp, s_smp_en, h, 16u, 64u, lut17_smp_strip_cb, &ctx, &st);
-
-    if (out_prof) {
-        out_prof->phase_cyc[PROF_PH_INV]  += sp.cyc_inv;
-        out_prof->phase_cyc[PROF_PH_PIX]  += sp.cyc_pix;
-        out_prof->phase_cyc[PROF_PH_CLN]  += sp.cyc_cln;
-        out_prof->phase_cyc[PROF_PH_WAIT] += st.cyc_wait;
-        out_prof->cpu_core      = cur_core;
-        out_prof->core_work[0] += st.units_done[0];
-        out_prof->core_work[1] += st.units_done[1];
-        out_prof->core_work[2] += st.units_done[2];
-        out_prof->main_units   += w * st.units_done[0];
-        if (st.smp_used || out_prof->smp_used == 0u) {
-            out_prof->w_core[0] = st.w_core[0];
-            out_prof->w_core[1] = st.w_core[1];
+    uint32_t t0 = prof ? s5_prof_cyc() : 0u;
+    if (y_cached || c_cached) {
+        for (uint32_t row = r0; row + 1u < r1; row += 2u) {
+            if (y_cached) {
+                lut17_dcache_row_inv_safe(y_va + row * ys, w, y_inv_only);
+                lut17_dcache_row_inv_safe(y_va + (row + 1u) * ys, w, y_inv_only);
+            }
+            if (c_cached)
+                lut17_dcache_row_inv_safe(c_va + (row >> 1) * cs, w, c_inv_only);
         }
-        out_prof->smp_used |= st.smp_used;
+        __asm__ volatile("dsb sy" ::: "memory");
     }
-}
+    uint32_t t1 = prof ? s5_prof_cyc() : 0u;
+    if (prof)
+        prof->cyc_inv += (uint64_t)(uint32_t)(t1 - t0);
 
-__attribute__((noinline))
-static void apply_lut17_nv12(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t h,
-                             uint32_t ys, uint32_t cs, int y_cached, int c_cached, int use_dith) {
-    /* 4:2:0 NV12: 2 Y rows share 1 CbCr row; average output Cb/Cr across the 2 rows */
-    uint32_t span = (w + 31u) & ~31u;
-    for (uint32_t row = 0u; row + 1u < h; row += 2u) {
+    const int is33 = (grid == 33u);
+    const uint32_t d0a = is33 ? (use_dith ? 1u : 4u) : (use_dith ?  2u : 8u);
+    const uint32_t d1a = is33 ? (use_dith ? 5u : 4u) : (use_dith ? 10u : 8u);
+    const uint32_t d0b = is33 ? (use_dith ? 7u : 4u) : (use_dith ? 14u : 8u);
+    const uint32_t d1b = is33 ? (use_dith ? 3u : 4u) : (use_dith ?  6u : 8u);
+
+    for (uint32_t row = r0; row + 1u < r1; row += 2u) {
         uint32_t y0_va = y_va + row * ys;
         uint32_t y1_va = y_va + (row + 1u) * ys;
         uint32_t cr_va = c_va + (row >> 1) * cs;
-        if (y_cached) {
-            s_api->dcache_clean_inv(y0_va, span);
-            s_api->dcache_clean_inv(y1_va, span);
-        }
-        if (c_cached) s_api->dcache_clean_inv(cr_va, span);
+        uint32_t tp0 = prof ? s5_prof_cyc() : 0u;
 
-        uint8_t *y0_row = (uint8_t *)(uintptr_t)y0_va;
-        uint8_t *y1_row = (uint8_t *)(uintptr_t)y1_va;
-        int8_t  *c_row  = (int8_t  *)(uintptr_t)cr_va;
-        const int is33  = (s_lut_grid == 33u);
-        uint32_t d0a = is33 ? (use_dith ? 1u : 4u) : (use_dith ? 2u  : 8u);
-        uint32_t d1a = is33 ? (use_dith ? 5u : 4u) : (use_dith ? 10u : 8u);
-        uint32_t d0b = is33 ? (use_dith ? 7u : 4u) : (use_dith ? 14u : 8u);
-        uint32_t d1b = is33 ? (use_dith ? 3u : 4u) : (use_dith ? 6u  : 8u);
-
-        uint32_t x = 0u;
-        for (; x + 8u <= w; x += 8u) {
-            union { uint32_t u[2]; uint8_t b[8]; } ya, yb;
-            union { uint32_t u[2]; int8_t  b[8]; } cb;
-            uint32_t *y0w = (uint32_t *)(uintptr_t)(y0_row + x);
-            uint32_t *y1w = (uint32_t *)(uintptr_t)(y1_row + x);
-            uint32_t *cw  = (uint32_t *)(uintptr_t)(c_row + x);
-            ya.u[0] = y0w[0]; ya.u[1] = y0w[1];
-            yb.u[0] = y1w[0]; yb.u[1] = y1w[1];
-            cb.u[0] = cw[0];  cb.u[1] = cw[1];
-            for (uint32_t k = 0u; k < 8u; k += 2u) {
-                uint32_t cb_u = (uint32_t)((int32_t)cb.b[k] + 128);
-                uint32_t cr_u = (uint32_t)((int32_t)cb.b[k + 1u] + 128);
-                int8_t ca[2], cb2[2];
-                if (is33) {
-                    const uint32_t *p_uv = s_lut_buf->ycbcr + (cr_u >> 3) * 1089u + (cb_u >> 3) * 33u;
-                    uint32_t cb_w = (cb_u & 7u) + (cb_u >= 252u ? 1u : 0u);
-                    uint32_t cr_w = (cr_u & 7u) + (cr_u >= 252u ? 1u : 0u);
-                    process_pair_ycbcr33(p_uv, ya.b[k], ya.b[k + 1u], cb_w, cr_w,
-                                         cb_w >= cr_w, d0a, d1a, ya.b + k, ca);
-                    process_pair_ycbcr33(p_uv, yb.b[k], yb.b[k + 1u], cb_w, cr_w,
-                                         cb_w >= cr_w, d0b, d1b, yb.b + k, cb2);
-                } else {
-                    const uint32_t *p_uv = s_lut_buf->ycbcr + (cr_u >> 4) * 289u + (cb_u >> 4) * 17u;
-                    uint32_t cb_w = (cb_u & 15u) + (cb_u >= 248u ? 1u : 0u);
-                    uint32_t cr_w = (cr_u & 15u) + (cr_u >= 248u ? 1u : 0u);
-                    process_pair_ycbcr17(p_uv, ya.b[k], ya.b[k + 1u], cb_w, cr_w,
-                                         cb_w >= cr_w, d0a, d1a, ya.b + k, ca);
-                    process_pair_ycbcr17(p_uv, yb.b[k], yb.b[k + 1u], cb_w, cr_w,
-                                         cb_w >= cr_w, d0b, d1b, yb.b + k, cb2);
-                }
-                cb.b[k]      = (int8_t)(((int32_t)ca[0] + (int32_t)cb2[0]) >> 1);
-                cb.b[k + 1u] = (int8_t)(((int32_t)ca[1] + (int32_t)cb2[1]) >> 1);
-            }
-            y0w[0] = ya.u[0]; y0w[1] = ya.u[1];
-            y1w[0] = yb.u[0]; y1w[1] = yb.u[1];
-            cw[0]  = cb.u[0]; cw[1]  = cb.u[1];
-        }
-        for (; x < w; x += 2u) {
-            uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
-            uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
-            int8_t ca[2], cb2[2];
-            if (is33) {
-                const uint32_t *p_uv = s_lut_buf->ycbcr + (cr_u >> 3) * 1089u + (cb_u >> 3) * 33u;
-                uint32_t cb_w = (cb_u & 7u) + (cb_u >= 252u ? 1u : 0u);
-                uint32_t cr_w = (cr_u & 7u) + (cr_u >= 252u ? 1u : 0u);
-                process_pair_ycbcr33(p_uv, y0_row[x], y0_row[x + 1u], cb_w, cr_w,
-                                     cb_w >= cr_w, d0a, d1a, y0_row + x, ca);
-                process_pair_ycbcr33(p_uv, y1_row[x], y1_row[x + 1u], cb_w, cr_w,
-                                     cb_w >= cr_w, d0b, d1b, y1_row + x, cb2);
+        if (is33) {
+            if (is_mono) {
+                lut17_bake_pair_nv12_33_mono_neon((uint8_t *)(uintptr_t)y0_va,
+                                                  (uint8_t *)(uintptr_t)y1_va,
+                                                  (int8_t  *)(uintptr_t)cr_va,
+                                                  w, lut4, d0a, d1a, d0b, d1b);
             } else {
-                const uint32_t *p_uv = s_lut_buf->ycbcr + (cr_u >> 4) * 289u + (cb_u >> 4) * 17u;
-                uint32_t cb_w = (cb_u & 15u) + (cb_u >= 248u ? 1u : 0u);
-                uint32_t cr_w = (cr_u & 15u) + (cr_u >= 248u ? 1u : 0u);
-                process_pair_ycbcr17(p_uv, y0_row[x], y0_row[x + 1u], cb_w, cr_w,
-                                     cb_w >= cr_w, d0a, d1a, y0_row + x, ca);
-                process_pair_ycbcr17(p_uv, y1_row[x], y1_row[x + 1u], cb_w, cr_w,
-                                     cb_w >= cr_w, d0b, d1b, y1_row + x, cb2);
+                lut17_bake_pair_nv12_33_neon((uint8_t *)(uintptr_t)y0_va,
+                                             (uint8_t *)(uintptr_t)y1_va,
+                                             (int8_t  *)(uintptr_t)cr_va,
+                                             w, lut4, d0a, d1a, d0b, d1b);
             }
-            c_row[x]      = (int8_t)(((int32_t)ca[0] + (int32_t)cb2[0]) >> 1);
-            c_row[x + 1u] = (int8_t)(((int32_t)ca[1] + (int32_t)cb2[1]) >> 1);
+        } else {
+            if (is_mono) {
+                lut17_bake_pair_nv12_17_mono_neon((uint8_t *)(uintptr_t)y0_va,
+                                                  (uint8_t *)(uintptr_t)y1_va,
+                                                  (int8_t  *)(uintptr_t)cr_va,
+                                                  w, luty, lut4, d0a, d1a, d0b, d1b);
+            } else {
+                lut17_bake_pair_nv12_17_neon((uint8_t *)(uintptr_t)y0_va,
+                                             (uint8_t *)(uintptr_t)y1_va,
+                                             (int8_t  *)(uintptr_t)cr_va,
+                                             w, luty, lut4, d0a, d1a, d0b, d1b);
+            }
         }
 
+        uint32_t tp1 = prof ? s5_prof_cyc() : 0u;
         if (y_cached) {
-            s_api->dcache_clean(y0_va, span);
-            s_api->dcache_clean(y1_va, span);
+            lut17_dcache_row_clean_nodsb(y0_va, w);
+            lut17_dcache_row_clean_nodsb(y1_va, w);
         }
-        if (c_cached) s_api->dcache_clean(cr_va, span);
+        if (c_cached) lut17_dcache_row_clean_nodsb(cr_va, w);
+        if (prof) {
+            uint32_t tp2 = s5_prof_cyc();
+            prof->cyc_pix += (uint64_t)(uint32_t)(tp1 - tp0);
+            prof->cyc_cln += (uint64_t)(uint32_t)(tp2 - tp1);
+        }
+    }
+}
+
+static void lut17_smp_dispatch_cb(void *user_ctx, uint32_t u0, uint32_t u1, uint32_t worker_idx) {
+    S5LutDispatchCtx *d = (S5LutDispatchCtx *)user_ctx;
+    Lut17StripProf *prof = (worker_idx == 0u) ? d->main_prof : 0;
+    uint32_t rows_acc = 0u;
+
+    for (uint32_t s = u0; s < u1; ++s) {
+        uint32_t si = 0u;
+        while (si + 1u < d->slice_count && s >= d->strip_end[si])
+            ++si;
+        const S5PhotoSlice *sl = &d->slices[si];
+        uint32_t base_s = (si > 0u) ? d->strip_end[si - 1u] : 0u;
+        uint32_t r0     = (s - base_s) * 16u;
+        uint32_t h_lim  = d->is_nv16 ? sl->h : (sl->h & ~1u);
+        if (r0 >= h_lim)
+            continue;
+        uint32_t r1 = r0 + 16u;
+        if (r1 > h_lim)
+            r1 = h_lim;
+
+        if (d->is_nv16) {
+            lut17_bake_nv16_strip(sl->y_va, sl->c_va, d->w, r0, r1, sl->ys, sl->cs,
+                                  d->y_cached, d->c_cached, d->use_dith,
+                                  sl->dith_mul, sl->dith_add, d->grid, d->is_mono, prof);
+        } else {
+            lut17_bake_nv12_strip(sl->y_va, sl->c_va, d->w, r0, r1, sl->ys, sl->cs,
+                                  d->y_cached, d->c_cached, d->use_dith,
+                                  d->grid, d->is_mono, prof);
+        }
+        rows_acc += (r1 - r0);
+    }
+    if (worker_idx < 3u)
+        s_worker_rows[worker_idx].rows += rows_acc;
+}
+
+static void apply_lut17_pass_slices(const S5PhotoPass *pass, int use_dith,
+                                    S5ProfSession *out_prof) {
+    if (!pass || pass->slice_count == 0u)
+        return;
+
+    Lut17StripProf sp = { 0u, 0u, 0u };
+    S5LutDispatchCtx dctx;
+    dctx.slices            = pass->slices;
+    dctx.slice_count       = pass->slice_count;
+    dctx.w                 = pass->w;
+    dctx.y_cached          = pass->y_cached;
+    dctx.c_cached          = pass->c_cached;
+    dctx.use_dith          = use_dith;
+    dctx.grid              = s_lut_grid;
+    dctx.is_nv16           = pass->is_nv16;
+    dctx.is_mono           = s_lut_is_mono;
+    dctx._pad              = 0u;
+    dctx.main_prof         = &sp;
+    s_worker_rows[0].rows  = 0u;
+    s_worker_rows[1].rows  = 0u;
+    s_worker_rows[2].rows  = 0u;
+
+    uint32_t total_strips = 0u;
+    for (uint32_t si = 0u; si < pass->slice_count && si < S5_PHOTO_MAX_SLICES; ++si) {
+        uint32_t sh = pass->is_nv16 ? pass->slices[si].h : (pass->slices[si].h & ~1u);
+        total_strips += (sh + 15u) >> 4;
+        dctx.strip_end[si] = total_strips;
+    }
+    if (total_strips == 0u)
+        return;
+
+    S5SmpRunStats st;
+    uint32_t cur_core = s5_prof_core_id();
+    /* ONE single SMP launch & dormancy join across ALL slices (Pass-2 k=3 zero mid-frame barrier!) */
+    s5_smp_pool_run(&s_smp, s_smp_en, total_strips, 1u, 4u, lut17_smp_dispatch_cb, &dctx, &st);
+
+    if (out_prof) {
+        out_prof->phase_cyc[PROF_PH_INV]  = sp.cyc_inv;
+        out_prof->phase_cyc[PROF_PH_PIX]  = sp.cyc_pix;
+        out_prof->phase_cyc[PROF_PH_CLN]  = sp.cyc_cln;
+        out_prof->phase_cyc[PROF_PH_WAIT] = st.cyc_wait;
+        out_prof->cpu_core                = cur_core;
+        out_prof->core_work[0]            = s_worker_rows[0].rows;
+        out_prof->core_work[1]            = s_worker_rows[1].rows;
+        out_prof->core_work[2]            = s_worker_rows[2].rows;
+        out_prof->main_units              = pass->w * s_worker_rows[0].rows;
+        out_prof->w_core[0]               = st.w_core[0];
+        out_prof->w_core[1]               = st.w_core[1];
+        out_prof->smp_used                = st.smp_used;
     }
 }
 
@@ -3019,10 +3614,12 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
     /* Fixed-point X reciprocal (Q16): eliminates ALL inner-loop integer divisions! */
     uint32_t step_x_q16 = (256u << 16) / dh;
 
-    /* Cache-line aligned horizontal span for fast inline per-row D-Cache sync */
-    uint32_t ca_off  = bx0 & ~31u;
-    uint32_t ca_end  = (bx1 + 31u) & ~31u;
+    /* 64B Cortex-A7 cache-line aligned horizontal span (strict DCIMVAC when 64B-bounded) */
+    uint32_t ca_off  = bx0 & ~63u;
+    uint32_t ca_end  = (bx1 + 63u) & ~63u;
     uint32_t ca_span = ca_end - ca_off;
+    int y_inv_only = ((y_va & 63u) == 0u && (ys & 63u) == 0u && ca_end <= ys) ? 1 : 0;
+    int c_inv_only = ((c_va & 63u) == 0u && (cs & 63u) == 0u && ca_end <= cs) ? 1 : 0;
 
     if (fmt_48 != 0u) {
         /* NV16 4:2:2: 100% 8-pixel NEON PSF accumulation + 8-pixel NEON film Screen composite */
@@ -3044,8 +3641,8 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
 
                 if (!row_dirty) {
                     if (need_inv) {
-                        if (y_cached) dcache_clean_inv_span(y_row_va + ca_off, ca_span);
-                        if (c_cached) dcache_clean_inv_span(c_row_va + ca_off, ca_span);
+                        if (y_cached) lut17_dcache_row_inv_safe(y_row_va + ca_off, ca_span, y_inv_only);
+                        if (c_cached) lut17_dcache_row_inv_safe(c_row_va + ca_off, ca_span, c_inv_only);
                         if (y_cached || c_cached) __asm__ volatile("dsb sy" ::: "memory");
                     }
                     row_dirty = 1;
@@ -3080,8 +3677,8 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
                 }
             }
             if (row_dirty) {
-                if (y_cached) dcache_clean_span(y_row_va + ca_off, ca_span);
-                if (c_cached) dcache_clean_span(c_row_va + ca_off, ca_span);
+                if (y_cached) lut17_dcache_row_clean_nodsb(y_row_va + ca_off, ca_span);
+                if (c_cached) lut17_dcache_row_clean_nodsb(c_row_va + ca_off, ca_span);
             }
         }
     } else {
@@ -3114,10 +3711,10 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
                 if (!row_dirty) {
                     if (need_inv) {
                         if (y_cached) {
-                            dcache_clean_inv_span(y0_va + ca_off, ca_span);
-                            dcache_clean_inv_span(y1_va + ca_off, ca_span);
+                            lut17_dcache_row_inv_safe(y0_va + ca_off, ca_span, y_inv_only);
+                            lut17_dcache_row_inv_safe(y1_va + ca_off, ca_span, y_inv_only);
                         }
-                        if (c_cached) dcache_clean_inv_span(cr_va + ca_off, ca_span);
+                        if (c_cached) lut17_dcache_row_inv_safe(cr_va + ca_off, ca_span, c_inv_only);
                         if (y_cached || c_cached) __asm__ volatile("dsb sy" ::: "memory");
                     }
                     row_dirty = 1;
@@ -3157,13 +3754,15 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
             }
             if (row_dirty) {
                 if (y_cached) {
-                    dcache_clean_span(y0_va + ca_off, ca_span);
-                    dcache_clean_span(y1_va + ca_off, ca_span);
+                    lut17_dcache_row_clean_nodsb(y0_va + ca_off, ca_span);
+                    lut17_dcache_row_clean_nodsb(y1_va + ca_off, ca_span);
                 }
-                if (c_cached) dcache_clean_span(cr_va + ca_off, ca_span);
+                if (c_cached) lut17_dcache_row_clean_nodsb(cr_va + ca_off, ca_span);
             }
         }
     }
+    if (y_cached || c_cached)
+        __asm__ volatile("dsb sy" ::: "memory");
 }
 
 static void lut17_on_photo_pass(void *ctx, S5PhotoPass *pass) {
@@ -3217,8 +3816,13 @@ static void lut17_on_photo_pass(void *ctx, S5PhotoPass *pass) {
         return;
     }
 
-    /* Capture first 4 raw Y & C bytes (invalidate 1 line first if cached) */
-    s5_cdu_row_inv(s_api, pass->y_va, pass->c_va, 32u, pass->y_cached, pass->c_cached);
+    /* Capture first 4 raw Y & C bytes (64B DCIMVAC invalidate-only if 64B-aligned) */
+    if (pass->y_cached)
+        lut17_dcache_row_inv_safe(pass->y_va, 4u, lut17_row_can_inv_only(pass->y_va, 4u, pass->y_stride));
+    if (pass->c_cached)
+        lut17_dcache_row_inv_safe(pass->c_va, 4u, lut17_row_can_inv_only(pass->c_va, 4u, pass->c_stride));
+    if (pass->y_cached || pass->c_cached)
+        __asm__ volatile("dsb sy" ::: "memory");
     rec->y_sample = *(const volatile uint32_t *)(uintptr_t)pass->y_va;
     rec->c_sample = *(const volatile uint32_t *)(uintptr_t)pass->c_va;
 
@@ -3229,24 +3833,10 @@ static void lut17_on_photo_pass(void *ctx, S5PhotoPass *pass) {
     s_cur_prof.unit_phase_idx = PROF_PH_PIX;
     s_cur_prof.flags          = rec->cached;
 
-    /* Apply NEON SIMD 17^3/33^3 Direct-YCbCr tetrahedral LUT (+ optional 3-core SMP & 2x2 Bayer) */
+    /* Apply Interleaved NEON 17^3/33^3 LUT (unified single-barrier 3-core SMP for NV16 & NV12!) */
     if (do_lut) {
         rec->grid = s_lut_grid;
-        int use_dith = (s_dither != 0);
-        if (pass->is_nv16) {
-            for (uint32_t si = 0u; si < pass->slice_count; ++si) {
-                const S5PhotoSlice *sl = &pass->slices[si];
-                apply_lut17_nv16(sl->y_va, sl->c_va, pass->w, sl->h, sl->ys, sl->cs,
-                                 pass->y_cached, pass->c_cached, use_dith,
-                                 sl->dith_mul, sl->dith_add, &s_cur_prof);
-            }
-        } else {
-            const S5PhotoSlice *sl = &pass->slices[0];
-            uint32_t tc0 = s5_prof_cyc();
-            apply_lut17_nv12(sl->y_va, sl->c_va, pass->w, sl->h, sl->ys, sl->cs,
-                             pass->y_cached, pass->c_cached, use_dith);
-            s5_prof_add_cyc(&s_cur_prof, PROF_PH_PIX, s5_prof_cyc() - tc0);
-        }
+        apply_lut17_pass_slices(pass, (s_dither != 0), &s_cur_prof);
     }
 
     /* Apply Retro 35mm Film Camera Quartz Red Date Stamp AFTER LUT (never on decimated est view) */
@@ -3286,12 +3876,15 @@ static void lut17_on_photo_pass(void *ctx, S5PhotoPass *pass) {
     pass->touched_partial = do_lut ? 0u : 1u;
 }
 
-/* Hot-unload & warm-reboot cleanup: detach Photo effect (drains CDU & drops DAG refcount) ->
- * shutdown SMP workers -> restore LV Slot 1 -> free heap */
+/* Hot-unload & warm-reboot cleanup: signal unload -> detach Photo effect (drains CDU & drops DAG refcount) ->
+ * drain any active UI reconfig/rebake -> shutdown SMP workers -> restore LV Slot 1 -> free heap if quiescent */
 static void lut17_on_deinit(void) {
-    s_enabled = 0;
-    s_lv_sync = 0;
-    s5_dmb_sy();
+    s_unloading         = 1u;
+    s_enabled           = 0;
+    s_lv_sync           = 0;
+    s_smp.shutting_down = 1u;
+    s_smp.running       = 0u;
+    s5_dsb_sy();
 
     /* 1. Detach from Core Photo Pipeline Service (drains any in-flight CDU pass under Core lock) */
     if (s_photo_h != S5_PHOTO_INVALID_HANDLE && s_api &&
@@ -3301,20 +3894,31 @@ static void lut17_on_deinit(void) {
         s_photo_h = S5_PHOTO_INVALID_HANDLE;
     }
 
-    /* 2. Shut down SMP worker tasks cleanly before our code/stack memory is zeroed */
-    s5_smp_pool_shutdown(&s_smp, s_api);
+    /* 2. Drain any concurrent UI reconfig / .VLT/.CUBE rebake before tearing down pool or heap */
+    for (uint32_t wait_ms = 0u; s_reconfig_active != 0u && wait_ms < 2000u; wait_ms += 2u) {
+        if (s_api && s_api->yield_ms)
+            s_api->yield_ms(2u);
+        else
+            s5_cpu_yield();
+        s5_dmb_sy();
+    }
 
-    /* 3. Restore stock Live View ISP 0xBEEF pointer if previously redirected to s_beef_act */
+    /* 3. Shut down SMP worker tasks cleanly before our code/stack memory is zeroed */
+    int smp_rc = s5_smp_pool_shutdown(&s_smp, s_api);
+
+    /* 4. Restore stock Live View ISP 0xBEEF pointer if previously redirected to s_beef_act */
     sync_liveview_isp();
 
-    /* 4. Release managed DRAM LUT buffer cleanly */
-    if (s_lut_buf && s_api &&
+    /* 5. Release managed DRAM LUT buffer ONLY when both UI reconfig & SMP workers are 100% quiescent */
+    s_lut_ready   = 0u;
+    s_lut_is_mono = 0u;
+    s5_dmb_sy();
+    if (s_reconfig_active == 0u && smp_rc == 0 && s_lut_buf && s_api &&
         s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, heap_free) + sizeof(s_api->heap_free)) &&
         s_api->heap_free) {
         s_api->heap_free(s_lut_buf);
         s_lut_buf = 0;
     }
-    s_lut_ready = 0u;
 }
 
 /* Live View / Playback 3D-LUT hooks inside 0x066AE6EC (via common/s5_lv_lut.h) */
@@ -3407,6 +4011,10 @@ static int flush_diag_log(void) {
     str_append_u32(s_log_buf, &pos, cap, s_smp.w_aff[1]);
     str_append(s_log_buf, &pos, cap, " pri=");
     str_append_u32(s_log_buf, &pos, cap, s_smp.w_pri);
+    str_append(s_log_buf, &pos, cap, " mono=");
+    str_append_u32(s_log_buf, &pos, cap, (uint32_t)s_lut_is_mono);
+    str_append(s_log_buf, &pos, cap, " yld=");
+    str_append_u32(s_log_buf, &pos, cap, s_smp.total_yields);
     str_append(s_log_buf, &pos, cap, " rc=");
     for (uint32_t i = 0u; i < 6u; ++i) {
         if (i > 0u) str_append(s_log_buf, &pos, cap, ",");
@@ -3484,6 +4092,8 @@ static void set_enabled(void *ctx, int32_t v) {
 
 static void set_mode(void *ctx, int32_t v) {
     (void)ctx;
+    if (!lut17_reconfig_enter())
+        return;
     if (s_catalog_cnt == 0u) {
         v = 0;
     } else if (v < 0) {
@@ -3494,14 +4104,15 @@ static void set_mode(void *ctx, int32_t v) {
     s_mode = v;
     s_prof.dim_w = 0u; /* refresh profiler snapshot cleanly when switching 17^3 <-> 33^3 */
     apply_current_mode();
-    if (s_sd_err != 0u && s_api && s_api->ui_toast) {
+    if (!s_unloading && s_sd_err != 0u && s_api && s_api->ui_toast) {
         if (s_sd_err == 1u)      s_api->ui_toast("LUT 读取失败", 1600u);
         else if (s_sd_err == 2u) s_api->ui_toast("LUT 文件头或格式异常", 1600u);
         else                     s_api->ui_toast("LUT 校验失败", 1600u);
-    } else if (s_sd_err == 0u && s_last_rebaked && s_api && s_api->ui_toast &&
+    } else if (!s_unloading && s_sd_err == 0u && s_last_rebaked && s_api && s_api->ui_toast &&
                s_api->ui_is_open && s_api->ui_is_open()) {
         s_api->ui_toast("已烘焙并缓存 LUT", 1200u);
     }
+    lut17_reconfig_leave();
 }
 
 static void format_mode(void *ctx, char *buf, uint32_t max_len) {
@@ -3534,17 +4145,21 @@ static void format_mode(void *ctx, char *buf, uint32_t max_len) {
 
 static void set_strength(void *ctx, int32_t v) {
     (void)ctx;
+    if (!lut17_reconfig_enter())
+        return;
     if (v < 0) v = 0;
     if (v > 100) v = 100;
     s_strength = v;
     if (s_lut_ready && s_lut_buf) {
         lut17_drain_cdu_for_reconfig();
         rebuild_active_lut();
+        s5_dmb_sy();
         lut17_sync_photo_state();
         sync_liveview_isp();
     } else {
         apply_current_mode();
     }
+    lut17_reconfig_leave();
 }
 
 static void set_dither(void *ctx, int32_t v) {
@@ -3601,11 +4216,12 @@ static void set_smp_en(void *ctx, int32_t v) {
 
 static void on_export_log(void *ctx) {
     (void)ctx;
-    if (!s_api) return;
+    if (!s_api || !lut17_reconfig_enter()) return;
     if (flush_diag_log() == 0)
         s_api->ui_toast("已保存 LUT17.LOG", 1600u);
     else
         s_api->ui_toast("LUT17.LOG 写入失败", 1600u);
+    lut17_reconfig_leave();
 }
 
 static void format_status(void *ctx, char *buf, uint32_t max_len) {
@@ -3655,7 +4271,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         return -1;
     s_api = api;
     s5_lv_lut_init(&s_lv, api, s_beef_act);
-    s5_smp_pool_init(&s_smp, s_w_stk, (uint32_t)sizeof(s_w_stk[0]), 4u);
+    s5_smp_pool_init(&s_smp, s_w_stk, (uint32_t)sizeof(s_w_stk[0]), S5_SMP_BG_WORKER_PRI);
 
     /* Discover all physically present SD *.S5L files (up to 256, zero missing slots!) */
     scan_sd_luts();

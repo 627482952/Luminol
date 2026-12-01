@@ -515,8 +515,8 @@ void s5_plugin_deinit_all(void) {
     }
 }
 
-static void plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
-    if (slot >= S5_PLUGIN_MAX_COUNT) return;
+static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
+    if (slot >= S5_PLUGIN_MAX_COUNT) return S5_ERR_INVAL;
     S5PluginSlotMeta *m = &s_slot_meta[slot];
     S5PluginRecord *rec = &g_plugin_ledger.records[slot];
 
@@ -526,17 +526,33 @@ static void plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
         s5_ui_rollback_owner((int32_t)slot);
         (void)s5_hook_remove_owner((int32_t)slot);
 
-        /* 2. Wait for any in-flight UI render pass to finish, then quiesce 2+ frames */
-        for (uint32_t wait_ms = 0u; s5_ui_is_rendering() && wait_ms < 100u; wait_ms += 2u) {
+        /* 2. Wait for any in-flight UI render pass or UI callback (e.g. LUT rebake) to finish */
+        for (uint32_t wait_ms = 0u;
+             (s5_ui_is_rendering() || s5_ui_is_cb_active()) && wait_ms < 2000u;
+             wait_ms += 2u) {
             s5_yield_ms(2u);
         }
         s5_yield_ms(40u);
 
-        /* 3. Invoke optional plugin deinit() to drain workers & restore firmware tables */
+        /* 3. Invoke optional plugin deinit() to abort/drain workers & restore firmware tables */
         if (m->deinit_fn) {
             s5_plugin_deinit_fn fn = m->deinit_fn;
             m->deinit_fn = 0;
             fn();
+        }
+
+        /* 3A. Final quiescence barrier: never reclaim/zero code if a UI callback is still live! */
+        for (uint32_t wait_ms = 0u;
+             (s5_ui_is_rendering() || s5_ui_is_cb_active()) && wait_ms < 500u;
+             wait_ms += 2u) {
+            s5_yield_ms(2u);
+        }
+        if (s5_ui_is_rendering() || s5_ui_is_cb_active()) {
+            m->active = 0u;
+            rec->status = S5_PLG_UNLOADED;
+            plg_recalc_ledger_counts();
+            s5_ui_invalidate();
+            return S5_ERR_INVAL;
         }
 
         /* 3B. Auto-reclaim any remaining managed DRAM heap blocks owned by this plugin */
@@ -560,13 +576,13 @@ static void plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
     rec->status = S5_PLG_UNLOADED;
     plg_recalc_ledger_counts();
     s5_ui_invalidate();
+    return S5_OK;
 }
 
 int s5_plugin_unload(const char *name) {
     int slot = plg_find_slot_by_name(name);
     if (slot < 0) return S5_ERR_INVAL;
-    plg_unload_slot_internal((uint32_t)slot, 0);
-    return S5_OK;
+    return plg_unload_slot_internal((uint32_t)slot, 0);
 }
 
 int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_len,
@@ -655,7 +671,8 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
      * else returning & coalescing the old span with zero leak!) */
     int can_reuse = (s_slot_meta[slot].load_base != 0u && s_slot_meta[slot].alloc_size >= need_bytes);
     if (s_slot_meta[slot].active || existing_slot >= 0) {
-        plg_unload_slot_internal(slot, can_reuse);
+        if (plg_unload_slot_internal(slot, can_reuse) != S5_OK)
+            return S5_ERR_INVAL;
     }
 
     uint32_t load_base  = 0u;

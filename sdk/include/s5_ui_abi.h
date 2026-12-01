@@ -331,6 +331,7 @@ void s5_ui_flush_diag_log(void);
 void s5_ui_diag_event(const char *tag, uint32_t a, uint32_t b, uint32_t c);
 void s5_ui_on_egl_context_lost(uint32_t dpy, uint32_t ctx, int is_terminate);
 int  s5_ui_is_rendering(void);
+int  s5_ui_is_cb_active(void);
 
 /* Internal Core <-> UI Manager API (linked into S5_DEVKIT.BIN) */
 void       s5_ui_init(void);

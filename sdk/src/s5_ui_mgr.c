@@ -23,6 +23,7 @@
 #include "s5_plugin_abi.h"
 #include "s5_kv_abi.h"
 #include "s5_sdk.h"
+#include "common/s5_bits.h"
 
 #define VA_ONLINE_MANUAL_CALL   0x0685942Au
 #define VA_SOFT_KEY_CALL        0x064759C6u
@@ -97,6 +98,12 @@ static uint32_t     s_last_diag_flush_ms = 0u;
 
 static int32_t  s_loading_owner = -1;
 static uint32_t s_last_commit_ms = 0u;
+static volatile uint32_t s_ui_cb_depth = 0u;
+
+int s5_ui_is_cb_active(void) {
+    s5_dmb_sy();
+    return s_ui_cb_depth != 0u;
+}
 #ifndef S5_HOST_TEST
 static uint32_t s_poll_seq = 0u;
 static uint32_t s_last_consumed_seq = 0u;
@@ -401,6 +408,7 @@ static void ui_sync_active_content_page(int reset_list_cursor) {
         s_nav[0].scroll_top = 0u;
     }
     ui_clamp_nav_top();
+    s5_dmb_sy();
 }
 
 /* ========================= VALUE FORMATTING & HASHING ========================= */
@@ -519,6 +527,7 @@ void s5_ui_rollback_owner(int32_t owner_slot) {
         s_focus_zone = S5_UI_FOCUS_L1;
     }
     ui_clamp_nav_top();
+    s5_dmb_sy();
 }
 
 static S5UiHandle ui_alloc_page_slot(const char *title, uint32_t plugin_fourcc, int8_t parent_page, uint8_t level) {
@@ -781,9 +790,18 @@ void s5_ui_close(int save_cfg) {
 /* ========================= INTERACTION & NAVIGATION ========================= */
 
 static void ui_adjust_item(S5UiHandle item, int dir, int is_set) {
-    if (item < 0 || (uint32_t)item >= S5_UI_MAX_ITEMS || !s_items[item].used) return;
+    if (item < 0 || (uint32_t)item >= S5_UI_MAX_ITEMS) return;
+    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+    s5_dmb_sy();
+    if (!s_items[item].used) {
+        s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+        return;
+    }
     S5UiItemSpec *sp = &s_items[item].spec;
-    if (sp->flags & S5_UI_FLAG_DISABLED) return;
+    if (sp->flags & S5_UI_FLAG_DISABLED) {
+        s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+        return;
+    }
 
     switch (sp->kind) {
     case S5_UI_TOGGLE: {
@@ -837,9 +855,13 @@ static void ui_adjust_item(S5UiHandle item, int dir, int is_set) {
     default:
         break;
     }
+    s5_dmb_sy();
+    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
 }
 
 void s5_ui_reset_defaults(void) {
+    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+    s5_dmb_sy();
     for (uint32_t i = 0u; i < S5_UI_MAX_ITEMS; ++i) {
         if (!s_items[i].used || !s_items[i].spec.set_val) continue;
         S5UiItemSpec *sp = &s_items[i].spec;
@@ -849,6 +871,8 @@ void s5_ui_reset_defaults(void) {
         else if (sp->kind == S5_UI_INT)
             sp->set_val(sp->ctx, (int32_t)sp->int_min);
     }
+    s5_dmb_sy();
+    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
     g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
     s5_ui_toast("已恢复默认", 1200u);
 }
@@ -1174,6 +1198,8 @@ int s5_ui_cfg_load(void) {
     }
 
     uint32_t applied = 0u;
+    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+    s5_dmb_sy();
     for (uint32_t i = 0u; i < S5_UI_MAX_ITEMS; ++i) {
         if (!s_items[i].used) continue;
         S5UiItemSpec *sp = &s_items[i].spec;
@@ -1189,6 +1215,8 @@ int s5_ui_cfg_load(void) {
             applied++;
         }
     }
+    s5_dmb_sy();
+    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
 
     g_ui_state.cfg_status = (applied > 0u || g_kv_state.load_ok_slots != 0u)
                               ? S5_UI_CFG_LOADED : S5_UI_CFG_DEFAULT;
@@ -1937,6 +1965,7 @@ void s5_ui_init(void) {
 
     s_loading_owner = -1;
     s_last_commit_ms = 0u;
+    s_ui_cb_depth = 0u;
 #ifndef S5_HOST_TEST
     s_poll_seq = 1u;
     s_last_consumed_seq = 0u;

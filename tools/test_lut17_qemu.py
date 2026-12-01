@@ -595,6 +595,9 @@ def main() -> None:
             assert "A:\\LUT17.LOG" in sd, f"Manual export LUT17.LOG failed! files={list(sd.keys())}"
             log_txt = sd["A:\\LUT17.LOG"].decode("utf-8", errors="replace")
             assert "baked=1" in log_txt and "DAG=1/0" in log_txt and f"{W}x{H}" in log_txt, f"Unexpected LUT17.LOG:\n{log_txt}"
+            assert "pri=222" in log_txt and "mono=1" in log_txt and f"rows(m/w0/w1): {H}/0/0" in log_txt, (
+                f"Expected V2 pri=222, mono=1, and exact non-double-counted rows={H}/0/0 in LUT17.LOG:\n{log_txt}"
+            )
 
             # Atomic core_shutdown() restores ALL 7 hooks (CDU A/B + DAG norm/alt + LV HLG/style/apply BLs) to exact stock bytes!
             _, rem = vq.run_thumb(g, core_shutdown_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
@@ -1591,6 +1594,107 @@ def main() -> None:
         finally:
             qb.__exit__(None, None, None)
 
+        # --- Scenario 13: NV12 Vertical-Transition Chroma Averaging (17^3 & 33^3 NEON + Scalar Tail) + 33^3 Mono ---
+        import zlib as _z13
+
+        def make_y_to_cb_s5l(grid: int, title: str) -> bytes:
+            """Synthetic S5L where every node maps (Y,Cb,Cr) -> (Y_in, Cb_out=Y_in, Cr_out=128)."""
+            step = 8 if grid == 33 else 16
+            beef = bytearray(bake_s5l.S5L_BEEF9_SIZE)
+            struct.pack_into("<HH", beef, 0, 0xBEEF, 1)
+            ycbcr = bytearray(grid * grid * grid * 4)
+            idx = 0
+            for _cr in range(grid):
+                for _cb in range(grid):
+                    for yi in range(grid):
+                        yv = 255 if yi == grid - 1 else (yi * step)
+                        struct.pack_into("<I", ycbcr, idx * 4, yv | (yv << 8) | (128 << 16))
+                        idx += 1
+            body = bytes(beef) + bytes(ycbcr)
+            crc = _z13.crc32(body) & 0xFFFFFFFF
+            flags = bake_s5l.S5L_FLAG_BEEF9 | (bake_s5l.S5L_FLAG_YCBCR33 if grid == 33 else bake_s5l.S5L_FLAG_YCBCR17)
+            hdr = bytearray(bake_s5l.S5L_HEADER_SIZE)
+            struct.pack_into("<4I", hdr, 0, bake_s5l.S5L_MAGIC, bake_s5l.S5L_VERSION, flags, crc)
+            t_b = title.encode("ascii")[:23]
+            hdr[16:16 + len(t_b)] = t_b
+            return bytes(hdr) + body
+
+        s5l_ycb17 = make_y_to_cb_s5l(17, "NV12 Y2Cb 17")
+        s5l_ycb33 = make_y_to_cb_s5l(33, "NV12 Y2Cb 33")
+        s5l_bw33  = bake_s5l.bake_s5l_bytes(bake_s5l.preset_bw_trix, "Tri-X BW 33", grid_size=33)
+
+        sd_nv12 = {
+            "A:\\S5_DK.BIN": mod_bin.read_bytes(),
+            "A:\\MODS\\LIST.TXT": b"lut17.s5p\n",
+            "A:\\MODS\\lut17.s5p": lut17_bin.read_bytes(),
+            "A:\\LUT\\001.S5L": s5l_ycb17,
+            "A:\\LUT\\002.S5L": s5l_ycb33,
+            "A:\\LUT\\003.S5L": s5l_bw33,
+        }
+        W13, H13, S13 = 1026, 512, 1152  # 1026 = 64*16 + 2 (hits NEON + scalar tail!), 1152 = 9*128 HW stride
+        nv12_y_in = bytearray(S13 * H13)
+        nv12_c_in = bytearray(S13 * (H13 // 2))  # Neutral Cb=0, Cr=0 (signed)
+        # Pair 0 (rows 0,1): Y0=0 (Cb=-128), Y1=240 (Cb=+112) -> exact (-128 + 112) >> 1 = -8 (0xF8)
+        nv12_y_in[0 * S13 : 0 * S13 + W13] = bytes([0]) * W13
+        nv12_y_in[1 * S13 : 1 * S13 + W13] = bytes([240]) * W13
+        # Pair 1 (rows 2,3): Y0=127 (Cb=-1), Y1=128 (Cb=0) -> exact (-1 + 0) >> 1 = -1 (0xFF)
+        nv12_y_in[2 * S13 : 2 * S13 + W13] = bytes([127]) * W13
+        nv12_y_in[3 * S13 : 3 * S13 + W13] = bytes([128]) * W13
+        # Pair 2 (rows 4,5): Y0=0 (Cb=-128), Y1=16 (Cb=-112) -> exact (-128 + -112) >> 1 = -120 (0x88)
+        nv12_y_in[4 * S13 : 4 * S13 + W13] = bytes([0]) * W13
+        nv12_y_in[5 * S13 : 5 * S13 + W13] = bytes([16]) * W13
+
+        qb, g, h, c, _, key = boot_lut17(sd_nv12)
+        try:
+            # Turn Bayer dither OFF (Page 2 row 7) so Y=127 interpolates deterministically
+            key(b0=0)
+            for _ in range(7):
+                key(b0=K_DOWN)
+            key(b0=K_SET)  # Bayer dither OFF
+            for _ in range(6):
+                key(b0=0x04)  # UP -> row 1 (当前LUT, currently 1 = 001.S5L 17^3)
+
+            for label, mode_step in (("17^3", False), ("33^3", True)):
+                if mode_step:
+                    key(b1=0x02)  # 1 -> 2 (002.S5L 33^3)
+                g.wmem(Y_ADDR, bytes(nv12_y_in))
+                g.wmem(C_ADDR, bytes(nv12_c_in))
+                run_shot(qb, g, h, w=W13, hgt=H13, site=VA_CDU_B, fmt_48=0, stride=S13, read_back=False)
+                out_c0 = g.rmem(C_ADDR + 0 * S13, W13)
+                out_c1 = g.rmem(C_ADDR + 1 * S13, W13)
+                out_c2 = g.rmem(C_ADDR + 2 * S13, W13)
+                exp_p0 = bytes([0xF8, 0x00]) * (W13 // 2)  # Cb=-8, Cr=0
+                exp_p1 = bytes([0xFF, 0x00]) * (W13 // 2)  # Cb=-1, Cr=0
+                exp_p2 = bytes([0x88, 0x00]) * (W13 // 2)  # Cb=-120, Cr=0
+                assert out_c0 == exp_p0, (
+                    f"NV12 {label} pair0 (Y=0/240) chroma mismatch! got head={out_c0[:4].hex()} tail={out_c0[-4:].hex()}"
+                )
+                assert out_c1 == exp_p1, (
+                    f"NV12 {label} pair1 (Y=127/128) chroma rounding mismatch! got head={out_c1[:4].hex()} tail={out_c1[-4:].hex()}"
+                )
+                assert out_c2 == exp_p2, (
+                    f"NV12 {label} pair2 (Y=0/16) chroma mismatch! got head={out_c2[:4].hex()} tail={out_c2[-4:].hex()}"
+                )
+
+            # 33^3 Monochrome B&W fast path (mode 2 -> 3): verify NV16 & NV12 max_chroma == 0 and mono=1 in log!
+            key(b1=0x02)  # 2 -> 3 (003.S5L 33^3 Tri-X BW)
+            g.wmem(Y_ADDR, orig_y)
+            g.wmem(C_ADDR, orig_c)
+            bw33_y, bw33_c = run_shot(qb, g, h, site=VA_CDU_B, fmt_48=1)
+            assert max(bw33_c) == 0 and min(bw33_c) == 0, "33^3 NV16 mono chroma not exact 0!"
+            g.wmem(Y_ADDR, orig_y)
+            g.wmem(C_ADDR, orig_c[:W * (H // 2)])
+            _, bw33_nv12_c = run_shot(qb, g, h, site=VA_CDU_B, fmt_48=0)
+            assert max(bw33_nv12_c[:W * (H // 2)]) == 0, "33^3 NV12 mono chroma not exact 0!"
+            for _ in range(9):
+                key(b0=K_DOWN)  # row 1 -> row 10 (导出诊断日志)
+            key(b0=K_SET)
+            log13 = sd_nv12.get("A:\\LUT17.LOG", b"").decode("utf-8", errors="replace")
+            assert "grid=33" in log13 and "mono=1" in log13 and "pri=222" in log13, f"Bad 33^3 mono log:\n{log13}"
+            print("[PASS] QEMU Test 13 (NV12 17^3/33^3 Vertical Chroma Avg NEON+Tail=0-LSB EXACT + 33^3 Mono NV16/NV12): 100% PASS!")
+        finally:
+            qb.__exit__(None, None, None)
+
         # Save side-by-side comparison PNG (Original | 100% TealOrange 17^3+Bayer | 50% Strength)
         im_orig = nv16_to_pil(orig_y, orig_c, W, H, scale=2)
         im_100  = nv16_to_pil(to100_y, to100_c, W, H, scale=2)
@@ -1601,7 +1705,7 @@ def main() -> None:
         cmp.paste(im_50, (im_orig.width * 2 + 16, 0))
         cmp_path = DEVKIT_ROOT / "out" / "lut17_qemu_compare.png"
         cmp.save(cmp_path)
-        print(f"[DONE] All 12/12 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
+        print(f"[DONE] All 13/13 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
 
 
 if __name__ == "__main__":
