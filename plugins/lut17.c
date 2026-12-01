@@ -138,7 +138,7 @@ typedef int32_t (*rtos_ter_tsk_fn)(int32_t tid);
 typedef struct {
     uint8_t  site;      /* 'A' or 'B' */
     uint8_t  ch;
-    uint8_t  status;    /* 0=OK(baked), 1=off, 2=style, 3=packed/sz, 4=addr, 5=dup_pass2 */
+    uint8_t  status;    /* 0=OK(baked), 1=off, 2=style, 3=packed/sz, 4=addr, 5=dup, 6=partial, 7=est_skip */
     uint8_t  fmt_48;    /* 0=4:2:0, !=0=4:2:2 */
     uint16_t w;
     uint16_t h;
@@ -175,6 +175,8 @@ typedef struct {
     int      y_cached;
     int      c_cached;
     int      use_dith;
+    uint32_t dith_mul;              /* 2x2 Bayer physical row parity: (row * dith_mul + dith_add) & 1 */
+    uint32_t dith_add;
     uint8_t  grid;                  /* 17 or 33 */
     volatile uint32_t running;      /* 1 while strips are open for workers */
     volatile uint32_t shutdown;     /* 1 during hot-unload/deinit -> workers return to DORMANT */
@@ -238,24 +240,31 @@ static uint32_t         s_lv_defer_hits    = 0u;
 static uint32_t         s_calls_a     = 0u;
 static uint32_t         s_calls_b     = 0u;
 static uint32_t         s_jpg_hits    = 0u;
-static uint32_t         s_last_skip   = 0u; /* 0=none, 1=off, 2=style, 3=fmt/size, 4=addr, 5=dup,
-                                                6=partial (rest of decimated estimate), 7=NV12 estimate untouched */
+static uint32_t         s_last_skip   = 0u; /* 0=none/ok, 1=off, 2=style, 3=fmt/size, 4=addr, 5=dup, 7=est_skip */
 static uint32_t         s_last_w      = 0u;
 static uint32_t         s_last_h      = 0u;
-/* Geometry of the last frame view baked in place (s_prev_y_va == 0 -> none). Used to recognise
- * Panasonic rate-control passes that re-encode the SAME Y/C buffer (exact retries and the
- * row-decimated estimate pass, see lut17_cdu_process). */
-static uint32_t         s_prev_y_va   = 0u;
-static uint32_t         s_prev_c_va   = 0u;
-static uint32_t         s_prev_w      = 0u;
-static uint32_t         s_prev_h      = 0u;
-static uint32_t         s_prev_ys     = 0u;
-static uint32_t         s_prev_cs     = 0u;
-/* 2x2 Bayer row phase for NV16 strips: parity(row) = (row * mul + add) & 1. Defaults (1, 0)
- * keep the plain row parity; sub-views of a decimated frame set them so every physical row
- * gets exactly the dither phase it would have had in a single full-frame pass. */
-static volatile uint32_t s_dith_row_mul = 1u;
-static volatile uint32_t s_dith_row_add = 0u;
+/* Per-CDU-channel geometry & row-0 content fingerprint of the last view baked in place.
+ * DC-S5 V2.9 alternates still encodes across CH 0 (0x06890C2C) and CH 1 (0x063BE8D0) via
+ * independent RTOS tasks, so tracking both channels avoids burst interleaving clobbering
+ * an in-flight estimate pass, while row0_fp + hardware param+0x58 distinguish fresh DRAM
+ * pool reuse from same-frame rate-control retries. */
+#define CDU_PREV_SLOTS 2u
+typedef struct {
+    uint32_t y_va;
+    uint32_t c_va;
+    uint32_t w;
+    uint32_t h;
+    uint32_t baked_h;
+    uint32_t ys;
+    uint32_t cs;
+    uint32_t row0_fp;
+    uint32_t cfg_gen;
+    uint8_t  is_est;
+} CduPrevState;
+static CduPrevState     s_prev[CDU_PREV_SLOTS];
+static uint32_t         s_cfg_gen     = 1u;
+static volatile uint32_t s_cdu_lock_next = 0u;
+static volatile uint32_t s_cdu_lock_now  = 0u;
 static char             s_active_title[24];
 
 /* Lock-free in-RAM diagnostic ring & hardware micro-profiler (flushed ONLY on UI click) */
@@ -909,6 +918,7 @@ static int load_catalog_s5l(uint32_t idx_0based) {
 }
 
 static void apply_current_mode(void) {
+    s_cfg_gen++;
     s_sd_err = 0u;
     s_beef_ready = 0u;
 
@@ -1187,6 +1197,7 @@ static void apply_lut17_nv16_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
                                    uint32_t r_start, uint32_t r_end,
                                    uint32_t ys, uint32_t cs,
                                    int y_cached, int c_cached, int use_dith,
+                                   uint32_t dith_mul, uint32_t dith_add,
                                    Lut17StripProf *prof) {
     const uint32_t *const lut4 = s_lut_buf->ycbcr;
     const uint8_t  *const luty = s_lut17_y;
@@ -1208,7 +1219,7 @@ static void apply_lut17_nv16_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
 
         uint8_t *y_row = (uint8_t *)(uintptr_t)y_row_va;
         int8_t  *c_row = (int8_t  *)(uintptr_t)c_row_va;
-        uint32_t odd = (row * s_dith_row_mul + s_dith_row_add) & 1u;
+        uint32_t odd = (row * dith_mul + dith_add) & 1u;
         uint32_t d0 = use_dith ? (odd ? 14u : 2u) : 8u;
         uint32_t d1 = use_dith ? (odd ?  6u : 10u) : 8u;
         const uint16x8_t vd0 = vdupq_n_u16((uint16_t)d0);
@@ -1389,6 +1400,7 @@ static void apply_lut33_nv16_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
                                    uint32_t r_start, uint32_t r_end,
                                    uint32_t ys, uint32_t cs,
                                    int y_cached, int c_cached, int use_dith,
+                                   uint32_t dith_mul, uint32_t dith_add,
                                    Lut17StripProf *prof) {
     const uint32_t *const lut4 = s_lut_buf->ycbcr;
     const uint32_t span = (w + 31u) & ~31u;
@@ -1409,7 +1421,7 @@ static void apply_lut33_nv16_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
 
         uint8_t *y_row = (uint8_t *)(uintptr_t)y_row_va;
         int8_t  *c_row = (int8_t  *)(uintptr_t)c_row_va;
-        uint32_t odd = (row * s_dith_row_mul + s_dith_row_add) & 1u;
+        uint32_t odd = (row * dith_mul + dith_add) & 1u;
         uint32_t d0 = use_dith ? (odd ? 7u : 1u) : 4u;
         uint32_t d1 = use_dith ? (odd ? 3u : 5u) : 4u;
         const uint16x8_t vd0 = vdupq_n_u16((uint16_t)d0);
@@ -1556,11 +1568,13 @@ static void smp_worker_entry(uint32_t idx) {
                 if (s_job.grid == 33u) {
                     apply_lut33_nv16_strip(s_job.y_va, s_job.c_va, s_job.w, r0, r1,
                                            s_job.ys, s_job.cs, s_job.y_cached,
-                                           s_job.c_cached, s_job.use_dith, 0);
+                                           s_job.c_cached, s_job.use_dith,
+                                           s_job.dith_mul, s_job.dith_add, 0);
                 } else {
                     apply_lut17_nv16_strip(s_job.y_va, s_job.c_va, s_job.w, r0, r1,
                                            s_job.ys, s_job.cs, s_job.y_cached,
-                                           s_job.c_cached, s_job.use_dith, 0);
+                                           s_job.c_cached, s_job.use_dith,
+                                           s_job.dith_mul, s_job.dith_add, 0);
                 }
                 s_job.rows_done[idx + 1u] += (r1 - r0);
             }
@@ -1647,6 +1661,7 @@ static void smp_ensure_init(uint32_t cur_core) {
 
 static void apply_lut17_nv16(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t h,
                              uint32_t ys, uint32_t cs, int y_cached, int c_cached, int use_dith,
+                             uint32_t dith_mul, uint32_t dith_add,
                              S5ProfSession *out_prof) {
     Lut17StripProf sp = { 0u, 0u, 0u };
     uint32_t cur_core = s5_prof_core_id();
@@ -1669,6 +1684,8 @@ static void apply_lut17_nv16(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t 
         s_job.y_cached     = y_cached;
         s_job.c_cached     = c_cached;
         s_job.use_dith     = use_dith;
+        s_job.dith_mul     = dith_mul;
+        s_job.dith_add     = dith_add;
         s_job.grid         = s_lut_grid;
         s_job.next_row     = 0u;
         s_job.rows_done[0] = 0u;
@@ -1693,10 +1710,10 @@ static void apply_lut17_nv16(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t 
             if (r1 > h) r1 = h;
             if (s_job.grid == 33u) {
                 apply_lut33_nv16_strip(y_va, c_va, w, r0, r1, ys, cs,
-                                       y_cached, c_cached, use_dith, &sp);
+                                       y_cached, c_cached, use_dith, dith_mul, dith_add, &sp);
             } else {
                 apply_lut17_nv16_strip(y_va, c_va, w, r0, r1, ys, cs,
-                                       y_cached, c_cached, use_dith, &sp);
+                                       y_cached, c_cached, use_dith, dith_mul, dith_add, &sp);
             }
             s_job.rows_done[0] += (r1 - r0);
         }
@@ -1723,10 +1740,10 @@ static void apply_lut17_nv16(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t 
     } else {
         if (s_lut_grid == 33u) {
             apply_lut33_nv16_strip(y_va, c_va, w, 0u, h, ys, cs,
-                                   y_cached, c_cached, use_dith, &sp);
+                                   y_cached, c_cached, use_dith, dith_mul, dith_add, &sp);
         } else {
             apply_lut17_nv16_strip(y_va, c_va, w, 0u, h, ys, cs,
-                                   y_cached, c_cached, use_dith, &sp);
+                                   y_cached, c_cached, use_dith, dith_mul, dith_add, &sp);
         }
         s_job.rows_done[0] = h;
         s_job.rows_done[1] = 0u;
@@ -1738,18 +1755,20 @@ static void apply_lut17_nv16(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t 
     __asm__ volatile("dsb sy" ::: "memory");
 
     if (out_prof) {
-        out_prof->phase_cyc[PROF_PH_INV]  = sp.cyc_inv;
-        out_prof->phase_cyc[PROF_PH_PIX]  = sp.cyc_pix;
-        out_prof->phase_cyc[PROF_PH_CLN]  = sp.cyc_cln;
-        out_prof->phase_cyc[PROF_PH_WAIT] = cyc_wait;
-        out_prof->cpu_core     = cur_core;
-        out_prof->core_work[0] = s_job.rows_done[0];
-        out_prof->core_work[1] = s_job.rows_done[1];
-        out_prof->core_work[2] = s_job.rows_done[2];
-        out_prof->main_units   = w * s_job.rows_done[0];
-        out_prof->w_core[0]    = s_job.w_core[0];
-        out_prof->w_core[1]    = s_job.w_core[1];
-        out_prof->smp_used     = smp_used;
+        out_prof->phase_cyc[PROF_PH_INV]  += sp.cyc_inv;
+        out_prof->phase_cyc[PROF_PH_PIX]  += sp.cyc_pix;
+        out_prof->phase_cyc[PROF_PH_CLN]  += sp.cyc_cln;
+        out_prof->phase_cyc[PROF_PH_WAIT] += cyc_wait;
+        out_prof->cpu_core      = cur_core;
+        out_prof->core_work[0] += s_job.rows_done[0];
+        out_prof->core_work[1] += s_job.rows_done[1];
+        out_prof->core_work[2] += s_job.rows_done[2];
+        out_prof->main_units   += w * s_job.rows_done[0];
+        if (smp_used || out_prof->smp_used == 0u) {
+            out_prof->w_core[0] = s_job.w_core[0];
+            out_prof->w_core[1] = s_job.w_core[1];
+        }
+        out_prof->smp_used |= smp_used;
     }
 }
 
@@ -2321,15 +2340,68 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
 }
 
 /* If (coarse_ys, coarse_cs, coarse_h) is a row-decimated view of (fine_ys, fine_cs, fine_h) on the
- * same buffer -- i.e. every k-th row: stride * k, ceil(h / k) rows -- return k (2..8), else 0. */
+ * same buffer -- stride * k (k in 2..8) and MCU-aligned height -- return k, else 0.
+ * Verified DC-S5 V2.9 03_program.bin:
+ *   0x0654B760: est_h = ((fine_h / k) + 7) & ~7  (8-row MCU align up)
+ *   0x06541D46: est_h = (fine_h / k) & ~7        (8-row MCU align down)
+ * Accepting +-16 rows around fine_h / k covers floor, ceil, MCU-8, and MCU-16 rounding. */
 static uint32_t decimation_step(uint32_t coarse_ys, uint32_t coarse_cs, uint32_t coarse_h,
                                 uint32_t fine_ys, uint32_t fine_cs, uint32_t fine_h) {
     if (fine_ys == 0u || fine_cs == 0u || coarse_ys % fine_ys != 0u)
         return 0u;
     uint32_t k = coarse_ys / fine_ys;
-    if (k < 2u || k > 8u || coarse_cs != k * fine_cs || coarse_h != (fine_h + k - 1u) / k)
+    if (k < 2u || k > 8u || coarse_cs != k * fine_cs)
+        return 0u;
+    uint32_t base_h = fine_h / k;
+    uint32_t lo_h = (base_h > 16u) ? (base_h - 16u) : 1u;
+    uint32_t hi_h = ((fine_h + k - 1u) / k) + 16u;
+    if (coarse_h < lo_h || coarse_h > hi_h)
         return 0u;
     return k;
+}
+
+/* Fast 4-point FNV-1a fingerprint across row 0 of Y and C (row 0 is baked by both decimated
+ * estimate passes and full passes) to detect fresh ISP DMA writes into a reused DRAM pool buffer. */
+static uint32_t sample_row0_fp(uint32_t y_va, uint32_t c_va, uint32_t w,
+                               int y_cached, int c_cached, int do_inv) {
+    uint32_t h = 0x811C9DC5u;
+    uint32_t max_off = (w >= 4u) ? ((w - 4u) & ~3u) : 0u;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        uint32_t off = ((max_off * i) / 3u) & ~3u;
+        uint32_t ya = y_va + off;
+        uint32_t ca = c_va + off;
+        if (do_inv) {
+            if (y_cached) s_api->dcache_clean_inv(ya & ~31u, 32u);
+            if (c_cached) s_api->dcache_clean_inv(ca & ~31u, 32u);
+            if (y_cached || c_cached) __asm__ volatile("dsb sy" ::: "memory");
+        }
+        h = (h ^ *(const volatile uint32_t *)(uintptr_t)ya) * 0x01000193u;
+        h = (h ^ *(const volatile uint32_t *)(uintptr_t)ca) * 0x01000193u;
+    }
+    return h;
+}
+
+/* Fair ticket lock serializing concurrent CH 0 (0x06890C2C) and CH 1 (0x063BE8D0) CDU tasks
+ * before they touch shared SMP job state, profiler, or diagnostic ring. */
+static void cdu_lock_acquire(void) {
+    uint32_t my_ticket = s5_atomic_fetch_add_u32(&s_cdu_lock_next, 1u);
+    uint32_t spins = 0u;
+    while (s_cdu_lock_now != my_ticket) {
+        if (++spins < 1024u) {
+            __asm__ volatile("yield" ::: "memory");
+        } else {
+            if (s_api && s_api->yield_ms)
+                s_api->yield_ms(1u);
+            spins = 0u;
+        }
+    }
+    __asm__ volatile("dmb sy" ::: "memory");
+}
+
+static void cdu_lock_release(void) {
+    __asm__ volatile("dmb sy" ::: "memory");
+    s_cdu_lock_now = s_cdu_lock_now + 1u;
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 static void lut17_cdu_process(uint8_t site, void *param) {
@@ -2337,17 +2409,22 @@ static void lut17_cdu_process(uint8_t site, void *param) {
         return;
 
     const unsigned char *p = (const unsigned char *)param;
-    uint32_t ch       = get32_le(p + 0x00u);
-    uint32_t y_addr   = get32_le(p + 0x04u);
-    uint32_t c_addr   = get32_le(p + 0x08u);
-    uint32_t w        = get32_le(p + 0x20u);
-    uint32_t h        = get32_le(p + 0x24u);
-    uint32_t y_stride = (get32_le(p + 0x28u) + 127u) & ~127u;
-    uint32_t c_stride = (get32_le(p + 0x2Cu) + 127u) & ~127u;
-    uint32_t packed   = get32_le(p + 0x3Cu);
-    uint32_t fmt_44   = get32_le(p + 0x44u);
-    uint32_t fmt_48   = get32_le(p + 0x48u);
-    uint32_t dual_4c  = get32_le(p + 0x4Cu);
+    uint32_t ch        = get32_le(p + 0x00u);
+    uint32_t y_addr    = get32_le(p + 0x04u);
+    uint32_t c_addr    = get32_le(p + 0x08u);
+    uint32_t w         = get32_le(p + 0x20u);
+    uint32_t h         = get32_le(p + 0x24u);
+    uint32_t y_stride  = (get32_le(p + 0x28u) + 127u) & ~127u;
+    uint32_t c_stride  = (get32_le(p + 0x2Cu) + 127u) & ~127u;
+    uint32_t packed    = get32_le(p + 0x3Cu);
+    uint32_t fmt_44    = get32_le(p + 0x44u);
+    uint32_t fmt_48    = get32_le(p + 0x48u);
+    uint32_t dual_4c   = get32_le(p + 0x4Cu);
+    /* Verified 03_program.bin @ 0x0689011E & 0x068245B0:
+     * param+0x58 == 1 (CDU HW bit 19 dummy/bit-count mode) and param+0x74 == 0xFFFFFFFF
+     * explicitly tag hardware rate-control estimate passes (Mode 0 & Mode 3). */
+    int      hw_is_est = (get32_le(p + 0x58u) != 0u) || (get32_le(p + 0x74u) == 0xFFFFFFFFu);
+    uint32_t prev_idx  = (ch < CDU_PREV_SLOTS) ? ch : (ch & 1u);
 
     uint32_t slot = s_diag_wr % DIAG_RING_MAX;
     Lut17DiagRec *rec = &s_diag_ring[slot];
@@ -2381,7 +2458,7 @@ static void lut17_cdu_process(uint8_t site, void *param) {
         do_lut = 0;
 
     if (!do_lut && !do_stamp) {
-        s_prev_y_va = 0u;
+        s_prev[prev_idx].y_va = 0u;
         uint8_t st = (!s_enabled || !s_lut_ready || s_strength <= 0) ? 1u : 2u;
         rec->status = st;
         s_last_skip = (uint32_t)st;
@@ -2389,30 +2466,52 @@ static void lut17_cdu_process(uint8_t site, void *param) {
         return;
     }
 
-    /* Filter: semi-planar Y+CbCr (packed==0), still/review photos (>= 1024x512, even dims) */
+    /* Filter: semi-planar Y+CbCr (packed==0), still/review photos (>= 1024x512).
+     * Stride cap 65408 (max 128B-aligned uint16_t) covers 24MP 6000x4000 k=3 (18048) up to
+     * w=8192 k=7 (57344). Only NV12 requires even height; NV16 rows are vertically independent. */
     if (packed != 0u || w < 1024u || w > 8192u || (w & 1u) ||
-        h < 512u || h > 6144u || (h & 1u) ||
-        y_stride < w || y_stride > 16384u || c_stride < w || c_stride > 16384u) {
-        /* Any different frame (including 160x120 EXIF thumb!) resets Pass-2 dedup cleanly */
-        s_prev_y_va = 0u;
+        h < 512u || h > 6144u || (fmt_48 == 0u && (h & 1u)) ||
+        y_stride < w || y_stride > 65408u || c_stride < w || c_stride > 65408u) {
+        /* Any different frame on this channel (e.g. 160x120 EXIF thumb) resets only this channel */
+        s_prev[prev_idx].y_va = 0u;
         rec->status = 3u;
         s_last_skip = 3u;
         s_diag_wr++;
         return;
     }
 
-    uint32_t c_h     = (fmt_48 != 0u) ? h : (h >> 1);
-    uint32_t y_bytes = y_stride * h;
-    uint32_t c_bytes = c_stride * c_h;
+    uint32_t nat_stride = (w + 127u) & ~127u;
+    int      decimated  = (y_stride >= 2u * nat_stride && c_stride >= 2u * nat_stride);
+    int      is_est     = hw_is_est || decimated;
+
+    uint32_t bake_h   = h;
+    uint32_t c_h      = (fmt_48 != 0u) ? bake_h : (bake_h >> 1);
+    uint32_t row_span = (w + 31u) & ~31u;
+    uint32_t y_bytes  = (bake_h - 1u) * y_stride + row_span;
+    uint32_t c_bytes  = (c_h - 1u) * c_stride + row_span;
     int y_cached = 0, c_cached = 0;
     uint32_t y_va = cdu_addr_to_cpu_va(y_addr, y_bytes, &y_cached);
     uint32_t c_va = cdu_addr_to_cpu_va(c_addr, c_bytes, &c_cached);
+
+    /* If a decimated estimate pass rounded height UP to an 8-row MCU boundary past a tightly
+     * packed Y plane (zero-padding fallback @ 0x0654A778), clamp bake_h strictly before c_va. */
+    if (y_va != 0u && c_va != 0u && decimated && fmt_48 != 0u &&
+        y_va < c_va && y_va + y_bytes > c_va && c_va > y_va + row_span) {
+        uint32_t max_rows = ((c_va - y_va - row_span) / y_stride) + 1u;
+        if (max_rows < bake_h && max_rows >= 512u && (bake_h - max_rows) <= 16u) {
+            bake_h  = max_rows;
+            c_h     = bake_h;
+            y_bytes = (bake_h - 1u) * y_stride + row_span;
+            c_bytes = (c_h - 1u) * c_stride + row_span;
+        }
+    }
+
     rec->y_va   = y_va;
     rec->cached = (uint8_t)((y_cached ? 1u : 0u) | (c_cached ? 2u : 0u));
 
     if (y_va == 0u || c_va == 0u ||
         !(y_va + y_bytes <= c_va || c_va + c_bytes <= y_va)) {
-        s_prev_y_va = 0u;
+        s_prev[prev_idx].y_va = 0u;
         rec->status = 4u;
         s_last_skip = 4u;
         s_diag_wr++;
@@ -2421,31 +2520,53 @@ static void lut17_cdu_process(uint8_t site, void *param) {
 
     /* Panasonic JPEG rate control encodes the SAME Y/C buffer more than once, and every pass comes
      * through this hook. Baking in place must touch each physical row exactly once:
-     *   (a) exact retry (same geometry) of the last baked view            -> skip (already baked)
-     *   (b) row-decimated view (stride * k, ceil(h / k) rows) of a frame that is already baked
-     *                                                                      -> skip (already baked)
-     *   (c) full frame right after its decimated estimate view. JPEG-only stills on DC-S5 V2.9 run
-     *       a 4272x800 estimate pass at stride 13056 (3 x 4352) over rows 0, 3, 6.. of the 4272x2400
-     *       frame before encoding it. Those rows are already baked, so only the rest are baked
-     *       here. Baking them again double-applied the LUT to every 3rd row: visible row stripes,
-     *       a 2-3x larger bitstream and the bottom ~30% of the JPEG truncated to grey.
-     * A decimated estimate view is itself baked (NV16 LUT only, no date stamp), so the size estimate
-     * sees the graded image. NV12 decimated views are left untouched: rows and shared chroma rows
-     * do not map onto the full frame, and baking the full frame once later is still correct. */
-    int      decimated = (y_stride >= 2u * w);
-    uint32_t skip_step = 0u;
-    if (s_prev_y_va != 0u && y_va == s_prev_y_va && c_va == s_prev_c_va && w == s_prev_w) {
-        if ((h == s_prev_h && y_stride == s_prev_ys && c_stride == s_prev_cs) ||
-            decimation_step(y_stride, c_stride, h, s_prev_ys, s_prev_cs, s_prev_h) != 0u) {
+     *   (a) exact retry (same geometry & unchanged row-0 fingerprint)      -> skip (st=5)
+     *   (b) synthetic decimated replay of an already-baked full frame      -> skip (st=5)
+     *   (c) full frame right after its decimated estimate view             -> bake remaining rows (st=6)
+     * A hardware estimate pass (hw_is_est==1) arriving after a completed final encode (!is_est)
+     * on the same DRAM pool address is ALWAYS a brand-new shot and never skipped. */
+    uint32_t skip_step    = 0u;
+    uint32_t prev_baked_h = 0u;
+    int      matched_slot = -1;
+    for (uint32_t n = 0u; n < CDU_PREV_SLOTS; ++n) {
+        uint32_t m = (prev_idx + n) % CDU_PREV_SLOTS;
+        CduPrevState *ps = &s_prev[m];
+        if (ps->y_va == 0u || y_va != ps->y_va || c_va != ps->c_va || w != ps->w)
+            continue;
+        if (hw_is_est && !ps->is_est)
+            break; /* New shot reusing DRAM pool buffer after completed final encode */
+        if (ps->cfg_gen != s_cfg_gen)
+            break; /* User changed LUT / strength / dither / stamp settings */
+        uint32_t cur_fp = sample_row0_fp(y_va, c_va, w, y_cached, c_cached, 1);
+        if (cur_fp != ps->row0_fp)
+            break; /* Fresh ISP DMA pixels overwritten into reused pool buffer */
+        if (h == ps->h && y_stride == ps->ys && c_stride == ps->cs) {
+            if (!is_est)
+                ps->is_est = 0u;
             rec->status = 5u; /* SKIP_DUP (already baked by an earlier pass) */
             s_diag_wr++;
             return;
         }
-        if (fmt_48 != 0u)
-            skip_step = decimation_step(s_prev_ys, s_prev_cs, s_prev_h, y_stride, c_stride, h);
+        if (!hw_is_est && !ps->is_est &&
+            decimation_step(y_stride, c_stride, h, ps->ys, ps->cs, ps->h) != 0u) {
+            rec->status = 5u; /* SKIP_DUP (decimated replay of already-baked full frame) */
+            s_diag_wr++;
+            return;
+        }
+        if (fmt_48 != 0u && !decimated && ps->is_est) {
+            uint32_t k = decimation_step(ps->ys, ps->cs, ps->h, y_stride, c_stride, h);
+            if (k > 1u) {
+                skip_step    = k;
+                prev_baked_h = ps->baked_h;
+                matched_slot = (int)m;
+            }
+        }
+        break;
     }
+
     if (decimated && (fmt_48 == 0u || !do_lut)) {
-        s_prev_y_va = 0u;
+        if (s_prev[prev_idx].y_va != y_va || s_prev[prev_idx].c_va != c_va)
+            s_prev[prev_idx].y_va = 0u;
         rec->status = 7u; /* decimated estimate view left untouched */
         s_last_skip = 7u;
         s_diag_wr++;
@@ -2472,22 +2593,37 @@ static void lut17_cdu_process(uint8_t site, void *param) {
         rec->grid = s_lut_grid;
         int use_dith = (s_dither != 0);
         if (fmt_48 != 0u && skip_step > 1u) {
-            /* (c): bake only rows with (row % k) != 0, one decimated sub-view per row phase */
-            for (uint32_t ph = 1u; ph < skip_step && ph < h; ++ph) {
-                uint32_t sub_h = (h - ph + skip_step - 1u) / skip_step;
-                s_dith_row_mul = skip_step & 1u;
-                s_dith_row_add = ph;
+            /* (c): bake remaining row phases (ph = 1..k-1), plus any phase-0 tail rows if Pass 1
+             * rounded est_h down (e.g. 0x06541D46) or clamped before tightly-packed C. */
+            for (uint32_t ph = 1u; ph < skip_step && ph < bake_h; ++ph) {
+                uint32_t sub_h = (bake_h - ph + skip_step - 1u) / skip_step;
                 apply_lut17_nv16(y_va + ph * y_stride, c_va + ph * c_stride, w, sub_h,
                                  y_stride * skip_step, c_stride * skip_step,
-                                 y_cached, c_cached, use_dith, (ph == 1u) ? &cur_prof : 0);
+                                 y_cached, c_cached, use_dith,
+                                 skip_step & 1u, ph & 1u, &cur_prof);
             }
-            s_dith_row_mul = 1u;
-            s_dith_row_add = 0u;
+            uint32_t ph0_total = (bake_h + skip_step - 1u) / skip_step;
+            if (prev_baked_h < ph0_total) {
+                uint32_t tail_h  = ph0_total - prev_baked_h;
+                uint32_t r_phys0 = prev_baked_h * skip_step;
+                apply_lut17_nv16(y_va + r_phys0 * y_stride, c_va + r_phys0 * c_stride,
+                                 w, tail_h, y_stride * skip_step, c_stride * skip_step,
+                                 y_cached, c_cached, use_dith,
+                                 skip_step & 1u, r_phys0 & 1u, &cur_prof);
+            }
         } else if (fmt_48 != 0u) {
-            apply_lut17_nv16(y_va, c_va, w, h, y_stride, c_stride, y_cached, c_cached, use_dith, &cur_prof);
+            /* Match physical-row Bayer parity on decimated Pass 1 too (critical for even k=2,4..!) */
+            uint32_t est_k = 1u;
+            if (decimated && (y_stride % nat_stride) == 0u) {
+                uint32_t q = y_stride / nat_stride;
+                if (q >= 2u && q <= 8u && c_stride == q * nat_stride)
+                    est_k = q;
+            }
+            apply_lut17_nv16(y_va, c_va, w, bake_h, y_stride, c_stride, y_cached, c_cached,
+                             use_dith, est_k & 1u, 0u, &cur_prof);
         } else {
             uint32_t tc0 = s5_prof_cyc();
-            apply_lut17_nv12(y_va, c_va, w, h, y_stride, c_stride, y_cached, c_cached, use_dith);
+            apply_lut17_nv12(y_va, c_va, w, bake_h, y_stride, c_stride, y_cached, c_cached, use_dith);
             s5_prof_add_cyc(&cur_prof, PROF_PH_PIX, s5_prof_cyc() - tc0);
         }
     }
@@ -2498,7 +2634,7 @@ static void lut17_cdu_process(uint8_t site, void *param) {
     if (do_stamp && !decimated) {
         uint32_t ts0 = s5_prof_cyc();
         apply_quartz_date_stamp(y_va, c_va, w, h, y_stride, c_stride,
-                                fmt_48, y_cached, c_cached, !do_lut);
+                                fmt_48, y_cached, c_cached, (!do_lut || skip_step > 1u));
         s5_prof_add_cyc(&cur_prof, PROF_PH_STMP, s5_prof_cyc() - ts0);
     }
     __asm__ volatile("dsb sy" ::: "memory");
@@ -2507,20 +2643,29 @@ static void lut17_cdu_process(uint8_t site, void *param) {
     rec->dt_ms = cur_prof.dt_ms;
 
     /* Preserve the largest still frame (e.g. 6000x4000) so smaller previews (1920x1280) never clobber it */
-    if (s_prof.dim_w == 0u || (w * h) >= (s_prof.dim_w * s_prof.dim_h))
+    if (!decimated && (s_prof.dim_w == 0u || (w * h) >= (s_prof.dim_w * s_prof.dim_h)))
         s5_prof_copy(&s_prof, &cur_prof);
 
     rec->status = (skip_step > 1u) ? 6u : 0u;
     s_diag_wr++;
 
-    s_prev_y_va = y_va;
-    s_prev_c_va = c_va;
-    s_prev_w    = w;
-    s_prev_h    = h;
-    s_prev_ys   = y_stride;
-    s_prev_cs   = c_stride;
+    uint32_t post_fp = sample_row0_fp(y_va, c_va, w, y_cached, c_cached, 0);
+    if (matched_slot >= 0 && (uint32_t)matched_slot != prev_idx)
+        s_prev[matched_slot].y_va = 0u;
+    CduPrevState *ps = &s_prev[prev_idx];
+    ps->y_va    = y_va;
+    ps->c_va    = c_va;
+    ps->w       = w;
+    ps->h       = h;
+    ps->baked_h = bake_h;
+    ps->ys      = y_stride;
+    ps->cs      = c_stride;
+    ps->row0_fp = post_fp;
+    ps->cfg_gen = s_cfg_gen;
+    ps->is_est  = (uint8_t)(is_est ? 1u : 0u);
 
-    s_jpg_hits++;
+    if (!decimated)
+        s_jpg_hits++;
     s_last_skip = 0u;
     s_last_w    = w;
     s_last_h    = h;
@@ -2529,7 +2674,9 @@ static void lut17_cdu_process(uint8_t site, void *param) {
 static uint32_t lut17_cdu_hook_a(void *param) {
     s5_atomic_fetch_add_u32(&s_cdu_busy, 1u);
     s_calls_a++;
+    cdu_lock_acquire();
     lut17_cdu_process('A', param);
+    cdu_lock_release();
     s5_atomic_fetch_add_u32(&s_cdu_busy, 0xFFFFFFFFu);
     return s_next_cdu_a ? s_next_cdu_a(param) : 0x12Cu;
 }
@@ -2537,7 +2684,9 @@ static uint32_t lut17_cdu_hook_a(void *param) {
 static uint32_t lut17_cdu_hook_b(void *param) {
     s5_atomic_fetch_add_u32(&s_cdu_busy, 1u);
     s_calls_b++;
+    cdu_lock_acquire();
     lut17_cdu_process('B', param);
+    cdu_lock_release();
     s5_atomic_fetch_add_u32(&s_cdu_busy, 0xFFFFFFFFu);
     return s_next_cdu_b ? s_next_cdu_b(param) : 0x12Cu;
 }
@@ -2797,6 +2946,7 @@ static int32_t get_i32(void *ctx) { return *(int32_t *)ctx; }
 static void set_enabled(void *ctx, int32_t v) {
     (void)ctx;
     s_enabled = v ? 1 : 0;
+    s_cfg_gen++;
     sync_liveview_isp();
 }
 
@@ -2859,11 +3009,13 @@ static void set_strength(void *ctx, int32_t v) {
 static void set_dither(void *ctx, int32_t v) {
     (void)ctx;
     s_dither = v ? 1 : 0;
+    s_cfg_gen++;
 }
 
 static void set_all_styles(void *ctx, int32_t v) {
     (void)ctx;
     s_all_styles = v ? 1 : 0;
+    s_cfg_gen++;
     sync_liveview_isp();
 }
 
@@ -2878,6 +3030,7 @@ static void set_stamp_fmt(void *ctx, int32_t v) {
     if (v < 0) v = 0;
     if (v > 6) v = 6;
     s_stamp_fmt = v;
+    s_cfg_gen++;
 }
 
 static void format_stamp_fmt(void *ctx, char *buf, uint32_t max_len) {
@@ -2896,6 +3049,7 @@ static void set_stamp_size(void *ctx, int32_t v) {
     if (v < 0) v = 0;
     if (v > 2) v = 2;
     s_stamp_size = v;
+    s_cfg_gen++;
 }
 
 static void set_smp_en(void *ctx, int32_t v) {
