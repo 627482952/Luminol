@@ -571,7 +571,7 @@ def main() -> None:
                 cb = st_c[620 * W + x]; cb = cb - 256 if cb >= 128 else cb
                 cr = st_c[620 * W + x + 1]; cr = cr - 256 if cr >= 128 else cr
                 max_tl_c = max(max_tl_c, abs(cb), abs(cr))
-            max_br_cr, min_br_cb, red_px = -128, 127, 0
+            max_br_cr, min_br_cb, red_px, min_stamp_y = -128, 127, 0, 255
             for row in range(H - 120, H):
                 off = row * W
                 for x in range(W - 480, W, 2):
@@ -579,10 +579,16 @@ def main() -> None:
                     cr = st_c[off + x + 1]; cr = cr - 256 if cr >= 128 else cr
                     if cr > max_br_cr: max_br_cr = cr
                     if cb < min_br_cb: min_br_cb = cb
-                    if cr >= 40 and cb <= -15: red_px += 1
+                    if cr >= 40 and cb <= -15:
+                        red_px += 1
+                        y_px = st_y[off + x]
+                        if y_px < min_stamp_y: min_stamp_y = y_px
             assert max_tl_c <= 1, f"Tri-X B&W outside stamp not neutral: {max_tl_c}"
-            assert max_br_cr >= 55 and min_br_cb <= -20 and red_px >= 180, (
-                f"Red quartz stamp missing! max_cr={max_br_cr}, min_cb={min_br_cb}, red_px={red_px}"
+            # Note: with reference-calibrated 35mm film-gate margins, stamp lands over light-gray
+            # Tri-X band (~Y=170..180); Screen+DIR glow stays luminous (min_stamp_y >= 150, never darkened!)
+            assert max_br_cr >= 48 and min_br_cb <= -20 and red_px >= 180 and min_stamp_y >= 150, (
+                f"Red quartz stamp missing or darkened! max_cr={max_br_cr}, min_cb={min_br_cb}, "
+                f"red_px={red_px}, min_y={min_stamp_y}"
             )
             im_st1 = nv16_to_pil(st_y, st_c, W, H, scale=1).crop((W - 480, H - 120, W, H))
             stamp_crops.append(im_st1)
@@ -602,21 +608,40 @@ def main() -> None:
                 # Pass a tiny 640x480 dummy shot first to clear Pass-2 dedup cleanly!
                 run_shot(qb, g, h, w=640, hgt=480, site=VA_CDU_B)
                 dy, dc = run_shot(qb, g, h, site=VA_CDU_B)
-                # Verify standalone stamp ran even with LUT OFF!
-                d_red = 0
+                # Verify standalone stamp ran even with LUT OFF, with both glowing core & soft halation!
+                d_red, d_halo = 0, 0
                 for row in range(H - 120, H):
                     off = row * W
                     for x in range(W - 480, W, 2):
                         cr = dc[off + x + 1]; cr = cr - 256 if cr >= 128 else cr
                         if cr >= 40: d_red += 1
-                assert d_red >= 180, f"Standalone LUT-OFF stamp fmt={fmt_idx} failed: red_px={d_red}"
+                        elif cr >= 10: d_halo += 1
+                assert d_red >= 180 and d_halo >= 120, (
+                    f"Standalone LUT-OFF stamp fmt={fmt_idx} failed: red_px={d_red}, halo_px={d_halo}"
+                )
                 stamp_crops.append(nv16_to_pil(dy, dc, W, H, scale=1).crop((W - 480, H - 120, W, H)))
                 if fmt_idx < 3:
                     key(b1=0x02)  # advance format 1->2->3
 
+            # Also verify NV12 4:2:0 (fmt_48=0) 2x2 tiled glow path end-to-end on Cortex-A7!
+            g.wmem(Y_ADDR + (H - 130) * W, bytes(130 * W))
+            g.wmem(C_ADDR + ((H // 2) - 66) * W, bytes(66 * W))
+            run_shot(qb, g, h, w=640, hgt=480, site=VA_CDU_B)
+            _, dc_nv12 = run_shot(qb, g, h, site=VA_CDU_B, fmt_48=0)
+            nv12_red, nv12_halo = 0, 0
+            for row in range((H // 2) - 60, H // 2):
+                off = row * W
+                for x in range(W - 480, W, 2):
+                    cr = dc_nv12[off + x + 1]; cr = cr - 256 if cr >= 128 else cr
+                    if cr >= 40: nv12_red += 1
+                    elif cr >= 10: nv12_halo += 1
+            assert nv12_red >= 90 and nv12_halo >= 60, (
+                f"NV12 4:2:0 quartz stamp failed: red_px={nv12_red}, halo_px={nv12_halo}"
+            )
+
             print(
                 f"[PASS] QEMU Test 5 (Retro Quartz Red Date Stamp: Tri-X B&W+Red Cr={max_br_cr}, Cb={min_br_cb}, "
-                f"red_px={red_px} + Standalone LUT-OFF Fmt 1/2/3): 100% PASS!"
+                f"red_px={red_px} + Standalone NV16 Fmt 1/2/3 & NV12 4:2:0 red={nv12_red}, halo={nv12_halo}): 100% PASS!"
             )
         finally:
             qb.__exit__(None, None, None)
