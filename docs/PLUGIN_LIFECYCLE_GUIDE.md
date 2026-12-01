@@ -280,7 +280,7 @@ python3 tools/build_devkit.py --mod-only --all-tests
 
 ```text
 SD 卡根目录 (A:\ 或 B:\)
-├── S5_DK.BIN              # Stage-2 核心运行时 (out/S5_DK.BIN，~39 KB 载荷 / ~127 KB 总占)
+├── S5_DK.BIN              # Stage-2 核心运行时 (out/S5_DK.BIN，~39 KB 载荷 / ~134 KB 总占)
 ├── S5_UD_A.BIN            # 自动生成的统一 KV A/B 持久槽 A
 ├── S5_UD_B.BIN            # 自动生成的统一 KV A/B 持久槽 B
 ├── S5_DK.LOG              # 核心启动自检日志

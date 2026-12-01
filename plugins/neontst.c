@@ -100,14 +100,14 @@ static void log_u32(uint32_t v) {
 }
 
 static void log_hex32(uint32_t v) {
-    static const char HEX[16] = "0123456789ABCDEF";
+    static const char HEX[] = "0123456789ABCDEF";
     log_str("0x");
     for (int sh = 28; sh >= 0; sh -= 4)
         log_ch(HEX[(v >> sh) & 0xFu]);
 }
 
 static void log_hex_bytes(const uint8_t *p, uint32_t n) {
-    static const char HEX[16] = "0123456789ABCDEF";
+    static const char HEX[] = "0123456789ABCDEF";
     for (uint32_t i = 0u; i < n; ++i) {
         log_ch(HEX[(p[i] >> 4) & 0xFu]);
         log_ch(HEX[p[i] & 0xFu]);

@@ -139,21 +139,40 @@ def make_bl(pc: int, target: int) -> bytes:
 
 def audit_binary(elf_path: Path, su_files: list[Path], label: str, allow_neon: bool = False) -> tuple[int, dict[str, int], int]:
     syms: dict[str, int] = {}
+    map_by_addr: dict[int, str] = {}
     with elf_path.open("rb") as f:
         elf = ELFFile(f)
+        text_idx = next(i for i, sec in enumerate(elf.iter_sections()) if sec.name == ".text")
         for s in elf.get_section_by_name(".symtab").iter_symbols():
             if s.name:
                 syms[s.name] = s["st_value"]
+                if s["st_shndx"] == text_idx and (
+                    s.name in ("$t", "$d", "$a") or s.name.startswith(("$t.", "$d.", "$a."))
+                ):
+                    map_by_addr[s["st_value"]] = s.name[:2]
         text_sec = elf.get_section_by_name(".text")
         text_bytes, text_addr = text_sec.data(), text_sec["sh_addr"]
 
+    text_end = text_addr + len(text_bytes)
+    if map_by_addr:
+        pts = sorted(map_by_addr.items())
+        code_spans = [
+            (lo, pts[idx + 1][0] if idx + 1 < len(pts) else text_end)
+            for idx, (lo, tag) in enumerate(pts)
+            if tag == "$t" and lo < text_end
+        ]
+    else:
+        code_spans = [(text_addr, text_end)]
+
     md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
-    for insn in md.disasm(text_bytes, text_addr):
-        m = insn.mnemonic.lower()
-        if not allow_neon and m.startswith(("v", "fld", "fst", "fcp", "fcv", "fmu", "fad", "fsu", "fdi")):
-            raise RuntimeError(f"[{label}] Zero-FPU Gate FAILED at 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str}")
-        if m == "blx" and insn.op_str.strip().startswith("#"):
-            raise RuntimeError(f"[{label}] Zero-ARM-BLX Gate FAILED at 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str}")
+    for lo, hi in code_spans:
+        chunk = text_bytes[lo - text_addr : hi - text_addr]
+        for insn in md.disasm(chunk, lo):
+            m = insn.mnemonic.lower()
+            if not allow_neon and m.startswith(("v", "fld", "fst", "fcp", "fcv", "fmu", "fad", "fsu", "fdi")):
+                raise RuntimeError(f"[{label}] Zero-FPU Gate FAILED at 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str}")
+            if m == "blx" and insn.op_str.strip().startswith("#"):
+                raise RuntimeError(f"[{label}] Zero-ARM-BLX Gate FAILED at 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str}")
 
     max_stk = 0
     for p in su_files:
@@ -323,6 +342,11 @@ def main() -> None:
     ap.add_argument("--mod-only", action="store_true")
     ap.add_argument("--verify-only", action="store_true")
     ap.add_argument(
+        "--no-firmware",
+        action="store_true",
+        help="Firmware-free CI/build mode: run Gate 1 (SSOT codegen), Gate 2 (host tests), and Gate 3 (ARMv7 Core/Plugins/Loader + static audits), skipping Gate 4/5",
+    )
+    ap.add_argument(
         "--with-plugin-tests",
         action="store_true",
         help="Also run standalone L2 plugin QEMU E2E suites (neon, v_patch, lut17) via run_qemu_suite.py",
@@ -352,36 +376,49 @@ def main() -> None:
     print(" lumix-s5-devkit (ABI v3 Chained + LIST.TXT) — 5-Gate Build & Verify")
     print("========================================================================")
 
-    if args.official is not None:
-        print("\n--- [Gate 0] Build Safe-Updater v2 Baseline from Official S5___V29.bin ---")
-        args.safe_updater.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run([
-            "node", str(SAFE_UPDATER_BUILD),
-            "--official", str(args.official),
-            "--out", str(args.safe_updater),
-            "--version-bcd", args.version_bcd,
-        ], check=True)
-    elif not args.safe_updater.exists():
-        raise SystemExit(
-            f"Safe-Updater v2 baseline not found: {args.safe_updater}\n"
-            f"Run either:\n"
-            f"  python tools/build_devkit.py --official <path/to/S5___V29.bin>\n"
-            f"or:\n"
-            f"  node safe-updater/tools/build_s5_v29_safe_updater.mjs --official <path/to/S5___V29.bin> --out {args.safe_updater}"
-        )
+    if args.no_firmware and args.official is not None:
+        raise SystemExit("--no-firmware cannot be combined with --official")
 
-    # GATE 1: Unpack Safe-Updater baseline (3=program, 5=postboot1, 7=postboot3) & verify SSOT registry
-    print("\n--- [Gate 1] Unpack S5___V29_SAFE_UPDATER.bin & Verify SSOT Registry ---")
-    subprocess.run([
-        "node", str(DEVKIT_ROOT / "tools" / "pack_from_safe_updater.mjs"),
-        "--unpack", "--in", str(args.safe_updater), "--out-dir", str(base_dec), "--indices", "3,5,7",
-    ], check=True)
-    subprocess.run([
-        sys.executable, str(DEVKIT_ROOT / "tools" / "sdkgen.py"),
-        "--registry", str(DEVKIT_ROOT / "registry" / "s5_v29.json"),
-        "--out-dir", str(gen_dir),
-        "--verify-dec-dir", str(base_dec),
-    ], check=True)
+    if args.no_firmware:
+        print("\n--- [Gate 1] Generate & Verify SSOT Registry (--no-firmware mode) ---")
+        subprocess.run([
+            sys.executable, str(DEVKIT_ROOT / "tools" / "sdkgen.py"),
+            "--registry", str(DEVKIT_ROOT / "registry" / "s5_v29.json"),
+            "--out-dir", str(gen_dir),
+        ], check=True)
+    else:
+        if args.official is not None:
+            print("\n--- [Gate 0] Build Safe-Updater v2 Baseline from Official S5___V29.bin ---")
+            args.safe_updater.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run([
+                "node", str(SAFE_UPDATER_BUILD),
+                "--official", str(args.official),
+                "--out", str(args.safe_updater),
+                "--version-bcd", args.version_bcd,
+            ], check=True)
+        elif not args.safe_updater.exists():
+            raise SystemExit(
+                f"Safe-Updater v2 baseline not found: {args.safe_updater}\n"
+                f"Run either:\n"
+                f"  python tools/build_devkit.py --official <path/to/S5___V29.bin>\n"
+                f"or:\n"
+                f"  node safe-updater/tools/build_s5_v29_safe_updater.mjs --official <path/to/S5___V29.bin> --out {args.safe_updater}\n"
+                f"or (firmware-free build + static audit):\n"
+                f"  python tools/build_devkit.py --no-firmware"
+            )
+
+        # GATE 1: Unpack Safe-Updater baseline (3=program, 5=postboot1, 7=postboot3) & verify SSOT registry
+        print("\n--- [Gate 1] Unpack S5___V29_SAFE_UPDATER.bin & Verify SSOT Registry ---")
+        subprocess.run([
+            "node", str(DEVKIT_ROOT / "tools" / "pack_from_safe_updater.mjs"),
+            "--unpack", "--in", str(args.safe_updater), "--out-dir", str(base_dec), "--indices", "3,5,7",
+        ], check=True)
+        subprocess.run([
+            sys.executable, str(DEVKIT_ROOT / "tools" / "sdkgen.py"),
+            "--registry", str(DEVKIT_ROOT / "registry" / "s5_v29.json"),
+            "--out-dir", str(gen_dir),
+            "--verify-dec-dir", str(base_dec),
+        ], check=True)
     # Text rendering now uses Panasonic's native 10 MiB FDL vector font engine (05_postboot1 @ 0x072A09B7);
     # no embedded 536 KB TTF font pack is compiled into S5_DK.BIN (--font is kept as a harmless no-op).
     print("[PASS] Font backend: Native DC-S5 V2.90 FDL vector font (0 B embedded .rodata, 0 B glyph cache .bss)")
@@ -398,6 +435,7 @@ def main() -> None:
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_hook.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_kv.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_heap.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_photo.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c"),
         str(DEVKIT_ROOT / "tests" / "host_mock_test.c"),
@@ -422,6 +460,7 @@ def main() -> None:
                 DEVKIT_ROOT / "sdk" / "src" / "s5_hook.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_kv.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_heap.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_photo.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_render.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_plugin_mgr.c",
@@ -478,13 +517,14 @@ def main() -> None:
             "lut17.s5p\n"
             "v_patch.s5p\n"
             "# Optional / custom suite plugins (uncomment to enable in Luminol):\n"
-            "# og260.s5p\n"
+            "# v_og260.s5p\n"
             "# wfm.s5p\n"
             "# cinhud.s5p\n"
             "# safefmt.s5p\n"
             "# dualiso.s5p\n"
             "# sfx.s5p\n"
             "# menu_bg.s5p\n"
+            "# flash.s5p\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
             "# lidareye.s5p\n"
             "# neontst.s5p\n"
@@ -527,56 +567,67 @@ def main() -> None:
             print(f"[PASS] Gate 3 [s5_devkit_loader]: payload={len(ldr_payload)} B, bss={ldr_bss} B, Zero-FPU=OK, Zero-ARM-BLX=OK, max_stack={ldr_stk} B")
             assert len(ldr_payload) + ldr_bss <= 0x2000
 
-            # Patch ONLY [3]program (47/48 partitions 0-byte diff from official V2.9! 07_postboot3 UNTOUCHED!)
-            prog = bytearray((base_dec / "03_program.bin").read_bytes())
-            for va, exp, repl in [
-                (0x064759C6, make_bl(0x064759C6, 0x06643680), make_bl(0x064759C6, ldr_syms["ldr_soft_key_boot"])),
-                (0x06642F5C, make_bl(0x06642F5C, 0x066BFD22), make_bl(0x06642F5C, ldr_syms["ldr_phys_key_boot"])),
-            ]:
-                off = va - PROG_BASE_LOW
-                assert bytes(prog[off:off + 4]) == exp, f"Unexpected instruction @ 0x{va:08X}"
-                prog[off:off + 4] = repl
+            if not args.no_firmware:
+                # Patch ONLY [3]program (47/48 partitions 0-byte diff from official V2.9! 07_postboot3 UNTOUCHED!)
+                prog = bytearray((base_dec / "03_program.bin").read_bytes())
+                for va, exp, repl in [
+                    (0x064759C6, make_bl(0x064759C6, 0x06643680), make_bl(0x064759C6, ldr_syms["ldr_soft_key_boot"])),
+                    (0x06642F5C, make_bl(0x06642F5C, 0x066BFD22), make_bl(0x06642F5C, ldr_syms["ldr_phys_key_boot"])),
+                ]:
+                    off = va - PROG_BASE_LOW
+                    assert bytes(prog[off:off + 4]) == exp, f"Unexpected instruction @ 0x{va:08X}"
+                    prog[off:off + 4] = repl
 
-            ldr_off = LOADER_VA - PROG_BASE_LOW
-            env_off = BOOT_ENV_VA - PROG_BASE_LOW
-            st_off  = APP_STATE_VA - PROG_BASE_LOW
-            assert prog[ldr_off:ldr_off + len(ldr_payload)] == b"\xff" * len(ldr_payload)
-            assert prog[env_off:env_off + BOOT_ENV_CLEAR_SIZE] == b"\xff" * BOOT_ENV_CLEAR_SIZE
-            assert prog[st_off:st_off + APP_STATE_CLEAR_SIZE] == b"\xff" * APP_STATE_CLEAR_SIZE
-            prog[ldr_off:ldr_off + len(ldr_payload)] = ldr_payload
-            prog[env_off:env_off + BOOT_ENV_CLEAR_SIZE] = b"\x00" * BOOT_ENV_CLEAR_SIZE
-            prog[st_off:st_off + APP_STATE_CLEAR_SIZE] = b"\x00" * APP_STATE_CLEAR_SIZE
-            # Patch flashed body version @ 0x063B0000..0x063B0003 (default 0x0200 = Ver.2.0 so official S5___V29.bin natively passes version check)
-            body_ver = int(args.body_ver_bcd, 0)
-            if not (0 < body_ver <= 0x0290) or any(((body_ver >> s) & 0xF) > 9 for s in (0, 4, 8, 12)):
-                raise SystemExit(f"Invalid --body-ver-bcd '{args.body_ver_bcd}': must be non-zero legal BCD <= 0x0290")
-            body_ver_off = 0x063B0000 - PROG_BASE_LOW
-            cur_v0, cur_v1 = struct.unpack_from("<HH", prog, body_ver_off)
-            assert cur_v0 == 0x0290 and cur_v1 == 0x0290, (
-                f"Unexpected stock body version @ 0x063B0000: 0x{cur_v0:04X}/0x{cur_v1:04X}"
-            )
-            struct.pack_into("<HH", prog, body_ver_off, body_ver, body_ver)
-            print(f"[PASS] Patched 03_program.bin body display version @ 0x063B0000/02: 0x0290 -> 0x{body_ver:04X} (shell={args.version_bcd})")
+                ldr_off = LOADER_VA - PROG_BASE_LOW
+                env_off = BOOT_ENV_VA - PROG_BASE_LOW
+                st_off  = APP_STATE_VA - PROG_BASE_LOW
+                assert prog[ldr_off:ldr_off + len(ldr_payload)] == b"\xff" * len(ldr_payload)
+                assert prog[env_off:env_off + BOOT_ENV_CLEAR_SIZE] == b"\xff" * BOOT_ENV_CLEAR_SIZE
+                assert prog[st_off:st_off + APP_STATE_CLEAR_SIZE] == b"\xff" * APP_STATE_CLEAR_SIZE
+                prog[ldr_off:ldr_off + len(ldr_payload)] = ldr_payload
+                prog[env_off:env_off + BOOT_ENV_CLEAR_SIZE] = b"\x00" * BOOT_ENV_CLEAR_SIZE
+                prog[st_off:st_off + APP_STATE_CLEAR_SIZE] = b"\x00" * APP_STATE_CLEAR_SIZE
+                # Patch flashed body version @ 0x063B0000..0x063B0003 (default 0x0200 = Ver.2.0 so official S5___V29.bin natively passes version check)
+                body_ver = int(args.body_ver_bcd, 0)
+                if not (0 < body_ver <= 0x0290) or any(((body_ver >> s) & 0xF) > 9 for s in (0, 4, 8, 12)):
+                    raise SystemExit(f"Invalid --body-ver-bcd '{args.body_ver_bcd}': must be non-zero legal BCD <= 0x0290")
+                body_ver_off = 0x063B0000 - PROG_BASE_LOW
+                cur_v0, cur_v1 = struct.unpack_from("<HH", prog, body_ver_off)
+                assert cur_v0 == 0x0290 and cur_v1 == 0x0290, (
+                    f"Unexpected stock body version @ 0x063B0000: 0x{cur_v0:04X}/0x{cur_v1:04X}"
+                )
+                struct.pack_into("<HH", prog, body_ver_off, body_ver, body_ver)
+                print(f"[PASS] Patched 03_program.bin body display version @ 0x063B0000/02: 0x0290 -> 0x{body_ver:04X} (shell={args.version_bcd})")
 
-            patched_prog = build_dir / "03_program_devkit.bin"
-            patched_prog.write_bytes(prog)
+                patched_prog = build_dir / "03_program_devkit.bin"
+                patched_prog.write_bytes(prog)
 
-            # GATE 4: Pack 47/48-stock DevKit Base (ONLY [3]program modified; 20_osdover & 05_postboot1 0-byte diff!)
-            print("\n--- [Gate 4] Pack 47/48-Stock S5___V29_DEVKIT_BASE.bin + Safe-Updater --strict ---")
-            subprocess.run([
-                "node", str(DEVKIT_ROOT / "tools" / "pack_from_safe_updater.mjs"),
-                "--pack",
-                "--base", str(args.safe_updater),
-                "--program", str(patched_prog),
-                "--out", str(out_fw),
-                "--version-bcd", args.version_bcd,
-            ], check=True)
-    else:
+                # GATE 4: Pack 47/48-stock DevKit Base (ONLY [3]program modified; 20_osdover & 05_postboot1 0-byte diff!)
+                print("\n--- [Gate 4] Pack 47/48-Stock S5___V29_DEVKIT_BASE.bin + Safe-Updater --strict ---")
+                subprocess.run([
+                    "node", str(DEVKIT_ROOT / "tools" / "pack_from_safe_updater.mjs"),
+                    "--pack",
+                    "--base", str(args.safe_updater),
+                    "--program", str(patched_prog),
+                    "--out", str(out_fw),
+                    "--version-bcd", args.version_bcd,
+                ], check=True)
+    elif not args.no_firmware:
         print("\n--- [Gate 4] Verify existing out/S5___V29_DEVKIT_BASE.bin with Safe-Updater --strict ---")
         subprocess.run([
             "node", str(SAFE_UPDATER_VERIFY),
             str(out_fw), "--strict",
         ], check=True)
+
+    if args.no_firmware:
+        dt = round(time.perf_counter() - t0, 2)
+        print("\n[SKIP] Gate 4 (Base ROM pack) & Gate 5 (QEMU firmware suites) skipped in --no-firmware mode")
+        print("\n========================================================================")
+        print(f" GATES 1-3 PASSED (firmware-free CI mode) in {dt}s!")
+        print(f"   SD Core Runtime      : {out_mod}")
+        print(f"   SD Explicit Mods Dir : {mods_out_dir}")
+        print("========================================================================")
+        return
 
     # GATE 5: Real QEMU Cortex-A7 14-Scenario Verification (Chained + LIST.TXT + UI 960x640 OpenVG + KV)
     print("\n--- [Gate 5] Real QEMU Cortex-A7 14-Scenario Verification (Chained + LIST.TXT + UI OpenVG + KV) ---")

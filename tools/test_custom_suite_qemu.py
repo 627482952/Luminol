@@ -4,13 +4,13 @@ r"""Real Cortex-A7 QEMU End-to-End Verification for the Migrated Luminol Custom 
 Tests the REAL compiled ARMv7 Thumb-2 S5_DK.BIN + all 6 plugins simultaneously against
 real stock MC801 V2.90 03_program.bin + 05_postboot1.bin + 07_postboot3.bin:
 
-  1. Full 6-Plugin Simultaneous Boot (lut17, og260, wfm, cinhud, safefmt, dualiso):
+  1. Full 6-Plugin Simultaneous Boot (lut17, v_og260, wfm, cinhud, safefmt, dualiso):
      - Verifies LIST.TXT loads all 6 plugins cleanly (loaded_count == 6, 0 errors),
        hook budget fits within limits, and Luminol menu renders cleanly with 0 VG leaks.
-  2. og260.s5p (Real Stock 7-Hook Execution + 265M Bitrate + VBV2 Sync & Restore):
-     - Executes real 0x06826102 (rec_limit), 0x065AF25C (rcp_prof), 0x065A6742 (rcp_rc12),
-       and 0x0656DDAA (rec_bps): verifies 265M on 0x1054/0x1056 (29.97p), 210M on
-       0x1055/0x1057 (25p), 200M on 0x1058/0x1059 (24/23.98p), VBV2 0x069C0FC4..3440
+  2. v_og260.s5p (Fused Video Unlock + 265M Bitrate + 0x067E6DD8 Format Table + VBV2 Sync & Restore):
+     - Executes real 0x06826102 (rec_limit), 0x067E6DA4 (fmt table 0x03FC), 0x065AF25C (rcp_prof),
+       0x065A6742 (rcp_rc12), and 0x0656DDAA (rec_bps): verifies 265M on 0x1054/0x1056 (29.97p),
+       210M on 0x1055/0x1057 (25p), 200M on 0x1058/0x1059 (24/23.98p), VBV2 0x069C0FC4..3440
        synced to eff_mbps * 977, immutable profile pointers, and 100% stock restore on unload.
   3. safefmt.s5p (Real Callsite 0x063EAE94 DCIM-Only Safe Format):
      - Verifies healthy mounted card deletes \DCIM + recreates \DCIM + unlinks CACHE.DAT
@@ -138,7 +138,7 @@ def main() -> None:
     ledger_addr = int(exp["g_plugin_ledger"], 16)
     unload_fn = int(exp["s5_plugin_unload"], 16) | 1
 
-    plugins = ["lut17.s5p", "og260.s5p", "wfm.s5p", "cinhud.s5p", "safefmt.s5p", "dualiso.s5p"]
+    plugins = ["lut17.s5p", "v_og260.s5p", "wfm.s5p", "cinhud.s5p", "safefmt.s5p", "dualiso.s5p"]
 
     with tempfile.TemporaryDirectory(prefix="s5-custom-qemu-") as td:
         td_path = Path(td)
@@ -323,13 +323,14 @@ def main() -> None:
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             led = vq.read_ledger(g, ledger_addr)
             assert led["loaded_count"] == 6, f"Expected 6 loaded plugins, got: {led}"
-            assert led["trace"] == "OWHFD", f"Unexpected trace '{led['trace']}' (expected 'OWHFD')"
+            assert led["trace"] == "VWHFD", f"Unexpected trace '{led['trace']}' (expected 'VWHFD')"
             print(f"[PASS] Test 1 (Full 6-Plugin Boot): loaded=6/6, trace='{led['trace']}'")
 
             # ------------------------------------------------------------------
-            # Test 2: og260.s5p — 265M/210M/200M profiles, rc12, rec_bps, VBV2 & rec_limit
+            # Test 2: v_og260.s5p — 265M/210M/200M profiles, rc12, rec_bps, VBV2, fmt table & rec_limit
             # ------------------------------------------------------------------
-            # Check VBV2 sync on boot (default = 265M tier)
+            # Check 0x067E6DD8 ALL-I format table patched to 0x03FC & VBV2 synced on boot
+            assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FC, "0x00A9 fmt table not patched!"
             vbv_vals = [struct.unpack("<I", g.rmem(a, 4))[0] for a in VP_S74C_VBV2_ADDRS]
             assert vbv_vals == [265*977, 210*977, 265*977, 210*977, 200*977, 200*977], f"VBV2 mismatch: {vbv_vals}"
 
@@ -367,7 +368,7 @@ def main() -> None:
             _, bps_pal = vq.run_thumb(g, VA_VP_REC_BPS, 0x0A002FF0, {RET_TRAP}, h, r0=0x02AC, lr=RET_TRAP)
             assert bps_pal == 210_000_000, f"PAL rec_bps={bps_pal}"
             g.wmem(VA_VP_SYS_PAL, bytes([0]))
-            print("[PASS] Test 2 (og260.s5p): 265M(29.97p)/210M(25p)/200M(24p), rc12, rec_bps, VBV2 & rec_limit OK")
+            print("[PASS] Test 2 (v_og260.s5p): 265M(29.97p)/210M(25p)/200M(24p), rc12, rec_bps, 0x067E6DD8, VBV2 & rec_limit OK")
 
             # ------------------------------------------------------------------
             # Test 3: safefmt.s5p — Real Callsite 0x063EAE94 DCIM-Only vs Fallbacks
@@ -492,10 +493,11 @@ def main() -> None:
             # ------------------------------------------------------------------
             # Test 7: Clean Hot-Unload & Stock Byte-for-Byte Restoration
             # ------------------------------------------------------------------
-            unload_plugin("og260.s5p")
+            unload_plugin("v_og260.s5p")
             vbv_restored = [struct.unpack("<I", g.rmem(a, 4))[0] for a in VP_S74C_VBV2_ADDRS]
             assert vbv_restored == [182400] * 6, f"VBV2 not restored to stock 182400: {vbv_restored}"
-            assert g.rmem(VA_VP_RCP_PROF, 4) == stock_prof_4b, "og260 hook not restored!"
+            assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FA, "0x067E6DD8 not restored on v_og260 unload!"
+            assert g.rmem(VA_VP_RCP_PROF, 4) == stock_prof_4b, "v_og260 hook not restored!"
 
             unload_plugin("safefmt.s5p")
             assert g.rmem(VA_FMT_BL, 4) == stock_fmt_bl, "0x063EAE94 not restored on safefmt unload!"

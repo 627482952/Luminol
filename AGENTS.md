@@ -11,8 +11,8 @@
 - **Never hand-edit** `sdk/include/generated/*`. Always edit `registry/s5_v29.json` and regenerate via `python3 tools/sdkgen.py`.
 - **3-Layer Architecture**:
   1. **Base ROM (`S5___V29_DEVKIT_BASE.bin`)**: Flashed once (UPD shell `0x0300` Ver 3.0 → `S5___V30.BIN`; flashed body `0x0200` Ver 2.0 @ `0x063B0000/02`). Contains Safe-Updater v2.1 (`5,224 B` @ `0x070F8000`) + Stage-1 Loader (`0x070FA000`). **47/48 partitions 0-byte diff vs official V2.90.**
-  2. **Hot-Pluggable Core (`A:\S5_DK.BIN`, ~39 KB payload / ~127 KB total)**: Loaded from SD at boot into `0x07100000` (`256 KiB` slot). Runs Chained Hook Engine, Native FDL Vector-Font UI (`Luminol` menu), KV Store, **Core Managed `16 MiB` DRAM Heap (`s5_heap` via official `0x067E2E80` + `4.92 MiB` PB3 fallback)**, USB-C PTP DevLink (`0x07F6943E`), and `S5P1` Coalescing Plugin Loader. **Zero NAND reflash for Core/UI/Plugin updates.**
-  3. **Relocatable Plugins (`A:\MODS\*.s5p`, `S5P1` ABI v2)**: Explicitly listed in `A:\MODS\LIST.TXT` (line order = init = hook chain = UI order). Built-in: `lut17.s5p`, `v_patch.s5p`, `sfx.s5p` (optional), `menu_bg.s5p` (optional), `wfm.s5p` (optional), `lidareye.s5p` (optional, unstable/test), `neontst.s5p` (self-test).
+  2. **Hot-Pluggable Core (`A:\S5_DK.BIN`, ~46 KB payload / ~140 KB total)**: Loaded from SD at boot into `0x07100000` (`256 KiB` slot). Runs Chained Hook Engine (`128` sites / `256` nodes), Core Photo Pipeline & Kahn Still-DAG, Native FDL Vector-Font UI (`Luminol` menu), KV Store, **Core Managed `16 MiB` DRAM Heap (`s5_heap` via official `0x067E2E80` + `4.92 MiB` PB3 fallback)**, USB-C PTP DevLink (`0x07F6943E`), and `S5P1` Coalescing Plugin Loader. **Zero NAND reflash for Core/UI/Plugin updates.**
+  3. **Relocatable Plugins (`A:\MODS\*.s5p`, `S5P1` ABI v2)**: Explicitly listed in `A:\MODS\LIST.TXT` (line order = init = hook chain = UI order). Built-in: `lut17.s5p`, `v_patch.s5p`, `sfx.s5p` (optional), `flash.s5p` (optional), `menu_bg.s5p` (optional), `wfm.s5p` (optional), `lidareye.s5p` (optional, unstable/test), `neontst.s5p` (self-test).
 
 ```text
 Luminol/
@@ -35,7 +35,7 @@ Luminol/
 | `safe_updater_gate` | `0x070F8000` | `8 KiB` | **LOCKED** In-camera Safe-To-Flash Gate v2.1 (`5,224 B`) |
 | `loader_code` | `0x070FA000` | `8 KiB` | **LOCKED** Stage-1 Loader (`0x070FA000`) |
 | `abi_region` | `0x070FC000` | `16 KiB` | `S5BootstrapEnv` (`+0x0000`), lock (`+0x0100`), `2 KiB` Stage-1 DMA (`+0x0400`) |
-| `mod_code` | `0x07100000` | `256 KiB` | `S5_DK.BIN` Core Runtime (~39 KB payload + ~88 KB BSS) |
+| `mod_code` | `0x07100000` | `256 KiB` | `S5_DK.BIN` Core Runtime (~39 KB payload + ~94 KB BSS) |
 | `plugin_arena_1` | `0x07140000` | `512 KiB` | 3-Seg Coalescing Plugin Arena Seg 1 (contiguous Core-tail reclaim) |
 | `devlink_stage` | `0x071C0000` | `256 KiB` | Dedicated USB-C PTP DevLink staging buffer (`.s5p` / streaming SD chunks) |
 | `app_state` / `persist` / `low_tramp` | `0x07200000` | `20 KiB` | `S5HP` heap warm-reboot guard (`8K`) + breaker/log (`8K`) + Low-VA trampolines (`4K`) |
@@ -65,12 +65,12 @@ python3 tools/sdkgen.py
 python3 tools/build_devkit.py --mod-only
 
 # 3. Full base ROM build from official S5___V29.bin + Safe-Updater v2.1 audit
-python3 tools/build_devkit.py --official /path/to/S5___V29.bin --verify-qemu
+python3 tools/build_devkit.py --official /path/to/S5___V29.bin
 
 # 4. Run full pre-flight doctor (12 checks: toolchain, registry, docs, QEMU, static gates)
 python3 tools/doctor.py
 
-# 5. Run full QEMU test matrix (L2: core 14 + neon 15 + vpatch 6 + lut17 6 + sfx 5 + menubg 5 + wfm 5 + lidareye 5 + devlink 8; L3: pvc03v + deploy)
+# 5. Run full QEMU test matrix (L2: core 14 + fdl_cjk 5 + neon 15 + vpatch 6 + lut17 9 + sfx 5 + flash 4 + menubg 5 + wfm 5 + lidareye 5 + devlink 8; L3: pvc03v + deploy)
 python3 tools/build_devkit.py --mod-only --all-tests
 
 # 6. Documentation link & anti-drift check alone
@@ -84,7 +84,9 @@ python3 tools/check_docs.py
 | Writing or debugging a `.s5p` plugin / UI / KV / `LIST.TXT` | [`docs/PLUGIN_LIFECYCLE_GUIDE.md`](docs/PLUGIN_LIFECYCLE_GUIDE.md) |
 | Hot-loading `.s5p`, live OSD screenshot, streaming SD put/get, or debugging over USB-C PTP (`s5_dev.py`) | [`docs/DEVLINK_USB_PTP.md`](docs/DEVLINK_USB_PTP.md) |
 | Modifying Core runtime, Hook Engine, OpenVG/FDL UI, `v_patch`, `lut17`, or checking hardware iron rules & pitfalls | [`docs/DEVKIT_ENGINEERING_GUIDE.md`](docs/DEVKIT_ENGINEERING_GUIDE.md) |
+| Building or debugging still-photo CDU/DAG, Live View 9³ LUT, or 3-core SMP photo plugins (`s5_photo_cdu.h` / `s5_lv_lut.h` / `s5_smp_pool.h`) | [`docs/PHOTO_PIPELINE_GUIDE.md`](docs/PHOTO_PIPELINE_GUIDE.md) |
 | Extending or debugging `v_patch.s5p` (6K Open Gate, 400M ALL-I, video tables & VCL rate-control limits) | [`docs/VPATCH_OPENGATE_PITFALLS.md`](docs/VPATCH_OPENGATE_PITFALLS.md) |
+| Using, tuning, or extending `flash.s5p` (TTL delay fix, FLASH120, MBURST v1.4, Fn2 preview) | [`docs/FLASH_PLUGIN_GUIDE.md`](docs/FLASH_PLUGIN_GUIDE.md) |
 | Checking exact `S5DK` / `S5P1` / `S5CoreApi` ABI structs, error codes, or built-in plugin specs | [`FIRMWARE_FEATURES.md`](FIRMWARE_FEATURES.md) |
 | Flashing a new DC-S5, hot-syncing SD card, or Ch4 emergency rescue | [`docs/NEW_CAMERA_DEPLOY_GUIDE.md`](docs/NEW_CAMERA_DEPLOY_GUIDE.md) |
 | Adding/debugging QEMU tests (L0–L3), `pvc03v` snapshots, or forensics | [`docs/TESTING_AND_QEMU_GUIDE.md`](docs/TESTING_AND_QEMU_GUIDE.md) |

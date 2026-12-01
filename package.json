@@ -9,6 +9,7 @@
   },
   "scripts": {
     "build": "python tools/build_devkit.py",
+    "build:ci": "python tools/build_devkit.py --no-firmware",
     "build:mod": "python tools/build_devkit.py --mod-only",
     "doctor": "python tools/doctor.py",
     "docs:check": "python tools/check_docs.py",

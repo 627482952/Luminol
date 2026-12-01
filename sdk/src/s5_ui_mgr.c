@@ -1631,6 +1631,7 @@ static void ui_hook_soft_key(uint32_t *ev) {
 
 static int  ui_try_install_postboot1_hooks(void);
 extern void s5_devlink_poll_heal(void);
+extern void s5_photo_poll_heal(void);
 
 /* Entry #2B: uiTSK Periodic Heartbeat (0x06475E62: BL 0x06832C1C)
  * Runs continuously inside native uiTSK (~100 Hz even when idle with zero key presses!).
@@ -1652,6 +1653,7 @@ static void ui_hook_heartbeat(void) {
             if ((++s_hb_div & 7u) == 0u) {
                 (void)ui_try_install_postboot1_hooks();
                 s5_devlink_poll_heal();
+                s5_photo_poll_heal();
             }
         }
     }
@@ -1741,16 +1743,18 @@ static uint32_t ui_decode_phys_pkt(const uint32_t *pkt) {
     return 0u;
 }
 
-/* Weak hook for DevLink postboot5 self-healing (implemented in s5_devlink.c) */
+/* Weak hooks for DevLink postboot5 & Photo EXIF postboot3 self-healing */
 __attribute__((weak)) void s5_devlink_poll_heal(void) {}
+__attribute__((weak)) void s5_photo_poll_heal(void) {}
 
 /* Entry #3: Physical key poll gate (0x06642F5C) — captures pkt=[sp+0x48] BEFORE 0x066BFD22/0x066ADCFC!
- * Drives L3 Live Ticker + postboot1/postboot5 self-heal + hardware-proven direct button interception! */
+ * Drives L3 Live Ticker + postboot1/postboot3/postboot5 self-heal + hardware-proven direct button interception! */
 static int __attribute__((used, noinline)) ui_hook_phys_gate_with_pkt(const uint32_t *pkt) {
     s_poll_seq++;
     if ((s_poll_seq & 7u) == 0u) {
         (void)ui_try_install_postboot1_hooks();
         s5_devlink_poll_heal();
+        s5_photo_poll_heal();
     }
     (void)s5_ui_drain_injected_key();
     s5_ui_on_poll_tick(S5_UI_POLL_TICK_MS);

@@ -143,9 +143,10 @@ void s5_icache_sync_smp(uint32_t addr, uint32_t bytes) {
     s5_dcache_clean(addr, bytes);
     uint32_t z = 0u;
     __asm__ volatile(
-        "mcr p15, 0, %0, c7, c1, 0\n\t"
-        "mcr p15, 0, %0, c7, c5, 0\n\t"
-        "mcr p15, 0, %0, c7, c5, 6\n\t"
+        "mcr p15, 0, %0, c7, c1, 0\n\t"  /* ICIALLUIS */
+        "mcr p15, 0, %0, c7, c1, 6\n\t"  /* BPIALLIS  */
+        "mcr p15, 0, %0, c7, c5, 0\n\t"  /* ICIALLU   */
+        "mcr p15, 0, %0, c7, c5, 6\n\t"  /* BPIALL    */
         "dsb sy\n\t"
         "isb"
         :: "r"(z) : "memory"
@@ -271,6 +272,48 @@ int s5_file_stream_write(uint32_t fd, const void *data, uint32_t len) {
     return S5_OK;
 }
 
+int s5_file_open(const char *path, uint32_t flags, uint32_t *out_fd) {
+    if (!path || !out_fd) return S5_ERR_INVAL;
+    *out_fd = 0u;
+    if ((flags & S5_FOPEN_WRITE) != 0u)
+        return s5_file_stream_open(path, ((flags & S5_FOPEN_MKDIR) != 0u) ? 1 : 0, out_fd);
+
+    uint32_t drv = 0u, fd = 0u;
+    const char *rel = 0;
+    uint16_t flag = 0u;
+    fs_io_lock();
+    if (s5_fw_fs_parse_path(path, &drv, &rel, &flag) != 0u) {
+        fs_io_unlock();
+        return S5_ERR_IO;
+    }
+    if (s5_fw_fs_open(drv, &fd, rel, S5_FS_MODE_READ) != 0u) {
+        fs_io_unlock();
+        return S5_ERR_IO;
+    }
+    fs_io_unlock();
+    *out_fd = fd;
+    return S5_OK;
+}
+
+int s5_file_stream_seek(uint32_t fd, int32_t offset, uint32_t whence) {
+    uint32_t hw_whence = 0u;
+    if (whence == S5_SEEK_SET) {
+        if (offset < 0) return S5_ERR_INVAL;
+        hw_whence = 1u;
+    } else if (whence == S5_SEEK_CUR) {
+        hw_whence = 2u;
+    } else if (whence == S5_SEEK_END) {
+        if (offset > 0) return S5_ERR_INVAL;
+        hw_whence = 4u;
+    } else {
+        return S5_ERR_INVAL;
+    }
+    fs_io_lock();
+    uint32_t rc = s5_fw_fs_seek(fd, (uint32_t)offset, hw_whence);
+    fs_io_unlock();
+    return (rc == 0u) ? S5_OK : S5_ERR_IO;
+}
+
 void s5_file_stream_close(uint32_t fd) {
     fs_io_lock();
     (void)s5_fw_fs_close(fd, 0u);
@@ -323,7 +366,7 @@ int s5_file_read_chunk(const char *path, uint32_t offset, void *dst, uint32_t ma
         fs_io_unlock();
         return S5_ERR_IO;
     }
-    if (offset > 0u && s5_fw_fs_seek(fd, offset, 0u) != 0u) {
+    if (offset > 0u && s5_fw_fs_seek(fd, offset, 1u) != 0u) {
         s5_fw_fs_close(fd, 0u);
         fs_io_unlock();
         if (out_eof) *out_eof = 1u;
@@ -357,6 +400,133 @@ int s5_file_read_chunk(const char *path, uint32_t offset, void *dst, uint32_t ma
 
 int s5_file_read_all(const char *path, void *dst, uint32_t max_len, uint32_t *out_read) {
     return s5_file_read_chunk(path, 0u, dst, max_len, out_read, 0);
+}
+
+static int is_fat83_char(char c) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) return 1;
+    if (c == '_' || c == '-') return 1;
+    return 0;
+}
+
+/* Native 20-byte specification struct for s5_fw_fs_find_first (0x065D3C72) */
+typedef struct {
+    const char *pattern;
+    uint16_t    flags;
+    uint16_t    max_count;
+    uint32_t    reserved;
+    void       *cb;
+    void       *cb_ctx;
+} S5FwFindSpec;
+
+typedef struct {
+    s5_dir_cb cb;
+    void     *ctx;
+    int       count;
+} S5DirBridge;
+
+static uint16_t dir_rd16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t dir_rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int dir_fw_cb(const uint8_t *raw128, const uintptr_t *info) {
+    if (!raw128 || !info || !info[1]) return 0;
+    S5DirBridge *br = (S5DirBridge *)info[1];
+    S5DirEntry ent;
+    /* Prefer full path basename @ +0x0D..+0x4B (preserves >12-char exFAT names); fallback to +0x00..+0x0B */
+    const char *src = (const char *)(raw128 + 0x0Du);
+    const char *base = src;
+    for (uint32_t i = 0u; i < 63u && src[i] != '\0'; ++i) {
+        if (src[i] == '\\' || src[i] == '/') base = src + i + 1u;
+    }
+    if (base[0] == '\0') base = (const char *)raw128;
+    uint32_t n = 0u;
+    while (n + 1u < S5_DIR_NAME_MAX && base[n] != '\0') {
+        ent.name[n] = base[n];
+        n++;
+    }
+    ent.name[n] = '\0';
+    if (ent.name[0] == '\0' ||
+        (ent.name[0] == '.' && (ent.name[1] == '\0' || (ent.name[1] == '.' && ent.name[2] == '\0')))) {
+        return 1;
+    }
+    uint32_t sz_lo = dir_rd32(raw128 + 0x50u);
+    uint32_t sz_hi = dir_rd32(raw128 + 0x54u);
+    ent.size   = ((uint64_t)sz_hi << 32) | (uint64_t)sz_lo;
+    ent.attr   = dir_rd32(raw128 + 0x58u);
+    ent.year   = dir_rd16(raw128 + 0x5Cu);
+    ent.month  = dir_rd16(raw128 + 0x5Eu);
+    ent.day    = dir_rd16(raw128 + 0x60u);
+    ent.hour   = dir_rd16(raw128 + 0x62u);
+    ent.minute = dir_rd16(raw128 + 0x64u);
+    ent.second = dir_rd16(raw128 + 0x66u);
+    br->count++;
+    return br->cb(&ent, br->ctx) ? 1 : 0;
+}
+
+int s5_dir_list(const char *dir_path, s5_dir_cb cb, void *ctx) {
+    if (!dir_path || !cb) return S5_ERR_INVAL;
+    if (!((dir_path[0] == 'A' || dir_path[0] == 'B') && dir_path[1] == ':' && dir_path[2] == '\\'))
+        return S5_ERR_INVAL;
+
+    /* Validate FAT32 strict 8.3 directory segments and build "<dir>\*" within 63 chars
+     * (stock 0x063E9110 copies "A:" + pattern into a fixed 64-byte stack buffer!) */
+    char pat[64];
+    pat[0] = dir_path[0];
+    pat[1] = ':';
+    pat[2] = '\\';
+    uint32_t plen = 3u;
+    const char *p = dir_path + 3;
+    while (*p) {
+        uint32_t seg = 0u;
+        while (*p && *p != '\\') {
+            if (!is_fat83_char(*p) || ++seg > 8u || plen + 3u >= sizeof(pat))
+                return S5_ERR_INVAL;
+            pat[plen++] = *p++;
+        }
+        if (seg == 0u) return S5_ERR_INVAL; /* Reject empty segment ("A:\\\\MODS") */
+        if (*p == '\\') {
+            pat[plen++] = '\\';
+            p++;
+        }
+    }
+    if (pat[plen - 1u] != '\\') {
+        if (plen + 2u >= sizeof(pat)) return S5_ERR_INVAL;
+        pat[plen++] = '\\';
+    }
+    pat[plen++] = '*';
+    pat[plen]   = '\0';
+
+    uint32_t drv = 0u, hnd = 0u, found = 0u, extra = 0u;
+    const char *rel = 0;
+    uint16_t flag = 0u;
+    fs_io_lock();
+    if (s5_fw_fs_parse_path(pat, &drv, &rel, &flag) != 0u) {
+        fs_io_unlock();
+        return S5_ERR_IO;
+    }
+    S5DirBridge br;
+    br.cb    = cb;
+    br.ctx   = ctx;
+    br.count = 0;
+
+    S5FwFindSpec spec;
+    spec.pattern   = rel;
+    spec.flags     = 3u; /* bit0=skip ".", bit1=skip ".." */
+    spec.max_count = 0u; /* 0 -> stock promotes to 0xFFFF streaming via cb */
+    spec.reserved  = 0u; /* MUST be 0 (checked by 0x063E4C30) */
+    spec.cb        = (void *)(uintptr_t)dir_fw_cb;
+    spec.cb_ctx    = &br;
+
+    uint32_t rc = s5_fw_fs_find_first(drv, &spec, &hnd, 0, &found, 0, &extra);
+    (void)s5_fw_fs_find_close(hnd, extra);
+    fs_io_unlock();
+
+    if (rc != 0u && rc != 0xA508u) return S5_ERR_IO;
+    return br.count;
 }
 
 /* Warm-reboot-persistent ring log @ 0x07202040 (S5_PERSIST_LOG_ADDR: header 16B + 4 KiB ring body) */
