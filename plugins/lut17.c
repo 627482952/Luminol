@@ -238,13 +238,24 @@ static uint32_t         s_lv_defer_hits    = 0u;
 static uint32_t         s_calls_a     = 0u;
 static uint32_t         s_calls_b     = 0u;
 static uint32_t         s_jpg_hits    = 0u;
-static uint32_t         s_last_skip   = 0u; /* 0=none, 1=off, 2=style, 3=fmt/size, 4=addr, 5=dup */
+static uint32_t         s_last_skip   = 0u; /* 0=none, 1=off, 2=style, 3=fmt/size, 4=addr, 5=dup,
+                                                6=partial (rest of decimated estimate), 7=NV12 estimate untouched */
 static uint32_t         s_last_w      = 0u;
 static uint32_t         s_last_h      = 0u;
+/* Geometry of the last frame view baked in place (s_prev_y_va == 0 -> none). Used to recognise
+ * Panasonic rate-control passes that re-encode the SAME Y/C buffer (exact retries and the
+ * row-decimated estimate pass, see lut17_cdu_process). */
 static uint32_t         s_prev_y_va   = 0u;
 static uint32_t         s_prev_c_va   = 0u;
 static uint32_t         s_prev_w      = 0u;
 static uint32_t         s_prev_h      = 0u;
+static uint32_t         s_prev_ys     = 0u;
+static uint32_t         s_prev_cs     = 0u;
+/* 2x2 Bayer row phase for NV16 strips: parity(row) = (row * mul + add) & 1. Defaults (1, 0)
+ * keep the plain row parity; sub-views of a decimated frame set them so every physical row
+ * gets exactly the dither phase it would have had in a single full-frame pass. */
+static volatile uint32_t s_dith_row_mul = 1u;
+static volatile uint32_t s_dith_row_add = 0u;
 static char             s_active_title[24];
 
 /* Lock-free in-RAM diagnostic ring & hardware micro-profiler (flushed ONLY on UI click) */
@@ -1197,8 +1208,9 @@ static void apply_lut17_nv16_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
 
         uint8_t *y_row = (uint8_t *)(uintptr_t)y_row_va;
         int8_t  *c_row = (int8_t  *)(uintptr_t)c_row_va;
-        uint32_t d0 = use_dith ? ((row & 1u) ? 14u : 2u) : 8u;
-        uint32_t d1 = use_dith ? ((row & 1u) ?  6u : 10u) : 8u;
+        uint32_t odd = (row * s_dith_row_mul + s_dith_row_add) & 1u;
+        uint32_t d0 = use_dith ? (odd ? 14u : 2u) : 8u;
+        uint32_t d1 = use_dith ? (odd ?  6u : 10u) : 8u;
         const uint16x8_t vd0 = vdupq_n_u16((uint16_t)d0);
         const uint16x8_t vd1 = vdupq_n_u16((uint16_t)d1);
 
@@ -1397,8 +1409,9 @@ static void apply_lut33_nv16_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
 
         uint8_t *y_row = (uint8_t *)(uintptr_t)y_row_va;
         int8_t  *c_row = (int8_t  *)(uintptr_t)c_row_va;
-        uint32_t d0 = use_dith ? ((row & 1u) ? 7u : 1u) : 4u;
-        uint32_t d1 = use_dith ? ((row & 1u) ? 3u : 5u) : 4u;
+        uint32_t odd = (row * s_dith_row_mul + s_dith_row_add) & 1u;
+        uint32_t d0 = use_dith ? (odd ? 7u : 1u) : 4u;
+        uint32_t d1 = use_dith ? (odd ? 3u : 5u) : 4u;
         const uint16x8_t vd0 = vdupq_n_u16((uint16_t)d0);
         const uint16x8_t vd1 = vdupq_n_u16((uint16_t)d1);
 
@@ -2307,6 +2320,18 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
     }
 }
 
+/* If (coarse_ys, coarse_cs, coarse_h) is a row-decimated view of (fine_ys, fine_cs, fine_h) on the
+ * same buffer -- i.e. every k-th row: stride * k, ceil(h / k) rows -- return k (2..8), else 0. */
+static uint32_t decimation_step(uint32_t coarse_ys, uint32_t coarse_cs, uint32_t coarse_h,
+                                uint32_t fine_ys, uint32_t fine_cs, uint32_t fine_h) {
+    if (fine_ys == 0u || fine_cs == 0u || coarse_ys % fine_ys != 0u)
+        return 0u;
+    uint32_t k = coarse_ys / fine_ys;
+    if (k < 2u || k > 8u || coarse_cs != k * fine_cs || coarse_h != (fine_h + k - 1u) / k)
+        return 0u;
+    return k;
+}
+
 static void lut17_cdu_process(uint8_t site, void *param) {
     if (!param)
         return;
@@ -2394,9 +2419,35 @@ static void lut17_cdu_process(uint8_t site, void *param) {
         return;
     }
 
-    /* Deduplicate Panasonic 2-pass rate-control retries on the EXACT same frame buffer! */
-    if (y_va == s_prev_y_va && c_va == s_prev_c_va && w == s_prev_w && h == s_prev_h) {
-        rec->status = 5u; /* SKIP_DUP (already baked in Pass 1!) */
+    /* Panasonic JPEG rate control encodes the SAME Y/C buffer more than once, and every pass comes
+     * through this hook. Baking in place must touch each physical row exactly once:
+     *   (a) exact retry (same geometry) of the last baked view            -> skip (already baked)
+     *   (b) row-decimated view (stride * k, ceil(h / k) rows) of a frame that is already baked
+     *                                                                      -> skip (already baked)
+     *   (c) full frame right after its decimated estimate view. JPEG-only stills on DC-S5 V2.9 run
+     *       a 4272x800 estimate pass at stride 13056 (3 x 4352) over rows 0, 3, 6.. of the 4272x2400
+     *       frame before encoding it. Those rows are already baked, so only the rest are baked
+     *       here. Baking them again double-applied the LUT to every 3rd row: visible row stripes,
+     *       a 2-3x larger bitstream and the bottom ~30% of the JPEG truncated to grey.
+     * A decimated estimate view is itself baked (NV16 LUT only, no date stamp), so the size estimate
+     * sees the graded image. NV12 decimated views are left untouched: rows and shared chroma rows
+     * do not map onto the full frame, and baking the full frame once later is still correct. */
+    int      decimated = (y_stride >= 2u * w);
+    uint32_t skip_step = 0u;
+    if (s_prev_y_va != 0u && y_va == s_prev_y_va && c_va == s_prev_c_va && w == s_prev_w) {
+        if ((h == s_prev_h && y_stride == s_prev_ys && c_stride == s_prev_cs) ||
+            decimation_step(y_stride, c_stride, h, s_prev_ys, s_prev_cs, s_prev_h) != 0u) {
+            rec->status = 5u; /* SKIP_DUP (already baked by an earlier pass) */
+            s_diag_wr++;
+            return;
+        }
+        if (fmt_48 != 0u)
+            skip_step = decimation_step(s_prev_ys, s_prev_cs, s_prev_h, y_stride, c_stride, h);
+    }
+    if (decimated && (fmt_48 == 0u || !do_lut)) {
+        s_prev_y_va = 0u;
+        rec->status = 7u; /* decimated estimate view left untouched */
+        s_last_skip = 7u;
         s_diag_wr++;
         return;
     }
@@ -2420,7 +2471,19 @@ static void lut17_cdu_process(uint8_t site, void *param) {
     if (do_lut) {
         rec->grid = s_lut_grid;
         int use_dith = (s_dither != 0);
-        if (fmt_48 != 0u) {
+        if (fmt_48 != 0u && skip_step > 1u) {
+            /* (c): bake only rows with (row % k) != 0, one decimated sub-view per row phase */
+            for (uint32_t ph = 1u; ph < skip_step && ph < h; ++ph) {
+                uint32_t sub_h = (h - ph + skip_step - 1u) / skip_step;
+                s_dith_row_mul = skip_step & 1u;
+                s_dith_row_add = ph;
+                apply_lut17_nv16(y_va + ph * y_stride, c_va + ph * c_stride, w, sub_h,
+                                 y_stride * skip_step, c_stride * skip_step,
+                                 y_cached, c_cached, use_dith, (ph == 1u) ? &cur_prof : 0);
+            }
+            s_dith_row_mul = 1u;
+            s_dith_row_add = 0u;
+        } else if (fmt_48 != 0u) {
             apply_lut17_nv16(y_va, c_va, w, h, y_stride, c_stride, y_cached, c_cached, use_dith, &cur_prof);
         } else {
             uint32_t tc0 = s5_prof_cyc();
@@ -2429,8 +2492,10 @@ static void lut17_cdu_process(uint8_t site, void *param) {
         }
     }
 
-    /* Apply Retro 35mm Film Camera Quartz Red Date Stamp AFTER LUT (keeps red glow on B&W too!) */
-    if (do_stamp) {
+    /* Apply Retro 35mm Film Camera Quartz Red Date Stamp AFTER LUT (keeps red glow on B&W too!).
+     * Never on a decimated estimate view: its geometry is not the photo's, and the full-frame
+     * pass that follows stamps every row. */
+    if (do_stamp && !decimated) {
         uint32_t ts0 = s5_prof_cyc();
         apply_quartz_date_stamp(y_va, c_va, w, h, y_stride, c_stride,
                                 fmt_48, y_cached, c_cached, !do_lut);
@@ -2445,13 +2510,15 @@ static void lut17_cdu_process(uint8_t site, void *param) {
     if (s_prof.dim_w == 0u || (w * h) >= (s_prof.dim_w * s_prof.dim_h))
         s5_prof_copy(&s_prof, &cur_prof);
 
-    rec->status = 0u;
+    rec->status = (skip_step > 1u) ? 6u : 0u;
     s_diag_wr++;
 
     s_prev_y_va = y_va;
     s_prev_c_va = c_va;
     s_prev_w    = w;
     s_prev_h    = h;
+    s_prev_ys   = y_stride;
+    s_prev_cs   = c_stride;
 
     s_jpg_hits++;
     s_last_skip = 0u;

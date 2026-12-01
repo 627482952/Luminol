@@ -173,10 +173,16 @@ def nv16_to_pil(y_bytes: bytes, c_bytes: bytes, w: int, h: int, scale: int = 2) 
     return img
 
 
-def make_cdu_param(y_addr: int, c_addr: int, w: int, h: int, fmt_48: int = 1, packed: int = 0) -> bytes:
-    """Build verified 0xD0-byte Panasonic CDU hardware JPEG encode param struct (0x068243C0)."""
+def make_cdu_param(
+    y_addr: int, c_addr: int, w: int, h: int, fmt_48: int = 1, packed: int = 0, stride: int | None = None
+) -> bytes:
+    """Build verified 0xD0-byte Panasonic CDU hardware JPEG encode param struct (0x068243C0).
+
+    `stride` overrides the natural 128-byte aligned stride, e.g. 3x for the row-decimated
+    rate-control estimate pass the camera runs over the same buffer before a JPEG-only still."""
     p = bytearray(0xD0)
-    stride = (w + 127) & ~127
+    if stride is None:
+        stride = (w + 127) & ~127
     struct.pack_into("<I", p, 0x00, 0)       # ch = 0
     struct.pack_into("<I", p, 0x04, y_addr)  # y_addr
     struct.pack_into("<I", p, 0x08, c_addr)  # c_addr
@@ -350,9 +356,9 @@ def main() -> None:
 
         def run_shot(
             qb: vq.QemuBox, g: vq.GDB, h: dict,
-            w: int = W, hgt: int = H, site: int = VA_CDU_A, fmt_48: int = 1
+            w: int = W, hgt: int = H, site: int = VA_CDU_A, fmt_48: int = 1, stride: int | None = None
         ) -> tuple[bytes, bytes]:
-            g.wmem(PARAM_ADDR, make_cdu_param(Y_ADDR, C_ADDR, w, hgt, fmt_48=fmt_48))
+            g.wmem(PARAM_ADDR, make_cdu_param(Y_ADDR, C_ADDR, w, hgt, fmt_48=fmt_48, stride=stride))
             g.bp(site + 4)
             _, rv = vq.run_thumb(g, site, 0x0A002FF0, {site + 4}, h, r0=PARAM_ADDR)
             assert rv == 0x12C, f"CDU enc return {rv:#x} != 0x12C"
@@ -362,6 +368,14 @@ def main() -> None:
             c_h = hgt if fmt_48 else (hgt // 2)
             qb.qmp.cmd("pmemsave", {"val": Y_ADDR, "size": w * hgt, "filename": str(yp)})
             qb.qmp.cmd("pmemsave", {"val": C_ADDR, "size": w * c_h, "filename": str(cp)})
+            return yp.read_bytes(), cp.read_bytes()
+
+        def dump_frame(qb: vq.QemuBox, fw: int = W, fh: int = H) -> tuple[bytes, bytes]:
+            """Full fw x fh NV16 frame as it sits in RAM (natural stride == fw)."""
+            yp = td_path / "frame_y.bin"
+            cp = td_path / "frame_c.bin"
+            qb.qmp.cmd("pmemsave", {"val": Y_ADDR, "size": fw * fh, "filename": str(yp)})
+            qb.qmp.cmd("pmemsave", {"val": C_ADDR, "size": fw * fh, "filename": str(cp)})
             return yp.read_bytes(), cp.read_bytes()
 
         # Helper to boot a fresh QemuBox with pristine NV16 already preloaded at Y_ADDR/C_ADDR!
@@ -745,6 +759,63 @@ def main() -> None:
         finally:
             qb.__exit__(None, None, None)
 
+        # --- Scenario 8: JPEG-only rate-control estimate pass (row-decimated view of the SAME buffer) ---
+        # Real DC-S5 V2.9 JPEG-only stills (LUT17.LOG): CDU first encodes 4272x800 @ stride 13056
+        # (= every 3rd row of the 4272x2400 @ 4352 frame), then the full frame. Each physical row
+        # must be baked exactly once: the result has to be bit-identical to a single full pass from a
+        # pristine buffer with default settings (2x2 Bayer ON), including every row's dither phase.
+        # The preloaded memory is read as a 1024x1536 NV16 frame so the 1024x512 estimate view clears
+        # lut17's >= 512-row still filter (like the camera's 800-row view); contents are arbitrary
+        # but identical on every boot.
+        FW, FH, step = 1024, 1536, 3
+        est_h = (FH + step - 1) // step
+        rows = lambda buf, k: b"".join(buf[r * FW:(r + 1) * FW] for r in range(k, FH, step))  # noqa: E731
+
+        def boot_mode(mode_steps: int):
+            for kv in ("A:\\S5_UD_A.BIN", "A:\\S5_UD_B.BIN"):
+                sd.pop(kv, None)                           # default settings (Bayer ON), last scenario
+            qb, g, h, c, _, key = boot_lut17()
+            key(b0=0)
+            key(b0=K_DOWN)                                 # row 1 (LUT槽位)
+            for _ in range(mode_steps): key(b1=0x02)       # 1 -> 2 (17^3 TealOrange) or 1 -> 7 (33^3)
+            return qb, g, h
+
+        for grid, mode_steps in ((17, 1), (33, 6)):
+            qb, g, h = boot_mode(mode_steps)
+            try:
+                pre_y, pre_c = dump_frame(qb, FW, FH)
+                ref_y, ref_c = run_shot(qb, g, h, w=FW, hgt=FH, site=VA_CDU_B)   # reference: one full pass
+            finally:
+                qb.__exit__(None, None, None)
+            assert ref_y != pre_y, f"{grid}^3 reference shot was not baked"
+            qb, g, h = boot_mode(mode_steps)
+            try:
+                assert dump_frame(qb, FW, FH) == (pre_y, pre_c), "preloaded frame differs between boots"
+                # (1) decimated estimate pass bakes rows 0, 3, 6.. in place and nothing else
+                run_shot(qb, g, h, w=FW, hgt=est_h, site=VA_CDU_B, stride=FW * step)
+                e_y, e_c = dump_frame(qb, FW, FH)
+                assert rows(e_y, 0) == rows(ref_y, 0) and rows(e_c, 0) == rows(ref_c, 0), \
+                    f"{grid}^3 estimate pass did not bake rows 0 mod {step} like a full pass"
+                for k in range(1, step):
+                    assert rows(e_y, k) == rows(pre_y, k) and rows(e_c, k) == rows(pre_c, k), \
+                        f"{grid}^3 estimate pass touched rows {k} mod {step}"
+                # (2) full pass bakes only the remaining rows -> bit-identical to one full pass
+                run_shot(qb, g, h, w=FW, hgt=FH, site=VA_CDU_B)
+                f_y, f_c = dump_frame(qb, FW, FH)
+                bad = sum(1 for r in range(FH) if f_y[r * FW:(r + 1) * FW] != ref_y[r * FW:(r + 1) * FW]
+                          or f_c[r * FW:(r + 1) * FW] != ref_c[r * FW:(r + 1) * FW])
+                assert bad == 0, f"{grid}^3 estimate+full != single full pass on {bad}/{FH} rows (double-baked?)"
+                # (3) replayed estimate view and full retry of the baked frame must not touch it again
+                run_shot(qb, g, h, w=FW, hgt=est_h, site=VA_CDU_B, stride=FW * step)
+                run_shot(qb, g, h, w=FW, hgt=FH, site=VA_CDU_B)
+                assert dump_frame(qb, FW, FH) == (f_y, f_c), f"{grid}^3 replayed estimate/full pass re-baked the frame"
+            finally:
+                qb.__exit__(None, None, None)
+        print(
+            f"[PASS] QEMU Test 8 (JPEG-only rate-control estimate {FW}x{est_h} @ stride x{step} + full {FW}x{FH}, "
+            f"17^3 & 33^3 + Bayer): every row baked exactly once, bit-identical to a single pass, replays skipped!"
+        )
+
         # Save side-by-side comparison PNG (Original | 100% TealOrange 17^3+Bayer | 50% Strength)
         im_orig = nv16_to_pil(orig_y, orig_c, W, H, scale=2)
         im_100  = nv16_to_pil(to100_y, to100_c, W, H, scale=2)
@@ -755,7 +826,7 @@ def main() -> None:
         cmp.paste(im_50, (im_orig.width * 2 + 16, 0))
         cmp_path = DEVKIT_ROOT / "out" / "lut17_qemu_compare.png"
         cmp.save(cmp_path)
-        print(f"[DONE] All 7/7 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
+        print(f"[DONE] All 8/8 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
 
 
 if __name__ == "__main__":
