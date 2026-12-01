@@ -13,7 +13,7 @@
 flowchart TB
     L0["L0 极速预检 (< 1s)<br/>tools/doctor.py + tools/check_docs.py<br/>工具链 / QEMU 能力 / 256 KiB MOD_CODE 余量 / 原生 FDL 零字体依赖 / 8.3 / 文档防漂移"]
     L1["L1 Host 原生单测 (< 1s)<br/>tests/host_mock_test.c (Gate 2)<br/>19/19 链式 Hook / UI / KV A-B 逻辑回归"]
-    L2["L2 快速 Cortex-A7 HLE (~45s)<br/>-M none -cpu cortex-a7<br/>core (14 场景) + neon (15 项) + vpatch (6 项) + lut17 (6 项) + sfx (5 项)"]
+    L2["L2 快速 Cortex-A7 HLE (~45s)<br/>-M none -cpu cortex-a7<br/>core (14 场景) + neon (15 项) + vpatch (6 项) + lut17 (8 项) + sfx (5 项)"]
     L3["L3 全启动链硬件级仿真 (~15s cached)<br/>-M pvc03v -smp 4<br/>loader1->loader2->loader3->program->287 RTOS 任务<br/>+ DMP 960x640 原厂 GUI + 6 活体 DRAM 锚点 + NAND PROGRAM=0"]
     L0 --> L1 --> L2 --> L3
 ```

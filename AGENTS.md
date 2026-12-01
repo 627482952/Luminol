@@ -65,12 +65,12 @@ python3 tools/sdkgen.py
 python3 tools/build_devkit.py --mod-only
 
 # 3. Full base ROM build from official S5___V29.bin + Safe-Updater v2.1 audit
-python3 tools/build_devkit.py --official /path/to/S5___V29.bin --verify-qemu
+python3 tools/build_devkit.py --official /path/to/S5___V29.bin
 
 # 4. Run full pre-flight doctor (12 checks: toolchain, registry, docs, QEMU, static gates)
 python3 tools/doctor.py
 
-# 5. Run full QEMU test matrix (L2: core 14 + neon 15 + vpatch 6 + lut17 6 + sfx 5 + devlink 8 + menubg; L3: pvc03v + deploy)
+# 5. Run full QEMU test matrix (L2: core 14 + neon 15 + vpatch 6 + lut17 8 + sfx 5 + devlink 8 + menubg; L3: pvc03v + deploy)
 python3 tools/build_devkit.py --mod-only --all-tests
 
 # 6. Documentation link & anti-drift check alone

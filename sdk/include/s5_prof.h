@@ -178,7 +178,7 @@ static inline void s5_prof_append_i32(char *dst, uint32_t *pos, uint32_t cap, in
 }
 
 static inline void s5_prof_append_hex32(char *dst, uint32_t *pos, uint32_t cap, uint32_t v) {
-    static const char HEX[16] = "0123456789ABCDEF";
+    static const char HEX[] = "0123456789ABCDEF";
     for (int sh = 28; sh >= 0; sh -= 4) {
         if (*pos + 1u < cap)
             dst[(*pos)++] = HEX[(v >> sh) & 0xFu];

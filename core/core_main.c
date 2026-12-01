@@ -155,7 +155,7 @@ static void core_append_str(char *buf, uint32_t *pos, uint32_t cap, const char *
 }
 
 static void core_append_hex8(char *buf, uint32_t *pos, uint32_t cap, uint32_t v) {
-    static const char HEX[16] = "0123456789ABCDEF";
+    static const char HEX[] = "0123456789ABCDEF";
     for (int sh = 28; sh >= 0 && *pos + 1u < cap; sh -= 4)
         buf[(*pos)++] = HEX[(v >> sh) & 0xFu];
     buf[*pos] = '\0';
