@@ -116,7 +116,7 @@ def enable_all_4_modules_via_ui(g: vq.GDB, h: dict) -> None:
     # Open Luminol ("闪光灯优化" -> "功能开关", List Row 0 = TTL延迟优化)
     vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
     key(0)
-    key(K_RIGHT)   # Row 0: TTL延迟优化 -> 自适应 v4.5 (triggers HSS warning dialog)
+    key(K_CENTER)  # Row 0: TTL延迟优化 -> 自适应 v4.5 (triggers HSS warning dialog)
     key(0)
     key(K_CENTER)  # Dismiss HSS modal dialog ("知道了")
     key(0)
@@ -126,7 +126,7 @@ def enable_all_4_modules_via_ui(g: vq.GDB, h: dict) -> None:
     key(0)
     key(K_DOWN)    # Row 3: 帧率策略
     key(0)
-    key(K_RIGHT)   # Row 3 -> 插灯120(EVF)
+    key(K_CENTER)  # Row 3 -> 插灯120(EVF)
     key(0)
     key(K_DOWN)    # Row 4: M档连拍修复
     key(0)
