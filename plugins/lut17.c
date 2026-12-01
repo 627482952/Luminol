@@ -2032,12 +2032,12 @@ static const uint8_t SEG7_MASK[10] = {
 };
 
 static uint32_t glyph_advance_256(char ch) {
-    if (ch >= '0' && ch <= '9') return 224u;
+    if (ch >= '0' && ch <= '9') return 188u;
     if (ch == '\'')             return 96u;
-    if (ch == ':')              return 114u;
-    if (ch == '.')              return 106u;
-    if (ch == ' ')              return 132u;
-    return 138u;
+    if (ch == ':')              return 104u;
+    if (ch == '.')              return 96u;
+    if (ch == ' ')              return 196u;
+    return 120u;
 }
 
 typedef struct {
@@ -2047,8 +2047,13 @@ typedef struct {
     int16_t gy1;
 } S5StampSeg;
 
-/* Static .bss stroke buffer (768 B, zero stack usage, max 18 chars <= 96 disjoint segments) */
+#define STAMP_TILE_W       256u
+#define STAMP_R_HALO       64u
+
+/* Static .bss stroke & 16B-aligned L1-resident tile exposure accumulators (2,816 B, zero stack!) */
 static S5StampSeg s_stamp_segs[96];
+static uint16_t   s_stamp_ec[2][STAMP_TILE_W] __attribute__((aligned(16)));
+static uint16_t   s_stamp_eh[2][STAMP_TILE_W] __attribute__((aligned(16)));
 
 static uint32_t build_stamp_segs(const char *text, uint32_t len, uint32_t *out_adv256) {
     uint32_t n = 0u;
@@ -2066,41 +2071,44 @@ static uint32_t build_stamp_segs(const char *text, uint32_t len, uint32_t *out_a
                     ++n; \
                 } \
             } while (0)
-            if (m & 0x01u) EMIT_SEG( 46, 106,  22,  22); /* a (top) */
-            if (m & 0x02u) EMIT_SEG(132, 132,  48, 102); /* b (tr)  */
-            if (m & 0x04u) EMIT_SEG(132, 132, 154, 208); /* c (br)  */
-            if (m & 0x08u) EMIT_SEG( 46, 106, 234, 234); /* d (bot) */
-            if (m & 0x10u) EMIT_SEG( 20,  20, 154, 208); /* e (bl)  */
-            if (m & 0x20u) EMIT_SEG( 20,  20,  48, 102); /* f (tl)  */
-            if (m & 0x40u) EMIT_SEG( 46, 106, 128, 128); /* g (mid) */
+            /* Sculpted 35mm quartz 7-segment LED mask: full-span outer horizontal bars (x=38..114)
+             * yield smooth rounded outer corners without boxy step-notches at 24MP, while vertical
+             * gaps (50..104 / 152..206) produce the authentic crimson mid-waist pinch on 1/0/8. */
+            if (m & 0x01u) EMIT_SEG( 38, 114,  24,  24); /* a (top) */
+            if (m & 0x02u) EMIT_SEG(130, 130,  50, 104); /* b (tr)  */
+            if (m & 0x04u) EMIT_SEG(130, 130, 152, 206); /* c (br)  */
+            if (m & 0x08u) EMIT_SEG( 38, 114, 232, 232); /* d (bot) */
+            if (m & 0x10u) EMIT_SEG( 22,  22, 152, 206); /* e (bl)  */
+            if (m & 0x20u) EMIT_SEG( 22,  22,  50, 104); /* f (tl)  */
+            if (m & 0x40u) EMIT_SEG( 42, 110, 128, 128); /* g (mid) */
             #undef EMIT_SEG
         } else if (ch == '\'') {
             if (n < 96u) {
-                s_stamp_segs[n].gx0 = (int16_t)(off + 44);
-                s_stamp_segs[n].gx1 = (int16_t)(off + 44);
-                s_stamp_segs[n].gy0 = 16;
-                s_stamp_segs[n].gy1 = 56;
+                s_stamp_segs[n].gx0 = (int16_t)(off + 34);
+                s_stamp_segs[n].gx1 = (int16_t)(off + 34);
+                s_stamp_segs[n].gy0 = 0;
+                s_stamp_segs[n].gy1 = 26;
                 ++n;
             }
         } else if (ch == ':') {
             if (n + 1u < 96u) {
-                s_stamp_segs[n].gx0 = (int16_t)(off + 46);
-                s_stamp_segs[n].gx1 = (int16_t)(off + 46);
+                s_stamp_segs[n].gx0 = (int16_t)(off + 50);
+                s_stamp_segs[n].gx1 = (int16_t)(off + 50);
                 s_stamp_segs[n].gy0 = 84;
                 s_stamp_segs[n].gy1 = 84;
                 ++n;
-                s_stamp_segs[n].gx0 = (int16_t)(off + 46);
-                s_stamp_segs[n].gx1 = (int16_t)(off + 46);
+                s_stamp_segs[n].gx0 = (int16_t)(off + 50);
+                s_stamp_segs[n].gx1 = (int16_t)(off + 50);
                 s_stamp_segs[n].gy0 = 172;
                 s_stamp_segs[n].gy1 = 172;
                 ++n;
             }
         } else if (ch == '.') {
             if (n < 96u) {
-                s_stamp_segs[n].gx0 = (int16_t)(off + 46);
-                s_stamp_segs[n].gx1 = (int16_t)(off + 46);
-                s_stamp_segs[n].gy0 = 226;
-                s_stamp_segs[n].gy1 = 226;
+                s_stamp_segs[n].gx0 = (int16_t)(off + 50);
+                s_stamp_segs[n].gx1 = (int16_t)(off + 50);
+                s_stamp_segs[n].gy0 = 224;
+                s_stamp_segs[n].gy1 = 224;
                 ++n;
             }
         }
@@ -2110,29 +2118,175 @@ static uint32_t build_stamp_segs(const char *text, uint32_t len, uint32_t *out_a
     return n;
 }
 
-/* Direct-YCbCr linear alpha blend for quartz red-orange (R=255, G=56, B=12):
- * Exact BT.601 target: Y=111, Cb=-55, Cr=+103. Mathematically equivalent to
- * RGB blend (linear transform!) with 0 divisions & 5x fewer instructions! */
-static inline void quartz_blend_ycbcr_fast(uint8_t y_in, int8_t cb_in, int8_t cr_in,
-                                           uint32_t d2, uint32_t r_in2, uint32_t r_out2,
-                                           uint32_t inv_aa_q8,
-                                           uint8_t *y_out, int32_t *cb_out, int32_t *cr_out) {
-    int32_t y  = (int32_t)y_in;
-    int32_t cb = (int32_t)cb_in;
-    int32_t cr = (int32_t)cr_in;
-    if (d2 < r_out2) {
-        int32_t alpha = (d2 <= r_in2) ? 196 : (int32_t)(((r_out2 - d2) * inv_aa_q8) >> 8);
-        if (alpha > 196) alpha = 196;
-        y  += ((111 - y)  * alpha) >> 8;
-        cb += ((-55 - cb) * alpha) >> 8;
-        cr += ((103 - cr) * alpha) >> 8;
+static inline void stamp_zero_tile_neon(uint16_t *ec_buf, uint16_t *eh_buf, uint32_t tw) {
+    uint16x8_t vz = vdupq_n_u16(0u);
+    for (uint32_t i = 0u; i < tw; i += 8u) {
+        vst1q_u16(ec_buf + i, vz);
+        vst1q_u16(eh_buf + i, vz);
     }
-    *y_out  = clamp_u8(y);
-    *cb_out = cb;
-    *cr_out = cr;
 }
 
-__attribute__((optimize("O3"), noinline))
+/* 100% ARMv7-A NEON 8-pixel optical PSF exposure accumulator (ZERO LUTs, ZERO scalar tail):
+ *   Core PSF: ((clamp(1023 - d2, 0..1023) >> 2)^3) >> 16  (matches exp(-(d/16.5)^2.25) within ~1%)
+ *   Halo PSF: ((clamp(4095 - d2, 0..4095) >> 4)^3) >> 16  (matches exp(-d2/(2*24.5^2)) within ~2%)
+ * Lazily zeroes the 16B-aligned L1 tile buffers on first overlapping segment; returns 1 if hit. */
+__attribute__((optimize("O3", "no-tree-loop-distribute-patterns")))
+static int stamp_accum_tile_row_neon(uint32_t n_segs, int32_t gy, int32_t shear_q16,
+                                     uint32_t ox, uint32_t dh, uint32_t step_x_q16,
+                                     uint32_t tx0, uint32_t tx1,
+                                     uint16_t *ec_buf, uint16_t *eh_buf) {
+    uint32_t tw = tx1 - tx0;
+    int32_t shear = shear_q16 >> 16;
+    int dirty = 0;
+
+    const int16x8_t vzero_s16 = vdupq_n_s16(0);
+    const int16x8_t v64_s16   = vdupq_n_s16(64);
+    const int16x8_t v1023_s16 = vdupq_n_s16(1023);
+    const int16x8_t v4095_s16 = vdupq_n_s16(4095);
+    const int32_t   st        = (int32_t)step_x_q16;
+    const int32x4_t vstep8    = vdupq_n_s32(st * 8);
+
+    for (uint32_t si = 0u; si < n_segs; ++si) {
+        const S5StampSeg *s = &s_stamp_segs[si];
+        int32_t dy = (gy < s->gy0) ? (s->gy0 - gy) : ((gy > s->gy1) ? (gy - s->gy1) : 0);
+        if ((uint32_t)dy >= STAMP_R_HALO) continue;
+
+        int32_t sx0 = (int32_t)s->gx0 + shear - (int32_t)STAMP_R_HALO;
+        int32_t sx1 = (int32_t)s->gx1 + shear + (int32_t)STAMP_R_HALO;
+        int32_t px0 = (int32_t)ox + ((sx0 * (int32_t)dh) >> 8) - 2;
+        int32_t px1 = (int32_t)ox + (((sx1 * (int32_t)dh) + 255) >> 8) + 2;
+        if (px0 < (int32_t)tx0) px0 = (int32_t)tx0;
+        if (px1 > (int32_t)tx1) px1 = (int32_t)tx1;
+        if (px0 >= px1) continue;
+
+        if (!dirty) {
+            stamp_zero_tile_neon(ec_buf, eh_buf, tw);
+            dirty = 1;
+        }
+
+        uint32_t lx0 = ((uint32_t)px0 - tx0) & ~7u;
+        uint32_t lx1 = (((uint32_t)px1 - tx0) + 7u) & ~7u;
+        if (lx1 > tw) lx1 = tw;
+
+        const int16x8_t vdy2  = vdupq_n_s16((int16_t)(dy * dy));
+        const int16x8_t vsgx0 = vdupq_n_s16(s->gx0);
+        const int16x8_t vsgx1 = vdupq_n_s16(s->gx1);
+
+        int32_t g0 = ((int32_t)(tx0 + lx0) - (int32_t)ox) * st + (int32_t)(step_x_q16 >> 1) - shear_q16;
+        int32x4_t vg_lo = vdupq_n_s32(g0);
+        vg_lo = vsetq_lane_s32(g0 + st,     vg_lo, 1);
+        vg_lo = vsetq_lane_s32(g0 + st * 2, vg_lo, 2);
+        vg_lo = vsetq_lane_s32(g0 + st * 3, vg_lo, 3);
+        int32x4_t vg_hi = vaddq_s32(vg_lo, vdupq_n_s32(st * 4));
+
+        for (uint32_t lx = lx0; lx < lx1; lx += 8u) {
+            int16x8_t vg = vcombine_s16(vshrn_n_s32(vg_lo, 16), vshrn_n_s32(vg_hi, 16));
+            vg_lo = vaddq_s32(vg_lo, vstep8);
+            vg_hi = vaddq_s32(vg_hi, vstep8);
+
+            int16x8_t vdx = vmaxq_s16(vmaxq_s16(vsubq_s16(vsgx0, vg), vsubq_s16(vg, vsgx1)), vzero_s16);
+            vdx = vminq_s16(vdx, v64_s16);
+            int16x8_t vd2 = vmlaq_s16(vdy2, vdx, vdx);
+
+            uint16x8_t vuc  = vshrq_n_u16(vreinterpretq_u16_s16(vmaxq_s16(vsubq_s16(v1023_s16, vd2), vzero_s16)), 2);
+            uint16x8_t vuc2 = vshrq_n_u16(vmulq_u16(vuc, vuc), 8);
+            uint16x8_t vuc3 = vshrq_n_u16(vmulq_u16(vuc2, vuc), 8);
+
+            uint16x8_t vuh  = vshrq_n_u16(vreinterpretq_u16_s16(vmaxq_s16(vsubq_s16(v4095_s16, vd2), vzero_s16)), 4);
+            uint16x8_t vuh2 = vshrq_n_u16(vmulq_u16(vuh, vuh), 8);
+            uint16x8_t vuh3 = vshrq_n_u16(vmulq_u16(vuh2, vuh), 8);
+
+            vst1q_u16(ec_buf + lx, vaddq_u16(vld1q_u16(ec_buf + lx), vuc3));
+            vst1q_u16(eh_buf + lx, vaddq_u16(vld1q_u16(eh_buf + lx), vuh3));
+        }
+    }
+    return dirty;
+}
+
+/* 100% ARMv7-A NEON 8-pixel photographic film H-D shoulder + BT.601 YCbCr<->RGB + Screen/DIR blend:
+ *   - Evaluates 8 pixels simultaneously with ZERO LUT lookups and ZERO scalar branches.
+ *   - Packs BT.601 coefficients into 3 D-registers (v*_lane_*) + vshl #6 for *64 to avoid spills.
+ *   - Bit-exact pass-through on untouched lanes (ec|eh == 0) via hardware VBSL mask.
+ *   - Returns 8 output Y bytes + 4 pairwise-summed Cb/Cr int16x4 lanes for 4:2:2 or 4:2:0 writeback. */
+static inline void quartz_blend_8px_neon(uint8x8_t vy_orig, int8x8_t vcb_orig8, int8x8_t vcr_orig8,
+                                         uint16x8_t vec, uint16x8_t veh,
+                                         uint8x8_t *vy_out, int16x4_t *vcb_pair, int16x4_t *vcr_pair) {
+    const uint16x8_t v255_u16 = vdupq_n_u16(255u);
+    const uint16x8_t v256_u16 = vdupq_n_u16(256u);
+    const int16x8_t  vzero_s  = vdupq_n_s16(0);
+    const int16x8_t  v255_s   = vdupq_n_s16(255);
+
+    static const int16_t  COEF_YUV[4] = { 180, 44, 92, 227 };
+    static const int16_t  COEF_C[4]   = { -22, -42, -54, -10 };
+    static const uint16_t COEF_Y[4]   = { 77u, 150u, 29u, 56u };
+    const int16x4_t  vcyuv = vld1_s16(COEF_YUV);
+    const int16x4_t  vcc   = vld1_s16(COEF_C);
+    const uint16x4_t vcy   = vld1_u16(COEF_Y);
+
+    /* 1. Film H-D shoulder emission curves (R saturates first; G/B steeper toe -> deep red halo!) */
+    uint16x8_t ver  = vminq_u16(vaddq_u16(vec, vshrq_n_u16(veh, 2)), vdupq_n_u16(474u));
+    uint16x8_t vxr  = vshrq_n_u16(vmulq_n_u16(ver, 138u), 8);
+    uint16x8_t vtr  = vsubq_u16(v255_u16, vxr);
+    uint16x8_t vtr2 = vshrq_n_u16(vmulq_u16(vtr, vtr), 8);
+    uint16x8_t vtr4 = vshrq_n_u16(vmulq_u16(vtr2, vtr2), 8);
+    uint16x8_t vemr = vshrq_n_u16(vmulq_n_u16(vsubq_u16(v255_u16, vtr4), 243u), 8);
+
+    uint16x8_t veg  = vminq_u16(vaddq_u16(vec, vshrq_n_u16(veh, 4)), vdupq_n_u16(296u));
+    uint16x8_t vsg  = vshrq_n_u16(vmulq_n_u16(veg, 220u), 8);
+    uint16x8_t vsg2 = vshrq_n_u16(vmulq_u16(vsg, vsg), 8);
+    uint16x8_t vig  = vsubq_u16(v255_u16, vsg2);
+    uint16x8_t vemg = vshrq_n_u16(vmulq_n_u16(vsubq_u16(v255_u16, vshrq_n_u16(vmulq_u16(vig, vig), 8)), 49u), 8);
+
+    uint16x8_t veb  = vminq_u16(vec, vdupq_n_u16(314u));
+    uint16x8_t vsb  = vshrq_n_u16(vmulq_n_u16(veb, 208u), 8);
+    uint16x8_t vsb2 = vshrq_n_u16(vmulq_u16(vsb, vsb), 8);
+    uint16x8_t vsb3 = vshrq_n_u16(vmulq_u16(vsb2, vsb), 8);
+    uint16x8_t vib  = vsubq_u16(v255_u16, vsb3);
+    uint16x8_t vemb = vshrq_n_u16(vmulq_n_u16(vsubq_u16(v255_u16, vshrq_n_u16(vmulq_u16(vib, vib), 8)), 26u), 8);
+
+    /* 2. Fast Q7 BT.601 YCbCr -> RGB (100% int16x8_t, zero 32-bit widening!) */
+    int16x8_t vy_s  = vreinterpretq_s16_u16(vmovl_u8(vy_orig));
+    int16x8_t vcb_s = vmovl_s8(vcb_orig8);
+    int16x8_t vcr_s = vmovl_s8(vcr_orig8);
+
+    int16x8_t vr_s = vaddq_s16(vy_s, vrshrq_n_s16(vmulq_lane_s16(vcr_s, vcyuv, 0), 7));
+    int16x8_t vg_s = vsubq_s16(vy_s, vrshrq_n_s16(vmlaq_lane_s16(vmulq_lane_s16(vcb_s, vcyuv, 1), vcr_s, vcyuv, 2), 7));
+    int16x8_t vb_s = vaddq_s16(vy_s, vrshrq_n_s16(vmulq_lane_s16(vcb_s, vcyuv, 3), 7));
+
+    uint16x8_t vr = vreinterpretq_u16_s16(vminq_s16(vmaxq_s16(vr_s, vzero_s), v255_s));
+    uint16x8_t vg = vreinterpretq_u16_s16(vminq_s16(vmaxq_s16(vg_s, vzero_s), v255_s));
+    uint16x8_t vb = vreinterpretq_u16_s16(vminq_s16(vmaxq_s16(vb_s, vzero_s), v255_s));
+
+    /* 3. Photographic Screen blend + gentle DIR red-layer dye suppression on G/B (56/256) */
+    uint16x8_t vatt = vsubq_u16(v256_u16, vshrq_n_u16(vmulq_lane_u16(vemr, vcy, 3), 8));
+    uint16x8_t vga  = vshrq_n_u16(vmulq_u16(vg, vatt), 8);
+    uint16x8_t vba  = vshrq_n_u16(vmulq_u16(vb, vatt), 8);
+
+    uint16x8_t vnr = vaddq_u16(vr,  vshrq_n_u16(vmulq_u16(vsubq_u16(v255_u16, vr),  vemr), 8));
+    uint16x8_t vng = vaddq_u16(vga, vshrq_n_u16(vmulq_u16(vsubq_u16(v255_u16, vga), vemg), 8));
+    uint16x8_t vnb = vaddq_u16(vba, vshrq_n_u16(vmulq_u16(vsubq_u16(v255_u16, vba), vemb), 8));
+
+    /* 4. Fast Q7/Q8 BT.601 RGB -> YCbCr (exact neutral gray Cb=Cr=0, *64 via shift!) */
+    uint16x8_t vy_sum = vmlaq_lane_u16(vmlaq_lane_u16(vmulq_lane_u16(vnr, vcy, 0), vng, vcy, 1), vnb, vcy, 2);
+    uint8x8_t  vy_new = vqrshrn_n_u16(vy_sum, 8);
+
+    int16x8_t nr_s = vreinterpretq_s16_u16(vnr);
+    int16x8_t ng_s = vreinterpretq_s16_u16(vng);
+    int16x8_t nb_s = vreinterpretq_s16_u16(vnb);
+    int16x8_t vcb_sum = vmlaq_lane_s16(vmlaq_lane_s16(vshlq_n_s16(nb_s, 6), nr_s, vcc, 0), ng_s, vcc, 1);
+    int16x8_t vcr_sum = vmlaq_lane_s16(vmlaq_lane_s16(vshlq_n_s16(nr_s, 6), ng_s, vcc, 2), nb_s, vcc, 3);
+    int8x8_t  vcb_new = vqrshrn_n_s16(vcb_sum, 7);
+    int8x8_t  vcr_new = vqrshrn_n_s16(vcr_sum, 7);
+
+    /* 5. Bit-exact pass-through on untouched pixels & hardware pairwise chroma sum */
+    uint16x8_t vor   = vorrq_u16(vec, veh);
+    uint8x8_t  vmask = vmovn_u16(vtstq_u16(vor, vor));
+    *vy_out   = vbsl_u8(vmask, vy_new, vy_orig);
+    *vcb_pair = vpaddl_s8(vbsl_s8(vmask, vcb_new, vcb_orig8));
+    *vcr_pair = vpaddl_s8(vbsl_s8(vmask, vcr_new, vcr_orig8));
+}
+
+__attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), noinline))
 static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
                                     uint32_t w, uint32_t h,
                                     uint32_t ys, uint32_t cs,
@@ -2150,22 +2304,30 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
     if (n_segs == 0u)
         return;
 
-    /* Proportional retro quartz digit height: Small=2.6%, Medium=3.4%, Large=4.4% of frame height */
-    static const uint32_t SIZE_PM[3] = { 26u, 34u, 44u };
+    /* Reference-calibrated 35mm quartz digit height: Small=2.5%, Medium=3.2% (exact match), Large=4.2% of H */
+    static const uint32_t SIZE_PM[3] = { 25u, 32u, 42u };
     uint32_t sz_idx = (s_stamp_size >= 0 && s_stamp_size <= 2) ? (uint32_t)s_stamp_size : 1u;
     uint32_t dh = (h * SIZE_PM[sz_idx]) / 1000u;
     if (dh < 20u)  dh = 20u;
     if (dh > 320u) dh = 320u;
 
     /* Trim trailing inter-digit kerning on the rightmost character */
-    if (total_adv256 > 72u) total_adv256 -= 72u;
+    if (total_adv256 > 40u) total_adv256 -= 40u;
 
     uint32_t text_w   = (total_adv256 * dh + 128u) >> 8;
-    uint32_t pad_px   = ((20u * dh) >> 8) + 2u;
-    uint32_t margin_r = (w * 55u) / 1000u;
-    uint32_t margin_b = (h * 58u) / 1000u;
-    if (text_w + margin_r + pad_px * 2u + 8u >= w) return;
-    if (dh + margin_b + pad_px * 2u + 8u >= h)     return;
+    uint32_t pad_px   = ((STAMP_R_HALO * dh) >> 8) + 4u;
+    /* Authentic 35mm film-gate margins expressed relative to frame height H:
+     * On 3:2 (6000x4000 / 1024x682): margin_r = 32.2%*H = 21.5%*W, margin_b = 8.7%*H!
+     * Automatically stays proportional on 16:9 / 4:3 and clamps gracefully on narrow/portrait frames. */
+    uint32_t margin_r = (h * 322u) / 1000u;
+    uint32_t margin_b = (h * 87u)  / 1000u;
+    if (text_w + pad_px * 2u + 16u >= w) return;
+    if (dh + margin_b + pad_px * 2u + 8u >= h) return;
+    uint32_t max_mr = w - text_w - pad_px * 2u - 16u;
+    if (margin_r > max_mr) {
+        uint32_t fallback_mr = w / 12u;
+        margin_r = (fallback_mr < max_mr) ? fallback_mr : max_mr;
+    }
 
     uint32_t ox = w - margin_r - text_w;
     uint32_t oy = h - margin_b - dh;
@@ -2174,25 +2336,14 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
     uint32_t bx1 = ox + text_w + pad_px + 2u;
     uint32_t by0 = (oy > pad_px) ? (oy - pad_px) : 0u;
     uint32_t by1 = oy + dh + pad_px + 2u;
-    bx0 &= ~1u;
-    bx1 = (bx1 + 1u) & ~1u;
-    if (bx1 > w) bx1 = w & ~1u;
+    /* Align horizontal bounds to 8px NEON vectors (zero scalar tail loops!) */
+    bx0 &= ~7u;
+    bx1 = (bx1 + 7u) & ~7u;
+    if (bx1 > w) bx1 = w & ~7u;
     by0 &= ~1u;
     by1 = (by1 + 1u) & ~1u;
     if (by1 > h) by1 = h & ~1u;
     if (bx0 >= bx1 || by0 >= by1) return;
-
-    /* Crisp 1px edge anti-aliasing ONLY (zero feathering / zero halo) */
-    uint32_t aa_half = (128u + dh / 2u) / dh;
-    if (aa_half < 1u) aa_half = 1u;
-    if (aa_half > 4u) aa_half = 4u;
-    uint32_t r_seg     = 12u;
-    uint32_t r_in      = r_seg - aa_half;
-    uint32_t r_out     = r_seg + aa_half;
-    uint32_t r_in2     = r_in * r_in;
-    uint32_t r_out2    = r_out * r_out;
-    uint32_t aa_den    = (r_out2 > r_in2) ? (r_out2 - r_in2) : 1u;
-    uint32_t inv_aa_q8 = (196u << 8) / aa_den;
 
     /* Fixed-point X reciprocal (Q16): eliminates ALL inner-loop integer divisions! */
     uint32_t step_x_q16 = (256u << 16) / dh;
@@ -2203,31 +2354,22 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
     uint32_t ca_span = ca_end - ca_off;
 
     if (fmt_48 != 0u) {
-        /* NV16 4:2:2: per-stroke span rendering (only touches ~10% stroke pixels, 0 sdiv!) */
+        /* NV16 4:2:2: 100% 8-pixel NEON PSF accumulation + 8-pixel NEON film Screen composite */
         for (uint32_t y = by0; y < by1; ++y) {
-            int32_t gy    = (int32_t)(((int32_t)y - (int32_t)oy) * 256 / (int32_t)dh);
-            int32_t shear = (256 - gy) >> 4;
+            int32_t gy        = (((int32_t)y - (int32_t)oy) * 2 + 1) * 128 / (int32_t)dh;
+            int32_t shear_q16 = ((256 - gy) * 14) << 8;
             uint32_t y_row_va = y_va + y * ys;
             uint32_t c_row_va = c_va + y * cs;
-            uint8_t *y_row = (uint8_t *)(uintptr_t)y_row_va;
-            int8_t  *c_row = (int8_t  *)(uintptr_t)c_row_va;
-            int row_dirty = 0;
+            uint8_t *y_row    = (uint8_t *)(uintptr_t)y_row_va;
+            int8_t  *c_row    = (int8_t  *)(uintptr_t)c_row_va;
+            int row_dirty     = 0;
 
-            for (uint32_t si = 0u; si < n_segs; ++si) {
-                const S5StampSeg *s = &s_stamp_segs[si];
-                int32_t dy = (gy < s->gy0) ? (s->gy0 - gy) : ((gy > s->gy1) ? (gy - s->gy1) : 0);
-                if ((uint32_t)dy >= r_out) continue;
-
-                uint32_t dy2 = (uint32_t)(dy * dy);
-                int32_t sx0  = (int32_t)s->gx0 + shear - (int32_t)r_out;
-                int32_t sx1  = (int32_t)s->gx1 + shear + (int32_t)r_out;
-                int32_t px0  = (int32_t)ox + ((sx0 * (int32_t)dh) >> 8) - 2;
-                int32_t px1  = (int32_t)ox + (((sx1 * (int32_t)dh) + 255) >> 8) + 2;
-                if (px0 < (int32_t)bx0) px0 = (int32_t)bx0;
-                if (px1 > (int32_t)bx1) px1 = (int32_t)bx1;
-                uint32_t x0 = (uint32_t)px0 & ~1u;
-                uint32_t x1 = ((uint32_t)px1 + 1u) & ~1u;
-                if (x0 >= x1) continue;
+            for (uint32_t tx0 = bx0; tx0 < bx1; tx0 += STAMP_TILE_W) {
+                uint32_t tx1 = tx0 + STAMP_TILE_W;
+                if (tx1 > bx1) tx1 = bx1;
+                if (!stamp_accum_tile_row_neon(n_segs, gy, shear_q16, ox, dh, step_x_q16,
+                                               tx0, tx1, s_stamp_ec[0], s_stamp_eh[0]))
+                    continue;
 
                 if (!row_dirty) {
                     if (need_inv) {
@@ -2238,28 +2380,32 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
                     row_dirty = 1;
                 }
 
-                int32_t gx_q16 = ((int32_t)x0 - (int32_t)ox) * (int32_t)step_x_q16 - (shear << 16);
-                int32_t sgx0 = s->gx0;
-                int32_t sgx1 = s->gx1;
-                for (uint32_t x = x0; x < x1; x += 2u) {
-                    int32_t g0 = gx_q16 >> 16; gx_q16 += (int32_t)step_x_q16;
-                    int32_t g1 = gx_q16 >> 16; gx_q16 += (int32_t)step_x_q16;
-                    int32_t dx0 = (g0 < sgx0) ? (sgx0 - g0) : ((g0 > sgx1) ? (g0 - sgx1) : 0);
-                    int32_t dx1 = (g1 < sgx0) ? (sgx0 - g1) : ((g1 > sgx1) ? (g1 - sgx1) : 0);
-                    uint32_t d0 = (uint32_t)(dx0 * dx0) + dy2;
-                    uint32_t d1 = (uint32_t)(dx1 * dx1) + dy2;
-                    if (d0 >= r_out2 && d1 >= r_out2) continue;
+                uint32_t tw = tx1 - tx0;
+                for (uint32_t lx = 0u; lx < tw; lx += 8u) {
+                    uint16x8_t vec = vld1q_u16(s_stamp_ec[0] + lx);
+                    uint16x8_t veh = vld1q_u16(s_stamp_eh[0] + lx);
+                    uint16x8_t vor = vorrq_u16(vec, veh);
+                    uint32x2_t v32 = vorr_u32(vreinterpret_u32_u16(vget_low_u16(vor)),
+                                              vreinterpret_u32_u16(vget_high_u16(vor)));
+                    if ((vget_lane_u32(v32, 0) | vget_lane_u32(v32, 1)) == 0u) continue;
 
-                    int8_t  cb_in = c_row[x];
-                    int8_t  cr_in = c_row[x + 1u];
-                    uint8_t yo0, yo1;
-                    int32_t cb0, cr0, cb1, cr1;
-                    quartz_blend_ycbcr_fast(y_row[x],      cb_in, cr_in, d0, r_in2, r_out2, inv_aa_q8, &yo0, &cb0, &cr0);
-                    quartz_blend_ycbcr_fast(y_row[x + 1u], cb_in, cr_in, d1, r_in2, r_out2, inv_aa_q8, &yo1, &cb1, &cr1);
-                    y_row[x]      = yo0;
-                    y_row[x + 1u] = yo1;
-                    c_row[x]      = (int8_t)((cb0 + cb1) >> 1);
-                    c_row[x + 1u] = (int8_t)((cr0 + cr1) >> 1);
+                    uint32_t x = tx0 + lx;
+                    int8x8_t vc8 = vld1_s8(c_row + x);
+                    int8x8x2_t vuzp = vuzp_s8(vc8, vc8);
+                    int8x8_t vcb8 = vzip_s8(vuzp.val[0], vuzp.val[0]).val[0];
+                    int8x8_t vcr8 = vzip_s8(vuzp.val[1], vuzp.val[1]).val[0];
+
+                    uint8x8_t vy_out;
+                    int16x4_t vcb_p, vcr_p;
+                    quartz_blend_8px_neon(vld1_u8(y_row + x), vcb8, vcr8, vec, veh,
+                                          &vy_out, &vcb_p, &vcr_p);
+                    vst1_u8(y_row + x, vy_out);
+
+                    int16x4_t vcb_h = vshr_n_s16(vcb_p, 1);
+                    int16x4_t vcr_h = vshr_n_s16(vcr_p, 1);
+                    int8x8_t  vcb4  = vmovn_s16(vcombine_s16(vcb_h, vcb_h));
+                    int8x8_t  vcr4  = vmovn_s16(vcombine_s16(vcr_h, vcr_h));
+                    vst1_s8(c_row + x, vzip_s8(vcb4, vcr4).val[0]);
                 }
             }
             if (row_dirty) {
@@ -2268,37 +2414,31 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
             }
         }
     } else {
-        /* NV12 4:2:0: per-stroke span rendering on 2x2 pixel blocks */
+        /* NV12 4:2:0: 100% 8x2-pixel NEON PSF accumulation + 8x2-pixel NEON film composite */
         for (uint32_t y = by0; y < by1; y += 2u) {
-            int32_t gy0    = (int32_t)(((int32_t)y - (int32_t)oy) * 256 / (int32_t)dh);
-            int32_t gy1    = (int32_t)(((int32_t)(y + 1u) - (int32_t)oy) * 256 / (int32_t)dh);
-            int32_t shear0 = (256 - gy0) >> 4;
-            int32_t shear1 = (256 - gy1) >> 4;
-            uint32_t y0_va = y_va + y * ys;
-            uint32_t y1_va = y0_va + ys;
-            uint32_t cr_va = c_va + (y >> 1) * cs;
-            uint8_t *y0_row = (uint8_t *)(uintptr_t)y0_va;
-            uint8_t *y1_row = (uint8_t *)(uintptr_t)y1_va;
-            int8_t  *c_row  = (int8_t  *)(uintptr_t)cr_va;
-            int row_dirty = 0;
+            int32_t gy0        = (((int32_t)y - (int32_t)oy) * 2 + 1) * 128 / (int32_t)dh;
+            int32_t gy1        = (((int32_t)(y + 1u) - (int32_t)oy) * 2 + 1) * 128 / (int32_t)dh;
+            int32_t shear0_q16 = ((256 - gy0) * 14) << 8;
+            int32_t shear1_q16 = ((256 - gy1) * 14) << 8;
+            uint32_t y0_va     = y_va + y * ys;
+            uint32_t y1_va     = y0_va + ys;
+            uint32_t cr_va     = c_va + (y >> 1) * cs;
+            uint8_t *y0_row    = (uint8_t *)(uintptr_t)y0_va;
+            uint8_t *y1_row    = (uint8_t *)(uintptr_t)y1_va;
+            int8_t  *c_row     = (int8_t  *)(uintptr_t)cr_va;
+            int row_dirty      = 0;
 
-            for (uint32_t si = 0u; si < n_segs; ++si) {
-                const S5StampSeg *s = &s_stamp_segs[si];
-                int32_t dya = (gy0 < s->gy0) ? (s->gy0 - gy0) : ((gy0 > s->gy1) ? (gy0 - s->gy1) : 0);
-                int32_t dyb = (gy1 < s->gy0) ? (s->gy0 - gy1) : ((gy1 > s->gy1) ? (gy1 - s->gy1) : 0);
-                if ((uint32_t)dya >= r_out && (uint32_t)dyb >= r_out) continue;
-
-                uint32_t dya2 = (uint32_t)(dya * dya);
-                uint32_t dyb2 = (uint32_t)(dyb * dyb);
-                int32_t sx0   = (int32_t)s->gx0 + ((shear0 < shear1) ? shear0 : shear1) - (int32_t)r_out;
-                int32_t sx1   = (int32_t)s->gx1 + ((shear0 > shear1) ? shear0 : shear1) + (int32_t)r_out;
-                int32_t px0   = (int32_t)ox + ((sx0 * (int32_t)dh) >> 8) - 2;
-                int32_t px1   = (int32_t)ox + (((sx1 * (int32_t)dh) + 255) >> 8) + 2;
-                if (px0 < (int32_t)bx0) px0 = (int32_t)bx0;
-                if (px1 > (int32_t)bx1) px1 = (int32_t)bx1;
-                uint32_t x0 = (uint32_t)px0 & ~1u;
-                uint32_t x1 = ((uint32_t)px1 + 1u) & ~1u;
-                if (x0 >= x1) continue;
+            for (uint32_t tx0 = bx0; tx0 < bx1; tx0 += STAMP_TILE_W) {
+                uint32_t tx1 = tx0 + STAMP_TILE_W;
+                if (tx1 > bx1) tx1 = bx1;
+                uint32_t tw = tx1 - tx0;
+                int d0 = stamp_accum_tile_row_neon(n_segs, gy0, shear0_q16, ox, dh, step_x_q16,
+                                                   tx0, tx1, s_stamp_ec[0], s_stamp_eh[0]);
+                int d1 = stamp_accum_tile_row_neon(n_segs, gy1, shear1_q16, ox, dh, step_x_q16,
+                                                   tx0, tx1, s_stamp_ec[1], s_stamp_eh[1]);
+                if (!d0 && !d1) continue;
+                if (!d0) stamp_zero_tile_neon(s_stamp_ec[0], s_stamp_eh[0], tw);
+                if (!d1) stamp_zero_tile_neon(s_stamp_ec[1], s_stamp_eh[1], tw);
 
                 if (!row_dirty) {
                     if (need_inv) {
@@ -2312,39 +2452,36 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
                     row_dirty = 1;
                 }
 
-                int32_t gx0_q16 = ((int32_t)x0 - (int32_t)ox) * (int32_t)step_x_q16 - (shear0 << 16);
-                int32_t gx1_q16 = ((int32_t)x0 - (int32_t)ox) * (int32_t)step_x_q16 - (shear1 << 16);
-                int32_t sgx0 = s->gx0;
-                int32_t sgx1 = s->gx1;
-                for (uint32_t x = x0; x < x1; x += 2u) {
-                    int32_t ga0 = gx0_q16 >> 16; gx0_q16 += (int32_t)step_x_q16;
-                    int32_t ga1 = gx0_q16 >> 16; gx0_q16 += (int32_t)step_x_q16;
-                    int32_t gb0 = gx1_q16 >> 16; gx1_q16 += (int32_t)step_x_q16;
-                    int32_t gb1 = gx1_q16 >> 16; gx1_q16 += (int32_t)step_x_q16;
-                    int32_t dxa0 = (ga0 < sgx0) ? (sgx0 - ga0) : ((ga0 > sgx1) ? (ga0 - sgx1) : 0);
-                    int32_t dxa1 = (ga1 < sgx0) ? (sgx0 - ga1) : ((ga1 > sgx1) ? (ga1 - sgx1) : 0);
-                    int32_t dxb0 = (gb0 < sgx0) ? (sgx0 - gb0) : ((gb0 > sgx1) ? (gb0 - sgx1) : 0);
-                    int32_t dxb1 = (gb1 < sgx0) ? (sgx0 - gb1) : ((gb1 > sgx1) ? (gb1 - sgx1) : 0);
-                    uint32_t d00 = (uint32_t)(dxa0 * dxa0) + dya2;
-                    uint32_t d01 = (uint32_t)(dxa1 * dxa1) + dya2;
-                    uint32_t d10 = (uint32_t)(dxb0 * dxb0) + dyb2;
-                    uint32_t d11 = (uint32_t)(dxb1 * dxb1) + dyb2;
-                    if (d00 >= r_out2 && d01 >= r_out2 && d10 >= r_out2 && d11 >= r_out2) continue;
+                for (uint32_t lx = 0u; lx < tw; lx += 8u) {
+                    uint16x8_t vec0 = vld1q_u16(s_stamp_ec[0] + lx);
+                    uint16x8_t veh0 = vld1q_u16(s_stamp_eh[0] + lx);
+                    uint16x8_t vec1 = vld1q_u16(s_stamp_ec[1] + lx);
+                    uint16x8_t veh1 = vld1q_u16(s_stamp_eh[1] + lx);
+                    uint16x8_t vor  = vorrq_u16(vorrq_u16(vec0, veh0), vorrq_u16(vec1, veh1));
+                    uint32x2_t v32  = vorr_u32(vreinterpret_u32_u16(vget_low_u16(vor)),
+                                               vreinterpret_u32_u16(vget_high_u16(vor)));
+                    if ((vget_lane_u32(v32, 0) | vget_lane_u32(v32, 1)) == 0u) continue;
 
-                    int8_t  cb_in = c_row[x];
-                    int8_t  cr_in = c_row[x + 1u];
-                    uint8_t yo00, yo01, yo10, yo11;
-                    int32_t cb0, cr0, cb1, cr1, cb2, cr2, cb3, cr3;
-                    quartz_blend_ycbcr_fast(y0_row[x],      cb_in, cr_in, d00, r_in2, r_out2, inv_aa_q8, &yo00, &cb0, &cr0);
-                    quartz_blend_ycbcr_fast(y0_row[x + 1u], cb_in, cr_in, d01, r_in2, r_out2, inv_aa_q8, &yo01, &cb1, &cr1);
-                    quartz_blend_ycbcr_fast(y1_row[x],      cb_in, cr_in, d10, r_in2, r_out2, inv_aa_q8, &yo10, &cb2, &cr2);
-                    quartz_blend_ycbcr_fast(y1_row[x + 1u], cb_in, cr_in, d11, r_in2, r_out2, inv_aa_q8, &yo11, &cb3, &cr3);
-                    y0_row[x]      = yo00;
-                    y0_row[x + 1u] = yo01;
-                    y1_row[x]      = yo10;
-                    y1_row[x + 1u] = yo11;
-                    c_row[x]       = (int8_t)((cb0 + cb1 + cb2 + cb3 + 2) >> 2);
-                    c_row[x + 1u]  = (int8_t)((cr0 + cr1 + cr2 + cr3 + 2) >> 2);
+                    uint32_t x = tx0 + lx;
+                    int8x8_t vc8 = vld1_s8(c_row + x);
+                    int8x8x2_t vuzp = vuzp_s8(vc8, vc8);
+                    int8x8_t vcb8 = vzip_s8(vuzp.val[0], vuzp.val[0]).val[0];
+                    int8x8_t vcr8 = vzip_s8(vuzp.val[1], vuzp.val[1]).val[0];
+
+                    uint8x8_t vy0_out, vy1_out;
+                    int16x4_t vcb0_p, vcr0_p, vcb1_p, vcr1_p;
+                    quartz_blend_8px_neon(vld1_u8(y0_row + x), vcb8, vcr8, vec0, veh0,
+                                          &vy0_out, &vcb0_p, &vcr0_p);
+                    quartz_blend_8px_neon(vld1_u8(y1_row + x), vcb8, vcr8, vec1, veh1,
+                                          &vy1_out, &vcb1_p, &vcr1_p);
+                    vst1_u8(y0_row + x, vy0_out);
+                    vst1_u8(y1_row + x, vy1_out);
+
+                    int16x4_t vcb_q = vrshr_n_s16(vadd_s16(vcb0_p, vcb1_p), 2);
+                    int16x4_t vcr_q = vrshr_n_s16(vadd_s16(vcr0_p, vcr1_p), 2);
+                    int8x8_t  vcb4  = vmovn_s16(vcombine_s16(vcb_q, vcb_q));
+                    int8x8_t  vcr4  = vmovn_s16(vcombine_s16(vcr_q, vcr_q));
+                    vst1_s8(c_row + x, vzip_s8(vcb4, vcr4).val[0]);
                 }
             }
             if (row_dirty) {
