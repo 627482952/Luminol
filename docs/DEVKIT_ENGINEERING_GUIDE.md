@@ -29,7 +29,7 @@
 | `0x071C0000..0x071FFFFF` | 256 KB | **DevLink 暂存区** (`devlink_stage`) | 专供 USB-C PTP 热加载 `.s5p` 与流式文件写入分块 |
 | `0x07200000..0x07201FFF` | 8 KB | Core 持久化状态区 (`S5_APP_STATE_ADDR`) | `+0x0000`: **`S5HeapPersistRec` (`"S5HP"` 官方 DRAM 句柄热重启防泄漏守卫)** |
 | `0x07202000..0x07203FFF` | 8 KB | **持久暂存区** (`S5BootGuard` + 4 KB 环形日志) | 替代旧文档错误的 `0x0F300000`！连续崩溃 2 次自动熔断入 `safe_mode` |
-| `0x07204000..0x07204FFF` | 4 KB | Low-VA 动态 Hook 蹦床池 | 128 槽 × 32 B（`2 × S5_HOOK_MAX_NODES`），服务 `03_program` / `05_postboot1` |
+| `0x07204000..0x07204FFF` | 4 KB | Low-VA 动态 Hook 蹦床池 | 128 槽 × 32 B（匹配 `S5_HOOK_MAX_SITES = 128`），服务 `03_program` / `05_postboot1` |
 | `0x07205000..0x07266FFF` | 392 KB | **Plugin Arena 0** 主竞技场（3 段合计 **`1,012 KB`**） | Best-Fit + 卸载立即合并，128 B 对齐，最多 16 个插件，零重刷 NAND |
 | `0x879F7900..0x879FB8FF` | 16 KB | High-VA 动态 Hook 蹦床池 | 借用 `07_postboot3` 尾部空洞（NAND 0 字节改动） |
 | `0x079FC000..0x07EE6FFF` | 4.92 MB | `s5_heap` **PB3 尾洞兜底池** | 仅在 QEMU `-M none` 或官方 1.75 GiB 池未就绪时由 `s5_heap` 自动接管（守卫 `0x07707000 == "LOAD"`） |
