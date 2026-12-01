@@ -46,6 +46,10 @@ VA_LV_HLG_CALL = 0x066AE702
 VA_LV_STYLE_CALL = 0x066AE7C4
 VA_LV_APPLY_CALL = 0x066AE7DC
 VA_LV_LUT_APPLY = 0x066AE6BC
+VA_DAG_BUILD_NORMAL = 0x065406CA
+VA_DAG_BUILD_ALT = 0x065406A4
+VA_DAG_FN_NORMAL = 0x0653F322
+VA_DAG_FN_ALT = 0x0653FD8C
 ADDR_LIVE_CLOCK = 0x08AA047A  # Verified 0x06795EBE: u16 year, u8 mon,day,hr,min,sec
 
 
@@ -176,13 +180,14 @@ def nv16_to_pil(y_bytes: bytes, c_bytes: bytes, w: int, h: int, scale: int = 2) 
 def make_cdu_param(
     y_addr: int, c_addr: int, w: int, h: int, fmt_48: int = 1, packed: int = 0,
     stride: int | None = None, ch: int = 0, is_est: bool = False,
+    size_limit_flag: int | None = None, max_bytes: int | None = None,
 ) -> bytes:
     """Build verified 0xD0-byte Panasonic CDU hardware JPEG encode param struct (0x068243C0).
 
     `stride` overrides the natural 128-byte aligned stride, e.g. 2x/3x for the row-decimated
     rate-control estimate pass the camera runs over the same buffer before a JPEG-only still.
     `is_est` sets the hardware estimate flags verified in 03_program.bin @ 0x0689011E/0x068245B0
-    (+0x58 = 1 dummy/bit-count mode, +0x74 = 0xFFFFFFFF)."""
+    (+0x58 = 1 size-limit/bit-count enable, +0x74 = 0xFFFFFFFF unlimited dummy bitstream)."""
     p = bytearray(0xD0)
     if stride is None:
         stride = (w + 127) & ~127
@@ -200,6 +205,10 @@ def make_cdu_param(
     if is_est:
         struct.pack_into("<I", p, 0x58, 1)           # CDU HW bit 19: estimate pass
         struct.pack_into("<I", p, 0x74, 0xFFFFFFFF)  # unlimited dummy bitstream
+    if size_limit_flag is not None:
+        struct.pack_into("<I", p, 0x58, size_limit_flag)
+    if max_bytes is not None:
+        struct.pack_into("<I", p, 0x74, max_bytes)
     return bytes(p)
 
 
@@ -333,6 +342,8 @@ def main() -> None:
         stock_hlg = prog_raw[VA_LV_HLG_CALL - 0x06280000:VA_LV_HLG_CALL - 0x06280000 + 4]
         stock_style = prog_raw[VA_LV_STYLE_CALL - 0x06280000:VA_LV_STYLE_CALL - 0x06280000 + 4]
         stock_apply = prog_raw[VA_LV_APPLY_CALL - 0x06280000:VA_LV_APPLY_CALL - 0x06280000 + 4]
+        stock_dag_norm = prog_raw[VA_DAG_BUILD_NORMAL - 0x06280000:VA_DAG_BUILD_NORMAL - 0x06280000 + 4]
+        stock_dag_alt = prog_raw[VA_DAG_BUILD_ALT - 0x06280000:VA_DAG_BUILD_ALT - 0x06280000 + 4]
 
         y_in_path = td_path / "orig_y.bin"
         c_in_path = td_path / "orig_c.bin"
@@ -365,9 +376,11 @@ def main() -> None:
             w: int = W, hgt: int = H, site: int = VA_CDU_A, fmt_48: int = 1,
             stride: int | None = None, ch: int = 0, is_est: bool = False,
             y_addr: int = Y_ADDR, c_addr: int = C_ADDR, read_back: bool = True,
+            size_limit_flag: int | None = None, max_bytes: int | None = None,
         ) -> tuple[bytes, bytes]:
             g.wmem(PARAM_ADDR, make_cdu_param(
-                y_addr, c_addr, w, hgt, fmt_48=fmt_48, stride=stride, ch=ch, is_est=is_est
+                y_addr, c_addr, w, hgt, fmt_48=fmt_48, stride=stride, ch=ch, is_est=is_est,
+                size_limit_flag=size_limit_flag, max_bytes=max_bytes,
             ))
             g.bp(site + 4)
             _, rv = vq.run_thumb(g, site, 0x0A002FF0, {site + 4}, h, r0=PARAM_ADDR)
@@ -536,16 +549,18 @@ def main() -> None:
             key(b0=K_SET)
             assert "A:\\LUT17.LOG" in sd, f"Manual export LUT17.LOG failed! files={list(sd.keys())}"
             log_txt = sd["A:\\LUT17.LOG"].decode("utf-8", errors="replace")
-            assert "baked=1" in log_txt and f"{W}x{H}" in log_txt, f"Unexpected LUT17.LOG:\n{log_txt}"
+            assert "baked=1" in log_txt and "DAG=11" in log_txt and f"{W}x{H}" in log_txt, f"Unexpected LUT17.LOG:\n{log_txt}"
 
-            # Atomic core_shutdown() restores ALL 5 hooks (CDU A/B + LV HLG/style/apply BLs) to exact stock bytes!
+            # Atomic core_shutdown() restores ALL 7 hooks (CDU A/B + DAG norm/alt + LV HLG/style/apply BLs) to exact stock bytes!
             _, rem = vq.run_thumb(g, core_shutdown_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert rem == 0
             assert g.rmem(VA_CDU_A, 4) == stock_a and g.rmem(VA_CDU_B, 4) == stock_b
+            assert g.rmem(VA_DAG_BUILD_NORMAL, 4) == stock_dag_norm
+            assert g.rmem(VA_DAG_BUILD_ALT, 4) == stock_dag_alt
             assert g.rmem(VA_LV_HLG_CALL, 4) == stock_hlg
             assert g.rmem(VA_LV_STYLE_CALL, 4) == stock_style
             assert g.rmem(VA_LV_APPLY_CALL, 4) == stock_apply
-            print(f"[PASS] QEMU Test 4 (CRC32 Reject + B:\\ NV12 B&W max_chroma={max_bw_chroma} + Manual LUT17.LOG + Atomic Restore A/B/LV3): 100% PASS!")
+            print(f"[PASS] QEMU Test 4 (CRC32 Reject + B:\\ NV12 B&W max_chroma={max_bw_chroma} + Manual LUT17.LOG + Atomic Restore A/B/DAG2/LV3): 100% PASS!")
         finally:
             qb.__exit__(None, None, None)
 
@@ -599,9 +614,10 @@ def main() -> None:
             for fmt_idx in (1, 2, 3):
                 g.wmem(Y_ADDR + (H - 130) * W, bytes(130 * W))
                 g.wmem(C_ADDR + (H - 130) * W, bytes(130 * W))
-                # Pass a tiny 640x480 dummy shot first to clear Pass-2 dedup cleanly!
-                run_shot(qb, g, h, w=640, hgt=480, site=VA_CDU_B)
                 dy, dc = run_shot(qb, g, h, site=VA_CDU_B)
+                # Pass-2 retry in standalone stamp-only mode (!do_lut && do_stamp) must NOT double-stamp!
+                dy2, dc2 = run_shot(qb, g, h, site=VA_CDU_B)
+                assert dy2 == dy and dc2 == dc, f"Standalone stamp-only fmt={fmt_idx} double-stamped on Pass-2 retry!"
                 # Verify standalone stamp ran even with LUT OFF!
                 d_red = 0
                 for row in range(H - 120, H):
@@ -743,25 +759,66 @@ def main() -> None:
             assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (1, 1, 1)
             assert lv_calls[-1]["force_dirty"] == b"\x01\x01", "Deferred dirty LUT must force-push once suppression clears!"
 
-            # 7E. Playback mode (0x08AA0CA7 == 2) MUST pass stock args through untouched (zero double-LUT!)
+            # 7E. Playback / Auto Review HOLD (0x08AA0CA7 == 2):
+            #   - MUST restore stock slot1_ptr (never leak s_beef_act into Playback)
+            #   - MUST suppress V-Log View Assist (1, 1, 1) -> (0, 0, 0) while lut17 is baking JPEGs,
+            #     preventing V-Log Playback/Auto-Review double-LUT & zoom AVIO 3D-LUT thrashing!
             g.wmem(0x08AA0CA7, b"\x02")
             g.bp(VA_LV_APPLY_CALL + 4)
-            vq.run_thumb(g, VA_LV_APPLY_CALL, 0x0A002FF0, {VA_LV_APPLY_CALL + 4}, h, r0=0, r1=0, r2=0)
+            vq.run_thumb(g, VA_LV_APPLY_CALL, 0x0A002FF0, {VA_LV_APPLY_CALL + 4}, h, r0=1, r1=1, r2=1)
             g.unbp(VA_LV_APPLY_CALL + 4)
             assert len(lv_calls) == 6
             assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (0, 0, 0), (
-                f"Playback mode leaked LV override! got {lv_calls[-1]}"
+                f"Playback V-Log View Assist was not suppressed (would double-LUT & thrash zoom)! got {lv_calls[-1]}"
             )
-            # Return to Live View (disp_mode = 1) -> 0x066AE6EC immediately restores (1, 1, 1)!
+            assert lv_calls[-1]["slot1_ptr"] == STOCK_SLOT1_PTR, (
+                f"Playback did not restore stock slot1_ptr! got 0x{lv_calls[-1]['slot1_ptr']:08X}"
+            )
+            # Return to Live View (disp_mode = 1) -> 0x066AE6EC immediately restores (1, 1, 1) + force_dirty!
             g.wmem(0x08AA0CA7, b"\x01")
             vq.run_thumb(g, VA_LV_UPDATE_ALL, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert len(lv_calls) == 7
             assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (1, 1, 1)
+            assert lv_calls[-1]["force_dirty"] == b"\x01\x01", "Return from Playback should force-refresh LV LUT!"
+            assert lv_calls[-1]["slot1_ptr"] == beef_ptr
 
-            # 7F. Clean disable (toggle 取景ISP同步 OFF): restores slot_ptrs[1], keeps va_type intact before call, sets force_dirty!
+            # 7F. Suppressed disable (0x08AA45B5 == 1) -> recovery when suppression clears (s_lv_pending_disable)
+            #     On Standard style (0x00), real 0x066AE6EC branches to 0x066AE79A -> 0x066AE540(0, 0) + 0x066AE4FE(0, 0)
+            #     (bypassing 0x066AE7DC!), so lut17_lv_hlg_gate MUST have set force_dirty=(1,1) before 0x066AE540 runs!
+            VA_LV_LCD_SET = 0x066AE540
+            lcd_off_calls: list[dict] = []
+            def trace_lcd_set(gg: vq.GDB) -> None:
+                lcd_off_calls.append({
+                    "r0": gg.rreg(0),
+                    "r1": gg.rreg(1),
+                    "force_dirty": gg.rmem(0x08A9D471, 2),
+                    "slot1_ptr": struct.unpack("<I", gg.rmem(0x08A9D47C + 4, 4))[0],
+                })
+                gg.wmem(0x08A9D471, b"\x00\x00")
+                gg.wmem(0x08BDC310, struct.pack("<I", 1 if gg.rreg(1) else 0))
+                gg.wreg(15, gg.rreg(14) & ~1)
+            h[VA_LV_LCD_SET] = trace_lcd_set
+            g.bp(VA_LV_LCD_SET)
+
+            g.wmem(0x08AA45B5, b"\x01")
             for _ in range(4): key(b0=K_DOWN)  # row 1 -> row 5 (取景ISP同步)
+            key(b0=K_SET)                      # s_lv_sync = 0 while suppressed!
+            assert len(lv_calls) == 7 and len(lcd_off_calls) == 0, "Suppressed disable must defer HW call!"
+            assert struct.unpack("<I", g.rmem(0x08A9D47C + 4, 4))[0] == STOCK_SLOT1_PTR
+            g.wmem(0x08AA45B5, b"\x00")
+            vq.run_thumb(g, VA_LV_UPDATE_ALL, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert len(lcd_off_calls) == 1, f"Deferred disable on Standard style did not reach 0x066AE540! calls={lcd_off_calls}"
+            assert (lcd_off_calls[-1]["r0"], lcd_off_calls[-1]["r1"]) == (0, 0)
+            assert lcd_off_calls[-1]["force_dirty"] == b"\x01\x01", "Deferred disable recovery MUST set force_dirty!"
+            assert lcd_off_calls[-1]["slot1_ptr"] == STOCK_SLOT1_PTR
+            g.unbp(VA_LV_LCD_SET)
+            h.pop(VA_LV_LCD_SET, None)
+
+            # 7G. Direct non-suppressed enable -> clean disable: keeps va_type intact before call, sets force_dirty!
+            key(b0=K_SET)                      # s_lv_sync = 1
+            assert len(lv_calls) == 8 and (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (1, 1, 1)
             key(b0=K_SET)                      # s_lv_sync = 0
-            assert len(lv_calls) == 8
+            assert len(lv_calls) == 9
             assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (0, 0, 0)
             assert lv_calls[-1]["force_dirty"] == b"\x01\x01", "Disable MUST set force_dirty so HW actually turns off!"
             assert lv_calls[-1]["va_type"] == (1, 1), "Disable must NOT pre-zero va_type before lv_lut_apply(0,0,0)!"
@@ -770,7 +827,7 @@ def main() -> None:
             )
             print(
                 f"[PASS] QEMU Test 7 (Real 0x066AE6EC LV ISP Sync: ISO-clobber survival + HLG bypass + "
-                f"0x08AA45B5 deferral + Playback isolation + clean disable, beef=0x{beef_ptr:08X}): 100% PASS!"
+                f"0x08AA45B5 defer/disable recovery + Playback V-Log double-LUT suppression, beef=0x{beef_ptr:08X}): 100% PASS!"
             )
         finally:
             qb.__exit__(None, None, None)
@@ -938,6 +995,132 @@ def main() -> None:
             "k=2 MCU-8 up/down Bayer parity, 6000px stride=18048 tight-pack, CH0/CH1 burst interleave, NV12 st=7): 100% PASS!"
         )
 
+        # --- Scenario 9: Post-Capture Preview Race & Remaining Double-LUT Hardening ---
+        # Tests ALL 4 remaining double-LUT fixes verified in 03_program.bin:
+        #   9A. DAG serialization post-hooks (0x065406CA & 0x065406A4): serializes Resizer (kind=1)
+        #       ahead of CDU Estimate/Final (kind=4/5) on shared Main YUV (including Bank 1 alias)
+        #       while remaining strictly cycle-free when a Resizer already depends on CDU!
+        #   9B. 8-slot LRU s_prev same-channel eviction resistance: CH 0 Main Pass 1 -> CH 0 160x120
+        #       EXIF thumb -> CH 0 1920x1280 MPF preview -> CH 0 Shot 2 Pass 1 -> Shot 1/2 Pass 2!
+        #   9C. Size-limited non-estimate final retry (param+0x58==1, param+0x74==0x200000): skipped!
+        #   9D. Sequential different-step decimated estimates (k=3 then k=2) -> full pass: bit-exact!
+        qb, g, h, _ = boot_mode(1)  # 17^3 TealOrange + Bayer ON
+        try:
+            # 9A. DAG serialization post-hooks @ VA_DAG_BUILD_NORMAL & VA_DAG_BUILD_ALT
+            DAG_CTX = 0x0E010000
+            DAG_STAGES = 0x0E010100
+            DAG_DESCS = 0x0E012000
+            DAG_CNT_PTR = 0x0E013000
+
+            DESC_MAIN = DAG_DESCS + 0x000
+            DESC_EST  = DAG_DESCS + 0x100
+            DESC_MPF  = DAG_DESCS + 0x200
+
+            def build_mock_dag(gg: vq.GDB) -> None:
+                # Populate 3 YUV src_desc structs (+0x00 valid=1, +0x08 y_addr, +0x0C c_addr)
+                gg.wmem(DESC_MAIN, struct.pack("<IIII", 1, 0, 0x10000000, 0x10200000))
+                gg.wmem(DESC_EST,  struct.pack("<IIII", 1, 0, 0x90000000, 0x90200000))  # Bank 1 alias!
+                gg.wmem(DESC_MPF,  struct.pack("<IIII", 1, 0, 0x12000000, 0x12100000))
+                ctx_buf = bytearray(0x40)
+                struct.pack_into("<I", ctx_buf, 0x14, DAG_STAGES)
+                gg.wmem(DAG_CTX, bytes(ctx_buf))
+
+                stages = bytearray(6 * 0xE0)
+                def set_stage(idx: int, dep: int, kind: int, src_desc: int) -> None:
+                    base = idx * 0xE0
+                    struct.pack_into("<I", stages, base + 0x00, 1)
+                    struct.pack_into("<I", stages, base + 0x0C, dep)
+                    struct.pack_into("<I", stages, base + 0x10, kind)
+                    struct.pack_into("<I", stages, base + 0xCC, src_desc)
+
+                set_stage(0, 0,        0x0B, 0)          # ISP capture
+                set_stage(1, 1 << 0,   1,    DESC_MAIN)  # Auto Review Resizer (pristine Main YUV)
+                set_stage(2, 1 << 0,   4,    DESC_EST)   # CDU Main Estimate (races with Stage 1 & 3!)
+                set_stage(3, 1 << 0,   1,    DESC_MAIN)  # MPF Preview Resizer (0x0653F5BC race!)
+                set_stage(4, 1 << 2,   5,    DESC_MAIN)  # CDU Main Final (depends on Stage 2)
+                set_stage(5, 1 << 4,   1,    DESC_MAIN)  # Downstream Resizer depending on Stage 4 (cycle test!)
+                gg.wmem(DAG_STAGES, bytes(stages))
+                gg.wmem(DAG_CNT_PTR, struct.pack("<I", 6))
+                gg.wreg(15, gg.rreg(14) & ~1)
+
+            h[VA_DAG_FN_NORMAL] = build_mock_dag
+            h[VA_DAG_FN_ALT] = build_mock_dag
+            g.bp(VA_DAG_FN_NORMAL)
+            g.bp(VA_DAG_FN_ALT)
+
+            for dag_label, dag_call in (("normal 0x065406CA", VA_DAG_BUILD_NORMAL), ("alt 0x065406A4", VA_DAG_BUILD_ALT)):
+                g.bp(dag_call + 4)
+                vq.run_thumb(g, dag_call, 0x0A002FF0, {dag_call + 4}, h, r0=DAG_CTX, r1=DAG_CNT_PTR)
+                g.unbp(dag_call + 4)
+                deps = [struct.unpack("<I", g.rmem(DAG_STAGES + i * 0xE0 + 0x0C, 4))[0] for i in range(6)]
+                assert deps[2] == ((1 << 0) | (1 << 1) | (1 << 3)), (
+                    f"{dag_label}: CDU Est stage 2 dep_mask wrong: 0x{deps[2]:x} (expected 0x0b)"
+                )
+                assert deps[4] == ((1 << 2) | (1 << 1) | (1 << 3)), (
+                    f"{dag_label}: CDU Final stage 4 dep_mask wrong: 0x{deps[4]:x} (expected 0x0e)"
+                )
+                assert deps[3] == (1 << 0) and deps[5] == (1 << 4), (
+                    f"{dag_label}: Resizer dep_mask mutated unexpectedly: {deps}"
+                )
+                # Verify strict DAG acyclicity (Kahn topological sort must visit all 6 stages)
+                done_mask = 0
+                for _ in range(6):
+                    for i in range(6):
+                        if not (done_mask & (1 << i)) and (deps[i] & ~done_mask) == 0:
+                            done_mask |= (1 << i)
+                assert done_mask == 0x3F, f"{dag_label}: Cycle detected in DAG deps={deps}!"
+
+            # 9B. 8-slot LRU s_prev SAME-channel (CH 0) eviction resistance:
+            #     Shot 1 Pass 1 -> 160x120 EXIF thumb -> 1920x1280 MPF -> Shot 2 Pass 1 -> Shot 1 & 2 Pass 2!
+            YM_ADDR, CM_ADDR = 0x10800000, 0x10B00000  # 1920x1280 MPF buffer
+            YB_ADDR, CB_ADDR = 0x10400000, 0x10600000  # Shot 2 Main buffer
+            g.wmem(Y_ADDR, pre_y[:FW3 * 6]); g.wmem(C_ADDR, pre_c[:FW3 * 6])
+            g.wmem(YB_ADDR, pre_y[:FW3 * 6]); g.wmem(CB_ADDR, pre_c[:FW3 * 6])
+            run_shot(qb, g, h, w=FW3, hgt=est_h3_up, site=VA_CDU_B, stride=FW3 * step3, ch=0, is_est=True,
+                     y_addr=Y_ADDR, c_addr=C_ADDR, read_back=False)
+            # Same-channel EXIF thumb + MPF preview + Shot 2 estimate between Shot 1 Pass 1 and Pass 2!
+            run_shot(qb, g, h, w=160, hgt=120, site=VA_CDU_B, ch=0, read_back=False)
+            run_shot(qb, g, h, w=1920, hgt=1280, site=VA_CDU_B, ch=0,
+                     y_addr=YM_ADDR, c_addr=CM_ADDR, read_back=False)
+            run_shot(qb, g, h, w=FW3, hgt=est_h3_up, site=VA_CDU_B, stride=FW3 * step3, ch=0, is_est=True,
+                     y_addr=YB_ADDR, c_addr=CB_ADDR, read_back=False)
+            run_shot(qb, g, h, w=FW3, hgt=FH3, site=VA_CDU_B, ch=0, is_est=False,
+                     y_addr=Y_ADDR, c_addr=C_ADDR, read_back=False)
+            run_shot(qb, g, h, w=FW3, hgt=FH3, site=VA_CDU_B, ch=0, is_est=False,
+                     y_addr=YB_ADDR, c_addr=CB_ADDR, read_back=False)
+            assert g.rmem(Y_ADDR, FW3 * 6) == ref17_y[:FW3 * 6] and g.rmem(C_ADDR, FW3 * 6) == ref17_c[:FW3 * 6], \
+                "8-slot LRU CH 0 Shot 1 double-baked after same-channel EXIF thumb + MPF + Shot 2!"
+            assert g.rmem(YB_ADDR, FW3 * 6) == ref17_y[:FW3 * 6] and g.rmem(CB_ADDR, FW3 * 6) == ref17_c[:FW3 * 6], \
+                "8-slot LRU CH 0 Shot 2 corrupted!"
+
+            # 9C. Size-limited non-estimate final retry (param+0x58 == 1, param+0x74 == 0x200000):
+            #     Must NOT be misclassified as hw_is_est==1 and double-baked!
+            run_shot(qb, g, h, w=FW3, hgt=FH3, site=VA_CDU_B, ch=0, is_est=False,
+                     y_addr=Y_ADDR, c_addr=C_ADDR, read_back=False,
+                     size_limit_flag=1, max_bytes=0x00200000)
+            assert g.rmem(Y_ADDR, FW3 * 6) == ref17_y[:FW3 * 6] and g.rmem(C_ADDR, FW3 * 6) == ref17_c[:FW3 * 6], \
+                "Size-limited final retry (+0x58=1, +0x74=0x200000) falsely treated as hw_is_est and double-baked!"
+
+            # 9D. Sequential different-step decimated estimates (k=3 then k=2 on SAME buffer) -> full pass:
+            #     k=2 pass must skip untouched (st=7) so full pass produces bit-exact single-pass output!
+            g.wmem(Y_ADDR, pre_y[:FW3 * 12]); g.wmem(C_ADDR, pre_c[:FW3 * 12])
+            est_h2_on3 = ((FH3 // 2) + 7) & ~7
+            run_shot(qb, g, h, w=FW3, hgt=est_h3_up, site=VA_CDU_B, stride=FW3 * 3, ch=0, is_est=True,
+                     y_addr=Y_ADDR, c_addr=C_ADDR, read_back=False)
+            run_shot(qb, g, h, w=FW3, hgt=est_h2_on3, site=VA_CDU_B, stride=FW3 * 2, ch=0, is_est=True,
+                     y_addr=Y_ADDR, c_addr=C_ADDR, read_back=False)
+            run_shot(qb, g, h, w=FW3, hgt=FH3, site=VA_CDU_B, ch=0, is_est=False,
+                     y_addr=Y_ADDR, c_addr=C_ADDR, read_back=False)
+            assert g.rmem(Y_ADDR, FW3 * 12) == ref17_y[:FW3 * 12] and g.rmem(C_ADDR, FW3 * 12) == ref17_c[:FW3 * 12], \
+                "Different-step decimated estimates (k=3 -> k=2 -> full) double-baked common rows!"
+        finally:
+            qb.__exit__(None, None, None)
+
+        print(
+            "[PASS] QEMU Test 9 (DAG Serialization 0x065406CA/0x065406A4 + Cycle-Safety + "
+            "8-Slot LRU Same-CH Burst + Size-Limit Retry + Multi-Step Decimated Skip): 100% PASS!"
+        )
+
         # Save side-by-side comparison PNG (Original | 100% TealOrange 17^3+Bayer | 50% Strength)
         im_orig = nv16_to_pil(orig_y, orig_c, W, H, scale=2)
         im_100  = nv16_to_pil(to100_y, to100_c, W, H, scale=2)
@@ -948,7 +1131,7 @@ def main() -> None:
         cmp.paste(im_50, (im_orig.width * 2 + 16, 0))
         cmp_path = DEVKIT_ROOT / "out" / "lut17_qemu_compare.png"
         cmp.save(cmp_path)
-        print(f"[DONE] All 8/8 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
+        print(f"[DONE] All 9/9 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
 
 
 if __name__ == "__main__":
