@@ -1,0 +1,1727 @@
+/* Unified Flash Optimizer Plugin: flash.s5p (strict FAT32 8.3 name)
+ *
+ * Clean-slate Luminol relocatable plugin for Panasonic LUMIX DC-S5 (MC801 V2.90)
+ * integrating 4 flash modules strictly inside the plugin's own RWX arena & .bss:
+ *   1. TTL Flash Shutter-Lag Optimizer (huaimin233/DC-S5-Flash-Delay-Fix ADAPTIVE v4.5):
+ *      - Stock OFF / ADAPTIVE v4.5 (~19-35ms) / SAFE-SINGLE (~45-59ms) / STOCK-OPT (~80-95ms)
+ *      - Legacy / 3rd-party trigger compatibility toggle (bounce_report = 0 -> Dv = 0)
+ *   2. Sensor Frame-Rate Policy (FLASH120):
+ *      - Stock 60fps / Auto 120fps on flash (EVF120 or DFD120) / Always 120fps (EVF120 or DFD120)
+ *      - Tear-free 3-step 0xE000 staged hook @ 0x06805A5E + atomic TBL0/TBL18 updates
+ *   3. Manual-Flash Mechanical H-Burst Speed Fix (MBURST v1.4):
+ *      - Unlocks AF-S 3.55 -> ~6.66 fps & AF-C -> ~5 fps via 8 chained api->hook_bl() sites
+ *      - 5-condition hardware guard: 100% stock pass-through in TTL or flash OFF
+ *   4. Fn2 Ambient Exposure Live Preview (huaimin233/Panasonic-S5-flash-with-real-time-preview-):
+ *      - Dispatch hook @ 0x066B1244 via api->hook_inline()
+ *      - Settings packet hook @ 0x06805A4C via tear-free 3-step 0xE001 staged patch
+ *      - Zero touches to 20_osdover (0x0F000000..0x0F9FFFFF) or 0x8637xxxx code caves!
+ *   5. Full Power-Off Teardown (0x0644F9BE dram_sleep):
+ *      - Restores every raw mid-function patch & sensor table to 100% stock before LPDDR4 sleep
+ *        so Luminol warm-boot reload & SD removal stay 100% safe without pulling battery.
+ *
+ * SAFETY NOTICE: Disable TTL Delay Optimizer when shooting HSS (High-Speed Sync) to avoid overexposure!
+ */
+#include "s5_plugin_abi.h"
+
+#define FOURCC_FLSH                 0x48534C46u /* "FLSH" */
+
+/* ---- Shared firmware addresses (MC801 V2.90, verified 24/24 against 03_program.bin) ---- */
+#define VA_POWER_OFF_DRAM_SLEEP     0x0644F9BEu
+
+/* Module 1: TTL Flash Delay Optimizer */
+#define VA_TTL_MIN_CLAMP            0x064C9034u /* orig u16: 0xD200 (bhs) -> 0xE000 (b) */
+#define VA_TTL_SYNC_120             0x064C9080u /* orig u16: 0x2001 (kept stock!) */
+#define VA_TTL_CUSTOM_CBZ           0x064C90C8u /* orig u16: 0xB110 -> 0xBF00 (nop) */
+#define VA_TTL_PF_MOVW              0x064C90CAu /* orig u32: 0x1018F240 (movw r0, #280) */
+#define VA_TTL_SINGLE_CBZ           0x064C90EEu /* orig u16: 0xB100 -> 0xBF00 (nop) */
+#define VA_TTL_OUT6_ENTRY_BL        0x064C923Eu /* orig u32: 0xFACAF256 (bl 0x0671F7D6) */
+#define VA_TTL_DECIDE_BL            0x064C9254u /* orig u32: 0xFC5BF22D (bl 0x066F6B0E) */
+#define VA_TTL_OUT6_COMMIT_BL       0x064C9346u /* orig u32: 0xFBE2F22D (bl 0x066F6B0E) */
+#define VA_TTL_AE_READY_BL          0x064C93B6u /* orig u32: 0xFB4AF22D (bl 0x066F6A4E) */
+#define VA_TTL_AE_TIMEOUT           0x064C93C0u /* orig u16: 0xD900 (kept stock!) */
+#define VA_TTL_SUB3_SKIP            0x064C9604u /* orig u32: 0xE0CF2003 -> b.w ttl_stub_sub3 */
+#define VA_TTL_MERGE_OUT34          0x064C98F6u /* orig u16: 0xB138 -> 0xE007 */
+
+#define ADDR_SENSOR_MODE            0x08AAC218u /* +0: mode_req (u32), +4: mode_act (u32) */
+#define ADDR_SL_AE_BASE             0x08B44272u /* +0: sl_tv, +8: sl_av, +0x36: sl_sv */
+#define ADDR_ACT_AE_BASE            0x08B44746u /* +0: act_av, +4: act_tv, +6: act_sv */
+#define ADDR_FOCUS_DIST             0x08B46B54u /* u32 focus distance in mm */
+
+#define TTL_MODE_OFF                0
+#define TTL_MODE_ADAPTIVE           1
+#define TTL_MODE_SAFE_SINGLE        2
+#define TTL_MODE_STOCK_OPT          3
+
+#define TTL_DEFAULT_AMB_THRESH      38000u
+#define TTL_DEFAULT_BRIGHT_MIN      6u
+#define TTL_PF_LOW                  271u
+#define TTL_PF_MID                  192u
+#define TTL_PF_HIGH                 135u
+#define TTL_PF_FALLBACK             280u
+
+/* Module 2: FLASH120 / Sensor Frame-Rate Policy */
+#define VA_FLASH120_HOOK            0x06805A5Eu /* orig: 84 f8 a2 01 (strb.w r0, [r4, #0x1a2]) */
+#define VA_TBL0                     0x06FAF7F8u /* slot 0x00 LCD LiveView: 5 x u32 */
+#define VA_TBL18                    0x06FAF8E8u /* slot 0x12 AF/pre-shutter: 5 x u32 */
+#define ADDR_UI_FLASH_CMD           0x08CC1824u /* u16: low byte > 4 when external flash mounted & ON */
+#define ADDR_ARB_STATE              0x08AABA34u /* u32: 0 = arbitrator idle */
+#define ADDR_REQ_SLOTS              0x08AABA48u /* u32[20] sensor arbitration slots */
+#define ADDR_LIVE_FPS               0x08B44240u /* u32: 60 or 120 */
+
+#define FPS_MODE_STOCK60            0
+#define FPS_MODE_AUTO_EVF120        1
+#define FPS_MODE_AUTO_DFD120        2
+#define FPS_MODE_LOCK_EVF120        3
+#define FPS_MODE_LOCK_DFD120        4
+
+/* Module 3: MBURST v1.4 (Manual-Flash Mechanical H-Burst Speed Fix) */
+#define VA_MB_CAPMODE_1             0x06819028u /* bl 0x06844256 */
+#define VA_MB_CAPMODE_2             0x066A29B4u /* bl 0x06844256 */
+#define VA_MB_UPPER_GATE            0x066A28F0u /* bl 0x066B1816 */
+#define VA_MB_BURST_LV_GATE         0x067207F4u /* bl 0x06514008 */
+#define VA_MB_LV_GATE               0x06720C46u /* bl 0x06734A10 */
+#define VA_MB_OVERLAP_SKIP          0x067363DEu /* bl 0x06734A10 */
+#define VA_MB_SEQ_SKIP              0x066D1B92u /* bl 0x06734A10 */
+#define VA_MB_ARM_HOOK              0x06710F66u /* bl 0x067708C6 */
+
+#define ADDR_MB_FL_BASE             0x08B441ECu /* +0x22B mode(3=M), +0x231 done, +0x232 arm, +0x233 rdy, +0x597 exif */
+#define ADDR_MB_DIAG_HNDL           0x08C9AA98u /* u16 == 0x000C when external flash handle valid */
+#define ADDR_MB_FIRE_CFG            0x090C4B54u /* +0x18 u32 != 0 when M-mode fire pulse configured */
+#define FN_HW_TIMER                 0x066C19E3u /* uint32_t fn(void) 54/32 MHz hw timer */
+
+/* Module 4: Fn2 Ambient Exposure Live Preview */
+#define VA_FN2_DISPATCH_HOOK        0x066B1244u /* orig: 2d e9 fc 41 (push.w {r2-r8, lr}) */
+#define VA_FN2_SETTINGS_HOOK        0x06805A4Cu /* orig: 95 f8 84 0a (ldrb.w r0, [r5, #0xa84]) */
+#define VA_FN2_GATE6_GUARD          0x067833E6u /* orig: 2d e9 f0 41 */
+#define FN_FN2_PUBLISH              0x066B16B9u /* void fn(void) mark settings dirty & publish */
+
+#define ADDR_FN2_KEY                0x08AA82C2u /* u16: non-zero while Fn2 held */
+#define ADDR_FN2_SHUTTER            0x08AA819Cu /* u16: bit0 half-press, bit8 full-press */
+#define ADDR_FN2_DIALS              0x08AA81A2u /* 2 x u16: aperture & shutter dials */
+#define ADDR_FN2_FLASH_EN           0x08B44356u /* u8: settings application flash enable */
+#define ADDR_FN2_APPLIED_ISO        0x08B4436Cu /* u16: applied ISO */
+#define ADDR_FN2_PKT_BASE           0x08AC7FA8u /* settings packet buffer; +4 = mode (0x08AC7FAC) */
+#define ADDR_FN2_MAILBOX            0x08AC8F34u /* u8: bit0 mailbox pending */
+
+typedef uint32_t (*mb_fn4_t)(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3);
+typedef void     (*pwr_off_fn_t)(void);
+
+/* ============================================================================
+ * Persistent & Telemetry State (100% inside plugin .bss — zero 0x8637/0x0F writes)
+ * ============================================================================ */
+
+typedef struct {
+    uint16_t pf_pwr;          /* +0x00 MUST stay offset 0 for ttl_get_pf_pwr asm! */
+    uint8_t  skip_ae;         /* +0x02 */
+    uint8_t  tier;            /* +0x03: 0=BRIGHT,1=FAST-L,2=FAST-M,3=FAST-H,4=UNSTAB,5=HOT */
+    uint16_t last_amb_max;    /* +0x04 */
+    uint8_t  last_bright;     /* +0x06 */
+    uint8_t  bright_min;      /* +0x07 */
+    int16_t  last_live_sv;    /* +0x08 */
+    uint16_t amb_thresh;      /* +0x0A */
+    uint32_t hit_count;       /* +0x0C */
+    int16_t  last_act_av;     /* +0x10 */
+    int16_t  last_eff_R;      /* +0x12 */
+    uint32_t out6_hits;       /* +0x14 */
+    uint16_t last_dist_mm;    /* +0x18 */
+    int16_t  last_dv;         /* +0x1A */
+    uint8_t  last_bounce;     /* +0x1C: 0=DIRECT, 1=BOUNCE, 2=COMPAT */
+    uint8_t  bounce_report;   /* +0x1D: 1=enabled, 0=compat */
+    uint16_t reserved;        /* +0x1E */
+} TtlState;
+
+typedef struct {
+    uint32_t hits;
+    uint32_t last_ui_cmd;
+    uint32_t switches;
+    uint8_t  active;          /* 0=60fps, 1=120fps, 0xFF=init */
+    uint8_t  dfd120;          /* 0=EVF120, 1=DFD120 */
+    uint8_t  pending_nudge;
+    uint8_t  hook_installed;
+} Flash120State;
+
+typedef struct {
+    uint16_t upper_hits;
+    uint16_t burst_lv_hits;
+    uint16_t lv_hits;
+    uint16_t cap_hits;
+    uint16_t skip_hits;
+    uint16_t seq_hits;
+    uint32_t arm_hits;
+    uint32_t shot_count;
+    uint32_t ring_idx;
+    uint8_t  who_mask;
+    uint8_t  last_mode;
+    uint8_t  last_rdy;
+    uint8_t  last_arm_before;
+    uint8_t  hooks_installed;
+    uint8_t  pad[3];
+} MburstState;
+
+typedef struct {
+    uint8_t  prev_fn2;        /* +0x00 */
+    uint8_t  pad0[3];
+    uint8_t  phase;           /* 0=normal, 1=awaiting ambient, 2=ambient applied */
+    uint8_t  ticks;
+    uint16_t last_iso;
+    uint32_t tick_count;
+    uint32_t fn2_edges;
+    uint32_t half_presses;
+    uint32_t full_presses;
+    uint32_t publish_count;
+    uint32_t adj_tick;        /* tick_count of last dial/ISO adjustment */
+    uint32_t last_dials;      /* packed aperture|shutter dials */
+    uint16_t last_iso_sel;
+    uint16_t sender_state;    /* 0=idle, 1=seen, 2=overridden */
+    uint16_t last_orig_mode;
+    uint8_t  settings_hooked;
+    uint8_t  disp_hooked;
+} Fn2State;
+
+static const S5CoreApi *s_api = 0;
+
+/* Symbols referenced from Thumb-2 asm trampolines */
+static volatile TtlState s_ttl __asm__("s_ttl_sym") __attribute__((used));
+static void *s_next_fn2_disp __asm__("s_next_fn2_disp_sym") __attribute__((used)) = 0;
+
+static volatile Flash120State s_f120;
+static volatile MburstState   s_mb;
+static volatile Fn2State      s_fn2;
+
+/* User-configurable settings (0 = stock OFF, auto-persisted via Luminol UI KV) */
+static int32_t s_ttl_mode     = TTL_MODE_OFF;
+static int32_t s_ttl_compat   = 0; /* 0 = standard bounce report, 1 = legacy no-bounce */
+static int32_t s_ttl_fb_lock  = 0; /* 1 = lock ADAPTIVE fallback power to s_pf_fallback */
+static int32_t s_pf_fallback  = (int32_t)TTL_PF_FALLBACK; /* 280 (100..450): SAFE-SINGLE & fallback */
+static int32_t s_pf_low       = (int32_t)TTL_PF_LOW;      /* 271 (100..400): ADAPTIVE FAST-LOW */
+static int32_t s_pf_mid       = (int32_t)TTL_PF_MID;      /* 192 (80..320):  ADAPTIVE FAST-MID */
+static int32_t s_pf_high      = (int32_t)TTL_PF_HIGH;     /* 135 (60..280):  ADAPTIVE FAST-HIGH */
+static int32_t s_amb_thresh_k = (int32_t)(TTL_DEFAULT_AMB_THRESH / 1000u); /* 38 (10..60 k) */
+static int32_t s_bright_min   = (int32_t)TTL_DEFAULT_BRIGHT_MIN;           /* 6 (1..36 zones) */
+static int32_t s_fps_mode     = FPS_MODE_STOCK60;
+static int32_t s_mburst_en    = 0;
+static int32_t s_fn2_en       = 0;
+
+/* Hook handles */
+static S5HookId     s_id_pwr_off   = S5_HOOK_INVALID_ID;
+static pwr_off_fn_t s_next_pwr_off = 0;
+
+static S5HookId s_id_fn2_disp      = S5_HOOK_INVALID_ID;
+static S5HookId s_id_mb[8] = {
+    S5_HOOK_INVALID_ID, S5_HOOK_INVALID_ID, S5_HOOK_INVALID_ID, S5_HOOK_INVALID_ID,
+    S5_HOOK_INVALID_ID, S5_HOOK_INVALID_ID, S5_HOOK_INVALID_ID, S5_HOOK_INVALID_ID,
+};
+static mb_fn4_t s_next_mb[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+
+static uint32_t s_guard_err_mask = 0u; /* bit0=TTL, bit1=F120, bit2=MB, bit3=FN2 */
+static int32_t  s_hss_warned     = 0;
+static volatile uint8_t s_ttl_hw_fail = 0u; /* 0=OK, 1=G0(mode), 2=G1(ae), 3=TV, 4=SV */
+static volatile uint8_t s_mb_fail     = 0u; /* 0=OK, 1=OFF, 2=RDY0, 3=TTL, 4=HND, 5=CFG0 */
+
+/* ============================================================================
+ * Dual-Alias Memory & Thumb-2 Patching Primitives (Zero-FPU, 16-bit Alignment Safe)
+ * ============================================================================ */
+
+static inline uint16_t mem_read_u16(uint32_t va) {
+    return *(const volatile uint16_t *)(uintptr_t)(va & 0x7FFFFFFFu);
+}
+
+/* Always read 32-bit values via two 16-bit halfwords (safe for %4==2 Thumb-2 sites!) */
+static inline uint32_t mem_read_u32(uint32_t va) {
+    uint32_t lo = va & 0x7FFFFFFFu;
+    uint32_t hw1 = *(const volatile uint16_t *)(uintptr_t)lo;
+    uint32_t hw2 = *(const volatile uint16_t *)(uintptr_t)(lo + 2u);
+    return hw1 | (hw2 << 16);
+}
+
+static void mem_write_u16_dual(uint32_t va, uint16_t val) {
+    uint32_t lo = va & 0x7FFFFFFFu;
+    uint32_t hi = va | 0x80000000u;
+    *(volatile uint16_t *)(uintptr_t)lo = val;
+    if (s_api) s_api->dcache_clean_inv(lo, 2u);
+    *(volatile uint16_t *)(uintptr_t)hi = val;
+    if (s_api) s_api->icache_sync_smp(lo, 2u);
+}
+
+/* Always write 32-bit values via two 16-bit halfwords (strictly alignment-safe on 0x86xxxxxx!) */
+static void mem_write_u32_dual(uint32_t va, uint32_t val) {
+    uint32_t lo = va & 0x7FFFFFFFu;
+    uint32_t hi = va | 0x80000000u;
+    uint16_t hw1 = (uint16_t)(val & 0xFFFFu);
+    uint16_t hw2 = (uint16_t)(val >> 16);
+    *(volatile uint16_t *)(uintptr_t)lo        = hw1;
+    *(volatile uint16_t *)(uintptr_t)(lo + 2u) = hw2;
+    if (s_api) s_api->dcache_clean_inv(lo, 4u);
+    *(volatile uint16_t *)(uintptr_t)hi        = hw1;
+    *(volatile uint16_t *)(uintptr_t)(hi + 2u) = hw2;
+    if (s_api) s_api->icache_sync_smp(lo, 4u);
+}
+
+static uint32_t encode_thumb_branch(uint32_t src_va, uint32_t dst_va, int is_bl) {
+    uint32_t src = src_va & 0x7FFFFFFEu;
+    uint32_t dst = dst_va & 0x7FFFFFFEu;
+    int32_t delta = (int32_t)(dst - (src + 4u));
+    if (delta < -16777216 || delta > 16777214 || (delta & 1))
+        return 0u;
+    uint32_t u = (uint32_t)delta;
+    uint32_t s = (u >> 24) & 1u;
+    uint32_t i1 = (u >> 23) & 1u;
+    uint32_t i2 = (u >> 22) & 1u;
+    uint32_t imm10 = (u >> 12) & 0x3FFu;
+    uint32_t imm11 = (u >> 1) & 0x7FFu;
+    uint32_t j1 = ((i1 ^ 1u) & 1u) ^ s;
+    uint32_t j2 = ((i2 ^ 1u) & 1u) ^ s;
+    uint32_t hw1 = 0xF000u | (s << 10) | imm10;
+    uint32_t hw2 = (is_bl ? 0xD000u : 0x9000u) | (j1 << 13) | (j2 << 11) | imm11;
+    return hw1 | (hw2 << 16);
+}
+
+static uint32_t encode_movw_r0(uint16_t imm) {
+    uint32_t imm4 = (imm >> 12) & 0xFu;
+    uint32_t i    = (imm >> 11) & 1u;
+    uint32_t imm3 = (imm >> 8) & 0x7u;
+    uint32_t imm8 = imm & 0xFFu;
+    uint32_t hw1  = 0xF240u | (i << 10) | imm4;
+    uint32_t hw2  = (imm3 << 12) | imm8;
+    return hw1 | (hw2 << 16);
+}
+
+static int is_movw_r0(uint32_t insn) {
+    uint16_t hw1 = (uint16_t)(insn & 0xFFFFu);
+    uint16_t hw2 = (uint16_t)(insn >> 16);
+    return ((hw1 & 0xFBF0u) == 0xF240u) && ((hw2 & 0x8F00u) == 0x0000u);
+}
+
+/* Tear-free 3-step 16-bit staged Thumb-2 replacement (e.g., 0xE000 or 0xE001 bypass). */
+static int patch_staged_u32(
+    uint32_t va,
+    uint16_t stage_hw1,
+    uint16_t exp_hw1, uint16_t exp_hw2,
+    uint16_t alt_hw1, uint16_t alt_hw2,
+    uint16_t new_hw1, uint16_t new_hw2
+) {
+    uint32_t lo = va & 0x7FFFFFFFu;
+    uint16_t cur1 = *(const volatile uint16_t *)(uintptr_t)lo;
+    uint16_t cur2 = *(const volatile uint16_t *)(uintptr_t)(lo + 2u);
+
+    if (cur1 == new_hw1 && cur2 == new_hw2)
+        return 1;
+    int valid = ((cur1 == exp_hw1 && cur2 == exp_hw2) ||
+                 (cur1 == alt_hw1 && cur2 == alt_hw2) ||
+                 (cur1 == stage_hw1 && (cur2 == exp_hw2 || cur2 == alt_hw2 || cur2 == new_hw2)));
+    if (!valid)
+        return 0;
+
+    if (cur1 == new_hw1) {
+        mem_write_u16_dual(lo + 2u, new_hw2);
+        return 1;
+    }
+    if (cur1 != stage_hw1)
+        mem_write_u16_dual(lo, stage_hw1);
+    if (cur2 != new_hw2)
+        mem_write_u16_dual(lo + 2u, new_hw2);
+    mem_write_u16_dual(lo, new_hw1);
+    return 1;
+}
+
+/* ============================================================================
+ * MODULE 1: TTL Flash Delay Optimizer (ADAPTIVE v4.5 / SAFE-SINGLE / STOCK-OPT)
+ * ============================================================================ */
+
+static int ttl_check_hw_stable(uint32_t ae_obj) {
+    /* Gate 0: sensor_mode settled (mode_req == mode_act @ 0x08AAC218) */
+    uint32_t mode_req = *(const volatile uint32_t *)(uintptr_t)(ADDR_SENSOR_MODE + 0u);
+    uint32_t mode_act = *(const volatile uint32_t *)(uintptr_t)(ADDR_SENSOR_MODE + 4u);
+    if (mode_req != mode_act) {
+        s_ttl_hw_fail = 1u;
+        return 0;
+    }
+
+    /* Gate 1: AE hardware live & unblanked: ae_obj[+0xb7c] == 1 && ae_obj[+0xb7e] == 0 */
+    if (ae_obj == 0u) {
+        s_ttl_hw_fail = 2u;
+        return 0;
+    }
+    uint32_t live_word = mem_read_u32(ae_obj + 0xB7Cu);
+    if ((live_word & 0xFFFF00FFu) != 1u) {
+        s_ttl_hw_fail = 2u;
+        return 0;
+    }
+
+    /* Gate 2: CMOS exposure settled within +-32 (1/8 EV) on tv & sv */
+    uint16_t sl_tv  = *(const volatile uint16_t *)(uintptr_t)(ADDR_SL_AE_BASE + 0x00u);
+    uint16_t act_tv = *(const volatile uint16_t *)(uintptr_t)(ADDR_ACT_AE_BASE + 0x04u);
+    if ((uint16_t)(sl_tv - act_tv + 32u) > 64u) {
+        s_ttl_hw_fail = 3u;
+        return 0;
+    }
+
+    uint16_t sl_sv  = *(const volatile uint16_t *)(uintptr_t)(ADDR_SL_AE_BASE + 0x36u);
+    uint16_t act_sv = *(const volatile uint16_t *)(uintptr_t)(ADDR_ACT_AE_BASE + 0x06u);
+    if ((uint16_t)(sl_sv - act_sv + 32u) > 64u) {
+        s_ttl_hw_fail = 4u;
+        return 0;
+    }
+
+    s_ttl_hw_fail = 0u;
+    return 1;
+}
+
+/* Pure-C implementation of ADAPTIVE v4.5 decision core (bit-exact to upstream Thumb-2).
+ * Returns packed uint32_t: (skip_ae << 16) | (pf_pwr & 0xFFFF). */
+static uint32_t ttl_decide_core_c(uint32_t ctx_r4, uint32_t is_out6) __asm__("ttl_decide_core_c_sym") __attribute__((used));
+static uint32_t ttl_decide_core_c(uint32_t ctx_r4, uint32_t is_out6) {
+    if (is_out6)
+        s_ttl.out6_hits++;
+    s_ttl.hit_count++;
+
+    uint32_t thresh = s_ttl.amb_thresh;
+    uint32_t bright_cnt = 144u;
+    uint32_t amb_max = 0u;
+
+    /* 1. 144-zone ambient brightness scan with null-pointer guard */
+    uint32_t ptr_slot = *(const volatile uint32_t *)(uintptr_t)(ctx_r4 + 0x0Cu);
+    if (ptr_slot != 0u) {
+        uint32_t zones_va = *(const volatile uint32_t *)(uintptr_t)ptr_slot;
+        if (zones_va != 0u) {
+            const volatile uint32_t *z = (const volatile uint32_t *)(uintptr_t)zones_va;
+            bright_cnt = 0u;
+            for (uint32_t i = 0u; i < 144u; ++i) {
+                uint32_t v = z[i];
+                if (v > amb_max) amb_max = v;
+                if (v >= thresh) bright_cnt++;
+            }
+        }
+    }
+    if (amb_max > 0xFFFFu) amb_max = 0xFFFFu;
+    s_ttl.last_amb_max = (uint16_t)amb_max;
+    s_ttl.last_bright  = (uint8_t)bright_cnt;
+
+    /* 2. Lens focus distance (mm), filter signed < 50 (0, 1..49, 0x80000000..0xFFFFFFFF) */
+    int32_t raw_dist = *(const volatile int32_t *)(uintptr_t)ADDR_FOCUS_DIST;
+    uint32_t dist_mm = (raw_dist < 50) ? 0u : (uint32_t)raw_dist;
+    s_ttl.last_dist_mm = (dist_mm > 0xFFFFu) ? 0xFFFFu : (uint16_t)dist_mm;
+
+    /* 3. Bounce detection / compat mode -> APEX distance Dv = 512 * log2(D / 1024mm) */
+    uint8_t bounce_state;
+    int32_t dv;
+    if (s_ttl.bounce_report == 0u) {
+        bounce_state = 2u; /* compat / no bounce report */
+        dv = 0;
+    } else {
+        bounce_state = 0u; /* direct default */
+        int is_bounce = 0;
+        uint32_t ext_flash = *(const volatile uint32_t *)(uintptr_t)(ctx_r4 + 0x40u);
+        if (ext_flash != 0u) {
+            uint8_t b24 = *(const volatile uint8_t *)(uintptr_t)(ext_flash + 0x24u);
+            if (b24 != 0u && (b24 & 1u) == 0u)
+                is_bounce = 1;
+        }
+        if (is_bounce) {
+            bounce_state = 1u;
+            dv = 512; /* +2 EV bounce baseline */
+        } else if (dist_mm == 0u) {
+            dv = 0;
+        } else if (dist_mm >= 8000u) {
+            dv = 1024; /* +4 EV cap */
+        } else {
+            uint32_t d = (dist_mm < 150u) ? 150u : dist_mm;
+            uint32_t z = (uint32_t)__builtin_clz(d);
+            uint32_t frac = ((d << z) >> 22) & 0x1FFu;
+            dv = ((21 - (int32_t)z) << 9) + (int32_t)frac;
+        }
+    }
+    s_ttl.last_bounce = bounce_state;
+    s_ttl.last_dv     = (int16_t)dv;
+
+    /* 4. Read ACT_AE -> R_fb = act_sv - Dv, R = act_sv - act_av - Dv */
+    int16_t act_av = *(const volatile int16_t *)(uintptr_t)(ADDR_ACT_AE_BASE + 0x00u);
+    int16_t act_sv = *(const volatile int16_t *)(uintptr_t)(ADDR_ACT_AE_BASE + 0x06u);
+    s_ttl.last_live_sv = act_sv;
+    s_ttl.last_act_av  = act_av;
+
+    int32_t r_fb = (int32_t)act_sv - dv;
+    int32_t r    = r_fb - (int32_t)act_av;
+    s_ttl.last_eff_R = (int16_t)r;
+
+    /* 5. Stage 1 fallback checks: BRIGHT (0), UNSTABLE (4), CLOSE/HOT (5) */
+    int fallback_tier = -1;
+    if (bright_cnt >= (uint32_t)s_ttl.bright_min) {
+        fallback_tier = 0;
+    } else {
+        uint32_t ae_obj = *(const volatile uint32_t *)(uintptr_t)(ctx_r4 + 0x00u);
+        if (!ttl_check_hw_stable(ae_obj)) {
+            fallback_tier = 4;
+        } else {
+            int32_t r_eff = r + ((amb_max >= 30000u) ? 256 : 0);
+            if (r_eff >= 384)
+                fallback_tier = 5;
+        }
+    }
+
+    uint16_t pf_pwr;
+    uint8_t  skip_ae;
+    uint8_t  tier;
+
+    if (fallback_tier < 0) {
+        /* Stage 2A: FAST path (skip_ae = 1) */
+        skip_ae = 1u;
+        int32_t bucket = (r >> 7) + 3;
+        if (bucket >= 3) {
+            pf_pwr = (uint16_t)s_pf_high;
+            tier = 3u;
+        } else if (bucket >= 0) {
+            pf_pwr = (uint16_t)s_pf_mid;
+            tier = 2u;
+        } else {
+            pf_pwr = (uint16_t)s_pf_low;
+            tier = 1u;
+        }
+    } else {
+        /* Stage 2B: FALLBACK path (skip_ae = 0, dynamic -2EV power scaling or locked) */
+        skip_ae = 0u;
+        tier = (uint8_t)fallback_tier;
+        if (s_ttl_fb_lock) {
+            pf_pwr = (uint16_t)s_pf_fallback;
+        } else {
+            int32_t fb_bucket = r_fb >> 7;
+            if (fb_bucket >= 6)
+                pf_pwr = (uint16_t)s_pf_high;
+            else if (fb_bucket >= 3)
+                pf_pwr = (uint16_t)s_pf_mid;
+            else
+                pf_pwr = (uint16_t)s_pf_fallback;
+        }
+    }
+
+    s_ttl.pf_pwr  = pf_pwr;
+    s_ttl.skip_ae = skip_ae;
+    s_ttl.tier    = tier;
+    return ((uint32_t)skip_ae << 16) | (uint32_t)pf_pwr;
+}
+
+/* Hook @ 0x064C93B6 (replaces bl 0x066F6A4E) */
+static uint32_t ttl_ae_ready_c(uint32_t ae_obj, uint32_t arg1) {
+    if (s_ttl.skip_ae == 0u) {
+        return ((uint32_t (*)(uint32_t, uint32_t))(uintptr_t)0x066F6A4Fu)(ae_obj, arg1);
+    }
+    return (uint32_t)ttl_check_hw_stable(ae_obj);
+}
+
+/* Hook @ 0x064C9346 (replaces bl 0x066F6B0E) */
+static void ttl_out6_commit_c(uint32_t ae_obj, uint32_t arg1) {
+    if (s_ttl.skip_ae == 0u) {
+        ((void (*)(uint32_t, uint32_t))(uintptr_t)0x066F6B0Fu)(ae_obj, arg1);
+    }
+}
+
+/* Hook @ 0x064C90CA (replaces movw r0, #280): preserves r1-r12 & APSR! */
+__attribute__((naked, used))
+static void ttl_get_pf_pwr_tramp(void) {
+    __asm__ volatile(
+        "ldr  r0, 1f\n\t"
+        "ldrh r0, [r0, #0]\n\t"
+        "bx   lr\n\t"
+        ".balign 4\n\t"
+        "1: .word s_ttl_sym\n\t"
+    );
+}
+
+/* Hook @ 0x064C9604 (replaces movs r0, #3; b 0x64c97a8): skips sub=3 -> out=3 */
+__attribute__((naked, used))
+static void ttl_stub_sub3_tramp(void) {
+    __asm__ volatile(
+        "mov  sl, r5\n\t"
+        "ldr  r5, 1f\n\t"
+        "movs r7, #1\n\t"
+        ".balign 4\n\t"
+        "ldr.w pc, [pc, #0]\n\t"
+        ".word 0x064C984F\n\t"
+        ".balign 4\n\t"
+        "1: .word 0x090C2F88\n\t"
+    );
+}
+
+/* Hook @ 0x064C923E (replaces bl 0x0671F7D6): updates caller [sp, #0x84] */
+__attribute__((naked, used))
+static void ttl_out6_entry_tramp(void) {
+    __asm__ volatile(
+        "push {r0, r1, r2, r3, r5, r6, r7, lr}\n\t"
+        "ldr  r5, 1f\n\t"
+        "blx  r5\n\t"
+        "mov  r0, r4\n\t"
+        "movs r1, #1\n\t"
+        "bl   ttl_decide_core_c_sym\n\t"
+        "uxth r0, r0\n\t"
+        "str  r0, [sp, #0xA4]\n\t"
+        "pop  {r0, r1, r2, r3, r5, r6, r7, pc}\n\t"
+        ".balign 4\n\t"
+        "1: .word 0x0671F7D7\n\t"
+    );
+}
+
+/* Hook @ 0x064C9254 (replaces bl 0x066F6B0E): updates caller [sp, #0x84] & optional -2EV */
+__attribute__((naked, used))
+static void ttl_decide_tramp(void) {
+    __asm__ volatile(
+        "push {r0, r1, r2, r3, r5, r6, r7, lr}\n\t"
+        "mov  r0, r4\n\t"
+        "movs r1, #0\n\t"
+        "bl   ttl_decide_core_c_sym\n\t"
+        "uxth r2, r0\n\t"
+        "str  r2, [sp, #0xA4]\n\t"
+        "lsrs r1, r0, #16\n\t"
+        "cbz  r1, 2f\n\t"
+        "pop  {r0, r1, r2, r3, r5, r6, r7, pc}\n\t"
+        "2:\n\t"
+        "pop.w {r0, r1, r2, r3, r5, r6, r7, lr}\n\t"
+        ".balign 4\n\t"
+        "ldr.w pc, [pc, #0]\n\t"
+        ".word 0x066F6B0F\n\t"
+    );
+}
+
+static int ttl_guards_ok(void) {
+    uint32_t bl_get_pf = encode_thumb_branch(VA_TTL_PF_MOVW,        (uint32_t)(uintptr_t)ttl_get_pf_pwr_tramp, 1);
+    uint32_t bl_o6_ent = encode_thumb_branch(VA_TTL_OUT6_ENTRY_BL,  (uint32_t)(uintptr_t)ttl_out6_entry_tramp, 1);
+    uint32_t bl_decide = encode_thumb_branch(VA_TTL_DECIDE_BL,      (uint32_t)(uintptr_t)ttl_decide_tramp,     1);
+    uint32_t bl_o6_cmt = encode_thumb_branch(VA_TTL_OUT6_COMMIT_BL, (uint32_t)(uintptr_t)ttl_out6_commit_c,    1);
+    uint32_t bl_ae_rdy = encode_thumb_branch(VA_TTL_AE_READY_BL,    (uint32_t)(uintptr_t)ttl_ae_ready_c,       1);
+    uint32_t bw_sub3   = encode_thumb_branch(VA_TTL_SUB3_SKIP,      (uint32_t)(uintptr_t)ttl_stub_sub3_tramp,  0);
+    if (!bl_get_pf || !bl_o6_ent || !bl_decide || !bl_o6_cmt || !bl_ae_rdy || !bw_sub3)
+        return 0;
+
+    uint16_t c_034 = mem_read_u16(VA_TTL_MIN_CLAMP);
+    uint16_t c_080 = mem_read_u16(VA_TTL_SYNC_120);
+    uint16_t c_0c8 = mem_read_u16(VA_TTL_CUSTOM_CBZ);
+    uint32_t c_0ca = mem_read_u32(VA_TTL_PF_MOVW);
+    uint16_t c_0ee = mem_read_u16(VA_TTL_SINGLE_CBZ);
+    uint32_t c_23e = mem_read_u32(VA_TTL_OUT6_ENTRY_BL);
+    uint32_t c_254 = mem_read_u32(VA_TTL_DECIDE_BL);
+    uint32_t c_346 = mem_read_u32(VA_TTL_OUT6_COMMIT_BL);
+    uint32_t c_3b6 = mem_read_u32(VA_TTL_AE_READY_BL);
+    uint16_t c_3c0 = mem_read_u16(VA_TTL_AE_TIMEOUT);
+    uint32_t c_604 = mem_read_u32(VA_TTL_SUB3_SKIP);
+    uint16_t c_8f6 = mem_read_u16(VA_TTL_MERGE_OUT34);
+
+    if (c_034 != 0xD200u && c_034 != 0xE000u) return 0;
+    if (c_080 != 0x2001u) return 0;
+    if (c_0c8 != 0xB110u && c_0c8 != 0xBF00u) return 0;
+    if (!is_movw_r0(c_0ca) && c_0ca != bl_get_pf) return 0;
+    if (c_0ee != 0xB100u && c_0ee != 0xBF00u) return 0;
+    if (c_23e != 0xFACAF256u && c_23e != bl_o6_ent) return 0;
+    if (c_254 != 0xFC5BF22Du && c_254 != bl_decide) return 0;
+    if (c_346 != 0xFBE2F22Du && c_346 != bl_o6_cmt) return 0;
+    if (c_3b6 != 0xFB4AF22Du && c_3b6 != bl_ae_rdy) return 0;
+    if (c_3c0 != 0xD900u) return 0;
+    if (c_604 != 0xE0CF2003u && c_604 != bw_sub3) return 0;
+    if (c_8f6 != 0xB138u && c_8f6 != 0xE007u) return 0;
+    return 1;
+}
+
+static int ttl_apply(int32_t mode, int32_t compat_no_bounce) {
+    if (mode < TTL_MODE_OFF || mode > TTL_MODE_STOCK_OPT)
+        return 0;
+    if (!ttl_guards_ok()) {
+        s_guard_err_mask |= 1u;
+        return 0;
+    }
+
+    s_ttl.bounce_report = compat_no_bounce ? 0u : 1u;
+    if (compat_no_bounce)
+        s_ttl.last_bounce = 2u;
+    else if (s_ttl.last_bounce == 2u)
+        s_ttl.last_bounce = 0u;
+
+    if (mode == TTL_MODE_OFF) {
+        s_ttl.pf_pwr = TTL_PF_FALLBACK;
+        mem_write_u16_dual(VA_TTL_MIN_CLAMP,      0xD200u);
+        mem_write_u16_dual(VA_TTL_CUSTOM_CBZ,     0xB110u);
+        mem_write_u32_dual(VA_TTL_PF_MOVW,        encode_movw_r0(280u));
+        mem_write_u16_dual(VA_TTL_SINGLE_CBZ,     0xB100u);
+        mem_write_u32_dual(VA_TTL_OUT6_ENTRY_BL,  0xFACAF256u);
+        mem_write_u32_dual(VA_TTL_DECIDE_BL,      0xFC5BF22Du);
+        mem_write_u32_dual(VA_TTL_OUT6_COMMIT_BL, 0xFBE2F22Du);
+        mem_write_u32_dual(VA_TTL_AE_READY_BL,    0xFB4AF22Du);
+        mem_write_u32_dual(VA_TTL_SUB3_SKIP,      0xE0CF2003u);
+        mem_write_u16_dual(VA_TTL_MERGE_OUT34,    0xB138u);
+        return 1;
+    }
+
+    if (mode == TTL_MODE_STOCK_OPT) {
+        s_ttl.pf_pwr = TTL_PF_FALLBACK;
+        mem_write_u16_dual(VA_TTL_MIN_CLAMP,      0xD200u);
+        mem_write_u16_dual(VA_TTL_CUSTOM_CBZ,     0xB110u);
+        mem_write_u32_dual(VA_TTL_PF_MOVW,        encode_movw_r0(280u));
+        mem_write_u16_dual(VA_TTL_SINGLE_CBZ,     0xB100u);
+        mem_write_u32_dual(VA_TTL_OUT6_ENTRY_BL,  0xFACAF256u);
+        mem_write_u32_dual(VA_TTL_DECIDE_BL,      0xFC5BF22Du);
+        mem_write_u32_dual(VA_TTL_OUT6_COMMIT_BL, 0xFBE2F22Du);
+        mem_write_u32_dual(VA_TTL_AE_READY_BL,    0xFB4AF22Du);
+        mem_write_u32_dual(VA_TTL_SUB3_SKIP,      0xE0CF2003u);
+        mem_write_u16_dual(VA_TTL_MERGE_OUT34,    0xE007u);
+    } else if (mode == TTL_MODE_SAFE_SINGLE) {
+        uint32_t bw_sub3 = encode_thumb_branch(VA_TTL_SUB3_SKIP, (uint32_t)(uintptr_t)ttl_stub_sub3_tramp, 0);
+        uint16_t p_safe  = (uint16_t)s_pf_fallback;
+        uint16_t clamp   = (p_safe < TTL_PF_LOW) ? 0xE000u : 0xD200u;
+        s_ttl.pf_pwr = p_safe;
+        mem_write_u16_dual(VA_TTL_MIN_CLAMP,      clamp);
+        mem_write_u16_dual(VA_TTL_CUSTOM_CBZ,     0xBF00u);
+        mem_write_u32_dual(VA_TTL_PF_MOVW,        encode_movw_r0(p_safe));
+        mem_write_u16_dual(VA_TTL_SINGLE_CBZ,     0xBF00u);
+        mem_write_u32_dual(VA_TTL_OUT6_ENTRY_BL,  0xFACAF256u);
+        mem_write_u32_dual(VA_TTL_DECIDE_BL,      0xFC5BF22Du);
+        mem_write_u32_dual(VA_TTL_OUT6_COMMIT_BL, 0xFBE2F22Du);
+        mem_write_u32_dual(VA_TTL_AE_READY_BL,    0xFB4AF22Du);
+        mem_write_u32_dual(VA_TTL_SUB3_SKIP,      bw_sub3);
+        mem_write_u16_dual(VA_TTL_MERGE_OUT34,    0xE007u);
+    } else {
+        /* TTL_MODE_ADAPTIVE (v4.5) */
+        uint32_t bl_get_pf = encode_thumb_branch(VA_TTL_PF_MOVW,        (uint32_t)(uintptr_t)ttl_get_pf_pwr_tramp, 1);
+        uint32_t bl_o6_ent = encode_thumb_branch(VA_TTL_OUT6_ENTRY_BL,  (uint32_t)(uintptr_t)ttl_out6_entry_tramp, 1);
+        uint32_t bl_decide = encode_thumb_branch(VA_TTL_DECIDE_BL,      (uint32_t)(uintptr_t)ttl_decide_tramp,     1);
+        uint32_t bl_o6_cmt = encode_thumb_branch(VA_TTL_OUT6_COMMIT_BL, (uint32_t)(uintptr_t)ttl_out6_commit_c,    1);
+        uint32_t bl_ae_rdy = encode_thumb_branch(VA_TTL_AE_READY_BL,    (uint32_t)(uintptr_t)ttl_ae_ready_c,       1);
+        uint32_t bw_sub3   = encode_thumb_branch(VA_TTL_SUB3_SKIP,      (uint32_t)(uintptr_t)ttl_stub_sub3_tramp,  0);
+        mem_write_u16_dual(VA_TTL_MIN_CLAMP,      0xE000u);
+        mem_write_u16_dual(VA_TTL_CUSTOM_CBZ,     0xBF00u);
+        mem_write_u32_dual(VA_TTL_PF_MOVW,        bl_get_pf);
+        mem_write_u16_dual(VA_TTL_SINGLE_CBZ,     0xBF00u);
+        mem_write_u32_dual(VA_TTL_OUT6_ENTRY_BL,  bl_o6_ent);
+        mem_write_u32_dual(VA_TTL_DECIDE_BL,      bl_decide);
+        mem_write_u32_dual(VA_TTL_OUT6_COMMIT_BL, bl_o6_cmt);
+        mem_write_u32_dual(VA_TTL_AE_READY_BL,    bl_ae_rdy);
+        mem_write_u32_dual(VA_TTL_SUB3_SKIP,      bw_sub3);
+        mem_write_u16_dual(VA_TTL_MERGE_OUT34,    0xE007u);
+    }
+    return 1;
+}
+
+/* ============================================================================
+ * MODULE 2: FLASH120 / Sensor Frame-Rate Policy
+ * ============================================================================ */
+
+static void sensor_tables_write_60(void) {
+    /* TBL0 STOCK: (0, 0, 60, 0x08AAC02B), TBL18 STOCK: (0, 0, 60, 0x08AAC1D8) */
+    mem_write_u32_dual(VA_TBL0  + 0x04u, 0u);
+    mem_write_u32_dual(VA_TBL0  + 0x08u, 0u);
+    mem_write_u32_dual(VA_TBL0  + 0x0Cu, 60u);
+    mem_write_u32_dual(VA_TBL0  + 0x10u, 0x08AAC02Bu);
+    mem_write_u32_dual(VA_TBL18 + 0x04u, 0u);
+    mem_write_u32_dual(VA_TBL18 + 0x08u, 0u);
+    mem_write_u32_dual(VA_TBL18 + 0x0Cu, 60u);
+    mem_write_u32_dual(VA_TBL18 + 0x10u, 0x08AAC1D8u);
+}
+
+static void sensor_tables_write_120(int dfd120) {
+    uint32_t f1   = dfd120 ? 1u : 0u;
+    uint32_t sidx = dfd120 ? 5u : 2u;
+    uint32_t cfg  = dfd120 ? 0x08AAC0D0u : 0x08AAC04Cu;
+    mem_write_u32_dual(VA_TBL0  + 0x04u, f1);
+    mem_write_u32_dual(VA_TBL0  + 0x08u, sidx);
+    mem_write_u32_dual(VA_TBL0  + 0x0Cu, 120u);
+    mem_write_u32_dual(VA_TBL0  + 0x10u, cfg);
+    mem_write_u32_dual(VA_TBL18 + 0x04u, f1);
+    mem_write_u32_dual(VA_TBL18 + 0x08u, sidx);
+    mem_write_u32_dual(VA_TBL18 + 0x0Cu, 120u);
+    mem_write_u32_dual(VA_TBL18 + 0x10u, cfg);
+}
+
+static void sensor_try_nudge_req0(uint32_t target_fps) {
+    uint32_t live_fps = *(const volatile uint32_t *)(uintptr_t)ADDR_LIVE_FPS;
+    if (live_fps == target_fps) {
+        s_f120.pending_nudge = 0u;
+        return;
+    }
+    if (*(const volatile uint32_t *)(uintptr_t)ADDR_ARB_STATE != 0u)
+        return;
+    volatile uint32_t *req = (volatile uint32_t *)(uintptr_t)ADDR_REQ_SLOTS;
+    for (uint32_t i = 1u; i < 20u; ++i) {
+        if (req[i] != 0u)
+            return;
+    }
+    if (req[0] != 1u)
+        return;
+    req[0] = 2u;
+    s_f120.switches++;
+}
+
+static void flash120_on_packet_c(void) __asm__("flash120_on_packet_c_sym") __attribute__((used));
+static void flash120_on_packet_c(void) {
+    s_f120.hits++;
+    uint16_t ui_cmd = *(const volatile uint16_t *)(uintptr_t)ADDR_UI_FLASH_CMD;
+    s_f120.last_ui_cmd = (uint32_t)ui_cmd;
+
+    uint32_t target_fps;
+    if ((ui_cmd & 0xFFu) > 4u) {
+        if (mem_read_u32(VA_TBL0 + 0x0Cu) != 120u) {
+            sensor_tables_write_120(s_f120.dfd120 != 0u);
+            s_f120.pending_nudge = 1u;
+        }
+        s_f120.active = 1u;
+        target_fps = 120u;
+    } else {
+        if (mem_read_u32(VA_TBL0 + 0x0Cu) != 60u) {
+            sensor_tables_write_60();
+            s_f120.pending_nudge = 1u;
+        }
+        s_f120.active = 0u;
+        target_fps = 60u;
+    }
+
+    if (s_f120.pending_nudge)
+        sensor_try_nudge_req0(target_fps);
+}
+
+/* Hook @ 0x06805A5E (patched via BL with 3-step 0xE000 staged write).
+ * Executes displaced `strb.w r0, [r4, #0x1a2]`, preserves ALL regs & APSR! */
+__attribute__((naked, used))
+static void flash120_tramp(void) {
+    __asm__ volatile(
+        "strb.w r0, [r4, #0x1a2]\n\t"
+        "push.w {r0, r1, r2, r3, r6, r7, ip, lr}\n\t"
+        "mrs    r6, APSR\n\t"
+        "bl     flash120_on_packet_c_sym\n\t"
+        "msr    APSR_nzcvq, r6\n\t"
+        "pop.w  {r0, r1, r2, r3, r6, r7, ip, pc}\n\t"
+    );
+}
+
+static int fps_policy_apply(int32_t mode) {
+    if (mode < FPS_MODE_STOCK60 || mode > FPS_MODE_LOCK_DFD120)
+        return 0;
+
+    uint32_t bl_f120 = encode_thumb_branch(VA_FLASH120_HOOK, (uint32_t)(uintptr_t)flash120_tramp, 1);
+    if (!bl_f120) {
+        s_guard_err_mask |= 2u;
+        return 0;
+    }
+    uint16_t p_hw1 = (uint16_t)(bl_f120 & 0xFFFFu);
+    uint16_t p_hw2 = (uint16_t)(bl_f120 >> 16);
+    uint16_t o_hw1 = 0xF884u, o_hw2 = 0x01A2u; /* strb.w r0, [r4, #0x1a2] */
+
+    if (mode == FPS_MODE_STOCK60) {
+        if (!patch_staged_u32(VA_FLASH120_HOOK, 0xE000u, o_hw1, o_hw2, p_hw1, p_hw2, o_hw1, o_hw2)) {
+            s_guard_err_mask |= 2u;
+            return 0;
+        }
+        s_f120.hook_installed = 0u;
+        s_f120.pending_nudge  = 0u;
+        s_f120.active         = 0u;
+        sensor_tables_write_60();
+        return 1;
+    }
+
+    if (mode == FPS_MODE_LOCK_EVF120 || mode == FPS_MODE_LOCK_DFD120) {
+        /* Unhook auto-detector if previously active, then lock 120fps tables */
+        if (!patch_staged_u32(VA_FLASH120_HOOK, 0xE000u, o_hw1, o_hw2, p_hw1, p_hw2, o_hw1, o_hw2)) {
+            s_guard_err_mask |= 2u;
+            return 0;
+        }
+        int dfd = (mode == FPS_MODE_LOCK_DFD120) ? 1 : 0;
+        s_f120.hook_installed = 0u;
+        s_f120.dfd120         = (uint8_t)dfd;
+        s_f120.active         = 1u;
+        sensor_tables_write_120(dfd);
+        s_f120.pending_nudge  = 1u;
+        sensor_try_nudge_req0(120u);
+        return 1;
+    }
+
+    /* Auto 120fps on flash (EVF120 or DFD120) */
+    int dfd = (mode == FPS_MODE_AUTO_DFD120) ? 1 : 0;
+    s_f120.dfd120        = (uint8_t)dfd;
+    s_f120.active        = 0xFFu;
+    s_f120.pending_nudge = 0u;
+    if (!patch_staged_u32(VA_FLASH120_HOOK, 0xE000u, o_hw1, o_hw2, p_hw1, p_hw2, p_hw1, p_hw2)) {
+        s_guard_err_mask |= 2u;
+        return 0;
+    }
+    s_f120.hook_installed = 1u;
+    /* Evaluate current flash mount state immediately */
+    flash120_on_packet_c();
+    return 1;
+}
+
+/* ============================================================================
+ * MODULE 3: MBURST v1.4 — Manual-Flash Mechanical H-Burst Speed Fix
+ * ============================================================================ */
+
+static int mb_is_m_ready(void) {
+    if (!s_mburst_en) {
+        s_mb_fail = 1u;
+        return 0;
+    }
+    uint8_t rdy = *(const volatile uint8_t *)(uintptr_t)(ADDR_MB_FL_BASE + 0x233u);
+    if (rdy == 0u) {
+        s_mb_fail = 2u;
+        return 0;
+    }
+    uint8_t mode = *(const volatile uint8_t *)(uintptr_t)(ADDR_MB_FL_BASE + 0x22Bu);
+    if (mode != 3u) { /* 3 = Manual flash mode */
+        s_mb_fail = 3u;
+        return 0;
+    }
+    uint16_t diag = *(const volatile uint16_t *)(uintptr_t)ADDR_MB_DIAG_HNDL;
+    if (diag != 0x000Cu) {
+        s_mb_fail = 4u;
+        return 0;
+    }
+    uint32_t pulse = *(const volatile uint32_t *)(uintptr_t)(ADDR_MB_FIRE_CFG + 0x18u);
+    if (pulse == 0u) {
+        s_mb_fail = 5u;
+        return 0;
+    }
+    s_mb_fail = 0u;
+    return 1;
+}
+
+static uint32_t mb_hook_capmode_1(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    if (mb_is_m_ready()) {
+        s_mb.cap_hits++;
+        return 5u;
+    }
+    return s_next_mb[0] ? s_next_mb[0](r0, r1, r2, r3) : 0u;
+}
+
+static uint32_t mb_hook_capmode_2(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    if (mb_is_m_ready()) {
+        s_mb.cap_hits++;
+        return 5u;
+    }
+    return s_next_mb[1] ? s_next_mb[1](r0, r1, r2, r3) : 0u;
+}
+
+static uint32_t mb_hook_upper_gate(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    if (mb_is_m_ready()) {
+        s_mb.upper_hits++;
+        return 0u;
+    }
+    return s_next_mb[2] ? s_next_mb[2](r0, r1, r2, r3) : 0u;
+}
+
+static uint32_t mb_hook_burst_lv_gate(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    if (mb_is_m_ready()) {
+        s_mb.burst_lv_hits++;
+        return 0u;
+    }
+    return s_next_mb[3] ? s_next_mb[3](r0, r1, r2, r3) : 0u;
+}
+
+static uint32_t mb_hook_lv_gate(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    if (mb_is_m_ready()) {
+        s_mb.lv_hits++;
+        return 0u;
+    }
+    return s_next_mb[4] ? s_next_mb[4](r0, r1, r2, r3) : 0u;
+}
+
+static uint32_t mb_hook_overlap_skip(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    uint32_t bit = 1u << (s_mb.ring_idx & 7u);
+    if (r0 != 0u)
+        s_mb.who_mask |= (uint8_t)bit;
+    else
+        s_mb.who_mask &= (uint8_t)~bit;
+
+    if (mb_is_m_ready()) {
+        s_mb.skip_hits++;
+        return 0u;
+    }
+    return s_next_mb[5] ? s_next_mb[5](r0, r1, r2, r3) : 0u;
+}
+
+static uint32_t mb_hook_seq_skip(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    if (mb_is_m_ready()) {
+        s_mb.seq_hits++;
+        return 0u;
+    }
+    return s_next_mb[6] ? s_next_mb[6](r0, r1, r2, r3) : 0u;
+}
+
+static uint32_t mb_hook_arm_hook(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    volatile uint8_t *fl = (volatile uint8_t *)(uintptr_t)ADDR_MB_FL_BASE;
+    s_mb.last_mode       = fl[0x22Bu];
+    s_mb.last_rdy        = fl[0x233u];
+    s_mb.last_arm_before = fl[0x232u];
+    s_mb.shot_count++;
+
+    if (mb_is_m_ready()) {
+        fl[0x232u] = 1u; /* ARM_MAIN_FLASH = 1 */
+        fl[0x231u] = 1u; /* done = 1 */
+        fl[0x597u] = 1u; /* EXIF flash fired = 1 */
+        s_mb.arm_hits++;
+    }
+    s_mb.ring_idx++;
+    return s_next_mb[7] ? s_next_mb[7](r0, r1, r2, r3) : 0u;
+}
+
+static int mburst_apply(int32_t enable) {
+    static const uint32_t MB_SITES[8] = {
+        VA_MB_CAPMODE_1, VA_MB_CAPMODE_2, VA_MB_UPPER_GATE, VA_MB_BURST_LV_GATE,
+        VA_MB_LV_GATE, VA_MB_OVERLAP_SKIP, VA_MB_SEQ_SKIP, VA_MB_ARM_HOOK,
+    };
+    static mb_fn4_t const MB_FNS[8] = {
+        mb_hook_capmode_1, mb_hook_capmode_2, mb_hook_upper_gate, mb_hook_burst_lv_gate,
+        mb_hook_lv_gate, mb_hook_overlap_skip, mb_hook_seq_skip, mb_hook_arm_hook,
+    };
+
+    if (!s_api)
+        return 0;
+
+    if (!enable) {
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            if (s_id_mb[i] != S5_HOOK_INVALID_ID) {
+                (void)s_api->hook_remove(s_id_mb[i]);
+                s_id_mb[i] = S5_HOOK_INVALID_ID;
+                s_next_mb[i] = 0;
+            }
+        }
+        s_mb.hooks_installed = 0u;
+        return 1;
+    }
+
+    if (s_mb.hooks_installed)
+        return 1;
+
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        if (s_api->hook_bl(MB_SITES[i], (void *)MB_FNS[i],
+                           &s_id_mb[i], (void **)&s_next_mb[i]) != S5_HOOK_OK) {
+            /* Roll back partial installs */
+            for (uint32_t j = 0u; j < i; ++j) {
+                (void)s_api->hook_remove(s_id_mb[j]);
+                s_id_mb[j] = S5_HOOK_INVALID_ID;
+                s_next_mb[j] = 0;
+            }
+            s_guard_err_mask |= 4u;
+            return 0;
+        }
+    }
+    s_mb.hooks_installed = 1u;
+    return 1;
+}
+
+/* ============================================================================
+ * MODULE 4: Fn2 Ambient Exposure Live Preview (Zero 0x8F301014 / Zero 0x8637xxxx)
+ * ============================================================================ */
+
+static void fn2_publish(void) {
+    s_fn2.publish_count++;
+    ((void (*)(void))(uintptr_t)FN_FN2_PUBLISH)();
+}
+
+static void fn2_dispatch_tick_c(void) __asm__("fn2_dispatch_tick_c_sym") __attribute__((used));
+static void fn2_dispatch_tick_c(void) {
+    s_fn2.tick_count++;
+
+    uint16_t fn2_key = *(const volatile uint16_t *)(uintptr_t)ADDR_FN2_KEY;
+    if (fn2_key != 0u) {
+        if (s_fn2.prev_fn2 == 0u) {
+            s_fn2.prev_fn2 = 1u;
+            s_fn2.fn2_edges++;
+            if (s_fn2.phase != 0u) {
+                s_fn2.phase = 0u;
+                s_fn2.ticks = 0u;
+                fn2_publish();
+                return;
+            }
+            s_fn2.last_iso = *(const volatile uint16_t *)(uintptr_t)ADDR_FN2_APPLIED_ISO;
+            s_fn2.phase    = 1u;
+            s_fn2.ticks    = 0u;
+            fn2_publish();
+            return;
+        }
+    } else {
+        s_fn2.prev_fn2 = 0u;
+    }
+
+    uint8_t phase = s_fn2.phase;
+    if (phase == 0u)
+        return;
+
+    uint16_t shutter = *(const volatile uint16_t *)(uintptr_t)ADDR_FN2_SHUTTER;
+    if (shutter & 0x0001u) s_fn2.half_presses++;
+    if (shutter & 0x0100u) s_fn2.full_presses++;
+    if (shutter & 0x0101u) {
+        s_fn2.phase = 0u;
+        s_fn2.ticks = 0u;
+        fn2_publish();
+        return;
+    }
+
+    uint8_t flash_en = *(const volatile uint8_t *)(uintptr_t)ADDR_FN2_FLASH_EN;
+    if (phase == 1u) {
+        if (flash_en != 0u) return;
+        if (s_fn2.prev_fn2 != 0u) return;
+        if (*(const volatile uint8_t *)(uintptr_t)(ADDR_FN2_PKT_BASE + 4u) != 5u) return;
+        if ((*(const volatile uint8_t *)(uintptr_t)ADDR_FN2_MAILBOX & 1u) != 0u) return;
+        s_fn2.ticks++;
+        if (s_fn2.ticks >= 15u) {
+            s_fn2.phase = 2u;
+            s_fn2.ticks = 0u;
+        }
+        return;
+    }
+
+    /* phase == 2 (armed ambient preview) */
+    uint16_t cur_iso = *(const volatile uint16_t *)(uintptr_t)ADDR_FN2_APPLIED_ISO;
+    if (cur_iso != s_fn2.last_iso) {
+        s_fn2.last_iso = cur_iso;
+        s_fn2.phase    = 1u;
+        s_fn2.ticks    = 14u;
+        fn2_publish();
+        return;
+    }
+    if (flash_en == 0u) {
+        s_fn2.ticks = 0u;
+        return;
+    }
+    s_fn2.ticks++;
+    if (s_fn2.ticks >= 12u) {
+        s_fn2.phase = 0u;
+        s_fn2.ticks = 0u;
+    }
+}
+
+static uint32_t fn2_settings_c(uint32_t mode_r0, uint32_t pkt_r4, uint32_t sl_reg) __asm__("fn2_settings_c_sym") __attribute__((used));
+static uint32_t fn2_settings_c(uint32_t mode_r0, uint32_t pkt_r4, uint32_t sl_reg) {
+    if (s_fn2.sender_state == 0u)
+        s_fn2.sender_state = 1u;
+
+    if (mode_r0 != 6u && mode_r0 != 0x0Fu)
+        return mode_r0;
+    if ((pkt_r4 & 0x7FFFFFFFu) != ADDR_FN2_PKT_BASE)
+        return mode_r0;
+    if (*(const volatile uint16_t *)(uintptr_t)ADDR_FN2_SHUTTER != 0u)
+        return mode_r0;
+
+    uint8_t phase = s_fn2.phase;
+    if (phase != 1u && phase != 2u)
+        return mode_r0;
+
+    uint32_t d0 = *(const volatile uint16_t *)(uintptr_t)(ADDR_FN2_DIALS + 0u);
+    uint32_t d1 = *(const volatile uint16_t *)(uintptr_t)(ADDR_FN2_DIALS + 2u);
+    uint32_t dials = d0 | (d1 << 16);
+
+    if (phase == 1u) {
+        s_fn2.last_dials = dials;
+    } else {
+        if (dials != s_fn2.last_dials) {
+            s_fn2.last_dials = dials;
+            s_fn2.adj_tick   = s_fn2.tick_count;
+        } else {
+            uint32_t sl_obj = *(const volatile uint32_t *)(uintptr_t)(sl_reg + 0x484u);
+            uint8_t iso_sel = sl_obj ? *(const volatile uint8_t *)(uintptr_t)(sl_obj + 0x18Au) : 0u;
+            uint8_t pkt_iso = *(const volatile uint8_t *)(uintptr_t)(pkt_r4 + 0x19u);
+            if (iso_sel != pkt_iso) {
+                s_fn2.last_iso_sel = iso_sel;
+                s_fn2.adj_tick     = s_fn2.tick_count;
+            } else {
+                uint32_t adj = s_fn2.adj_tick;
+                if (adj == 0u || (uint32_t)(s_fn2.tick_count - adj) >= 12u)
+                    return mode_r0;
+            }
+        }
+    }
+
+    if (s_fn2.last_orig_mode != (uint16_t)mode_r0)
+        s_fn2.last_orig_mode = (uint16_t)mode_r0;
+    if (s_fn2.sender_state != 2u)
+        s_fn2.sender_state = 2u;
+    return 5u;
+}
+
+/* Inline hook trampoline @ 0x066B1244 (chained via api->hook_inline) */
+__attribute__((naked, used))
+static void fn2_dispatch_tramp(void) {
+    __asm__ volatile(
+        "push.w {r0, r1, r2, r3, r6, r7, ip, lr}\n\t"
+        "bl     fn2_dispatch_tick_c_sym\n\t"
+        "pop.w  {r0, r1, r2, r3, r6, r7, ip, lr}\n\t"
+        "ldr    ip, 1f\n\t"
+        "ldr    ip, [ip]\n\t"
+        "bx     ip\n\t"
+        ".balign 4\n\t"
+        "1: .word s_next_fn2_disp_sym\n\t"
+    );
+}
+
+/* Settings packet hook trampoline @ 0x06805A4C (3-step 0xE001 staged B.W).
+ * Executes displaced `ldrb.w r0, [r5, #0xa84]`, preserves r1-r12, lr, APSR! */
+__attribute__((naked, used))
+static void fn2_settings_tramp(void) {
+    __asm__ volatile(
+        "ldrb.w r0, [r5, #0xa84]\n\t"
+        "push.w {r1, r2, r3, r6, r7, r8, ip, lr}\n\t"
+        "mrs    r6, APSR\n\t"
+        "mov    r1, r4\n\t"
+        "mov    r2, sl\n\t"
+        "bl     fn2_settings_c_sym\n\t"
+        "msr    APSR_nzcvq, r6\n\t"
+        "pop.w  {r1, r2, r3, r6, r7, r8, ip, lr}\n\t"
+        ".balign 4\n\t"
+        "ldr.w  pc, [pc, #0]\n\t"
+        ".word  0x06805A51\n\t"
+    );
+}
+
+static void fn2_reset_state(void) {
+    s_fn2.prev_fn2       = 0u;
+    s_fn2.phase          = 0u;
+    s_fn2.ticks          = 0u;
+    s_fn2.last_iso       = 0u;
+    s_fn2.adj_tick       = 0u;
+    s_fn2.last_dials     = 0u;
+    s_fn2.last_iso_sel   = 0u;
+    s_fn2.sender_state   = 0u;
+    s_fn2.last_orig_mode = 0u;
+}
+
+static int fn2_apply(int32_t enable) {
+    if (!s_api)
+        return 0;
+    if (mem_read_u32(VA_FN2_GATE6_GUARD) != 0x41F0E92Du) {
+        s_guard_err_mask |= 8u;
+        return 0;
+    }
+
+    uint32_t bw_set = encode_thumb_branch(VA_FN2_SETTINGS_HOOK, (uint32_t)(uintptr_t)fn2_settings_tramp, 0);
+    if (!bw_set) {
+        s_guard_err_mask |= 8u;
+        return 0;
+    }
+    uint16_t o_hw1 = 0xF895u, o_hw2 = 0x0A84u; /* ldrb.w r0, [r5, #0xa84] */
+    uint16_t p_hw1 = (uint16_t)(bw_set & 0xFFFFu);
+    uint16_t p_hw2 = (uint16_t)(bw_set >> 16);
+
+    if (!enable) {
+        if (s_id_fn2_disp != S5_HOOK_INVALID_ID) {
+            (void)s_api->hook_remove(s_id_fn2_disp);
+            s_id_fn2_disp   = S5_HOOK_INVALID_ID;
+            s_next_fn2_disp = 0;
+        }
+        s_fn2.disp_hooked = 0u;
+        if (!patch_staged_u32(VA_FN2_SETTINGS_HOOK, 0xE001u, o_hw1, o_hw2, p_hw1, p_hw2, o_hw1, o_hw2)) {
+            s_guard_err_mask |= 8u;
+            return 0;
+        }
+        s_fn2.settings_hooked = 0u;
+        fn2_reset_state();
+        return 1;
+    }
+
+    fn2_reset_state();
+    if (!patch_staged_u32(VA_FN2_SETTINGS_HOOK, 0xE001u, o_hw1, o_hw2, p_hw1, p_hw2, p_hw1, p_hw2)) {
+        s_guard_err_mask |= 8u;
+        return 0;
+    }
+    s_fn2.settings_hooked = 1u;
+
+    if (s_id_fn2_disp == S5_HOOK_INVALID_ID) {
+        if (s_api->hook_inline(VA_FN2_DISPATCH_HOOK, (void *)fn2_dispatch_tramp,
+                               &s_id_fn2_disp, &s_next_fn2_disp) != S5_HOOK_OK) {
+            (void)patch_staged_u32(VA_FN2_SETTINGS_HOOK, 0xE001u, o_hw1, o_hw2, p_hw1, p_hw2, o_hw1, o_hw2);
+            s_fn2.settings_hooked = 0u;
+            s_guard_err_mask |= 8u;
+            return 0;
+        }
+    }
+    s_fn2.disp_hooked = 1u;
+    return 1;
+}
+
+/* ============================================================================
+ * Power-Off / Warm-Boot Teardown Hook (0x0644F9BE dram_sleep)
+ * Runs BEFORE Core's s5_hook_remove_all() so raw mid-function patches & sensor
+ * tables are 100% restored to stock before LPDDR4 sleep!
+ * ============================================================================ */
+
+static void flash_hook_power_off(void) {
+    (void)ttl_apply(TTL_MODE_OFF, 0);
+    (void)fps_policy_apply(FPS_MODE_STOCK60);
+    (void)mburst_apply(0);
+    (void)fn2_apply(0);
+    if (s_next_pwr_off)
+        s_next_pwr_off();
+}
+
+/* ============================================================================
+ * Luminol UI Callbacks & Telemetry Formatters (Zero-FPU)
+ * ============================================================================ */
+
+static void str_copy(char *dst, const char *src, uint32_t cap) {
+    if (cap == 0u) return;
+    uint32_t i = 0u;
+    while (src[i] && i + 1u < cap) { dst[i] = src[i]; i++; }
+    dst[i] = '\0';
+}
+
+static void str_append(char *dst, uint32_t *pos, uint32_t cap, const char *s) {
+    while (*s && *pos + 1u < cap) dst[(*pos)++] = *s++;
+    dst[*pos] = '\0';
+}
+
+static void str_append_u32(char *dst, uint32_t *pos, uint32_t cap, uint32_t v) {
+    char rev[12];
+    uint32_t n = 0u;
+    if (v == 0u) {
+        rev[n++] = '0';
+    } else {
+        while (v > 0u && n < sizeof(rev)) {
+            rev[n++] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+    }
+    while (n > 0u && *pos + 1u < cap)
+        dst[(*pos)++] = rev[--n];
+    dst[*pos] = '\0';
+}
+
+static int32_t fl_get_i32(void *ctx) { return *(int32_t *)ctx; }
+
+static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static void ttl_reset_tuning_defaults(void) {
+    s_ttl_fb_lock    = 0;
+    s_pf_fallback    = (int32_t)TTL_PF_FALLBACK;
+    s_pf_low         = (int32_t)TTL_PF_LOW;
+    s_pf_mid         = (int32_t)TTL_PF_MID;
+    s_pf_high        = (int32_t)TTL_PF_HIGH;
+    s_amb_thresh_k   = (int32_t)(TTL_DEFAULT_AMB_THRESH / 1000u);
+    s_bright_min     = (int32_t)TTL_DEFAULT_BRIGHT_MIN;
+    s_ttl.amb_thresh = TTL_DEFAULT_AMB_THRESH;
+    s_ttl.bright_min = TTL_DEFAULT_BRIGHT_MIN;
+    if (s_ttl_mode == TTL_MODE_SAFE_SINGLE)
+        (void)ttl_apply(s_ttl_mode, s_ttl_compat);
+}
+
+static void fl_set_ttl_mode(void *ctx, int32_t v) {
+    if (v < TTL_MODE_OFF || v > TTL_MODE_STOCK_OPT) v = TTL_MODE_OFF;
+    *(int32_t *)ctx = v;
+    int ok = ttl_apply(v, s_ttl_compat);
+    if (s_api && s_api->ui_is_open()) {
+        if (!ok) {
+            s_api->ui_toast("TTL 补丁字节校验失败，已中止", 2200u);
+        } else if (v != TTL_MODE_OFF && !s_hss_warned) {
+            s_hss_warned = 1;
+            static const S5UiDialogSpec dlg = {
+                .title       = "HSS 高速同步安全提示",
+                .message     = "开启 TTL 延迟优化后，若使用 HSS 高速同步闪光，\n请务必先将此项切回「原厂关闭」，\n否则可能导致照片严重过曝。",
+                .btn_left    = "知道了",
+                .btn_right   = 0,
+                .default_btn = 0u,
+                .on_result   = 0,
+            };
+            (void)s_api->ui_show_dialog(&dlg);
+        }
+    }
+}
+
+static void fl_set_ttl_compat(void *ctx, int32_t v) {
+    *(int32_t *)ctx = v ? 1 : 0;
+    s_ttl.bounce_report = v ? 0u : 1u;
+    if (v) s_ttl.last_bounce = 2u;
+    else if (s_ttl.last_bounce == 2u) s_ttl.last_bounce = 0u;
+}
+
+static void fl_set_ttl_fb_lock(void *ctx, int32_t v) {
+    *(int32_t *)ctx = v ? 1 : 0;
+}
+
+static void fl_set_pf_fallback(void *ctx, int32_t v) {
+    v = clamp_i32(v, 100, 450);
+    *(int32_t *)ctx = v;
+    if (s_ttl_mode == TTL_MODE_SAFE_SINGLE) {
+        int ok = ttl_apply(s_ttl_mode, s_ttl_compat);
+        if (s_api && s_api->ui_is_open() && !ok)
+            s_api->ui_toast("单闪功率写入失败，已中止", 2000u);
+    }
+}
+
+static void fl_set_pf_low(void *ctx, int32_t v) {
+    *(int32_t *)ctx = clamp_i32(v, 100, 400);
+}
+
+static void fl_set_pf_mid(void *ctx, int32_t v) {
+    *(int32_t *)ctx = clamp_i32(v, 80, 320);
+}
+
+static void fl_set_pf_high(void *ctx, int32_t v) {
+    *(int32_t *)ctx = clamp_i32(v, 60, 280);
+}
+
+static void fl_set_amb_thresh_k(void *ctx, int32_t v) {
+    v = clamp_i32(v, 10, 60);
+    *(int32_t *)ctx = v;
+    s_ttl.amb_thresh = (uint16_t)((uint32_t)v * 1000u);
+}
+
+static void fl_set_bright_min(void *ctx, int32_t v) {
+    v = clamp_i32(v, 1, 36);
+    *(int32_t *)ctx = v;
+    s_ttl.bright_min = (uint8_t)v;
+}
+
+static void fl_action_reset_params(void *ctx) {
+    (void)ctx;
+    ttl_reset_tuning_defaults();
+    if (s_api) {
+        s_api->ui_mark_cfg_dirty();
+        s_api->ui_invalidate();
+        s_api->ui_toast("TTL 调校参数已恢复默认", 1600u);
+    }
+}
+
+static void fl_set_fps_mode(void *ctx, int32_t v) {
+    if (v < FPS_MODE_STOCK60 || v > FPS_MODE_LOCK_DFD120) v = FPS_MODE_STOCK60;
+    *(int32_t *)ctx = v;
+    int ok = fps_policy_apply(v);
+    if (s_api && s_api->ui_is_open() && !ok)
+        s_api->ui_toast("帧率钩子校验失败，已中止", 2200u);
+}
+
+static void fl_set_mburst(void *ctx, int32_t v) {
+    int32_t en = v ? 1 : 0;
+    *(int32_t *)ctx = en;
+    int ok = mburst_apply(en);
+    if (s_api && s_api->ui_is_open()) {
+        if (!ok)
+            s_api->ui_toast("M档连拍挂钩失败，已回滚", 2200u);
+        else if (en)
+            s_api->ui_toast("M档连拍已开启 (TTL/关闪自动透传)", 1800u);
+    }
+}
+
+static void fl_set_fn2(void *ctx, int32_t v) {
+    int32_t en = v ? 1 : 0;
+    *(int32_t *)ctx = en;
+    int ok = fn2_apply(en);
+    if (s_api && s_api->ui_is_open()) {
+        if (!ok)
+            s_api->ui_toast("Fn2 预览挂钩失败，已回滚", 2200u);
+        else if (en)
+            s_api->ui_toast("需设机身 Fn2=关 且 始终显示预览=开", 2200u);
+    }
+}
+
+static void fl_action_reset_all(void *ctx) {
+    (void)ctx;
+    s_ttl_mode   = TTL_MODE_OFF;
+    s_ttl_compat = 0;
+    s_fps_mode   = FPS_MODE_STOCK60;
+    s_mburst_en  = 0;
+    s_fn2_en     = 0;
+    ttl_reset_tuning_defaults();
+    (void)ttl_apply(TTL_MODE_OFF, 0);
+    (void)fps_policy_apply(FPS_MODE_STOCK60);
+    (void)mburst_apply(0);
+    (void)fn2_apply(0);
+    if (s_api) {
+        s_api->ui_mark_cfg_dirty();
+        s_api->ui_invalidate();
+        s_api->ui_toast("全部闪光灯补丁已逐字节回滚原厂", 1800u);
+    }
+}
+
+static void fl_fmt_fps(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    uint32_t pos = 0u;
+    uint32_t fps = *(const volatile uint32_t *)(uintptr_t)ADDR_LIVE_FPS;
+    str_append_u32(buf, &pos, cap, fps);
+    str_append(buf, &pos, cap, "fps / 切");
+    str_append_u32(buf, &pos, cap, s_f120.switches);
+    str_append(buf, &pos, cap, "次");
+}
+
+static void fl_fmt_ttl_stat(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    if (s_ttl_mode == TTL_MODE_OFF) {
+        str_copy(buf, "原厂关闭", cap);
+        return;
+    }
+    if (s_ttl_mode == TTL_MODE_STOCK_OPT) {
+        str_copy(buf, "双闪提速 P=280", cap);
+        return;
+    }
+    uint32_t pos = 0u;
+    if (s_ttl_mode == TTL_MODE_SAFE_SINGLE) {
+        str_append(buf, &pos, cap, "稳妥单闪 P=");
+        str_append_u32(buf, &pos, cap, (uint32_t)s_pf_fallback);
+        return;
+    }
+    static const char *const TIER_NAMES[6] = {
+        "亮区", "极速低", "极速中", "极速高", "未稳", "近距"
+    };
+    static const char *const FAIL_NAMES[5] = {
+        "", "(G0)", "(G1)", "(TV)", "(SV)"
+    };
+    uint8_t t = s_ttl.tier;
+    str_append(buf, &pos, cap, (t < 6u) ? TIER_NAMES[t] : "待机");
+    if (t == 4u && s_ttl_hw_fail < 5u)
+        str_append(buf, &pos, cap, FAIL_NAMES[s_ttl_hw_fail]);
+    str_append(buf, &pos, cap, " P=");
+    str_append_u32(buf, &pos, cap, s_ttl.pf_pwr);
+    str_append(buf, &pos, cap, " #");
+    str_append_u32(buf, &pos, cap, s_ttl.hit_count);
+}
+
+static void fl_fmt_ttl_dist(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    uint32_t pos = 0u;
+    uint8_t b = s_ttl.last_bounce;
+    str_append(buf, &pos, cap, (b == 1u) ? "跳闪 " : ((b == 2u) ? "兼容 " : "直闪 "));
+    if (s_ttl.last_dist_mm == 0u)
+        str_append(buf, &pos, cap, "距离N/A");
+    else if (s_ttl.last_dist_mm == 0xFFFFu)
+        str_append(buf, &pos, cap, "无穷远");
+    else {
+        str_append_u32(buf, &pos, cap, s_ttl.last_dist_mm);
+        str_append(buf, &pos, cap, "mm");
+    }
+}
+
+static void fl_fmt_mb_stat(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    static const char *const MB_FAIL[6] = {
+        "就绪", "关", "拦RDY0", "拦TTL", "拦HND", "拦CFG0"
+    };
+    uint32_t pos = 0u;
+    uint8_t f = s_mb_fail;
+    str_append(buf, &pos, cap, (f < 6u) ? MB_FAIL[f] : "?");
+    str_append(buf, &pos, cap, " ");
+    str_append_u32(buf, &pos, cap, s_mb.arm_hits);
+    str_append(buf, &pos, cap, "/");
+    str_append_u32(buf, &pos, cap, s_mb.shot_count);
+}
+
+static void fl_fmt_fn2_stat(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    uint32_t pos = 0u;
+    if (!s_fn2_en) {
+        str_copy(buf, "未开启", cap);
+        return;
+    }
+    uint8_t ph = s_fn2.phase;
+    str_append(buf, &pos, cap, (ph == 2u) ? "预览 " : ((ph == 1u) ? "切 " : "待 "));
+    str_append(buf, &pos, cap, "T=");
+    str_append_u32(buf, &pos, cap, s_fn2.tick_count % 10000u);
+    str_append(buf, &pos, cap, " S=");
+    str_append_u32(buf, &pos, cap, s_fn2.sender_state);
+    str_append(buf, &pos, cap, " E=");
+    str_append_u32(buf, &pos, cap, s_fn2.fn2_edges);
+}
+
+static void fl_fmt_guards(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    if (s_guard_err_mask == 0u) {
+        str_copy(buf, "全部守卫正常", cap);
+    } else {
+        uint32_t pos = 0u;
+        str_append(buf, &pos, cap, "异常码=");
+        str_append_u32(buf, &pos, cap, s_guard_err_mask);
+    }
+}
+
+static void fl_fmt_version(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    str_copy(buf, "V0.9.0", cap);
+}
+
+/* ============================================================================
+ * Plugin Entry Point
+ * ============================================================================ */
+
+__attribute__((section(".text.s5_plugin_init")))
+int s5_plugin_init(const S5CoreApi *api) {
+    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
+        return -1;
+    s_api = api;
+
+    /* Initialize TTL defaults */
+    s_ttl.pf_pwr        = TTL_PF_LOW;
+    s_ttl.bright_min    = TTL_DEFAULT_BRIGHT_MIN;
+    s_ttl.amb_thresh    = TTL_DEFAULT_AMB_THRESH;
+    s_ttl.bounce_report = 1u;
+    s_f120.active       = 0xFFu;
+
+    /* 1. Register mandatory power-off teardown hook FIRST (runs before Core's s5_hook_remove_all) */
+    if (api->hook_inline(VA_POWER_OFF_DRAM_SLEEP, (void *)flash_hook_power_off,
+                         &s_id_pwr_off, (void **)&s_next_pwr_off) != S5_HOOK_OK) {
+        api->log_str("[flash] ERR: failed to hook power_off dram_sleep\n");
+        return -2;
+    }
+
+    /* 2. Register Luminol UI Tab: "闪光灯优化" -> "功能开关" / "参数调校" / "运行状态" */
+    S5UiHandle l1 = api->ui_add_l1_tab("闪光灯优化", FOURCC_FLSH);
+    if (l1 < 0) return -10;
+
+    S5UiHandle l2_ctl = api->ui_add_l2_tab(l1, "功能开关");
+    if (l2_ctl < 0) return -11;
+
+    static const char *const TTL_LABELS[4] = {
+        "原厂关闭", "自适应 v4.5", "稳妥单闪", "双闪提速",
+    };
+    static const char *const FPS_LABELS[5] = {
+        "原厂 60fps", "插灯120(EVF)", "插灯120(DFD)", "锁120(EVF)", "锁120(DFD)",
+    };
+
+    static const S5UiItemSpec ctl_items[7] = {
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 1u, .kind = S5_UI_ENUM,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "TTL延迟优化",
+            .enum_labels = TTL_LABELS, .enum_count = 4u,
+            .ctx = &s_ttl_mode, .get_val = fl_get_i32, .set_val = fl_set_ttl_mode,
+        },
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 2u, .kind = S5_UI_TOGGLE,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "旧副厂灯兼容",
+            .ctx = &s_ttl_compat, .get_val = fl_get_i32, .set_val = fl_set_ttl_compat,
+        },
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 7u, .kind = S5_UI_TOGGLE,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "回退锁单闪功率",
+            .ctx = &s_ttl_fb_lock, .get_val = fl_get_i32, .set_val = fl_set_ttl_fb_lock,
+        },
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 3u, .kind = S5_UI_ENUM,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "帧率策略",
+            .enum_labels = FPS_LABELS, .enum_count = 5u,
+            .ctx = &s_fps_mode, .get_val = fl_get_i32, .set_val = fl_set_fps_mode,
+        },
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 4u, .kind = S5_UI_TOGGLE,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "M档连拍修复",
+            .ctx = &s_mburst_en, .get_val = fl_get_i32, .set_val = fl_set_mburst,
+        },
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 5u, .kind = S5_UI_TOGGLE,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "Fn2实时预览",
+            .ctx = &s_fn2_en, .get_val = fl_get_i32, .set_val = fl_set_fn2,
+        },
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 6u, .kind = S5_UI_ACTION,
+            .label = "全部恢复原厂",
+            .on_action = fl_action_reset_all,
+        },
+    };
+    for (uint32_t i = 0u; i < 7u; ++i) {
+        if (api->ui_register_item(l2_ctl, &ctl_items[i]) < 0)
+            return -12;
+    }
+
+    S5UiHandle l2_tune = api->ui_add_l2_tab(l1, "参数调校");
+    if (l2_tune < 0) return -15;
+
+    static const S5UiItemSpec tune_items[7] = {
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 30u, .kind = S5_UI_INT,
+            .flags = S5_UI_FLAG_PERSIST,
+            .label = "单闪/回退功率",
+            .int_min = 100, .int_max = 450, .int_step = 5, .int_fast_step = 25,
+            .ctx = &s_pf_fallback, .get_val = fl_get_i32, .set_val = fl_set_pf_fallback,
+        },
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 31u, .kind = S5_UI_INT,
+            .flags = S5_UI_FLAG_PERSIST,
+            .label = "极速低档功率",
+            .int_min = 100, .int_max = 400, .int_step = 5, .int_fast_step = 25,
+            .ctx = &s_pf_low, .get_val = fl_get_i32, .set_val = fl_set_pf_low,
+        },
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 32u, .kind = S5_UI_INT,
+            .flags = S5_UI_FLAG_PERSIST,
+            .label = "极速中档功率",
+            .int_min = 80, .int_max = 320, .int_step = 5, .int_fast_step = 25,
+            .ctx = &s_pf_mid, .get_val = fl_get_i32, .set_val = fl_set_pf_mid,
+        },
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 33u, .kind = S5_UI_INT,
+            .flags = S5_UI_FLAG_PERSIST,
+            .label = "极速高档功率",
+            .int_min = 60, .int_max = 280, .int_step = 5, .int_fast_step = 25,
+            .ctx = &s_pf_high, .get_val = fl_get_i32, .set_val = fl_set_pf_high,
+        },
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 34u, .kind = S5_UI_INT,
+            .flags = S5_UI_FLAG_PERSIST,
+            .label = "亮区回退阈值",
+            .int_min = 10, .int_max = 60, .int_step = 2, .int_fast_step = 10,
+            .int_unit = "k",
+            .ctx = &s_amb_thresh_k, .get_val = fl_get_i32, .set_val = fl_set_amb_thresh_k,
+        },
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 35u, .kind = S5_UI_INT,
+            .flags = S5_UI_FLAG_PERSIST,
+            .label = "亮区回退格数",
+            .int_min = 1, .int_max = 36, .int_step = 1, .int_fast_step = 5,
+            .int_unit = "格",
+            .ctx = &s_bright_min, .get_val = fl_get_i32, .set_val = fl_set_bright_min,
+        },
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 36u, .kind = S5_UI_ACTION,
+            .label = "重置参数默认",
+            .on_action = fl_action_reset_params,
+        },
+    };
+    for (uint32_t i = 0u; i < 7u; ++i) {
+        if (api->ui_register_item(l2_tune, &tune_items[i]) < 0)
+            return -16;
+    }
+
+    S5UiHandle l2_stat = api->ui_add_l2_tab(l1, "运行状态");
+    if (l2_stat < 0) return -20;
+
+    static const S5UiItemSpec stat_items[7] = {
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 20u, .kind = S5_UI_INFO,
+            .flags = S5_UI_FLAG_LIVE, .refresh_ms = 250u,
+            .label = "实时帧率", .format_val = fl_fmt_fps,
+        },
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 21u, .kind = S5_UI_INFO,
+            .flags = S5_UI_FLAG_LIVE, .refresh_ms = 250u,
+            .label = "TTL 测光状态", .format_val = fl_fmt_ttl_stat,
+        },
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 22u, .kind = S5_UI_INFO,
+            .flags = S5_UI_FLAG_LIVE, .refresh_ms = 250u,
+            .label = "灯头与对焦距", .format_val = fl_fmt_ttl_dist,
+        },
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 23u, .kind = S5_UI_INFO,
+            .flags = S5_UI_FLAG_LIVE, .refresh_ms = 250u,
+            .label = "M档连拍统计", .format_val = fl_fmt_mb_stat,
+        },
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 24u, .kind = S5_UI_INFO,
+            .flags = S5_UI_FLAG_LIVE, .refresh_ms = 250u,
+            .label = "Fn2 预览状态", .format_val = fl_fmt_fn2_stat,
+        },
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 25u, .kind = S5_UI_INFO,
+            .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "字节守卫状态", .format_val = fl_fmt_guards,
+        },
+        {
+            .plugin_fourcc = FOURCC_FLSH, .item_id = 26u, .kind = S5_UI_INFO,
+            .label = "插件版本", .format_val = fl_fmt_version,
+        },
+    };
+    for (uint32_t i = 0u; i < 7u; ++i) {
+        if (api->ui_register_item(l2_stat, &stat_items[i]) < 0)
+            return -21;
+    }
+
+    api->trace_push('F');
+    api->log_str("[flash] 4-in-1 ready: TTL v4.5 + FLASH120 + MBURST v1.4 + Fn2\n");
+    return 0;
+}
