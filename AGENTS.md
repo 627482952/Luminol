@@ -70,7 +70,7 @@ python3 tools/build_devkit.py --official /path/to/S5___V29.bin
 # 4. Run full pre-flight doctor (12 checks: toolchain, registry, docs, QEMU, static gates)
 python3 tools/doctor.py
 
-# 5. Run full QEMU test matrix (L2: core 14 + neon 15 + vpatch 6 + lut17 8 + sfx 5 + devlink 8 + menubg; L3: pvc03v + deploy)
+# 5. Run full QEMU test matrix (L2: core 14 + neon 15 + vpatch 6 + lut17 9 + sfx 5 + devlink 8 + menubg; L3: pvc03v + deploy)
 python3 tools/build_devkit.py --mod-only --all-tests
 
 # 6. Documentation link & anti-drift check alone
@@ -84,6 +84,7 @@ python3 tools/check_docs.py
 | Writing or debugging a `.s5p` plugin / UI / KV / `LIST.TXT` | [`docs/PLUGIN_LIFECYCLE_GUIDE.md`](docs/PLUGIN_LIFECYCLE_GUIDE.md) |
 | Hot-loading `.s5p`, live OSD screenshot, streaming SD put/get, or debugging over USB-C PTP (`s5_dev.py`) | [`docs/DEVLINK_USB_PTP.md`](docs/DEVLINK_USB_PTP.md) |
 | Modifying Core runtime, Hook Engine, OpenVG/FDL UI, `v_patch`, `lut17`, or checking hardware iron rules & pitfalls | [`docs/DEVKIT_ENGINEERING_GUIDE.md`](docs/DEVKIT_ENGINEERING_GUIDE.md) |
+| Building or debugging still-photo CDU/DAG, Live View 9³ LUT, or 3-core SMP photo plugins (`s5_photo_cdu.h` / `s5_lv_lut.h` / `s5_smp_pool.h`) | [`docs/PHOTO_PIPELINE_GUIDE.md`](docs/PHOTO_PIPELINE_GUIDE.md) |
 | Extending or debugging `v_patch.s5p` (6K Open Gate, 400M ALL-I, video tables & VCL rate-control limits) | [`docs/VPATCH_OPENGATE_PITFALLS.md`](docs/VPATCH_OPENGATE_PITFALLS.md) |
 | Checking exact `S5DK` / `S5P1` / `S5CoreApi` ABI structs, error codes, or built-in plugin specs | [`FIRMWARE_FEATURES.md`](FIRMWARE_FEATURES.md) |
 | Flashing a new DC-S5, hot-syncing SD card, or Ch4 emergency rescue | [`docs/NEW_CAMERA_DEPLOY_GUIDE.md`](docs/NEW_CAMERA_DEPLOY_GUIDE.md) |

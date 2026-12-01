@@ -17,58 +17,12 @@
 #include <stddef.h>
 #include "s5_plugin_abi.h"
 #include "s5_prof.h"
+#include "common/s5_photo_cdu.h"
+#include "common/s5_lv_lut.h"
+#include "common/s5_smp_pool.h"
 #include <arm_neon.h>
 
-/* Verified Panasonic DC-S5 (MC801 V2.9) CDU Hardware JPEG Encoder hooks:
- * Real hardware testing (D:\LUT17.LOG) confirmed 100% of still-photo JPEG encodes
- * (6000x4000 main JPG, 1620x1080 RAW preview, 1920x1280 MPF preview, 160x120 EXIF thumb)
- * go through 03_program @ 0x068243C0 via Site B (0x06890D38) in Bank 0 cached DRAM.
- * We hook ONLY the two static 03_program first-pass call sites (zero 07_postboot3 touches
- * so Playback mode switching is 100% untouched!):
- *   - Site A: 0x0677A6E6 (03_program Low-VA, DSC Still JPEG Encoder A, Pass 1)
- *   - Site B: 0x06890D38 (03_program Low-VA, DSC Still JPEG Encoder B, Pass 1)
- *
- * Verified MC801 MMU DRAM table (03_program @ 0x06FF11B0):
- *   Bank 0: phys 0x00000000..0x3FFFFFFF -> cached 0x00000000..0x3FFFFFFF, uncached +0x80000000
- *   Bank 1: phys 0x40000000..0x7FFFFFFF -> cached UNMAPPED (0xDEAD),       uncached +0x80000000
- */
-#define VA_CDU_ENC_CALL_A      0x0677A6E6u /* BL 0x068243C0 (F0A9 FE6B) */
-#define VA_CDU_ENC_CALL_B      0x06890D38u /* BL 0x068243C0 (F793 FB42) */
-#define VA_DAG_BUILD_NORMAL    0x065406CAu /* BL 0x0653F322 inside 0x0654065E (still DAG builder A) */
-#define VA_DAG_BUILD_ALT       0x065406A4u /* BL 0x0653FD8C inside 0x0654065E (still DAG builder D) */
-#define VA_LV_HLG_GATE_CALL    0x066AE702u /* BL 0x066A2034 (Live View HLG gate inside 0x066AE6EC) */
-#define VA_LV_STYLE_GATE_CALL  0x066AE7C4u /* BL 0x066A07F4 (Live View V-Log style gate inside 0x066AE6EC) */
-#define VA_LV_LUT_APPLY_CALL   0x066AE7DCu /* BL 0x066AE6BC (Sole lv_lut_apply callsite inside 0x066AE6EC) */
-#define FN_LV_LUT_APPLY        0x066AE6BDu /* Thumb |1 */
-
-#define ADDR_PHOTO_STYLE       0x08CC1864u
-#define ADDR_LUT_SLOT_U8       0x08CC576Au
-#define ADDR_LCD_VA_EN_U8      0x08CC576Bu
-#define ADDR_HDMI_VA_EN_U8     0x08CC576Cu
-#define ADDR_LCD_VA_TYPE       0x08BDC310u
-#define ADDR_HDMI_VA_TYPE      0x08BDC314u
-#define ADDR_LUT_SLOT_U32      0x08BDC330u
-#define ADDR_LUT_SLOT_HDMI_U32 0x08BDC334u
-#define ADDR_LUT_SLOT_PTRS     0x08A9D47Cu
-#define ADDR_LUT_FORCE_DIRTY   0x08A9D471u
-#define ADDR_LV_DISP_MODE      0x08AA0CA7u /* 0x08AA0C90 + 0x17: 2 = Playback, !=2 = Live View/Rec */
-#define ADDR_LCD_LUT_TYPE_ST   0x08AA0CB4u /* 0x08AA0C90 + 0x24: cached LCD VA type */
-#define ADDR_LCD_LUT_DIRTY     0x08AA0CB6u /* 0x08AA0C90 + 0x26: LCD VA dirty flag */
-#define ADDR_HDMI_LUT_TYPE_ST  0x08AA0CB7u /* 0x08AA0C90 + 0x27: cached HDMI VA type */
-#define ADDR_HDMI_LUT_DIRTY    0x08AA0CB9u /* 0x08AA0C90 + 0x29: HDMI VA dirty flag */
-#define ADDR_LV_SUPPRESS       0x08AA45B5u /* 0x08AA45A4 + 0x11: read by 0x066B40B6; !=0 skips AVIO_ViewAssistSet */
 #define ADDR_LIVE_CLOCK        0x08AA047Au /* Verified 0x06795EBE: u16 yr, u8 mon,day,hr,min,sec */
-
-/* Verified Panasonic DC-S5 (MC801 V2.9) 3-Core SMP uITRON RTOS addresses (03_program.bin) */
-#define ADDR_RTOS_MAX_TID      0x08AA7FD4u /* Max valid task ID (0 in single-core QEMU) */
-#define ADDR_RTOS_TCB_TBL      0x08E15798u /* TCB pointer table [tid - 1] */
-#define FN_CRE_TSK             0x063BF4ADu /* int32_t cre_tsk(int32_t tid, const S5Ctsk *) */
-#define FN_SET_TSK_AFFINITY    0x06479F67u /* int32_t set_tsk_affinity(int32_t tid, uint32_t mask) */
-#define FN_STA_TSK             0x0647ED1Du /* int32_t sta_tsk(int32_t tid, uint32_t stacd) */
-#define FN_WUP_TSK             0x0674E755u /* int32_t wup_tsk(int32_t tid) */
-#define FN_TSLP_TSK            0x066F2485u /* int32_t tslp_tsk(int32_t tmout_ms; -1=TMO_FEVR) */
-#define FN_GET_PRI             0x0675B789u /* int32_t get_pri(int32_t tid, uint32_t *p_pri) */
-#define FN_TER_TSK             0x0658E419u /* int32_t ter_tsk(int32_t tid) — fallback shutdown */
 
 #define FOURCC_LUT17           0x3731544Cu /* "LT17" */
 
@@ -114,28 +68,6 @@ typedef struct {
     uint8_t   tail_pad64[60];              /* Pad total size to 146,816 B (64B D-Cache line aligned) */
 } S5LLoadBuf;
 
-typedef uint32_t (*cdu_enc_fn)(void *param);
-typedef void     (*dag_build_fn)(void *ctx, uint32_t *out_count);
-typedef int      (*lv_style_fn)(uint32_t style);
-typedef void     (*lv_lut_apply_fn)(uint32_t slot, uint32_t lcd_en, uint32_t hdmi_en);
-
-typedef struct {
-    uint32_t tskatr;  /* 0 = TA_HLNG (dormant C task, verified < 4 @ 0x063BF4EA) */
-    uint32_t exinf;   /* worker index passed on start */
-    void    *task;    /* Thumb entry (|1) */
-    uint32_t itskpri; /* 1..511 (lower = higher priority) */
-    uint32_t stksz;   /* >= 0xC8 bytes */
-    void    *stk;     /* static .bss stack (skips kernel heap malloc @ 0x063BF456) */
-} S5Ctsk;
-
-typedef int32_t (*rtos_cre_tsk_fn)(int32_t tid, const S5Ctsk *pk_ctsk);
-typedef int32_t (*rtos_set_aff_fn)(int32_t tid, uint32_t cpu_mask);
-typedef int32_t (*rtos_sta_tsk_fn)(int32_t tid, uint32_t stacd);
-typedef int32_t (*rtos_wup_tsk_fn)(int32_t tid);
-typedef int32_t (*rtos_tslp_tsk_fn)(int32_t tmout_ms);
-typedef int32_t (*rtos_get_pri_fn)(int32_t tid, uint32_t *p_pri);
-typedef int32_t (*rtos_ter_tsk_fn)(int32_t tid);
-
 #define DIAG_RING_MAX 16u
 
 typedef struct {
@@ -169,38 +101,37 @@ enum {
 };
 
 typedef struct {
-    uint32_t y_va;
-    uint32_t c_va;
-    uint32_t w;
-    uint32_t h;
-    uint32_t ys;
-    uint32_t cs;
-    int      y_cached;
-    int      c_cached;
-    int      use_dith;
-    uint32_t dith_mul;              /* 2x2 Bayer physical row parity: (row * dith_mul + dith_add) & 1 */
-    uint32_t dith_add;
-    uint8_t  grid;                  /* 17 or 33 */
-    volatile uint32_t running;      /* 1 while strips are open for workers */
-    volatile uint32_t shutdown;     /* 1 during hot-unload/deinit -> workers return to DORMANT */
-    volatile uint32_t alive_mask;   /* bit0=worker0, bit1=worker1 inside smp_worker_entry */
-    volatile uint32_t next_row;     /* dynamic 16-row work-stealing cursor */
-    volatile uint32_t active_mask;  /* bit0=worker0, bit1=worker1 active in strip */
-    volatile uint32_t rows_done[3]; /* 0=main, 1=worker0, 2=worker1 */
-    volatile uint32_t w_core[2];    /* actual MPIDR core IDs */
-} S5LutJob;
+    uint64_t cyc_inv;
+    uint64_t cyc_pix;
+    uint64_t cyc_cln;
+} Lut17StripProf;
+
+typedef struct {
+    uint32_t        y_va;
+    uint32_t        c_va;
+    uint32_t        w;
+    uint32_t        ys;
+    uint32_t        cs;
+    int             y_cached;
+    int             c_cached;
+    int             use_dith;
+    uint32_t        dith_mul;
+    uint32_t        dith_add;
+    uint8_t         grid;
+    Lut17StripProf *main_prof;
+} S5LutStripCtx;
 
 /* ============================================================================
  * Persistent Static State (.bss — keeps RTOS stack tiny & hook next slots valid)
  * ============================================================================ */
 static const S5CoreApi *s_api           = 0;
-static cdu_enc_fn       s_next_cdu_a    = 0;
-static cdu_enc_fn       s_next_cdu_b    = 0;
-static dag_build_fn     s_next_dag_norm = 0;
-static dag_build_fn     s_next_dag_alt  = 0;
-static lv_style_fn      s_next_hlg      = 0;
-static lv_style_fn      s_next_style    = 0;
-static lv_lut_apply_fn  s_next_lv_apply = 0;
+static s5_cdu_enc_fn    s_next_cdu_a    = 0;
+static s5_cdu_enc_fn    s_next_cdu_b    = 0;
+static s5_dag_build_fn  s_next_dag_norm = 0;
+static s5_dag_build_fn  s_next_dag_alt  = 0;
+static s5_lv_style_fn   s_next_hlg      = 0;
+static s5_lv_style_fn   s_next_style    = 0;
+static s5_lv_apply_fn   s_next_lv_apply = 0;
 static S5HookId         s_id_cdu_a      = S5_HOOK_INVALID_ID;
 static S5HookId         s_id_cdu_b      = S5_HOOK_INVALID_ID;
 static S5HookId         s_id_dag_norm   = S5_HOOK_INVALID_ID;
@@ -232,64 +163,35 @@ static int32_t          s_stamp_fmt   = 0;   /* 0=OFF, 1..6 = Retro Quartz Red D
 static int32_t          s_stamp_size  = 1;   /* 0=Small, 1=Medium(default), 2=Large */
 static int32_t          s_smp_en      = 1;   /* 3-Core SMP multi-threading (toggleable for A/B) */
 
-/* Runtime telemetry & Pass-2 rate-control deduplication */
-static uint8_t          s_lut_ready        = 0u;
-static uint8_t          s_lut_grid         = 17u; /* 17 or 33 */
-static uint8_t          s_beef_ready       = 0u;
-static uint8_t          s_sd_err           = 0u;  /* 0=ok, 1=open fail, 2=hdr/size bad, 3=crc bad */
-static uint8_t          s_loaded_drv       = 0u;  /* 0='A', 1='B' */
-static uint8_t          s_lv_applied         = 0u; /* 1 while lut17 owns hardware Live View LUT Slot 1 */
-static uint8_t          s_lv_pending_dirty   = 0u; /* 1 when new s_beef_act awaits non-suppressed LV apply */
-static uint8_t          s_lv_pending_disable = 0u; /* 1 when deferred disable awaits suppression clear */
-static uint8_t          s_lv_boot_sync       = 1u; /* 1 until first live-view 0x066AE6EC confirms HW sync */
-static uint32_t         s_saved_slot1      = 0u;
-static uint32_t         s_lv_apply_hits    = 0u;
-static uint32_t         s_lv_defer_hits    = 0u;
-static uint32_t         s_calls_a     = 0u;
-static uint32_t         s_calls_b     = 0u;
-static uint32_t         s_jpg_hits    = 0u;
+/* Runtime telemetry & shared Photo Pipeline SDK state (CDU / LV / SMP) */
+static uint8_t          s_lut_ready    = 0u;
+static uint8_t          s_lut_grid     = 17u; /* 17 or 33 */
+static uint8_t          s_beef_ready   = 0u;
+static uint8_t          s_sd_err       = 0u;  /* 0=ok, 1=open fail, 2=hdr/size bad, 3=crc bad */
+static uint8_t          s_loaded_drv   = 0u;  /* 0='A', 1='B' */
+static uint32_t         s_calls_a      = 0u;
+static uint32_t         s_calls_b      = 0u;
+static uint32_t         s_jpg_hits     = 0u;
 static uint32_t         s_dag_ser_hits = 0u;
-static uint32_t         s_last_skip   = 0u; /* 0=none/ok, 1=off, 2=style, 3=fmt/size, 4=addr, 5=dup, 7=est_skip */
-static uint32_t         s_last_w      = 0u;
-static uint32_t         s_last_h      = 0u;
-/* 8-slot LRU history of recently baked Y/C buffers across BOTH CDU channels (CH 0/1, up to 4
- * queued jobs/channel in 0x06716660). Never wiped by unrelated 160x120 EXIF thumbnails or MPF
- * previews, so burst interleaving & rate-control retries NEVER lose their Pass-1 record! */
-#define CDU_PREV_SLOTS 8u
-typedef struct {
-    uint32_t y_va;
-    uint32_t c_va;
-    uint32_t w;
-    uint32_t h;
-    uint32_t baked_h;
-    uint32_t ys;
-    uint32_t cs;
-    uint32_t row0_fp;
-    uint32_t cfg_gen;
-    uint32_t seq;
-    uint8_t  is_est;
-    uint8_t  baked_step; /* 1=full frame baked, 2..8=decimated phase-0 rows baked */
-} CduPrevState;
-static CduPrevState     s_prev[CDU_PREV_SLOTS];
-static uint32_t         s_prev_seq    = 0u;
-static uint32_t         s_cfg_gen     = 1u;
-static volatile uint32_t s_cdu_lock_next = 0u;
-static volatile uint32_t s_cdu_lock_now  = 0u;
+static uint32_t         s_last_skip    = 0u; /* 0=none/ok, 1=off, 2=style, 3=fmt/size, 4=addr, 5=dup, 7=est_skip */
+static uint32_t         s_last_w       = 0u;
+static uint32_t         s_last_h       = 0u;
+static uint32_t         s_cfg_gen      = 1u;
 static char             s_active_title[24];
+
+static S5CduLock        s_cdu_lock;
+static S5CduTracker     s_cdu_tracker;
+static S5CduRawInfo     s_cdu_raw;    /* .bss under s_cdu_lock -> keeps RTOS stack <= 512 B */
+static S5CduFrame       s_cdu_fr;
+static S5CduPlan        s_cdu_plan;
+static S5ProfSession    s_cur_prof;
+static S5LvLutState     s_lv;
+static S5SmpPool        s_smp         __attribute__((aligned(64)));
 
 /* Lock-free in-RAM diagnostic ring & hardware micro-profiler (flushed ONLY on UI click) */
 static Lut17DiagRec     s_diag_ring[DIAG_RING_MAX];
 static uint32_t         s_diag_wr     = 0u;
 static S5ProfSession    s_prof;
-
-/* 3-Core SMP dynamic 16-row work-stealing pool state */
-static S5LutJob         s_job         __attribute__((aligned(64)));
-static uint8_t          s_smp_state   = 0u; /* 0=uninit, 1=ready(3-core), 2=disabled/unavailable */
-static uint8_t          s_smp_workers = 0u; /* count of active worker threads (0..2) */
-static int32_t          s_w_tid[2]    = { 0, 0 };
-static uint32_t         s_w_aff[2]    = { 0u, 0u };
-static uint32_t         s_w_pri       = 0u;
-static int32_t          s_w_rc[6]     = { 0, 0, 0, 0, 0, 0 }; /* cre0,aff0,sta0,cre1,aff1,sta1 */
 
 /* ============================================================================
  * Small Zero-Dependency Helpers (Strict Alignment Safe)
@@ -375,33 +277,6 @@ static void str_append_hex32(char *dst, uint32_t *pos, uint32_t cap, uint32_t v)
     dst[*pos] = '\0';
 }
 
-/* Translate CDU hardware DMA/phys or VA address to CPU-accessible VA using
- * verified MC801 kernel MMU table @ 0x06FF11B0:
- *   Bank 0: phys 0x00000000..0x3FFFFFFF -> cached 0x00000000..0x3FFFFFFF, uncached +0x80000000
- *   Bank 1: phys 0x40000000..0x7FFFFFFF -> cached UNMAPPED,               uncached +0x80000000
- * Excludes < 0x06000000 (vectors/OS/MMIO) for strict safety. */
-static uint32_t cdu_addr_to_cpu_va(uint32_t addr, uint32_t bytes, int *out_cached) {
-    if (bytes == 0u || bytes > 64u * 1024u * 1024u || (addr & 31u))
-        return 0u;
-    if (addr >= 0x06000000u && addr < 0x40000000u && addr <= 0x40000000u - bytes) {
-        *out_cached = 1;
-        return addr;
-    }
-    if (addr >= 0x40000000u && addr < 0x80000000u && addr <= 0x80000000u - bytes) {
-        *out_cached = 0;
-        return addr + 0x80000000u;
-    }
-    if (addr >= 0x86000000u && addr < 0xC0000000u && addr <= 0xC0000000u - bytes) {
-        *out_cached = 1;
-        return addr - 0x80000000u;
-    }
-    if (addr >= 0xC0000000u && addr <= 0xFFFFFFFFu - bytes) {
-        *out_cached = 0;
-        return addr;
-    }
-    return 0u;
-}
-
 /* ============================================================================
  * 9^3 0xBEEF Live View ISP Packer + 17^3 Strength Blender (Pure Integer)
  * ============================================================================ */
@@ -477,7 +352,7 @@ static void rebuild_beef9_active(void) {
         __asm__ volatile("dmb sy" ::: "memory");
         if (s_api && s_api->dcache_clean)
             s_api->dcache_clean((uint32_t)(uintptr_t)&s_beef_act[0], S5L_BEEF9_WORDS * 2u);
-        s_lv_pending_dirty = 1u;
+        s_lv.pending_dirty = 1u;
         s_beef_ready = 1u;
         return;
     }
@@ -548,7 +423,7 @@ static void rebuild_beef9_active(void) {
     __asm__ volatile("dmb sy" ::: "memory");
     if (s_api && s_api->dcache_clean)
         s_api->dcache_clean((uint32_t)(uintptr_t)&s_beef_act[0], S5L_BEEF9_WORDS * 2u);
-    s_lv_pending_dirty = 1u;
+    s_lv.pending_dirty = 1u;
     s_beef_ready = 1u;
 }
 
@@ -604,106 +479,19 @@ static void rebuild_active_lut(void) {
 }
 
 /* ============================================================================
- * Optional Live View ISP 3D-LUT Hardware Sync (Only when user enables s_lv_sync)
- *
- * Verified DC-S5 V2.9 (03_program.bin) Live View LUT Pipeline:
- *   1. Changing ANY camera parameter (ISO, shutter, aperture, WB, photo style, mode dial —
- *      217 callers) invokes 0x0645CED6 -> 0x0645A9B2 (master settings rebuilder), which
- *      overwrites runtime RAM 0x08CC576A/B/C from NVRAM 0x062AFCEA/B/C (default 0), then
- *      calls 0x064526BA -> 0x066AE6EC (lv_lut_update_all).
- *   2. 0x066AE6EC handles 100% of Live View/Playback LUT updates:
- *        - [0x08AA0CA7] == 2 -> Playback path (left untouched so baked JPEGs aren't double-LUTed)
- *        - BL 0x066AE702 (is_hlg_style)  -> hooked so HLG styles work when s_all_styles==1
- *        - BL 0x066AE7C4 (is_vlog_style) -> hooked so non-V-Log styles enter LUT apply path
- *        - BL 0x066AE7DC (lv_lut_apply)  -> hooked so Live View ALWAYS passes (1, 1, 1) even
- *          after 0x0645A9B2 resets 0x08CC576A/B/C to 0, without touching NVRAM!
- *   3. Inside lv_lut_apply -> 0x066AE540/0x066AE4FE, if [0x08AA45B5] != 0 (0x066B40B6),
- *      AVIO_ViewAssistSet is silently skipped. We defer dirty pushes cleanly via
- *      s_lv_pending_dirty and never leave ADDR_LUT_FORCE_DIRTY stuck at 1.
- *   4. On disable, we NEVER pre-zero ADDR_LCD_VA_TYPE/ADDR_HDMI_VA_TYPE before calling
- *      lv_lut_apply(0, 0, 0), otherwise avio_plane_log_change (0x067BE050) early-returns
- *      without disabling the hardware LUT!
+ * Optional Live View ISP 3D-LUT Hardware Sync (via common/s5_lv_lut.h)
  * ============================================================================ */
-
-static int photo_style_matches(uint32_t style) {
-    return s_all_styles || (style == 0x0Au) || (style == 0x0Bu) ||
-           (style >= 0x1Eu && style <= 0x27u);
-}
 
 static int lv_lut_should_enable(uint32_t style) {
     return s_lv_sync && s_enabled && s_mode != MODE_OFF &&
            s_strength > 0 && s_beef_ready &&
-           s_beef_act[0] == 0xBEEFu && s_beef_act[1] == 1u &&
-           photo_style_matches(style);
-}
-
-static void lv_bind_slot1_beef(void) {
-    volatile uint32_t *slot_ptrs = (volatile uint32_t *)(uintptr_t)ADDR_LUT_SLOT_PTRS;
-    uint32_t beef_addr = (uint32_t)(uintptr_t)&s_beef_act[0];
-    if (s_api && s_api->dcache_clean)
-        s_api->dcache_clean(beef_addr, S5L_BEEF9_WORDS * 2u);
-    if (slot_ptrs[1] != beef_addr && slot_ptrs[1] != 0u)
-        s_saved_slot1 = slot_ptrs[1];
-    slot_ptrs[1] = beef_addr;
-}
-
-static void lv_restore_slot1(void) {
-    volatile uint32_t *slot_ptrs = (volatile uint32_t *)(uintptr_t)ADDR_LUT_SLOT_PTRS;
-    uint32_t beef_addr = (uint32_t)(uintptr_t)&s_beef_act[0];
-    if (slot_ptrs[1] == beef_addr && s_saved_slot1 != 0u)
-        slot_ptrs[1] = s_saved_slot1;
-}
-
-static void lv_mark_hw_force_dirty(void) {
-    volatile uint8_t *dirty = (volatile uint8_t *)(uintptr_t)ADDR_LUT_FORCE_DIRTY;
-    dirty[0] = 1u;
-    dirty[1] = 1u;
-    *(volatile uint8_t *)(uintptr_t)ADDR_LCD_LUT_DIRTY  = 1u;
-    *(volatile uint8_t *)(uintptr_t)ADDR_HDMI_LUT_DIRTY = 1u;
+           s5_lv_lut_beef_valid(&s_lv) &&
+           s5_photo_style_matches_lut((uint8_t)style, s_all_styles);
 }
 
 static void sync_liveview_isp(void) {
-    volatile uint32_t *slot_ptrs = (volatile uint32_t *)(uintptr_t)ADDR_LUT_SLOT_PTRS;
-    uint32_t beef_addr = (uint32_t)(uintptr_t)&s_beef_act[0];
-    uint32_t style     = *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE;
-    uint8_t  disp_mode = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_DISP_MODE;
-    uint8_t  suppressed = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_SUPPRESS;
-
-    if (!lv_lut_should_enable(style)) {
-        int was_active = (s_lv_applied != 0u) || (slot_ptrs[1] == beef_addr) || (s_lv_pending_disable != 0u);
-        lv_restore_slot1();
-        s_lv_applied = 0u;
-        s_lv_pending_dirty = 0u;
-        if (was_active) {
-            if (disp_mode != 2u && suppressed == 0u) {
-                s_lv_pending_disable = 0u;
-                lv_mark_hw_force_dirty();
-                ((lv_lut_apply_fn)(uintptr_t)FN_LV_LUT_APPLY)(0u, 0u, 0u);
-            } else {
-                s_lv_pending_disable = 1u;
-                *(volatile uint8_t *)(uintptr_t)ADDR_LCD_LUT_DIRTY  = 1u;
-                *(volatile uint8_t *)(uintptr_t)ADDR_HDMI_LUT_DIRTY = 1u;
-                s_lv_defer_hits++;
-            }
-        }
-        return;
-    }
-
-    s_lv_pending_disable = 0u;
-    lv_bind_slot1_beef();
-    s_lv_applied = 1u;
-
-    if (disp_mode != 2u && suppressed == 0u) {
-        lv_mark_hw_force_dirty();
-        s_lv_pending_dirty = 0u;
-        ((lv_lut_apply_fn)(uintptr_t)FN_LV_LUT_APPLY)(1u, 1u, 1u);
-    } else {
-        /* Deferred until suppression clears or Playback returns to Live View (0x066AE6EC) */
-        s_lv_pending_dirty = 1u;
-        *(volatile uint8_t *)(uintptr_t)ADDR_LCD_LUT_DIRTY  = 1u;
-        *(volatile uint8_t *)(uintptr_t)ADDR_HDMI_LUT_DIRTY = 1u;
-        s_lv_defer_hits++;
-    }
+    uint32_t style = s5_lv_read_photo_style(&s_lv);
+    s5_lv_lut_sync(&s_lv, lv_lut_should_enable(style));
 }
 
 /* ============================================================================
@@ -1199,12 +987,6 @@ static inline uint8x16_t neon_even4_interp(
                        vshrn_n_u16(vaddq_u16(sh, vd0), 4));
 }
 
-typedef struct {
-    uint64_t cyc_inv;
-    uint64_t cyc_pix;
-    uint64_t cyc_cln;
-} Lut17StripProf;
-
 __attribute__((optimize("O3"), hot, noinline))
 static void apply_lut17_nv16_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
                                    uint32_t r_start, uint32_t r_end,
@@ -1553,129 +1335,18 @@ static void apply_lut33_nv16_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
     }
 }
 
-/* 3-Core SMP worker entry (pinned to Core 1 / Core 2; 0% CPU in tslp_tsk(-1) when idle).
- * Exits cleanly back to firmware task_wrapper @ 0x0640308A (DORMANT) when s_job.shutdown == 1,
- * so hot-unload/reload never zeroes a live task's code or stack! */
-static void smp_worker_entry(uint32_t idx) {
-    rtos_tslp_tsk_fn fn_tslp = (rtos_tslp_tsk_fn)(uintptr_t)FN_TSLP_TSK;
-    if (idx > 1u) idx = 0u;
-    s5_atomic_or_u32(&s_job.alive_mask, 1u << idx);
-    __asm__ volatile("dmb sy" ::: "memory");
-    for (;;) {
-        if (s_job.shutdown)
-            break;
-        (void)fn_tslp(-1); /* TMO_FEVR: zero CPU usage between shots */
-        if (s_job.shutdown)
-            break;
-        s5_prof_pmu_enable();
-        s_job.w_core[idx] = s5_prof_core_id();
-        /* Dekker barrier: announce active_mask BEFORE checking running! */
-        s5_atomic_or_u32(&s_job.active_mask, 1u << idx);
-        __asm__ volatile("dmb sy" ::: "memory");
-        if (s_job.running && !s_job.shutdown) {
-            for (;;) {
-                uint32_t r0 = s5_atomic_fetch_add_u32(&s_job.next_row, 16u);
-                if (r0 >= s_job.h) break;
-                uint32_t r1 = r0 + 16u;
-                if (r1 > s_job.h) r1 = s_job.h;
-                if (s_job.grid == 33u) {
-                    apply_lut33_nv16_strip(s_job.y_va, s_job.c_va, s_job.w, r0, r1,
-                                           s_job.ys, s_job.cs, s_job.y_cached,
-                                           s_job.c_cached, s_job.use_dith,
-                                           s_job.dith_mul, s_job.dith_add, 0);
-                } else {
-                    apply_lut17_nv16_strip(s_job.y_va, s_job.c_va, s_job.w, r0, r1,
-                                           s_job.ys, s_job.cs, s_job.y_cached,
-                                           s_job.c_cached, s_job.use_dith,
-                                           s_job.dith_mul, s_job.dith_add, 0);
-                }
-                s_job.rows_done[idx + 1u] += (r1 - r0);
-            }
-            __asm__ volatile("dsb sy" ::: "memory");
-        }
-        __asm__ volatile("dmb sy" ::: "memory");
-        s5_atomic_and_not_u32(&s_job.active_mask, 1u << idx);
-        __asm__ volatile("dsb sy" ::: "memory");
+static void lut17_smp_strip_cb(void *user_ctx, uint32_t r0, uint32_t r1, uint32_t worker_idx) {
+    const S5LutStripCtx *c = (const S5LutStripCtx *)user_ctx;
+    Lut17StripProf *prof = (worker_idx == 0u) ? c->main_prof : 0;
+    if (c->grid == 33u) {
+        apply_lut33_nv16_strip(c->y_va, c->c_va, c->w, r0, r1, c->ys, c->cs,
+                               c->y_cached, c->c_cached, c->use_dith,
+                               c->dith_mul, c->dith_add, prof);
+    } else {
+        apply_lut17_nv16_strip(c->y_va, c->c_va, c->w, r0, r1, c->ys, c->cs,
+                               c->y_cached, c->c_cached, c->use_dith,
+                               c->dith_mul, c->dith_add, prof);
     }
-    s5_atomic_and_not_u32(&s_job.active_mask, 1u << idx);
-    s5_atomic_and_not_u32(&s_job.alive_mask, 1u << idx);
-    __asm__ volatile("dsb sy" ::: "memory");
-}
-
-/* Lazy 3-Core SMP thread pool initialization (auto-bypasses cleanly in single-core QEMU!) */
-static void smp_ensure_init(uint32_t cur_core) {
-    if (s_smp_state != 0u)
-        return;
-
-    uint32_t max_tid = *(const volatile uint32_t *)(uintptr_t)ADDR_RTOS_MAX_TID;
-    if (max_tid < 16u || max_tid > 2048u) {
-        /* Single-core QEMU or non-RTOS environment: safely stay in 1-core mode */
-        s_smp_state = 2u;
-        s_smp_workers = 0u;
-        return;
-    }
-
-    rtos_cre_tsk_fn fn_cre = (rtos_cre_tsk_fn)(uintptr_t)FN_CRE_TSK;
-    rtos_set_aff_fn fn_aff = (rtos_set_aff_fn)(uintptr_t)FN_SET_TSK_AFFINITY;
-    rtos_sta_tsk_fn fn_sta = (rtos_sta_tsk_fn)(uintptr_t)FN_STA_TSK;
-    rtos_get_pri_fn fn_pri = (rtos_get_pri_fn)(uintptr_t)FN_GET_PRI;
-
-    uint32_t pri = 64u;
-    if (fn_pri(0, &pri) != 0 || pri < 8u || pri > 240u)
-        pri = 64u;
-    /* Lower SMP worker priority slightly (larger numeric value = lower uITRON priority)
-     * so background post-burst baking on Core 1/2 yields promptly to GUI & Playback zoom tasks
-     * while keeping full 3-core throughput whenever the camera is idle. */
-    uint32_t w_pri = pri + 4u;
-    if (w_pri > 240u)
-        w_pri = 240u;
-    s_w_pri = w_pri;
-
-    void *const volatile *tcb_tbl = (void *const volatile *)(uintptr_t)ADDR_RTOS_TCB_TBL;
-    int32_t found[2] = { 0, 0 };
-    uint32_t n_found = 0u;
-    for (int32_t tid = (int32_t)max_tid; tid >= 1 && n_found < 2u; --tid) {
-        if (tcb_tbl[tid - 1] == 0)
-            found[n_found++] = tid;
-    }
-    if (n_found == 0u) {
-        s_smp_state = 2u;
-        s_smp_workers = 0u;
-        return;
-    }
-
-    uint32_t c0 = (cur_core < 3u) ? cur_core : 0u;
-    uint32_t other_cores[2] = { (c0 + 1u) % 3u, (c0 + 2u) % 3u };
-    uint8_t active = 0u;
-
-    for (uint32_t i = 0u; i < n_found; ++i) {
-        S5Ctsk ctsk;
-        ctsk.tskatr  = 0u; /* TA_HLNG (dormant) */
-        ctsk.exinf   = i;
-        ctsk.task    = (void *)(uintptr_t)smp_worker_entry;
-        ctsk.itskpri = w_pri;
-        ctsk.stksz   = (uint32_t)sizeof(s_w_stk[0]);
-        ctsk.stk     = (void *)s_w_stk[i];
-
-        int32_t tid = found[i];
-        uint32_t aff_mask = 1u << other_cores[i];
-        int32_t rc_cre = fn_cre(tid, &ctsk);
-        int32_t rc_aff = (rc_cre == 0) ? fn_aff(tid, aff_mask) : -99;
-        int32_t rc_sta = (rc_cre == 0 && rc_aff == 0) ? fn_sta(tid, i) : -99;
-
-        s_w_rc[i * 3u + 0u] = rc_cre;
-        s_w_rc[i * 3u + 1u] = rc_aff;
-        s_w_rc[i * 3u + 2u] = rc_sta;
-
-        if (rc_cre == 0 && rc_aff == 0 && rc_sta == 0) {
-            s_w_tid[active] = tid;
-            s_w_aff[active] = aff_mask;
-            active++;
-        }
-    }
-
-    s_smp_workers = active;
-    s_smp_state = (active > 0u) ? 1u : 2u;
 }
 
 static void apply_lut17_nv16(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t h,
@@ -1683,114 +1354,35 @@ static void apply_lut17_nv16(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t 
                              uint32_t dith_mul, uint32_t dith_add,
                              S5ProfSession *out_prof) {
     Lut17StripProf sp = { 0u, 0u, 0u };
+    S5LutStripCtx ctx = {
+        .y_va = y_va, .c_va = c_va, .w = w, .ys = ys, .cs = cs,
+        .y_cached = y_cached, .c_cached = c_cached, .use_dith = use_dith,
+        .dith_mul = dith_mul, .dith_add = dith_add, .grid = s_lut_grid,
+        .main_prof = &sp,
+    };
+    S5SmpRunStats st;
     uint32_t cur_core = s5_prof_core_id();
-    uint64_t cyc_wait = 0u;
-    uint8_t  smp_used = 0u;
-
-    __asm__ volatile("dsb sy" ::: "memory");
-
-    if (s_smp_en && h >= 64u)
-        smp_ensure_init(cur_core);
-
-    if (s_smp_en && s_smp_workers > 0u && h >= 64u) {
-        smp_used = 1u;
-        s_job.y_va         = y_va;
-        s_job.c_va         = c_va;
-        s_job.w            = w;
-        s_job.h            = h;
-        s_job.ys           = ys;
-        s_job.cs           = cs;
-        s_job.y_cached     = y_cached;
-        s_job.c_cached     = c_cached;
-        s_job.use_dith     = use_dith;
-        s_job.dith_mul     = dith_mul;
-        s_job.dith_add     = dith_add;
-        s_job.grid         = s_lut_grid;
-        s_job.next_row     = 0u;
-        s_job.rows_done[0] = 0u;
-        s_job.rows_done[1] = 0u;
-        s_job.rows_done[2] = 0u;
-        s_job.w_core[0]    = 9u;
-        s_job.w_core[1]    = 9u;
-        __asm__ volatile("dmb sy" ::: "memory");
-        s_job.running      = 1u;
-        __asm__ volatile("dmb sy" ::: "memory");
-
-        rtos_wup_tsk_fn  fn_wup  = (rtos_wup_tsk_fn)(uintptr_t)FN_WUP_TSK;
-        rtos_tslp_tsk_fn fn_tslp = (rtos_tslp_tsk_fn)(uintptr_t)FN_TSLP_TSK;
-        for (uint32_t i = 0u; i < s_smp_workers; ++i)
-            (void)fn_wup(s_w_tid[i]);
-
-        /* Main core steals dynamic 16-row chunks in parallel with Core 1 & Core 2 */
-        for (;;) {
-            uint32_t r0 = s5_atomic_fetch_add_u32(&s_job.next_row, 16u);
-            if (r0 >= h) break;
-            uint32_t r1 = r0 + 16u;
-            if (r1 > h) r1 = h;
-            if (s_job.grid == 33u) {
-                apply_lut33_nv16_strip(y_va, c_va, w, r0, r1, ys, cs,
-                                       y_cached, c_cached, use_dith, dith_mul, dith_add, &sp);
-            } else {
-                apply_lut17_nv16_strip(y_va, c_va, w, r0, r1, ys, cs,
-                                       y_cached, c_cached, use_dith, dith_mul, dith_add, &sp);
-            }
-            s_job.rows_done[0] += (r1 - r0);
-        }
-
-        /* Close dispatch BEFORE checking active_mask (deadlock-free Dekker barrier!) */
-        s_job.running = 0u;
-        __asm__ volatile("dmb sy" ::: "memory");
-
-        uint32_t tw_prev = s5_prof_cyc();
-        uint32_t spins = 0u;
-        while (s_job.active_mask != 0u) {
-            if (++spins < 4096u) {
-                __asm__ volatile("yield" ::: "memory");
-            } else {
-                (void)fn_tslp(1); /* yield 1ms even in worst-case preemption */
-                spins = 0u;
-            }
-            uint32_t tw_now = s5_prof_cyc();
-            cyc_wait += (uint64_t)(uint32_t)(tw_now - tw_prev);
-            tw_prev = tw_now;
-        }
-        uint32_t tw_end = s5_prof_cyc();
-        cyc_wait += (uint64_t)(uint32_t)(tw_end - tw_prev);
-    } else {
-        if (s_lut_grid == 33u) {
-            apply_lut33_nv16_strip(y_va, c_va, w, 0u, h, ys, cs,
-                                   y_cached, c_cached, use_dith, dith_mul, dith_add, &sp);
-        } else {
-            apply_lut17_nv16_strip(y_va, c_va, w, 0u, h, ys, cs,
-                                   y_cached, c_cached, use_dith, dith_mul, dith_add, &sp);
-        }
-        s_job.rows_done[0] = h;
-        s_job.rows_done[1] = 0u;
-        s_job.rows_done[2] = 0u;
-        s_job.w_core[0]    = 9u;
-        s_job.w_core[1]    = 9u;
-    }
-
-    __asm__ volatile("dsb sy" ::: "memory");
+    s5_smp_pool_run(&s_smp, s_smp_en, h, 16u, 64u, lut17_smp_strip_cb, &ctx, &st);
 
     if (out_prof) {
         out_prof->phase_cyc[PROF_PH_INV]  += sp.cyc_inv;
         out_prof->phase_cyc[PROF_PH_PIX]  += sp.cyc_pix;
         out_prof->phase_cyc[PROF_PH_CLN]  += sp.cyc_cln;
-        out_prof->phase_cyc[PROF_PH_WAIT] += cyc_wait;
+        out_prof->phase_cyc[PROF_PH_WAIT] += st.cyc_wait;
         out_prof->cpu_core      = cur_core;
-        out_prof->core_work[0] += s_job.rows_done[0];
-        out_prof->core_work[1] += s_job.rows_done[1];
-        out_prof->core_work[2] += s_job.rows_done[2];
-        out_prof->main_units   += w * s_job.rows_done[0];
-        if (smp_used || out_prof->smp_used == 0u) {
-            out_prof->w_core[0] = s_job.w_core[0];
-            out_prof->w_core[1] = s_job.w_core[1];
+        out_prof->core_work[0] += st.units_done[0];
+        out_prof->core_work[1] += st.units_done[1];
+        out_prof->core_work[2] += st.units_done[2];
+        out_prof->main_units   += w * st.units_done[0];
+        if (st.smp_used || out_prof->smp_used == 0u) {
+            out_prof->w_core[0] = st.w_core[0];
+            out_prof->w_core[1] = st.w_core[1];
         }
-        out_prof->smp_used |= smp_used;
+        out_prof->smp_used |= st.smp_used;
     }
 }
 
+__attribute__((noinline))
 static void apply_lut17_nv12(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t h,
                              uint32_t ys, uint32_t cs, int y_cached, int c_cached, int use_dith) {
     /* 4:2:0 NV12: 2 Y rows share 1 CbCr row; average output Cb/Cr across the 2 rows */
@@ -2495,123 +2087,33 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
     }
 }
 
-/* If (coarse_ys, coarse_cs, coarse_h) is a row-decimated view of (fine_ys, fine_cs, fine_h) on the
- * same buffer -- stride * k (k in 2..8) and MCU-aligned height -- return k, else 0.
- * Verified DC-S5 V2.9 03_program.bin:
- *   0x0654B760: est_h = ((fine_h / k) + 7) & ~7  (8-row MCU align up)
- *   0x06541D46: est_h = (fine_h / k) & ~7        (8-row MCU align down)
- * Accepting +-16 rows around fine_h / k covers floor, ceil, MCU-8, and MCU-16 rounding. */
-static uint32_t decimation_step(uint32_t coarse_ys, uint32_t coarse_cs, uint32_t coarse_h,
-                                uint32_t fine_ys, uint32_t fine_cs, uint32_t fine_h) {
-    if (fine_ys == 0u || fine_cs == 0u || coarse_ys % fine_ys != 0u)
-        return 0u;
-    uint32_t k = coarse_ys / fine_ys;
-    if (k < 2u || k > 8u || coarse_cs != k * fine_cs)
-        return 0u;
-    uint32_t base_h = fine_h / k;
-    uint32_t lo_h = (base_h > 16u) ? (base_h - 16u) : 1u;
-    uint32_t hi_h = ((fine_h + k - 1u) / k) + 16u;
-    if (coarse_h < lo_h || coarse_h > hi_h)
-        return 0u;
-    return k;
-}
-
-/* Fast 4-point FNV-1a fingerprint across row 0 of Y and C (row 0 is baked by both decimated
- * estimate passes and full passes) to detect fresh ISP DMA writes into a reused DRAM pool buffer. */
-static uint32_t sample_row0_fp(uint32_t y_va, uint32_t c_va, uint32_t w,
-                               int y_cached, int c_cached, int do_inv) {
-    uint32_t h = 0x811C9DC5u;
-    uint32_t max_off = (w >= 4u) ? ((w - 4u) & ~3u) : 0u;
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        uint32_t off = ((max_off * i) / 3u) & ~3u;
-        uint32_t ya = y_va + off;
-        uint32_t ca = c_va + off;
-        if (do_inv) {
-            if (y_cached) s_api->dcache_clean_inv(ya & ~31u, 32u);
-            if (c_cached) s_api->dcache_clean_inv(ca & ~31u, 32u);
-            if (y_cached || c_cached) __asm__ volatile("dsb sy" ::: "memory");
-        }
-        h = (h ^ *(const volatile uint32_t *)(uintptr_t)ya) * 0x01000193u;
-        h = (h ^ *(const volatile uint32_t *)(uintptr_t)ca) * 0x01000193u;
-    }
-    return h;
-}
-
-/* Fair ticket lock serializing concurrent CH 0 (0x06890C2C) and CH 1 (0x063BE8D0) CDU tasks
- * before they touch shared SMP job state, profiler, or diagnostic ring. */
-static void cdu_lock_acquire(void) {
-    uint32_t my_ticket = s5_atomic_fetch_add_u32(&s_cdu_lock_next, 1u);
-    uint32_t spins = 0u;
-    while (s_cdu_lock_now != my_ticket) {
-        if (++spins < 1024u) {
-            __asm__ volatile("yield" ::: "memory");
-        } else {
-            if (s_api && s_api->yield_ms)
-                s_api->yield_ms(1u);
-            spins = 0u;
-        }
-    }
-    __asm__ volatile("dmb sy" ::: "memory");
-}
-
-static void cdu_lock_release(void) {
-    __asm__ volatile("dmb sy" ::: "memory");
-    s_cdu_lock_now = s_cdu_lock_now + 1u;
-    __asm__ volatile("dsb sy" ::: "memory");
-}
-
-static CduPrevState *prev_alloc_slot(uint32_t y_va, uint32_t c_va) {
-    CduPrevState *empty  = 0;
-    CduPrevState *oldest = &s_prev[0];
-    for (uint32_t i = 0u; i < CDU_PREV_SLOTS; ++i) {
-        CduPrevState *ps = &s_prev[i];
-        if (ps->y_va == y_va && ps->c_va == c_va)
-            return ps;
-        if (ps->y_va == 0u && !empty)
-            empty = ps;
-        if (ps->y_va != 0u && (int32_t)(ps->seq - oldest->seq) < 0)
-            oldest = ps;
-    }
-    return empty ? empty : oldest;
+static uint32_t lut17_cdu_fp_cb(void *ctx, int do_inv) {
+    const S5CduFrame *fr = (const S5CduFrame *)ctx;
+    return s5_cdu_sample_row0_fp(s_api, fr->y_va, fr->c_va, fr->raw.w,
+                                 fr->y_cached, fr->c_cached, do_inv);
 }
 
 static void lut17_cdu_process(uint8_t site, void *param) {
     if (!param)
         return;
 
-    const unsigned char *p = (const unsigned char *)param;
-    uint32_t ch        = get32_le(p + 0x00u);
-    uint32_t y_addr    = get32_le(p + 0x04u);
-    uint32_t c_addr    = get32_le(p + 0x08u);
-    uint32_t w         = get32_le(p + 0x20u);
-    uint32_t h         = get32_le(p + 0x24u);
-    uint32_t y_stride  = (get32_le(p + 0x28u) + 127u) & ~127u;
-    uint32_t c_stride  = (get32_le(p + 0x2Cu) + 127u) & ~127u;
-    uint32_t packed    = get32_le(p + 0x3Cu);
-    uint32_t fmt_44    = get32_le(p + 0x44u);
-    uint32_t fmt_48    = get32_le(p + 0x48u);
-    uint32_t dual_4c   = get32_le(p + 0x4Cu);
-    /* Verified 03_program.bin @ 0x0689011E..0x0689018A:
-     * param+0x58 is CDU HW bit-19 size-limit enable, which is ALSO set on non-estimate final
-     * encodes (e.g. 0x06890B54 case 2). Only param+0x74 == 0xFFFFFFFF (unlimited dummy
-     * bitstream) uniquely identifies hardware rate-control estimate passes (Mode 0 & Mode 3). */
-    int      hw_is_est = (get32_le(p + 0x74u) == 0xFFFFFFFFu);
+    s5_cdu_decode_raw(param, &s_cdu_raw);
 
     uint32_t slot = s_diag_wr % DIAG_RING_MAX;
     Lut17DiagRec *rec = &s_diag_ring[slot];
     rec->site     = site;
-    rec->ch       = (uint8_t)ch;
+    rec->ch       = (uint8_t)s_cdu_raw.ch;
     rec->status   = 0u;
-    rec->fmt_48   = (uint8_t)fmt_48;
-    rec->w        = (uint16_t)w;
-    rec->h        = (uint16_t)h;
-    rec->ys       = (uint16_t)y_stride;
-    rec->cs       = (uint16_t)c_stride;
-    rec->y_addr   = y_addr;
-    rec->c_addr   = c_addr;
+    rec->fmt_48   = (uint8_t)s_cdu_raw.fmt_48;
+    rec->w        = (uint16_t)s_cdu_raw.w;
+    rec->h        = (uint16_t)s_cdu_raw.h;
+    rec->ys       = (uint16_t)s_cdu_raw.y_stride;
+    rec->cs       = (uint16_t)s_cdu_raw.c_stride;
+    rec->y_addr   = s_cdu_raw.y_addr;
+    rec->c_addr   = s_cdu_raw.c_addr;
     rec->y_va     = 0u;
-    rec->packed   = (uint8_t)packed;
-    rec->fmt_44   = (uint8_t)fmt_44;
+    rec->packed   = (uint8_t)s_cdu_raw.packed;
+    rec->fmt_44   = (uint8_t)s_cdu_raw.fmt_44;
     rec->grid     = 0u;
     rec->cached   = 0u;
     rec->y_sample = 0u;
@@ -2620,12 +2122,7 @@ static void lut17_cdu_process(uint8_t site, void *param) {
 
     int do_stamp = (s_stamp_fmt > 0);
     int do_lut   = (s_enabled && s_lut_ready && s_lut_buf != 0 && s_strength > 0);
-    (void)dual_4c;
-
-    uint8_t photo_style = *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE;
-    int style_ok = s_all_styles || (photo_style == 0x0Au) || (photo_style == 0x0Bu) ||
-                   (photo_style >= 0x1Eu && photo_style <= 0x27u);
-    if (!style_ok)
+    if (!s5_photo_style_matches_lut(s5_photo_style_read(), s_all_styles))
         do_lut = 0;
 
     if (!do_lut && !do_stamp) {
@@ -2636,237 +2133,105 @@ static void lut17_cdu_process(uint8_t site, void *param) {
         return;
     }
 
-    /* Filter: semi-planar Y+CbCr (packed==0), still/review photos (>= 1024x512).
-     * Stride cap 65408 (max 128B-aligned uint16_t) covers 24MP 6000x4000 k=3 (18048) up to
-     * w=8192 k=7 (57344). Only NV12 requires even height; NV16 rows are vertically independent.
-     * NEVER wipe s_prev here: 160x120 EXIF thumbnails frequently interleave on the SAME CDU
-     * channel between Pass 1 (estimate) and Pass 2 (final) of a 24MP still frame! */
-    if (packed != 0u || w < 1024u || w > 8192u || (w & 1u) ||
-        h < 512u || h > 6144u || (fmt_48 == 0u && (h & 1u)) ||
-        y_stride < w || y_stride > 65408u || c_stride < w || c_stride > 65408u) {
-        rec->status = 3u;
-        s_last_skip = 3u;
+    S5CduMapStatus mst = s5_cdu_validate_and_map(&s_cdu_raw, 1024u, 512u, &s_cdu_fr);
+    rec->y_va   = s_cdu_fr.y_va;
+    rec->cached = (uint8_t)((s_cdu_fr.y_cached ? 1u : 0u) | (s_cdu_fr.c_cached ? 2u : 0u));
+    if (mst != S5_CDU_MAP_OK) {
+        rec->status = (uint8_t)mst;
+        s_last_skip = (uint32_t)mst;
         s_diag_wr++;
         return;
     }
 
-    uint32_t nat_stride = (w + 127u) & ~127u;
-    int      decimated  = (y_stride >= 2u * nat_stride && c_stride >= 2u * nat_stride);
-    uint32_t est_k      = 1u;
-    if (decimated && (y_stride % nat_stride) == 0u) {
-        uint32_t q = y_stride / nat_stride;
-        if (q >= 2u && q <= 8u && c_stride == q * nat_stride)
-            est_k = q;
-    }
-    int      is_est     = hw_is_est || decimated;
-
-    uint32_t bake_h   = h;
-    uint32_t c_h      = (fmt_48 != 0u) ? bake_h : (bake_h >> 1);
-    uint32_t row_span = (w + 31u) & ~31u;
-    uint32_t y_bytes  = (bake_h - 1u) * y_stride + row_span;
-    uint32_t c_bytes  = (c_h - 1u) * c_stride + row_span;
-    int y_cached = 0, c_cached = 0;
-    uint32_t y_va = cdu_addr_to_cpu_va(y_addr, y_bytes, &y_cached);
-    uint32_t c_va = cdu_addr_to_cpu_va(c_addr, c_bytes, &c_cached);
-
-    /* If a decimated estimate pass rounded height UP to an 8-row MCU boundary past a tightly
-     * packed Y plane (zero-padding fallback @ 0x0654A778), clamp bake_h strictly before c_va. */
-    if (y_va != 0u && c_va != 0u && decimated && fmt_48 != 0u &&
-        y_va < c_va && y_va + y_bytes > c_va && c_va > y_va + row_span) {
-        uint32_t max_rows = ((c_va - y_va - row_span) / y_stride) + 1u;
-        if (max_rows < bake_h && max_rows >= 512u && (bake_h - max_rows) <= 16u) {
-            bake_h  = max_rows;
-            c_h     = bake_h;
-            y_bytes = (bake_h - 1u) * y_stride + row_span;
-            c_bytes = (c_h - 1u) * c_stride + row_span;
-        }
-    }
-
-    rec->y_va   = y_va;
-    rec->cached = (uint8_t)((y_cached ? 1u : 0u) | (c_cached ? 2u : 0u));
-
-    if (y_va == 0u || c_va == 0u ||
-        !(y_va + y_bytes <= c_va || c_va + c_bytes <= y_va)) {
-        rec->status = 4u;
-        s_last_skip = 4u;
+    /* Plan exact-once per-row processing via shared 8-slot LRU Photo Pipeline SDK */
+    s5_cdu_plan_pass(&s_cdu_tracker, &s_cdu_fr, s_cfg_gen, do_lut,
+                     lut17_cdu_fp_cb, &s_cdu_fr, &s_cdu_plan);
+    if (s_cdu_plan.action == S5_CDU_ACT_SKIP_DUP) {
+        rec->status = 5u;
         s_diag_wr++;
         return;
     }
-
-    /* Panasonic JPEG rate control encodes the SAME Y/C buffer more than once, and every pass comes
-     * through this hook. Baking in place must touch each physical row exactly once:
-     *   (a) exact retry (same geometry & unchanged row-0 fingerprint)      -> skip (st=5)
-     *   (b) synthetic decimated replay of an already-baked full frame      -> skip (st=5)
-     *   (c) full frame right after its decimated estimate view             -> bake remaining rows (st=6)
-     *   (d) different-step decimated estimate on already-decimated buffer  -> leave untouched (st=7)
-     * A hardware estimate pass (hw_is_est==1) arriving after a completed final encode (!is_est)
-     * on the same DRAM pool address is ALWAYS a brand-new shot and never skipped. */
-    uint32_t skip_step    = 0u;
-    uint32_t prev_baked_h = 0u;
-    int      matched_slot = -1;
-    for (uint32_t m = 0u; m < CDU_PREV_SLOTS; ++m) {
-        CduPrevState *ps = &s_prev[m];
-        if (ps->y_va == 0u || y_va != ps->y_va || c_va != ps->c_va || w != ps->w)
-            continue;
-        if (hw_is_est && !ps->is_est) {
-            ps->y_va = 0u;
-            break; /* New shot reusing DRAM pool buffer after completed final encode */
-        }
-        if (ps->cfg_gen != s_cfg_gen) {
-            ps->y_va = 0u;
-            break; /* User changed LUT / strength / dither / stamp settings */
-        }
-        uint32_t cur_fp = sample_row0_fp(y_va, c_va, w, y_cached, c_cached, 1);
-        if (cur_fp != ps->row0_fp) {
-            ps->y_va = 0u;
-            break; /* Fresh ISP DMA pixels overwritten into reused pool buffer */
-        }
-        if (h == ps->h && y_stride == ps->ys && c_stride == ps->cs) {
-            if (!is_est) {
-                ps->is_est = 0u;
-                if (!decimated)
-                    ps->baked_step = 1u;
-            }
-            ps->seq = ++s_prev_seq;
-            rec->status = 5u; /* SKIP_DUP (already baked by an earlier pass) */
-            s_diag_wr++;
-            return;
-        }
-        if (!hw_is_est && ps->baked_step == 1u && !ps->is_est &&
-            decimation_step(y_stride, c_stride, h, ps->ys, ps->cs, ps->h) != 0u) {
-            ps->seq = ++s_prev_seq;
-            rec->status = 5u; /* SKIP_DUP (decimated replay of already-baked full frame) */
-            s_diag_wr++;
-            return;
-        }
-        if (fmt_48 != 0u && !decimated && ps->baked_step > 1u) {
-            uint32_t k = decimation_step(ps->ys, ps->cs, ps->h, y_stride, c_stride, h);
-            if (k > 1u) {
-                skip_step    = k;
-                prev_baked_h = ps->baked_h;
-                matched_slot = (int)m;
-                break;
-            }
-        }
-        if (decimated && ps->baked_step > 1u) {
-            /* Another decimated pass with a different step (e.g. k=2 after k=3) on the same
-             * buffer: skip untouched and preserve original ps->baked_step for the full pass. */
-            ps->seq = ++s_prev_seq;
-            rec->status = 7u;
-            s_last_skip = 7u;
-            s_diag_wr++;
-            return;
-        }
-        break;
-    }
-
-    if (decimated && (fmt_48 == 0u || !do_lut || est_k < 2u)) {
-        rec->status = 7u; /* decimated estimate view left untouched */
+    if (s_cdu_plan.action == S5_CDU_ACT_SKIP_EST || s_cdu_plan.slice_count == 0u) {
+        rec->status = 7u;
         s_last_skip = 7u;
         s_diag_wr++;
         return;
     }
 
     /* Capture first 4 raw Y & C bytes (invalidate 1 line first if cached) */
-    if (y_cached) s_api->dcache_clean_inv(y_va, 32u);
-    if (c_cached) s_api->dcache_clean_inv(c_va, 32u);
-    __asm__ volatile("dsb sy" ::: "memory");
-    rec->y_sample = *(const volatile uint32_t *)(uintptr_t)y_va;
-    rec->c_sample = *(const volatile uint32_t *)(uintptr_t)c_va;
+    s5_cdu_row_inv(s_api, s_cdu_fr.y_va, s_cdu_fr.c_va, 32u,
+                   s_cdu_fr.y_cached, s_cdu_fr.c_cached);
+    rec->y_sample = *(const volatile uint32_t *)(uintptr_t)s_cdu_fr.y_va;
+    rec->c_sample = *(const volatile uint32_t *)(uintptr_t)s_cdu_fr.c_va;
 
     /* Start s5_prof.h hardware profiling session (1ms RTOS tick @ 0x08AB6394 + PMCCNTR + MMU PAR) */
     static const char *const PROF_NAMES[PROF_PH_CNT] = { "inv", "pix", "cln", "wait", "stmp" };
-    S5ProfSession cur_prof;
-    s5_prof_begin(&cur_prof, PROF_NAMES, (uint8_t)PROF_PH_CNT, w, h,
-                  y_va, s_lut_buf ? (uint32_t)(uintptr_t)s_lut_buf->ycbcr : 0u);
-    cur_prof.unit_phase_idx = PROF_PH_PIX;
-    cur_prof.flags          = (uint8_t)((y_cached ? 1u : 0u) | (c_cached ? 2u : 0u));
+    s5_prof_begin(&s_cur_prof, PROF_NAMES, (uint8_t)PROF_PH_CNT, s_cdu_raw.w, s_cdu_raw.h,
+                  s_cdu_fr.y_va, s_lut_buf ? (uint32_t)(uintptr_t)s_lut_buf->ycbcr : 0u);
+    s_cur_prof.unit_phase_idx = PROF_PH_PIX;
+    s_cur_prof.flags          = (uint8_t)((s_cdu_fr.y_cached ? 1u : 0u) | (s_cdu_fr.c_cached ? 2u : 0u));
 
     /* Apply NEON SIMD 17^3/33^3 Direct-YCbCr tetrahedral LUT (+ optional 3-core SMP & 2x2 Bayer) */
     if (do_lut) {
         rec->grid = s_lut_grid;
         int use_dith = (s_dither != 0);
-        if (fmt_48 != 0u && skip_step > 1u) {
-            /* (c): bake remaining row phases (ph = 1..k-1), plus any phase-0 tail rows if Pass 1
-             * rounded est_h down (e.g. 0x06541D46) or clamped before tightly-packed C. */
-            for (uint32_t ph = 1u; ph < skip_step && ph < bake_h; ++ph) {
-                uint32_t sub_h = (bake_h - ph + skip_step - 1u) / skip_step;
-                apply_lut17_nv16(y_va + ph * y_stride, c_va + ph * c_stride, w, sub_h,
-                                 y_stride * skip_step, c_stride * skip_step,
-                                 y_cached, c_cached, use_dith,
-                                 skip_step & 1u, ph & 1u, &cur_prof);
+        if (s_cdu_raw.is_nv16) {
+            for (uint32_t si = 0u; si < s_cdu_plan.slice_count; ++si) {
+                const S5CduSlice *sl = &s_cdu_plan.slices[si];
+                apply_lut17_nv16(sl->y_va, sl->c_va, s_cdu_raw.w, sl->h, sl->ys, sl->cs,
+                                 s_cdu_fr.y_cached, s_cdu_fr.c_cached, use_dith,
+                                 sl->dith_mul, sl->dith_add, &s_cur_prof);
             }
-            uint32_t ph0_total = (bake_h + skip_step - 1u) / skip_step;
-            if (prev_baked_h < ph0_total) {
-                uint32_t tail_h  = ph0_total - prev_baked_h;
-                uint32_t r_phys0 = prev_baked_h * skip_step;
-                apply_lut17_nv16(y_va + r_phys0 * y_stride, c_va + r_phys0 * c_stride,
-                                 w, tail_h, y_stride * skip_step, c_stride * skip_step,
-                                 y_cached, c_cached, use_dith,
-                                 skip_step & 1u, r_phys0 & 1u, &cur_prof);
-            }
-        } else if (fmt_48 != 0u) {
-            /* Match physical-row Bayer parity on decimated Pass 1 too (critical for even k=2,4..!) */
-            apply_lut17_nv16(y_va, c_va, w, bake_h, y_stride, c_stride, y_cached, c_cached,
-                             use_dith, est_k & 1u, 0u, &cur_prof);
         } else {
+            const S5CduSlice *sl = &s_cdu_plan.slices[0];
             uint32_t tc0 = s5_prof_cyc();
-            apply_lut17_nv12(y_va, c_va, w, bake_h, y_stride, c_stride, y_cached, c_cached, use_dith);
-            s5_prof_add_cyc(&cur_prof, PROF_PH_PIX, s5_prof_cyc() - tc0);
+            apply_lut17_nv12(sl->y_va, sl->c_va, s_cdu_raw.w, sl->h, sl->ys, sl->cs,
+                             s_cdu_fr.y_cached, s_cdu_fr.c_cached, use_dith);
+            s5_prof_add_cyc(&s_cur_prof, PROF_PH_PIX, s5_prof_cyc() - tc0);
         }
     }
 
-    /* Apply Retro 35mm Film Camera Quartz Red Date Stamp AFTER LUT (keeps red glow on B&W too!).
-     * Never on a decimated estimate view: its geometry is not the photo's, and the full-frame
-     * pass that follows stamps every row. */
-    if (do_stamp && !decimated) {
+    /* Apply Retro 35mm Film Camera Quartz Red Date Stamp AFTER LUT (never on decimated est view) */
+    if (do_stamp && !s_cdu_raw.decimated) {
         uint32_t ts0 = s5_prof_cyc();
-        apply_quartz_date_stamp(y_va, c_va, w, h, y_stride, c_stride,
-                                fmt_48, y_cached, c_cached, (!do_lut || skip_step > 1u));
-        s5_prof_add_cyc(&cur_prof, PROF_PH_STMP, s5_prof_cyc() - ts0);
+        apply_quartz_date_stamp(s_cdu_fr.y_va, s_cdu_fr.c_va, s_cdu_raw.w, s_cdu_raw.h,
+                                s_cdu_raw.y_stride, s_cdu_raw.c_stride,
+                                s_cdu_raw.fmt_48, s_cdu_fr.y_cached, s_cdu_fr.c_cached,
+                                (!do_lut || s_cdu_plan.skip_step > 1u));
+        s5_prof_add_cyc(&s_cur_prof, PROF_PH_STMP, s5_prof_cyc() - ts0);
     }
-    __asm__ volatile("dsb sy" ::: "memory");
+    s5_dsb_sy();
 
-    s5_prof_end(&cur_prof);
-    rec->dt_ms = cur_prof.dt_ms;
+    s5_prof_end(&s_cur_prof);
+    rec->dt_ms = s_cur_prof.dt_ms;
 
     /* Preserve the largest still frame (e.g. 6000x4000) so smaller previews (1920x1280) never clobber it */
-    if (!decimated && (s_prof.dim_w == 0u || (w * h) >= (s_prof.dim_w * s_prof.dim_h)))
-        s5_prof_copy(&s_prof, &cur_prof);
+    if (!s_cdu_raw.decimated &&
+        (s_prof.dim_w == 0u || (s_cdu_raw.w * s_cdu_raw.h) >= (s_prof.dim_w * s_prof.dim_h)))
+        s5_prof_copy(&s_prof, &s_cur_prof);
 
-    rec->status = (skip_step > 1u) ? 6u : 0u;
+    rec->status = (s_cdu_plan.action == S5_CDU_ACT_BAKE_REMAINDER) ? 6u : 0u;
     s_diag_wr++;
 
     /* In stamp-only mode (!do_lut), row 0 was never invalidated during pixel processing; pass
      * do_inv=1 so post_fp reflects DRAM rather than stale L1 cache lines. */
-    uint32_t post_fp = sample_row0_fp(y_va, c_va, w, y_cached, c_cached, do_lut ? 0 : 1);
-    CduPrevState *ps = (matched_slot >= 0) ? &s_prev[matched_slot] : prev_alloc_slot(y_va, c_va);
-    ps->y_va       = y_va;
-    ps->c_va       = c_va;
-    ps->w          = w;
-    ps->h          = h;
-    ps->baked_h    = bake_h;
-    ps->ys         = y_stride;
-    ps->cs         = c_stride;
-    ps->row0_fp    = post_fp;
-    ps->cfg_gen    = s_cfg_gen;
-    ps->seq        = ++s_prev_seq;
-    ps->is_est     = (uint8_t)(is_est ? 1u : 0u);
-    ps->baked_step = (uint8_t)(decimated ? est_k : 1u);
+    uint32_t post_fp = s5_cdu_sample_row0_fp(s_api, s_cdu_fr.y_va, s_cdu_fr.c_va, s_cdu_raw.w,
+                                             s_cdu_fr.y_cached, s_cdu_fr.c_cached, do_lut ? 0 : 1);
+    s5_cdu_commit_pass(&s_cdu_tracker, &s_cdu_fr, &s_cdu_plan, s_cfg_gen, post_fp);
 
-    if (!decimated)
+    if (!s_cdu_raw.decimated)
         s_jpg_hits++;
     s_last_skip = 0u;
-    s_last_w    = w;
-    s_last_h    = h;
+    s_last_w    = s_cdu_raw.w;
+    s_last_h    = s_cdu_raw.h;
 }
 
 static uint32_t lut17_cdu_hook_a(void *param) {
     s5_atomic_fetch_add_u32(&s_cdu_busy, 1u);
     s_calls_a++;
-    cdu_lock_acquire();
+    s5_cdu_lock_acquire(&s_cdu_lock, s_api);
     lut17_cdu_process('A', param);
-    cdu_lock_release();
+    s5_cdu_lock_release(&s_cdu_lock);
     s5_atomic_fetch_add_u32(&s_cdu_busy, 0xFFFFFFFFu);
     return s_next_cdu_a ? s_next_cdu_a(param) : 0x12Cu;
 }
@@ -2874,22 +2239,18 @@ static uint32_t lut17_cdu_hook_a(void *param) {
 static uint32_t lut17_cdu_hook_b(void *param) {
     s5_atomic_fetch_add_u32(&s_cdu_busy, 1u);
     s_calls_b++;
-    cdu_lock_acquire();
+    s5_cdu_lock_acquire(&s_cdu_lock, s_api);
     lut17_cdu_process('B', param);
-    cdu_lock_release();
+    s5_cdu_lock_release(&s_cdu_lock);
     s5_atomic_fetch_add_u32(&s_cdu_busy, 0xFFFFFFFFu);
     return s_next_cdu_b ? s_next_cdu_b(param) : 0x12Cu;
 }
 
-/* Hot-unload & warm-reboot cleanup:
- *   1. Drain any in-flight CDU JPEG baking pass before arena memory is touched.
- *   2. Gracefully exit SMP worker tasks to RTOS DORMANT (ter_tsk fallback if timed out)
- *      so zero live tasks reference s_w_stk or smp_worker_entry after unload.
- *   3. Restore Live View ISP LUT Slot 1 pointer if s_lv_sync swapped it to s_beef_act. */
+/* Hot-unload & warm-reboot cleanup: drain CDU -> shutdown SMP workers -> restore LV Slot 1 -> free heap */
 static void lut17_on_deinit(void) {
     s_enabled = 0;
     s_lv_sync = 0;
-    __asm__ volatile("dmb sy" ::: "memory");
+    s5_dmb_sy();
 
     /* 1. Wait up to 500 ms for any active CDU JPEG encode hook to exit */
     for (uint32_t wait_ms = 0u; s_cdu_busy != 0u && wait_ms < 500u; wait_ms += 2u) {
@@ -2898,40 +2259,7 @@ static void lut17_on_deinit(void) {
     }
 
     /* 2. Shut down SMP worker tasks cleanly before our code/stack memory is zeroed */
-    if (s_smp_workers > 0u) {
-        s_job.running  = 0u;
-        s_job.shutdown = 1u;
-        __asm__ volatile("dmb sy" ::: "memory");
-
-        rtos_wup_tsk_fn fn_wup = (rtos_wup_tsk_fn)(uintptr_t)FN_WUP_TSK;
-        for (uint32_t i = 0u; i < s_smp_workers; ++i) {
-            if (s_w_tid[i] > 0)
-                (void)fn_wup(s_w_tid[i]);
-        }
-
-        for (uint32_t wait_ms = 0u;
-             (s_job.alive_mask != 0u || s_job.active_mask != 0u) && wait_ms < 200u;
-             wait_ms += 2u) {
-            if (s_api && s_api->yield_ms)
-                s_api->yield_ms(2u);
-        }
-
-        if (s_job.alive_mask != 0u || s_job.active_mask != 0u) {
-            rtos_ter_tsk_fn fn_ter = (rtos_ter_tsk_fn)(uintptr_t)FN_TER_TSK;
-            for (uint32_t i = 0u; i < s_smp_workers; ++i) {
-                if (s_w_tid[i] > 0)
-                    (void)fn_ter(s_w_tid[i]);
-            }
-        } else if (s_api && s_api->yield_ms) {
-            /* Give returned workers 10 ms to finish firmware 0x0640308A -> DORMANT transition */
-            s_api->yield_ms(10u);
-        }
-
-        s_smp_workers = 0u;
-        s_smp_state   = 2u;
-        s_w_tid[0]    = 0;
-        s_w_tid[1]    = 0;
-    }
+    s5_smp_pool_shutdown(&s_smp, s_api);
 
     /* 3. Restore stock Live View ISP 0xBEEF pointer if previously redirected to s_beef_act */
     sync_liveview_isp();
@@ -2946,79 +2274,11 @@ static void lut17_on_deinit(void) {
     s_lut_ready = 0u;
 }
 
-/* Still-Pipeline Hardware Stage DAG Serialization Post-Hooks:
- *   - 0x065406CA: BL 0x0653F322 (normal still DAG builder)
- *   - 0x065406A4: BL 0x0653FD8C (full-res estimate still DAG builder)
- *
- * Verified DC-S5 V2.9 03_program.bin:
- *   Both DAG builders schedule CDU Estimate/Final stages (kind==4/5) and MPF/postview Resizer
- *   stages (kind==1) reading the SAME physical Main YUV buffer (src_desc+0x08 == y_addr) WITHOUT
- *   a dependency edge between them. Because lut17 bakes Main YUV in-place inside the CDU hook,
- *   a concurrent Resizer reads partially-baked or already-baked Main YUV, causing the downstream
- *   MPF preview JPEG (1920x1280 / 1620x1080) to be baked a SECOND time (1.33x..2x LUT!).
- *   Adding (1u << r) to stage[e].dep_mask (guaranteed cycle-free via transitive reachability)
- *   forces Resizer r to finish on 100% pristine unbaked Main YUV BEFORE CDU stage e starts! */
+/* Still-Pipeline Hardware Stage DAG Serialization Post-Hooks (via common/s5_photo_cdu.h) */
 static void lut17_dag_serialize_cdu(void *ctx, uint32_t *out_count) {
     if (!((s_enabled && s_lut_ready && s_lut_buf != 0 && s_strength > 0) || s_stamp_fmt > 0))
         return;
-    if (!ctx || !out_count)
-        return;
-    uint32_t count = *out_count;
-    if (count < 2u || count > 32u)
-        return;
-
-    uint32_t stages_va = *(const uint32_t *)((const uint8_t *)ctx + 0x14u);
-    if (stages_va < 0x06000000u || (stages_va & 3u) != 0u)
-        return;
-
-    uint8_t *stages = (uint8_t *)(uintptr_t)stages_va;
-    uint32_t kind_arr[32];
-    uint32_t y_arr[32];
-    uint32_t dep_arr[32];
-
-    for (uint32_t i = 0u; i < count; ++i) {
-        const uint8_t *st = stages + i * 0xE0u;
-        dep_arr[i]  = *(const uint32_t *)(st + 0x0Cu);
-        kind_arr[i] = *(const uint32_t *)(st + 0x10u);
-        uint32_t y  = 0u;
-        if (kind_arr[i] == 1u || kind_arr[i] == 4u || kind_arr[i] == 5u) {
-            uint32_t desc_va = *(const uint32_t *)(st + 0xCCu);
-            if (desc_va >= 0x06000000u && (desc_va & 3u) == 0u) {
-                if (*(const uint32_t *)(uintptr_t)desc_va != 0u)
-                    y = *(const uint32_t *)(uintptr_t)(desc_va + 0x08u) & 0x7FFFFFFFu;
-            }
-        }
-        y_arr[i] = y;
-    }
-
-    uint32_t added = 0u;
-    for (uint32_t e = 0u; e < count; ++e) {
-        if ((kind_arr[e] != 4u && kind_arr[e] != 5u) || y_arr[e] == 0u)
-            continue;
-        for (uint32_t r = 0u; r < count; ++r) {
-            if (r == e || kind_arr[r] != 1u || y_arr[r] != y_arr[e])
-                continue;
-            if ((dep_arr[e] & (1u << r)) != 0u)
-                continue;
-            uint32_t reach = dep_arr[r];
-            for (uint32_t iter = 0u; iter < count; ++iter) {
-                uint32_t prev = reach;
-                for (uint32_t k = 0u; k < count; ++k) {
-                    if ((reach & (1u << k)) != 0u)
-                        reach |= dep_arr[k];
-                }
-                if (reach == prev)
-                    break;
-            }
-            if ((reach & (1u << e)) != 0u)
-                continue;
-            dep_arr[e] |= (1u << r);
-            *(uint32_t *)(stages + e * 0xE0u + 0x0Cu) = dep_arr[e];
-            added++;
-        }
-    }
-    if (added != 0u)
-        s_dag_ser_hits += added;
+    s_dag_ser_hits += s5_still_dag_serialize_cdu(ctx, out_count);
 }
 
 static void lut17_dag_hook_norm(void *ctx, uint32_t *out_count) {
@@ -3033,91 +2293,20 @@ static void lut17_dag_hook_alt(void *ctx, uint32_t *out_count) {
     lut17_dag_serialize_cdu(ctx, out_count);
 }
 
-/* Live View HLG gate hook @ 0x066AE702 (BL 0x066A2034 inside 0x066AE6EC):
- * Prevents HLG/Like2100 styles from diverting into HLG View Assist (0x066AE580) when
- * lut17 Live View sync is active for the current photo style. */
+/* Live View / Playback 3D-LUT hooks inside 0x066AE6EC (via common/s5_lv_lut.h) */
 static int lut17_lv_hlg_gate(uint32_t style) {
-    if (lv_lut_should_enable(style))
-        return 0;
-    if (s_lv_pending_disable &&
-        *(const volatile uint8_t *)(uintptr_t)ADDR_LV_DISP_MODE != 2u &&
-        *(const volatile uint8_t *)(uintptr_t)ADDR_LV_SUPPRESS == 0u) {
-        lv_restore_slot1();
-        lv_mark_hw_force_dirty();
-        s_lv_pending_disable = 0u;
-    }
-    return s_next_hlg ? s_next_hlg(style) : 0;
+    return s5_lv_lut_on_hlg_gate(&s_lv, style, lv_lut_should_enable(style), s_next_hlg);
 }
 
-/* Live View V-Log style gate hook @ 0x066AE7C4 (BL 0x066A07F4 inside 0x066AE6EC):
- * Allows non-V-Log photo styles to reach the 3D-LUT apply callsite 0x066AE7DC. */
 static int lut17_lv_style_gate(uint32_t style) {
-    if (lv_lut_should_enable(style))
-        return 1;
-    if (s_lv_pending_disable &&
-        *(const volatile uint8_t *)(uintptr_t)ADDR_LV_DISP_MODE != 2u &&
-        *(const volatile uint8_t *)(uintptr_t)ADDR_LV_SUPPRESS == 0u) {
-        lv_restore_slot1();
-        lv_mark_hw_force_dirty();
-        s_lv_pending_disable = 0u;
-    }
-    return s_next_style ? s_next_style(style) : 0;
+    return s5_lv_lut_on_style_gate(&s_lv, style, lv_lut_should_enable(style), s_next_style);
 }
 
-/* Sole Live View / Playback lv_lut_apply callsite hook @ 0x066AE7DC (BL 0x066AE6BC):
- *   - Live View (disp_mode != 2): survives 0x0645CED6 -> 0x0645A9B2 (ISO/aperture/shutter/WB
- *     changes) resetting 0x08CC576A/B/C back to 0 without polluting NVRAM.
- *   - Playback / Auto Review HOLD (disp_mode == 2): ALWAYS restores stock Slot 1 pointer and
- *     suppresses AVIO V-Log View Assist while lut17 is baking JPEGs, preventing V-Log Playback
- *     double-LUT and eliminating AVIO 3D-LUT ON<->OFF thrashing during Playback zoom! */
 static void lut17_lv_lut_apply_hook(uint32_t slot, uint32_t lcd_en, uint32_t hdmi_en) {
-    uint8_t disp_mode = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_DISP_MODE;
-    if (disp_mode != 2u) {
-        uint32_t style = *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE;
-        if (lv_lut_should_enable(style)) {
-            lv_bind_slot1_beef();
-            uint8_t suppressed = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_SUPPRESS;
-            if (suppressed == 0u) {
-                if (s_lv_pending_dirty || s_lv_boot_sync) {
-                    lv_mark_hw_force_dirty();
-                    s_lv_pending_dirty = 0u;
-                    s_lv_boot_sync = 0u;
-                }
-            } else {
-                s_lv_pending_dirty = 1u;
-                s_lv_defer_hits++;
-            }
-            s_lv_pending_disable = 0u;
-            s_lv_applied = 1u;
-            s_lv_apply_hits++;
-            if (s_next_lv_apply)
-                s_next_lv_apply(1u, 1u, 1u);
-            return;
-        }
-        lv_restore_slot1();
-        s_lv_applied = 0u;
-        if (s_lv_pending_disable &&
-            *(const volatile uint8_t *)(uintptr_t)ADDR_LV_SUPPRESS == 0u) {
-            lv_mark_hw_force_dirty();
-            s_lv_pending_disable = 0u;
-        }
-        if (s_next_lv_apply)
-            s_next_lv_apply(slot, lcd_en, hdmi_en);
-        return;
-    }
-
-    if (s_lv_applied)
-        s_lv_pending_dirty = 1u;
-    lv_restore_slot1();
-    s_lv_applied = 0u;
-    if (s_enabled && s_lut_ready && s_strength > 0 &&
-        (lcd_en != 0u || hdmi_en != 0u)) {
-        if (s_next_lv_apply)
-            s_next_lv_apply(0u, 0u, 0u);
-        return;
-    }
-    if (s_next_lv_apply)
-        s_next_lv_apply(slot, lcd_en, hdmi_en);
+    uint32_t style = s5_lv_read_photo_style(&s_lv);
+    int suppress_pb = (s_enabled && s_lut_ready && s_strength > 0);
+    s5_lv_lut_on_apply(&s_lv, slot, lcd_en, hdmi_en,
+                       lv_lut_should_enable(style), suppress_pb, s_next_lv_apply);
 }
 
 /* Safe manual diagnostic log writer (strict FAT32 8.3: A:\LUT17.LOG, B:\ fallback).
@@ -3156,47 +2345,47 @@ static int flush_diag_log(void) {
     str_append(s_log_buf, &pos, cap, "lv: sync=");
     str_append_u32(s_log_buf, &pos, cap, s_lv_sync ? 1u : 0u);
     str_append(s_log_buf, &pos, cap, " app=");
-    str_append_u32(s_log_buf, &pos, cap, (uint32_t)s_lv_applied);
+    str_append_u32(s_log_buf, &pos, cap, (uint32_t)s_lv.applied);
     str_append(s_log_buf, &pos, cap, " pend=");
-    str_append_u32(s_log_buf, &pos, cap, (uint32_t)s_lv_pending_dirty);
+    str_append_u32(s_log_buf, &pos, cap, (uint32_t)s_lv.pending_dirty);
     str_append(s_log_buf, &pos, cap, " hits=");
-    str_append_u32(s_log_buf, &pos, cap, s_lv_apply_hits);
+    str_append_u32(s_log_buf, &pos, cap, s_lv.apply_hits);
     str_append(s_log_buf, &pos, cap, " def=");
-    str_append_u32(s_log_buf, &pos, cap, s_lv_defer_hits);
+    str_append_u32(s_log_buf, &pos, cap, s_lv.defer_hits);
     str_append(s_log_buf, &pos, cap, " dm=");
-    str_append_u32(s_log_buf, &pos, cap, *(const volatile uint8_t *)(uintptr_t)ADDR_LV_DISP_MODE);
+    str_append_u32(s_log_buf, &pos, cap, s5_lv_read_disp_mode(&s_lv));
     str_append(s_log_buf, &pos, cap, " sup=");
-    str_append_u32(s_log_buf, &pos, cap, *(const volatile uint8_t *)(uintptr_t)ADDR_LV_SUPPRESS);
+    str_append_u32(s_log_buf, &pos, cap, s5_lv_read_suppress(&s_lv));
     str_append(s_log_buf, &pos, cap, " sty=");
-    str_append_u32(s_log_buf, &pos, cap, *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE);
+    str_append_u32(s_log_buf, &pos, cap, s5_lv_read_photo_style(&s_lv));
     str_append(s_log_buf, &pos, cap, " vt=");
-    str_append_u32(s_log_buf, &pos, cap, *(const volatile uint32_t *)(uintptr_t)ADDR_LCD_VA_TYPE);
+    str_append_u32(s_log_buf, &pos, cap, *(const volatile uint32_t *)(uintptr_t)S5_VA_LV_LCD_VA_TYPE);
     str_append(s_log_buf, &pos, cap, "/");
-    str_append_u32(s_log_buf, &pos, cap, *(const volatile uint32_t *)(uintptr_t)ADDR_HDMI_VA_TYPE);
+    str_append_u32(s_log_buf, &pos, cap, *(const volatile uint32_t *)(uintptr_t)S5_VA_LV_HDMI_VA_TYPE);
     str_append(s_log_buf, &pos, cap, " p1=");
-    str_append_hex32(s_log_buf, &pos, cap, ((const volatile uint32_t *)(uintptr_t)ADDR_LUT_SLOT_PTRS)[1]);
+    str_append_hex32(s_log_buf, &pos, cap, ((const volatile uint32_t *)(uintptr_t)S5_VA_LV_SLOT_PTRS)[1]);
     str_append(s_log_buf, &pos, cap, "\r\n");
 
     str_append(s_log_buf, &pos, cap, "smp: en=");
     str_append_u32(s_log_buf, &pos, cap, s_smp_en ? 1u : 0u);
     str_append(s_log_buf, &pos, cap, " st=");
-    str_append_u32(s_log_buf, &pos, cap, (uint32_t)s_smp_state);
+    str_append_u32(s_log_buf, &pos, cap, (uint32_t)s_smp.state);
     str_append(s_log_buf, &pos, cap, " wk=");
-    str_append_u32(s_log_buf, &pos, cap, (uint32_t)s_smp_workers);
+    str_append_u32(s_log_buf, &pos, cap, (uint32_t)s_smp.workers);
     str_append(s_log_buf, &pos, cap, " tid=");
-    str_append_i32(s_log_buf, &pos, cap, s_w_tid[0]);
+    str_append_i32(s_log_buf, &pos, cap, s_smp.w_tid[0]);
     str_append(s_log_buf, &pos, cap, ",");
-    str_append_i32(s_log_buf, &pos, cap, s_w_tid[1]);
+    str_append_i32(s_log_buf, &pos, cap, s_smp.w_tid[1]);
     str_append(s_log_buf, &pos, cap, " aff=");
-    str_append_u32(s_log_buf, &pos, cap, s_w_aff[0]);
+    str_append_u32(s_log_buf, &pos, cap, s_smp.w_aff[0]);
     str_append(s_log_buf, &pos, cap, ",");
-    str_append_u32(s_log_buf, &pos, cap, s_w_aff[1]);
+    str_append_u32(s_log_buf, &pos, cap, s_smp.w_aff[1]);
     str_append(s_log_buf, &pos, cap, " pri=");
-    str_append_u32(s_log_buf, &pos, cap, s_w_pri);
+    str_append_u32(s_log_buf, &pos, cap, s_smp.w_pri);
     str_append(s_log_buf, &pos, cap, " rc=");
     for (uint32_t i = 0u; i < 6u; ++i) {
         if (i > 0u) str_append(s_log_buf, &pos, cap, ",");
-        str_append_i32(s_log_buf, &pos, cap, s_w_rc[i]);
+        str_append_i32(s_log_buf, &pos, cap, s_smp.w_rc[i]);
     }
     str_append(s_log_buf, &pos, cap, "\r\n");
 
@@ -3434,36 +2623,36 @@ int s5_plugin_init(const S5CoreApi *api) {
     if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
         return -1;
     s_api = api;
+    s5_cdu_tracker_reset(&s_cdu_tracker);
+    s5_lv_lut_init(&s_lv, api, s_beef_act);
+    s5_smp_pool_init(&s_smp, s_w_stk, (uint32_t)sizeof(s_w_stk[0]), 4u);
 
     /* Discover all physically present SD *.S5L files (up to 256, zero missing slots!) */
     scan_sd_luts();
     s_mode = (s_catalog_cnt > 0u) ? 1 : MODE_OFF;
     apply_current_mode();
 
-    /* Attach all 3 Live View LUT BL callsites inside 0x066AE6EC (zero global inline hooks!):
-     *   - 0x066AE702: BL 0x066A2034 (HLG style bypass when s_all_styles==1)
-     *   - 0x066AE7C4: BL 0x066A07F4 (V-Log style gate for Live View ONLY)
-     *   - 0x066AE7DC: BL 0x066AE6BC (sole lv_lut_apply callsite: survives ISO/param resync!) */
-    if (api->hook_bl(VA_LV_HLG_GATE_CALL, (void *)lut17_lv_hlg_gate,
+    /* Attach all 3 Live View LUT BL callsites inside 0x066AE6EC (zero global inline hooks!) */
+    if (api->hook_bl(S5_VA_LV_HLG_GATE_CALL, (void *)lut17_lv_hlg_gate,
                      &s_id_hlg, (void **)&s_next_hlg) != S5_HOOK_OK)
         return -2;
-    if (api->hook_bl(VA_LV_STYLE_GATE_CALL, (void *)lut17_lv_style_gate,
+    if (api->hook_bl(S5_VA_LV_STYLE_GATE_CALL, (void *)lut17_lv_style_gate,
                      &s_id_style, (void **)&s_next_style) != S5_HOOK_OK)
         return -2;
-    if (api->hook_bl(VA_LV_LUT_APPLY_CALL, (void *)lut17_lv_lut_apply_hook,
+    if (api->hook_bl(S5_VA_LV_LUT_APPLY_CALL, (void *)lut17_lv_lut_apply_hook,
                      &s_id_lv_apply, (void **)&s_next_lv_apply) != S5_HOOK_OK)
         return -2;
 
-    /* Attach CDU Hardware JPEG Encoder Pass-1 hooks in static 03_program (0B PB3 touch!) */
-    (void)api->hook_bl(VA_CDU_ENC_CALL_A, (void *)lut17_cdu_hook_a,
+    /* Attach CDU Hardware JPEG Encoder hooks in static 03_program (0B PB3 touch!) */
+    (void)api->hook_bl(S5_VA_CDU_ENC_CALL_A, (void *)lut17_cdu_hook_a,
                        &s_id_cdu_a, (void **)&s_next_cdu_a);
-    (void)api->hook_bl(VA_CDU_ENC_CALL_B, (void *)lut17_cdu_hook_b,
+    (void)api->hook_bl(S5_VA_CDU_ENC_CALL_B, (void *)lut17_cdu_hook_b,
                        &s_id_cdu_b, (void **)&s_next_cdu_b);
 
     /* Attach still-pipeline DAG serialization post-hooks (prevents Main-YUV <-> MPF Resizer race!) */
-    (void)api->hook_bl(VA_DAG_BUILD_NORMAL, (void *)lut17_dag_hook_norm,
+    (void)api->hook_bl(S5_VA_DAG_BUILD_NORMAL, (void *)lut17_dag_hook_norm,
                        &s_id_dag_norm, (void **)&s_next_dag_norm);
-    (void)api->hook_bl(VA_DAG_BUILD_ALT, (void *)lut17_dag_hook_alt,
+    (void)api->hook_bl(S5_VA_DAG_BUILD_ALT, (void *)lut17_dag_hook_alt,
                        &s_id_dag_alt, (void **)&s_next_dag_alt);
 
     if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&

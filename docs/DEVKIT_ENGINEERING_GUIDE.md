@@ -203,11 +203,13 @@
 
 ---
 
-### 4.2 ISP 监看 LUT / 静态直出 JPEG / 时间水印类插件（参考 `plugins/lut17.c`）
+### 4.2 ISP 监看 LUT / 静态直出 JPEG / 照片管线 SDK（参考 [`PHOTO_PIPELINE_GUIDE.md`](PHOTO_PIPELINE_GUIDE.md) 与 `plugins/lut17.c`）
+
+> 完整 8 大实机深坑、MCU-8 境界、`s5_photo_cdu.h` / `s5_lv_lut.h` / `s5_smp_pool.h` 三层零开销公共 SDK 接入模板已沉淀至 **[`PHOTO_PIPELINE_GUIDE.md`](PHOTO_PIPELINE_GUIDE.md)**。
 
 #### (1) 静态直出 JPEG 的唯一真机入口：CDU 硬件编码器 `03_program @ 0x068243C0` `[实机][反汇编]`
 - **彻底废弃旧入口 `07_postboot3 @ 0x877537A2`**：实机实证静态拍照 0 次触发该地址，且 `07_postboot3` 实跑于 Cached Low-VA `0x07707000`。
-- **真实 100% 命中入口**：**Site B `0x06890D38` (`BL 0x068243C0`)**（`03_program` 常驻不重载！一次完整拍照的 `6000×4000` 主图、`1920×1280` MPF 预览、`1620×1080` RAW 内嵌预览与 `160×120` EXIF 缩略图全部经此入口）。
+- **真实 100% 命中入口**：**Site B `0x06890D38` (`BL 0x068243C0`)** 与 **Site A `0x0677A6E6`**（`03_program` 常驻不重载！一次完整拍照的 `6000×4000` 主图、`1920×1280` MPF 预览、`1620×1080` RAW 内嵌预览与 `160×120` EXIF 缩略图全部经此入口）。
 - **`cdu_jpeg_param` 结构体关键字段**：
   | 偏移 | 类型 | 含义与硬件格式 |
   | :---: | :---: | :--- |
@@ -215,21 +217,23 @@
   | `+0x04` | `u32` | `y_addr`（物理地址，`uint8_t` 亮度） |
   | `+0x08` | `u32` | `c_addr`（物理地址，**Milbeaut 有符号补码 `int8_t [Cb, Cr]` 交错，`0x00` = 中性灰，转无符号 `u8 = (int8_t)c + 128`**！） |
   | `+0x20 / +0x24` | `u32` | `width` / `height` |
-  | `+0x28 / +0x2C` | `u32` | `y_stride` / `c_stride`（**硬件强制 128 字节向上对齐**：`(raw + 127) & ~127`，如 `6000 -> 6016`） |
+  | `+0x28 / +0x2C` | `u32` | `y_stride` / `c_stride`（**硬件强制 128 字节向上对齐**：`(raw + 127) & ~127`，24MP k=3 试压可达 `18,048`） |
   | `+0x3C` | `u32` | `packed`（`0` = Semi-Planar） |
   | `+0x48` | `u32` | 色度高度标志：`!= 0` 为 **NV16 4:2:2** (`c_h = h`)，`== 0` 为 **NV12 4:2:0** (`c_h = h >> 1`) |
+  | `+0x74` | `u32` | `0xFFFFFFFF` 唯一标记硬件码控估算 Pass（注意 `+0x58` 在正式编码也会置 1，不可作为试压判据） |
 
-#### (2) 直出像素处理 4 大避坑与性能最佳实践 `[实机][反汇编][QEMU]`
-1. **Pass-1 / Pass-2 去重防双次叠染**：上层 `0x068901F2 -> 0x06890CFA` 会用**完全相同的 `(y_addr, c_addr, w, h)` 连续调用 2 次 Site B**（Pass-1 测码率 + Pass-2 正式编码）。插件必须缓存上一帧 `(y_va, c_va, w, h)` 跳过二次修改（遇到 `160×120` 缩略图或新地址时清除缓存）。
-   - **⚠️ 纯 JPEG 隔行试压（实机 `LUT17.LOG` 实测）**：纯 JPEG（非 RAW+JPEG）拍照时，正式编码 `4272×2400 @ stride 4352` 之前，还会先对**同一缓冲区**编码一张 `4272×800 @ stride 13056`（= 每 3 行取 1 行）的码率估算视图。若把它当独立帧原地套 LUT、再对全帧套一遍，第 0、3、6… 行会被**叠染两次**：出现逐 3 行条纹，码流膨胀 2–3 倍，超出预留空间，JPEG 下方约 30% 被截断成灰色。`lut17` 现按 `(stride × k, ⌈h / k⌉)` 识别隔行视图：试压时只给这些行套 LUT（不盖水印），随后的全帧只处理其余行，并按物理行号保持 Bayer 抖动相位。QEMU `lut17` Test 8 逐位校验「试压 + 全帧」与单次全帧完全一致。
-2. **Bank 0 vs Bank 1 安全地址转换与行级 Cache 维护**：
-   - `PA < 0x40000000`（Bank 0，24MP 拍照典型如 `0x20000000`）：直接用 Cached VA `PA`，**按行（或每 16 行条带）** 读前 `dcache_clean_inv`、写后 `dcache_clean`，保持 L1-Hot（切忌整帧 48MB 一次刷洗抖动 L2）。
+#### (2) 直出像素处理避坑与性能最佳实践 `[实机][反汇编][QEMU]`
+1. **Still DAG 串行化防 MPF 二次叠染**：后置挂接 `0x065406CA` / `0x065406A4` 并调用 `s5_still_dag_serialize_cdu()`，强制共享同一 `y_addr` 的 MPF/Postview Resizer (`kind=1`) 先于 CDU (`kind=4/5`) 读完干净原图，彻底消除拍后预览二次叠染。
+2. **8 槽跨通道 LRU + 纯 JPEG 隔行试压精确一次（Exact-Once）**：
+   - **绝不可在遇到 `160×120` EXIF 缩略图或 `ERR_GEOM` 时清空去重缓存**（`160×120` 缩略图常在同通道的 Pass 1 与 Pass 2 之间插队）。统一采用 `s5_photo_cdu.h` 的 **8 槽跨通道 LRU + 行 0 FNV-1a 指纹 + `baked_step` + `S5CduLock` 票据锁**。
+   - **纯 JPEG 隔行试压**：按 `(stride × k, MCU-8 ±16)` 识别隔行估算视图（24MP `stride=18048`），对紧凑 `Y|C` 布局钳位在 `c_va` 之前，试压仅烘焙 Phase 0（不盖水印），Pass 2 补烤剩余行相与 Phase 0 尾行并按物理行保持 2×2 Bayer 奇偶相位；局部算子（如纯水印）采样 `post_fp` 须传 `do_inv=1`。
+3. **Bank 0 vs Bank 1 安全地址转换与行级 Cache 维护**：
+   - `PA < 0x40000000`（Bank 0）：直接用 Cached VA `PA`，**按行（或每 16 行条带）** 读前 `dcache_clean_inv`、写后 `dcache_clean`，保持 L1-Hot（切忌整帧 48MB 一次刷洗抖动 L2）。
    - `PA >= 0x40000000`（Bank 1，低 VA 为 `0x0000DEAD`）：必须加 `0x80000000` 走 Uncached VA (`0xC0000000+`) + 32-bit 突发访问 + `dsb sy`。
-3. **取景 9³ 硬件 LUT 与直出 17³ 解耦**：
-   - 监看 LUT 槽位指针表 `0x08A9D47C[1..4]`（每槽 `{0xBEEF, 1}` + 729 节点 6-bit RGB 按 `0x06E39EB4` 八分体乱序，32B 对齐）；下发调 `lv_lut_apply (0x066AE6BC)`，同时同步开关 `0x08CC576A/B/C`、`0x08BDC310/14/30` 与脏标志 `0x08A9D471[2]` / `0x08AA0CB6` / `0x08AA0CB9`。
-   - **⚠️ 格调门控铁律**：**严禁 `hook_inline(0x066A07F4)`**（会全局篡改 `is_vlog_style()` 污染回放/测光/ISO），必须只挂 Live View 专属调用点 **`hook_bl(0x066AE7C4)`**！
-   - 推荐通过 [`tools/bake_s5l.py`](../tools/bake_s5l.py) 将 `.cube` 烘焙为 `.S5L`（`"S5L1"`，8.3 命名，带 IEEE CRC32）：封装 9³ 监看块 + **17³（`22,660 B`）或 33³ Direct-YCbCr 8-bit 直出块**（配合 Opt-in NEON + 2×2 Bayer 有序抖动，相比 9³ 6-bit Y/C RMSE 降低 ~60%）；支持 `A:\LUT\S5L.TXT` 清单或 `001.S5L..100.S5L` 自动扫描（最多 256 组，带空卡快速跳过优化减少开机阻塞）；强度 (0..100%) 在切换时预烘焙进活动表，拍照热路径零乘加开销。
-4. **零锁直读相机实时时钟 RTC（`0x08AA047A`）**：
+4. **取景 9³ 硬件 LUT、抑制态与回放 AVIO 解耦（`common/s5_lv_lut.h`）**：
+   - 监看 LUT 槽位指针表 `0x08A9D47C[1..4]`（每槽 `{0xBEEF, 1}` + 729 节点 6-bit RGB 按 `0x06E39EB4` 八分体乱序，32B 对齐）；**严禁 `hook_inline(0x066A07F4)`**，必须三钩齐挂 `0x066AE702`（HLG 门控）+ `0x066AE7C4`（V-Log 门控）+ `0x066AE7DC`（唯一 `lv_lut_apply` 调用点），同时在 `[0x08AA45B5] != 0` 抑制态延迟推送、在回放/拍后回顾（`[0x08AA0CA7] == 2`）压制 AVIO V-Log View Assist，防止双层 LUT 与回放缩放卡顿。
+   - 推荐通过 [`tools/bake_s5l.py`](../tools/bake_s5l.py) 将 `.cube` 烘焙为 `.S5L`（`"S5L1"`，8.3 命名，带 IEEE CRC32）：封装 9³ 监看块 + **17³（`22,660 B`）或 33³ Direct-YCbCr 8-bit 直出块**。
+5. **零锁直读相机实时时钟 RTC（`0x08AA047A`）**：
    - 布局（2B 对齐）：`+0x00 u16 year`, `+0x02 u8 month`, `+0x03 u8 day`, `+0x04 u8 hour`, `+0x05 u8 min`, `+0x06 u8 sec`。
    - 用按字节双读 + `dmb sy` 前后一致校验即可无锁、`-mno-unaligned-access` 安全读取实机时间（可用于胶片日期水印等，且仅对水印覆盖的局部行做 Cache 清洗）。
 

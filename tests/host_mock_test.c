@@ -11,6 +11,9 @@
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
 #include "s5_devlink.h"
+#include "common/s5_photo_cdu.h"
+#include "common/s5_lv_lut.h"
+#include "common/s5_smp_pool.h"
 
 extern int s5_hook_test_thumb16_safe(uint16_t hw);
 extern int s5_hook_test_thumb32_safe(uint16_t hw1, uint16_t hw2);
@@ -925,12 +928,277 @@ static void test_heap_service(void) {
     assert(st.backend == S5_HEAP_BACKEND_NONE && st.pool_size == 0u);
 }
 
+static uint32_t mock_cdu_fp_cb(void *ctx, int do_inv) {
+    (void)do_inv;
+    return *(const uint32_t *)ctx;
+}
+
+static void build_mock_cdu_param(uint8_t buf[0x80], uint32_t ch, uint32_t y_addr, uint32_t c_addr,
+                                 uint32_t w, uint32_t h, uint32_t ys, uint32_t cs,
+                                 uint32_t fmt_48, uint32_t size_limit, uint32_t max_bytes) {
+    memset(buf, 0, 0x80u);
+    s5_wr_u32le(buf + 0x00u, ch);
+    s5_wr_u32le(buf + 0x04u, y_addr);
+    s5_wr_u32le(buf + 0x08u, c_addr);
+    s5_wr_u32le(buf + 0x20u, w);
+    s5_wr_u32le(buf + 0x24u, h);
+    s5_wr_u32le(buf + 0x28u, ys);
+    s5_wr_u32le(buf + 0x2Cu, cs);
+    s5_wr_u32le(buf + 0x48u, fmt_48);
+    s5_wr_u32le(buf + 0x58u, size_limit);
+    s5_wr_u32le(buf + 0x74u, max_bytes);
+}
+
+static uint32_t g_mock_lv_calls = 0u;
+static uint32_t g_mock_lv_last_slot = 99u;
+static uint32_t g_mock_lv_last_lcd = 99u;
+static uint32_t g_mock_lv_last_hdmi = 99u;
+
+static void mock_lv_apply_fn(uint32_t slot, uint32_t lcd_en, uint32_t hdmi_en) {
+    g_mock_lv_calls++;
+    g_mock_lv_last_slot = slot;
+    g_mock_lv_last_lcd  = lcd_en;
+    g_mock_lv_last_hdmi = hdmi_en;
+}
+
+static int mock_lv_hlg_fn(uint32_t style)   { return style == 0x0Cu ? 1 : 0; }
+static int mock_lv_style_fn(uint32_t style) { return style == 0x0Au ? 1 : 0; }
+
+typedef struct {
+    uint8_t hit[64];
+    uint32_t calls;
+} MockSmpCtx;
+
+static void mock_smp_cb(void *ctx, uint32_t u0, uint32_t u1, uint32_t worker_idx) {
+    MockSmpCtx *mc = (MockSmpCtx *)ctx;
+    assert(worker_idx == 0u);
+    mc->calls++;
+    for (uint32_t u = u0; u < u1; ++u)
+        mc->hit[u]++;
+}
+
+static void test_photo_pipeline_sdk(void) {
+    /* 1. MC801 MMU Bank-0/Bank-1 address translation & safety bounds */
+    int cached = -1;
+    assert(s5_cdu_addr_to_cpu_va(0x0E100000u, 4096u, &cached) == 0x0E100000u && cached == 1);
+    assert(s5_cdu_addr_to_cpu_va(0x42000000u, 4096u, &cached) == 0xC2000000u && cached == 0);
+    assert(s5_cdu_addr_to_cpu_va(0x8E100000u, 4096u, &cached) == 0x0E100000u && cached == 1);
+    assert(s5_cdu_addr_to_cpu_va(0xC2000000u, 4096u, &cached) == 0xC2000000u && cached == 0);
+    assert(s5_cdu_addr_to_cpu_va(0x05000000u, 4096u, &cached) == 0u);
+    assert(s5_cdu_addr_to_cpu_va(0x0E100010u, 4096u, &cached) == 0u);
+    assert(s5_cdu_addr_to_cpu_va(0x3FFFFF00u, 4096u, &cached) == 0u);
+
+    /* 2. hw_is_est MUST check ONLY param+0x74 == 0xFFFFFFFF (param+0x58==1 also occurs on final!) */
+    uint8_t pbuf[0x80];
+    S5CduRawInfo raw;
+    build_mock_cdu_param(pbuf, 0u, 0x10000000u, 0x12000000u, 6000u, 4000u, 6016u, 6016u, 1u, 1u, 0x100000u);
+    s5_cdu_decode_raw(pbuf, &raw);
+    assert(raw.size_limit == 1u && raw.hw_is_est == 0u && raw.is_est == 0u);
+
+    build_mock_cdu_param(pbuf, 0u, 0x10000000u, 0x12000000u, 6000u, 4000u, 6016u, 6016u, 1u, 1u, 0xFFFFFFFFu);
+    s5_cdu_decode_raw(pbuf, &raw);
+    assert(raw.hw_is_est == 1u && raw.is_est == 1u);
+
+    /* 3. DC-S5 V2.9 MCU-8 up (0x0654B760) & down (0x06541D46) decimation matcher */
+    assert(s5_cdu_decimation_step(18048u, 18048u, 1336u, 6016u, 6016u, 4000u) == 3u);
+    assert(s5_cdu_decimation_step(18048u, 18048u, 1328u, 6016u, 6016u, 4000u) == 3u);
+    assert(s5_cdu_decimation_step(2048u,  2048u,  768u,  1024u, 1024u, 1536u) == 2u);
+    assert(s5_cdu_decimation_step(18048u, 18048u, 800u,  6016u, 6016u, 4000u) == 0u);
+    assert(s5_cdu_decimation_step(12032u, 6016u,  2000u, 6016u, 6016u, 4000u) == 0u);
+
+    /* 4. Tight-pack 6000x1540 k=3 MCU-8 up clamp (bake_h == 514) + exact-once + Bayer parity */
+    S5CduFrame fr;
+    const uint32_t w6 = 6000u, s6 = 6016u, fh6 = 1540u, est_h6 = 520u;
+    const uint32_t y6 = 0x10000000u, c6 = y6 + fh6 * s6;
+    build_mock_cdu_param(pbuf, 0u, y6, c6, w6, est_h6, s6 * 3u, s6 * 3u, 1u, 1u, 0xFFFFFFFFu);
+    s5_cdu_decode_raw(pbuf, &raw);
+    assert(raw.decimated == 1u && raw.est_k == 3u);
+    assert(s5_cdu_validate_and_map(&raw, 1024u, 512u, &fr) == S5_CDU_MAP_OK);
+    assert(fr.bake_h == 514u);
+    assert(fr.y_va + fr.y_bytes <= fr.c_va);
+
+    S5CduTracker tr;
+    s5_cdu_tracker_reset(&tr);
+    S5CduPlan plan1, plan2, plan_dup;
+    uint32_t fp = 0xCAFEBABEu;
+    s5_cdu_plan_pass(&tr, &fr, 1u, 1, mock_cdu_fp_cb, &fp, &plan1);
+    assert(plan1.action == S5_CDU_ACT_BAKE_EST && plan1.slice_count == 1u);
+    assert(plan1.slices[0].h == 514u && plan1.slices[0].dith_mul == 1u && plan1.slices[0].dith_add == 0u);
+    s5_cdu_commit_pass(&tr, &fr, &plan1, 1u, fp);
+
+    /* Interleave 160x120 EXIF thumbnail (ERR_GEOM) + 6 unrelated burst frames + multi-step k=2 collision */
+    uint8_t th_buf[0x80];
+    S5CduRawInfo th_raw;
+    S5CduFrame th_fr;
+    build_mock_cdu_param(th_buf, 0u, 0x15000000u, 0x15100000u, 160u, 120u, 256u, 256u, 1u, 0u, 0u);
+    s5_cdu_decode_raw(th_buf, &th_raw);
+    assert(s5_cdu_validate_and_map(&th_raw, 1024u, 512u, &th_fr) == S5_CDU_MAP_ERR_GEOM);
+
+    for (uint32_t bi = 0u; bi < 6u; ++bi) {
+        uint8_t bbuf[0x80];
+        S5CduRawInfo braw;
+        S5CduFrame bfr;
+        S5CduPlan bplan;
+        build_mock_cdu_param(bbuf, bi & 1u, 0x16000000u + bi * 0x800000u, 0x16300000u + bi * 0x800000u,
+                             1920u, 1280u, 1920u, 1920u, 1u, 0u, 0u);
+        s5_cdu_decode_raw(bbuf, &braw);
+        assert(s5_cdu_validate_and_map(&braw, 1024u, 512u, &bfr) == S5_CDU_MAP_OK);
+        s5_cdu_plan_pass(&tr, &bfr, 1u, 1, mock_cdu_fp_cb, &fp, &bplan);
+        assert(bplan.action == S5_CDU_ACT_BAKE_FULL);
+        s5_cdu_commit_pass(&tr, &bfr, &bplan, 1u, fp);
+    }
+
+    /* Multi-step decimated collision (k=2 over same y6,c6 while k=3 is pending) must SKIP_EST & keep k=3 */
+    uint8_t k2_buf[0x80];
+    S5CduRawInfo k2_raw;
+    S5CduFrame k2_fr;
+    S5CduPlan k2_plan;
+    build_mock_cdu_param(k2_buf, 0u, y6, c6, w6, 770u, s6 * 2u, s6 * 2u, 1u, 1u, 0xFFFFFFFFu);
+    s5_cdu_decode_raw(k2_buf, &k2_raw);
+    assert(s5_cdu_validate_and_map(&k2_raw, 1024u, 512u, &k2_fr) == S5_CDU_MAP_OK);
+    s5_cdu_plan_pass(&tr, &k2_fr, 1u, 1, mock_cdu_fp_cb, &fp, &k2_plan);
+    assert(k2_plan.action == S5_CDU_ACT_SKIP_EST);
+
+    static uint8_t hit[4096];
+    memset(hit, 0, sizeof(hit));
+    for (uint32_t r = 0u; r < plan1.slices[0].h; ++r) {
+        uint32_t rp = plan1.slices[0].phys_row0 + r * plan1.slices[0].phys_step;
+        assert(rp < fh6);
+        assert(((r * plan1.slices[0].dith_mul + plan1.slices[0].dith_add) & 1u) == (rp & 1u));
+        hit[rp]++;
+    }
+
+    build_mock_cdu_param(pbuf, 0u, y6, c6, w6, fh6, s6, s6, 1u, 1u, 0x100000u);
+    s5_cdu_decode_raw(pbuf, &raw);
+    assert(s5_cdu_validate_and_map(&raw, 1024u, 512u, &fr) == S5_CDU_MAP_OK);
+    s5_cdu_plan_pass(&tr, &fr, 1u, 1, mock_cdu_fp_cb, &fp, &plan2);
+    assert(plan2.action == S5_CDU_ACT_BAKE_REMAINDER && plan2.skip_step == 3u && plan2.slice_count == 2u);
+    for (uint32_t si = 0u; si < plan2.slice_count; ++si) {
+        const S5CduSlice *sl = &plan2.slices[si];
+        for (uint32_t r = 0u; r < sl->h; ++r) {
+            uint32_t rp = sl->phys_row0 + r * sl->phys_step;
+            assert(rp < fh6);
+            assert(((r * sl->dith_mul + sl->dith_add) & 1u) == (rp & 1u));
+            hit[rp]++;
+        }
+    }
+    for (uint32_t rp = 0u; rp < fh6; ++rp)
+        assert(hit[rp] == 1u);
+    s5_cdu_commit_pass(&tr, &fr, &plan2, 1u, fp);
+
+    /* Exact retry skipped; DRAM pool reuse via hw_is_est==1 triggers k=2 MCU-8 down tail + even Bayer */
+    s5_cdu_plan_pass(&tr, &fr, 1u, 1, mock_cdu_fp_cb, &fp, &plan_dup);
+    assert(plan_dup.action == S5_CDU_ACT_SKIP_DUP);
+
+    const uint32_t w2 = 1024u, fh2 = 1536u, est_h2_dn = 760u;
+    build_mock_cdu_param(pbuf, 0u, y6, c6, w2, est_h2_dn, w2 * 2u, w2 * 2u, 1u, 1u, 0xFFFFFFFFu);
+    s5_cdu_decode_raw(pbuf, &raw);
+    assert(s5_cdu_validate_and_map(&raw, 1024u, 512u, &fr) == S5_CDU_MAP_OK);
+    s5_cdu_plan_pass(&tr, &fr, 1u, 1, mock_cdu_fp_cb, &fp, &plan1);
+    assert(plan1.action == S5_CDU_ACT_BAKE_EST && plan1.slices[0].dith_mul == 0u && plan1.slices[0].dith_add == 0u);
+    s5_cdu_commit_pass(&tr, &fr, &plan1, 1u, fp);
+
+    memset(hit, 0, sizeof(hit));
+    for (uint32_t r = 0u; r < plan1.slices[0].h; ++r) {
+        uint32_t rp = plan1.slices[0].phys_row0 + r * plan1.slices[0].phys_step;
+        assert(((r * plan1.slices[0].dith_mul + plan1.slices[0].dith_add) & 1u) == (rp & 1u));
+        hit[rp]++;
+    }
+    build_mock_cdu_param(pbuf, 0u, y6, c6, w2, fh2, w2, w2, 1u, 0u, 0u);
+    s5_cdu_decode_raw(pbuf, &raw);
+    assert(s5_cdu_validate_and_map(&raw, 1024u, 512u, &fr) == S5_CDU_MAP_OK);
+    s5_cdu_plan_pass(&tr, &fr, 1u, 1, mock_cdu_fp_cb, &fp, &plan2);
+    assert(plan2.action == S5_CDU_ACT_BAKE_REMAINDER && plan2.slice_count == 2u);
+    for (uint32_t si = 0u; si < plan2.slice_count; ++si) {
+        const S5CduSlice *sl = &plan2.slices[si];
+        for (uint32_t r = 0u; r < sl->h; ++r) {
+            uint32_t rp = sl->phys_row0 + r * sl->phys_step;
+            assert(((r * sl->dith_mul + sl->dith_add) & 1u) == (rp & 1u));
+            hit[rp]++;
+        }
+    }
+    for (uint32_t rp = 0u; rp < fh2; ++rp)
+        assert(hit[rp] == 1u);
+
+    /* NV12 decimated view left untouched (SKIP_EST) */
+    build_mock_cdu_param(pbuf, 1u, 0x1A000000u, 0x1B000000u, 1024u, 256u, 2048u, 2048u, 0u, 1u, 0xFFFFFFFFu);
+    s5_cdu_decode_raw(pbuf, &raw);
+    assert(s5_cdu_validate_and_map(&raw, 1024u, 256u, &fr) == S5_CDU_MAP_OK);
+    s5_cdu_plan_pass(&tr, &fr, 1u, 1, mock_cdu_fp_cb, &fp, &plan1);
+    assert(plan1.action == S5_CDU_ACT_SKIP_EST);
+
+    /* 5. Still DAG Serialization: add Resizer->CDU edge on shared y_pa, preserve cycle-freedom */
+    uint32_t deps[5]  = { 0u, 0x01u, 0x01u, 0x08u, 0u };
+    uint8_t  kinds[5] = { 0u, 1u,    4u,    1u,    5u };
+    uint32_t ys[5]    = { 0u, 0x20000000u, 0x20000000u, 0x21000000u, 0x20000000u };
+    /* Add cycle guard case: stage 1 transitively depends on stage 2 via stage 3 -> cannot add 2<-1 */
+    deps[3] = 0x04u;
+    deps[1] = 0x08u; /* 1 depends on 3 depends on 2 */
+    uint32_t added = s5_still_dag_add_edges(deps, kinds, ys, 5u);
+    assert(added == 1u);          /* only stage 4 gets edge 4<-1; stage 2 skips 2<-1 to avoid cycle */
+    assert((deps[2] & (1u << 1)) == 0u);
+    assert((deps[4] & (1u << 1)) != 0u);
+    assert((deps[2] & (1u << 3)) == 0u); /* different y_pa untouched */
+
+    /* 6. Live View 9^3 LUT + Suppression + Playback AVIO suppression state machine */
+    S5LvMockHw hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.slot_ptrs[1]    = 0x06E30000u;
+    hw.photo_style     = 0x01u;
+    hw.direct_apply_fn = mock_lv_apply_fn;
+    uint16_t beef[S5_LV_BEEF9_WORDS];
+    memset(beef, 0, sizeof(beef));
+    beef[0] = 0xBEEFu; beef[1] = 1u;
+    S5LvLutState lv;
+    s5_lv_lut_init(&lv, 0, beef);
+    lv.beef_addr = 0x070EC480u;
+    lv.mock_hw   = &hw;
+
+    g_mock_lv_calls = 0u;
+    assert(s5_lv_lut_on_hlg_gate(&lv, 0x0Cu, 1, mock_lv_hlg_fn) == 0);
+    assert(s5_lv_lut_on_style_gate(&lv, 0x01u, 1, mock_lv_style_fn) == 1);
+    s5_lv_lut_on_apply(&lv, 0u, 0u, 0u, 1, 1, mock_lv_apply_fn);
+    assert(g_mock_lv_calls == 1u && g_mock_lv_last_slot == 1u && g_mock_lv_last_lcd == 1u && g_mock_lv_last_hdmi == 1u);
+    assert(hw.slot_ptrs[1] == 0x070EC480u && lv.applied == 1u && lv.boot_sync == 0u);
+
+    /* Suppression=1 defers disable without sticking force_dirty, then clears cleanly on suppress=0 */
+    hw.force_dirty[0] = 0u;
+    hw.force_dirty[1] = 0u;
+    hw.suppress = 1u;
+    s5_lv_lut_sync(&lv, 0);
+    assert(lv.pending_disable == 1u && hw.force_dirty[0] == 0u && hw.slot_ptrs[1] == 0x06E30000u);
+    hw.suppress = 0u;
+    assert(s5_lv_lut_on_style_gate(&lv, 0x01u, 0, mock_lv_style_fn) == 0);
+    assert(lv.pending_disable == 0u && hw.force_dirty[0] == 1u);
+
+    /* Playback mode (disp_mode=2) restores stock Slot 1 and suppresses V-Log View Assist */
+    hw.disp_mode = 2u;
+    s5_lv_lut_on_apply(&lv, 1u, 1u, 1u, 1, 1, mock_lv_apply_fn);
+    assert(hw.slot_ptrs[1] == 0x06E30000u && g_mock_lv_last_slot == 0u &&
+           g_mock_lv_last_lcd == 0u && g_mock_lv_last_hdmi == 0u);
+
+    /* 7. SMP Pool host synchronous chunk runner */
+    S5SmpPool smp;
+    uint32_t dummy_stk[2][256];
+    s5_smp_pool_init(&smp, dummy_stk, (uint32_t)sizeof(dummy_stk[0]), 4u);
+    MockSmpCtx mc;
+    memset(&mc, 0, sizeof(mc));
+    S5SmpRunStats stats;
+    s5_smp_pool_run(&smp, 1, 50u, 16u, 64u, mock_smp_cb, &mc, &stats);
+    assert(mc.calls == 4u && stats.units_done[0] == 50u);
+    for (uint32_t u = 0u; u < 50u; ++u)
+        assert(mc.hit[u] == 1u);
+    for (uint32_t u = 50u; u < 64u; ++u)
+        assert(mc.hit[u] == 0u);
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
     test_kv_service();
     test_devlink_and_ownership();
     test_heap_service();
-    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + DevLink PTP + Managed DRAM Heap\n");
+    test_photo_pipeline_sdk();
+    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK\n");
     return 0;
 }
