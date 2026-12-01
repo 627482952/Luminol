@@ -1,0 +1,233 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish artifacts to GitHub Release (unchecked = upload Actions artifact only)'
+        required: false
+        default: false
+        type: boolean
+      tag:
+        description: 'Release tag name (e.g. v1.0.0; required when publish_release is checked)'
+        required: false
+        default: ''
+        type: string
+      include_base_firmware:
+        description: 'Build & package S5___V29_DEVKIT_BASE.bin (requires S5_OFFICIAL_FW_URL secret)'
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: 'Mark GitHub Release as prerelease (only used when publish_release is checked)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Verify & Package Release Assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve build & release parameters
+        id: cfg
+        env:
+          FW_URL: ${{ secrets.S5_OFFICIAL_FW_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_INCLUDE_BASE: ${{ inputs.include_base_firmware }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          SHORT_SHA="${SHA:0:7}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            PUBLISH="$INPUT_PUBLISH"
+            TAG="$INPUT_TAG"
+            WANT_BASE="$INPUT_INCLUDE_BASE"
+            PRERELEASE="$INPUT_PRERELEASE"
+            if [ "$PUBLISH" = "true" ] && [ -z "$TAG" ]; then
+              echo "::error::'tag' input (e.g. v1.0.0) is required when publish_release is checked."
+              exit 1
+            fi
+            if [ -z "$TAG" ]; then
+              TAG="build-${SHORT_SHA}"
+            fi
+          else
+            PUBLISH="true"
+            TAG="$REF_NAME"
+            WANT_BASE="true"
+            if [[ "$TAG" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          fi
+
+          if [ "$WANT_BASE" = "true" ] && [ -z "$FW_URL" ]; then
+            echo "::error::S5_OFFICIAL_FW_URL repository secret is required to build S5___V29_DEVKIT_BASE.bin."
+            echo "Configure Settings -> Secrets and variables -> Actions -> S5_OFFICIAL_FW_URL (pointing to official S5___V29.bin), or re-run workflow_dispatch with include_base_firmware=false for SD + loader only."
+            exit 1
+          fi
+
+          echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "want_base=$WANT_BASE" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'requirements.txt'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install ARMv7 toolchain, host GCC, QEMU & zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc gcc-arm-none-eabi qemu-system-arm zip
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Verify documentation integrity
+        run: python3 tools/check_docs.py
+
+      - name: Fetch & verify official S5___V29.bin baseline
+        if: steps.cfg.outputs.want_base == 'true'
+        env:
+          FW_URL: ${{ secrets.S5_OFFICIAL_FW_URL }}
+        run: |
+          curl -fsSL "$FW_URL" -o /tmp/S5___V29.bin
+          echo "b2ec4aeec209693b874df8dfdf11fc85b38fa4675b44ec554b7a167f430827e1  /tmp/S5___V29.bin" | sha256sum -c -
+
+      - name: Build full Base ROM + Core + Plugins + Loader & run Safe-Updater --strict + L2 QEMU
+        if: steps.cfg.outputs.want_base == 'true'
+        run: |
+          python3 tools/build_devkit.py --official /tmp/S5___V29.bin
+          node safe-updater/tools/verify_s5_v29_flash_safety.mjs out/S5___V29_DEVKIT_BASE.bin --strict
+          python3 tools/doctor.py
+          python3 tools/run_qemu_suite.py --tier l2 --skip-doctor
+
+      - name: Build open-source Core + Plugins + Stage-1 Loader (SD + Loader only)
+        if: steps.cfg.outputs.want_base != 'true'
+        run: |
+          python3 tools/build_devkit.py --no-firmware
+          python3 tools/doctor.py
+
+      - name: Stage release assets & SHA-256 checksums
+        env:
+          TAG: ${{ steps.cfg.outputs.tag }}
+          WANT_BASE: ${{ steps.cfg.outputs.want_base }}
+        run: |
+          set -euo pipefail
+          STAGE="out/release_assets"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/sd_bundle/MODS"
+
+          # 1. Ready-to-extract SD card bundle (S5_DK.BIN + MODS/*.s5p + MODS/LIST.TXT)
+          cp out/S5_DK.BIN "$STAGE/sd_bundle/S5_DK.BIN"
+          cp out/mods/*.s5p out/mods/LIST.TXT "$STAGE/sd_bundle/MODS/"
+          (cd "$STAGE/sd_bundle" && zip -r "../luminol-sd-${TAG}.zip" S5_DK.BIN MODS)
+          rm -rf "$STAGE/sd_bundle"
+
+          # 2. Standalone Stage-1 Loader binary & manifest
+          cp build/s5_devkit_loader.bin "$STAGE/s5_devkit_loader.bin"
+          cp build/mod_manifest.json "$STAGE/mod_manifest.json"
+
+          # 3. Verified DevKit Base Firmware (3.0 shell / 2.0 body, Safe-Updater v2.1 --strict verified)
+          if [ "$WANT_BASE" = "true" ]; then
+            cp out/S5___V29_DEVKIT_BASE.bin "$STAGE/S5___V29_DEVKIT_BASE.bin"
+          fi
+
+          # 4. SHA-256 manifest over all packaged files
+          (cd "$STAGE" && sha256sum * > SHA256SUMS.txt)
+          cat "$STAGE/SHA256SUMS.txt"
+
+      - name: Upload packaged release assets as Actions artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: luminol-release-${{ steps.cfg.outputs.tag }}
+          path: out/release_assets/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release (optional)
+        if: steps.cfg.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.cfg.outputs.tag }}
+          WANT_BASE: ${{ steps.cfg.outputs.want_base }}
+          PRERELEASE: ${{ steps.cfg.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          STAGE="out/release_assets"
+          NOTES="/tmp/release_notes.md"
+          {
+            echo "## Luminol ${TAG}"
+            echo ""
+            echo "### 产物说明"
+            echo ""
+            if [ "$WANT_BASE" = "true" ]; then
+              echo "- \`S5___V29_DEVKIT_BASE.bin\`：首次刷机底座固件（3.0 外壳 / 2.0 实装机身，已通过 Safe-Updater v2.1 \`--strict\` 与全部 L2 QEMU 回归；请配合 \`tools/deploy_sd.py stage-first-flash\` 写入 SD 卡为 \`S5___V30.BIN\` 并完成 90 MB 读回 SHA-256 校验）。"
+            fi
+            echo "- \`luminol-sd-${TAG}.zip\`：SD 卡热更新包（解压至 SD 卡根目录，包含 \`S5_DK.BIN\`、\`MODS/*.s5p\` 与 \`MODS/LIST.TXT\`）。"
+            echo "- \`s5_devkit_loader.bin\`：Stage-1 引导器原始二进制（\`0x070FA000\`，已通过零浮点、零 ARM-BLX 与栈安全审计）。"
+            echo "- \`mod_manifest.json\`：Core 与插件构建元数据（体积、栈用量、CRC32/SHA-256 与导出符号表）。"
+            echo "- \`SHA256SUMS.txt\`：全部发布文件的 SHA-256 校验清单。"
+            echo ""
+            echo "### SHA-256 校验值"
+            echo ""
+            echo '```text'
+            cat "$STAGE/SHA256SUMS.txt"
+            echo '```'
+          } > "$NOTES"
+
+          FLAGS=()
+          if [ "$PRERELEASE" = "true" ]; then
+            FLAGS+=(--prerelease)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$STAGE"/* --clobber
+            gh release edit "$TAG" --notes-file "$NOTES" "${FLAGS[@]}"
+          else
+            gh release create "$TAG" "$STAGE"/* --title "Luminol ${TAG}" --notes-file "$NOTES" "${FLAGS[@]}"
+          fi
+
+      - name: Upload QEMU failure forensics bundle
+        if: failure() && steps.cfg.outputs.want_base == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-qemu-failure-forensics
+          path: |
+            build/qemu_failures/
+            out/qemu_suite_report.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Clean up official firmware binary
+        if: always() && steps.cfg.outputs.want_base == 'true'
+        run: rm -f /tmp/S5___V29.bin

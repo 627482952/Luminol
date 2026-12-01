@@ -218,13 +218,14 @@ jobs:
               fh.write("\n".join(lines) + "\n")
           PY
 
-      - name: Upload built SD artifacts (open-source Core + Plugins)
+      - name: Upload built open-source artifacts (Core, Plugins & Stage-1 Loader)
         uses: actions/upload-artifact@v4
         with:
           name: luminol-sd-artifacts
           path: |
             out/S5_DK.BIN
             out/mods/
+            build/s5_devkit_loader.bin
             build/mod_manifest.json
           retention-days: 7
           if-no-files-found: error
@@ -295,6 +296,27 @@ jobs:
       - name: Run full L2 QEMU plugin & subsystem matrix
         if: steps.fw.outputs.available == 'true'
         run: python3 tools/run_qemu_suite.py --tier l2 --skip-doctor --continue-on-error
+
+      - name: Generate SHA-256 checksums for full build artifacts
+        if: steps.fw.outputs.available == 'true'
+        run: |
+          mkdir -p out/release_stage
+          cp out/S5___V29_DEVKIT_BASE.bin out/release_stage/S5___V29_DEVKIT_BASE.bin
+          cp build/s5_devkit_loader.bin out/release_stage/s5_devkit_loader.bin
+          cp out/S5_DK.BIN out/release_stage/S5_DK.BIN
+          (cd out/release_stage && sha256sum S5___V29_DEVKIT_BASE.bin s5_devkit_loader.bin S5_DK.BIN > SHA256SUMS.txt)
+
+      - name: Upload verified Base Firmware & Stage-1 Loader artifacts
+        if: steps.fw.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: luminol-base-firmware
+          path: |
+            out/release_stage/S5___V29_DEVKIT_BASE.bin
+            out/release_stage/s5_devkit_loader.bin
+            out/release_stage/SHA256SUMS.txt
+          retention-days: 7
+          if-no-files-found: error
 
       - name: Upload QEMU failure forensics bundle
         if: failure() && steps.fw.outputs.available == 'true'

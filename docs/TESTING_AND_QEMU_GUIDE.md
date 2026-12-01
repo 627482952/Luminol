@@ -91,7 +91,7 @@ flowchart TB
 
 ## 六、GitHub Actions CI 自动化门禁
 
-仓库在 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 与 [`.github/workflows/qemu-pvc03v.yml`](../.github/workflows/qemu-pvc03v.yml) 中配置了面向 PR 与 `main` 分支的持续集成流水线（不依赖专有官方固件即可完整运行核心静态与单测门禁）：
+仓库在 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)、[`.github/workflows/qemu-pvc03v.yml`](../.github/workflows/qemu-pvc03v.yml) 与 [`.github/workflows/release.yml`](../.github/workflows/release.yml) 中配置了面向 PR、`main` 分支与版本发布的持续集成流水线（不依赖专有官方固件即可完整运行核心静态与单测门禁）：
 
 1. **`L0 Docs, Hygiene & Syntax`（`lint-and-hygiene`）**：
    - 执行 `python3 tools/check_docs.py`（断链、孤立文档与事实防漂移）；
@@ -100,8 +100,10 @@ flowchart TB
 2. **`L1-L2 Build, Host Tests & ARMv7 Safety Audits`（`build-and-audit`）**：
    - 执行 `python3 tools/build_devkit.py --no-firmware`（SSOT 代码生成 + Host 单测 + `arm-none-eabi-gcc` 全量交叉编译 `S5_DK.BIN`、全部 `plugins/*.c` 与 Stage-1 Loader，并强制通过 Zero-FPU/opt-in NEON、Zero-ARM-BLX、栈 `<= 1,024 B`、重定位与 8.3 审计）；
    - 在 ASan + UBSan 下重跑 `tests/host_mock_test.c`，并执行 `python3 tools/doctor.py` 与 `deploy_sd.py` / `bake_s5l.py` / `make_bg.py` 离线冒烟测试；
-   - 自动输出 Core 内存余量与插件审计摘要表，并上传开源 SD 产物（`S5_DK.BIN`、`MODS/*.s5p`、`LIST.TXT`）。
+   - 自动输出 Core 内存余量与插件审计摘要表，并上传开源产物（`S5_DK.BIN`、`MODS/*.s5p`、`LIST.TXT`、`s5_devkit_loader.bin`）。
 3. **可选全量固件与 L2 QEMU 回归（`qemu-full`）**：
-   - 若维护者在仓库 Secrets 中配置了 `S5_OFFICIAL_FW_URL`（严格比对官方 V2.90 SHA-256），非 Fork 流水线将自动补跑底座打包、Safe-Updater `--strict` 与全部 L2 QEMU 套件，失败时自动上传 `build/qemu_failures/` 取证包；未配置时自动跳过，不阻塞外部 PR。
+   - 若维护者在仓库 Secrets 中配置了 `S5_OFFICIAL_FW_URL`（严格比对官方 V2.90 SHA-256），非 Fork 流水线将自动补跑底座打包、Safe-Updater `--strict` 与全部 L2 QEMU 套件，并上传已验证的底座固件与引导器产物（失败时自动上传 `build/qemu_failures/` 取证包）；未配置时自动跳过，不阻塞外部 PR。
 4. **`QEMU pvc03v Build Check`（`qemu-pvc03v.yml`）**：
    - 仅在 `qemu/**` 变更或手动触发时编译 QEMU 8.2.2 + `pvc03v` 机型，验证补丁集与机器模型可干净构建。
+5. **版本打包与可选发布流水线（`release.yml`）**：
+   - 支持手动触发（`workflow_dispatch`）或推送 `v*` 标签，统一打包 `luminol-sd-<tag>.zip`、`s5_devkit_loader.bin`、`mod_manifest.json`、`SHA256SUMS.txt` 以及（配置 `S5_OFFICIAL_FW_URL` Secret 并通过 Safe-Updater `--strict` 与全量 L2 QEMU 后）`S5___V29_DEVKIT_BASE.bin`；手动触发时默认仅上传 Actions Artifact，勾选 `publish_release`（或推送 `v*` 标签）才会同步创建/更新 GitHub Release。
