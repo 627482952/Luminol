@@ -125,17 +125,10 @@ typedef struct {
  * Persistent Static State (.bss — keeps RTOS stack tiny & hook next slots valid)
  * ============================================================================ */
 static const S5CoreApi *s_api           = 0;
-static s5_cdu_enc_fn    s_next_cdu_a    = 0;
-static s5_cdu_enc_fn    s_next_cdu_b    = 0;
-static s5_dag_build_fn  s_next_dag_norm = 0;
-static s5_dag_build_fn  s_next_dag_alt  = 0;
+static S5PhotoHandle    s_photo_h       = S5_PHOTO_INVALID_HANDLE;
 static s5_lv_style_fn   s_next_hlg      = 0;
 static s5_lv_style_fn   s_next_style    = 0;
 static s5_lv_apply_fn   s_next_lv_apply = 0;
-static S5HookId         s_id_cdu_a      = S5_HOOK_INVALID_ID;
-static S5HookId         s_id_cdu_b      = S5_HOOK_INVALID_ID;
-static S5HookId         s_id_dag_norm   = S5_HOOK_INVALID_ID;
-static S5HookId         s_id_dag_alt    = S5_HOOK_INVALID_ID;
 static S5HookId         s_id_hlg        = S5_HOOK_INVALID_ID;
 static S5HookId         s_id_style      = S5_HOOK_INVALID_ID;
 static S5HookId         s_id_lv_apply   = S5_HOOK_INVALID_ID;
@@ -150,7 +143,6 @@ static uint32_t         s_w_stk[2][1024]              __attribute__((aligned(64)
 static char             s_log_buf[4096] __attribute__((aligned(64)));
 static S5LutEntry       s_catalog[MAX_SD_LUTS];
 static uint32_t         s_catalog_cnt = 0u;
-static volatile uint32_t s_cdu_busy   = 0u;
 
 /* User-configurable settings (auto-persisted via DevKit UI KV) */
 static int32_t          s_enabled     = 1;
@@ -163,7 +155,7 @@ static int32_t          s_stamp_fmt   = 0;   /* 0=OFF, 1..6 = Retro Quartz Red D
 static int32_t          s_stamp_size  = 1;   /* 0=Small, 1=Medium(default), 2=Large */
 static int32_t          s_smp_en      = 1;   /* 3-Core SMP multi-threading (toggleable for A/B) */
 
-/* Runtime telemetry & shared Photo Pipeline SDK state (CDU / LV / SMP) */
+/* Runtime telemetry & shared Photo Pipeline SDK state (LV / SMP) */
 static uint8_t          s_lut_ready    = 0u;
 static uint8_t          s_lut_grid     = 17u; /* 17 or 33 */
 static uint8_t          s_beef_ready   = 0u;
@@ -172,18 +164,11 @@ static uint8_t          s_loaded_drv   = 0u;  /* 0='A', 1='B' */
 static uint32_t         s_calls_a      = 0u;
 static uint32_t         s_calls_b      = 0u;
 static uint32_t         s_jpg_hits     = 0u;
-static uint32_t         s_dag_ser_hits = 0u;
-static uint32_t         s_last_skip    = 0u; /* 0=none/ok, 1=off, 2=style, 3=fmt/size, 4=addr, 5=dup, 7=est_skip */
+static uint32_t         s_last_skip    = 0u; /* 0=none/ok, 1=off, 2=style, 7=est_skip */
 static uint32_t         s_last_w       = 0u;
 static uint32_t         s_last_h       = 0u;
-static uint32_t         s_cfg_gen      = 1u;
 static char             s_active_title[24];
 
-static S5CduLock        s_cdu_lock;
-static S5CduTracker     s_cdu_tracker;
-static S5CduRawInfo     s_cdu_raw;    /* .bss under s_cdu_lock -> keeps RTOS stack <= 512 B */
-static S5CduFrame       s_cdu_fr;
-static S5CduPlan        s_cdu_plan;
 static S5ProfSession    s_cur_prof;
 static S5LvLutState     s_lv;
 static S5SmpPool        s_smp         __attribute__((aligned(64)));
@@ -718,8 +703,16 @@ static int load_catalog_s5l(uint32_t idx_0based) {
     return 1;
 }
 
+static void lut17_sync_photo_state(void) {
+    if (!s_api || s_photo_h == S5_PHOTO_INVALID_HANDLE)
+        return;
+    int active = ((s_enabled && s_lut_ready && s_lut_buf != 0 && s_strength > 0) ||
+                  s_stamp_fmt > 0) ? 1 : 0;
+    (void)s_api->photo_set_active(s_photo_h, active);
+    s_api->photo_notify_cfg_changed(s_photo_h);
+}
+
 static void apply_current_mode(void) {
-    s_cfg_gen++;
     s_sd_err = 0u;
     s_beef_ready = 0u;
 
@@ -727,6 +720,7 @@ static void apply_current_mode(void) {
         s_mode = MODE_OFF;
         s_lut_ready = 0u;
         str_copy(s_active_title, "无可用S5L", sizeof(s_active_title));
+        lut17_sync_photo_state();
         sync_liveview_isp();
         return;
     }
@@ -734,6 +728,7 @@ static void apply_current_mode(void) {
     if (s_mode == MODE_OFF) {
         s_lut_ready = 0u;
         str_copy(s_active_title, "关闭", sizeof(s_active_title));
+        lut17_sync_photo_state();
         sync_liveview_isp();
         return;
     }
@@ -749,6 +744,7 @@ static void apply_current_mode(void) {
         s_lut_ready = 0u;
         str_copy(s_active_title, "SD加载失败", sizeof(s_active_title));
     }
+    lut17_sync_photo_state();
     sync_liveview_isp();
 }
 
@@ -2087,43 +2083,46 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
     }
 }
 
-static uint32_t lut17_cdu_fp_cb(void *ctx, int do_inv) {
-    const S5CduFrame *fr = (const S5CduFrame *)ctx;
-    return s5_cdu_sample_row0_fp(s_api, fr->y_va, fr->c_va, fr->raw.w,
-                                 fr->y_cached, fr->c_cached, do_inv);
-}
-
-static void lut17_cdu_process(uint8_t site, void *param) {
-    if (!param)
+static void lut17_on_photo_pass(void *ctx, S5PhotoPass *pass) {
+    (void)ctx;
+    if (!pass)
         return;
 
-    s5_cdu_decode_raw(param, &s_cdu_raw);
+    if (pass->site == 'A') s_calls_a++;
+    else                   s_calls_b++;
 
     uint32_t slot = s_diag_wr % DIAG_RING_MAX;
     Lut17DiagRec *rec = &s_diag_ring[slot];
-    rec->site     = site;
-    rec->ch       = (uint8_t)s_cdu_raw.ch;
+    rec->site     = pass->site;
+    rec->ch       = pass->ch;
     rec->status   = 0u;
-    rec->fmt_48   = (uint8_t)s_cdu_raw.fmt_48;
-    rec->w        = (uint16_t)s_cdu_raw.w;
-    rec->h        = (uint16_t)s_cdu_raw.h;
-    rec->ys       = (uint16_t)s_cdu_raw.y_stride;
-    rec->cs       = (uint16_t)s_cdu_raw.c_stride;
-    rec->y_addr   = s_cdu_raw.y_addr;
-    rec->c_addr   = s_cdu_raw.c_addr;
-    rec->y_va     = 0u;
-    rec->packed   = (uint8_t)s_cdu_raw.packed;
-    rec->fmt_44   = (uint8_t)s_cdu_raw.fmt_44;
+    rec->fmt_48   = pass->is_nv16;
+    rec->w        = (uint16_t)pass->w;
+    rec->h        = (uint16_t)pass->h;
+    rec->ys       = (uint16_t)pass->y_stride;
+    rec->cs       = (uint16_t)pass->c_stride;
+    rec->y_addr   = pass->y_phys;
+    rec->c_addr   = pass->c_phys;
+    rec->y_va     = pass->y_va;
+    rec->packed   = 0u;
+    rec->fmt_44   = 0u;
     rec->grid     = 0u;
-    rec->cached   = 0u;
+    rec->cached   = (uint8_t)((pass->y_cached ? 1u : 0u) | (pass->c_cached ? 2u : 0u));
     rec->y_sample = 0u;
     rec->c_sample = 0u;
     rec->dt_ms    = 0u;
 
     int do_stamp = (s_stamp_fmt > 0);
     int do_lut   = (s_enabled && s_lut_ready && s_lut_buf != 0 && s_strength > 0);
-    if (!s5_photo_style_matches_lut(s5_photo_style_read(), s_all_styles))
+    if (!s5_photo_style_matches_lut(pass->photo_style, s_all_styles))
         do_lut = 0;
+
+    if (pass->decimated && !do_lut) {
+        rec->status = 7u;
+        s_last_skip = 7u;
+        s_diag_wr++;
+        return;
+    }
 
     if (!do_lut && !do_stamp) {
         uint8_t st = (!s_enabled || !s_lut_ready || s_strength <= 0) ? 1u : 2u;
@@ -2133,129 +2132,82 @@ static void lut17_cdu_process(uint8_t site, void *param) {
         return;
     }
 
-    S5CduMapStatus mst = s5_cdu_validate_and_map(&s_cdu_raw, 1024u, 512u, &s_cdu_fr);
-    rec->y_va   = s_cdu_fr.y_va;
-    rec->cached = (uint8_t)((s_cdu_fr.y_cached ? 1u : 0u) | (s_cdu_fr.c_cached ? 2u : 0u));
-    if (mst != S5_CDU_MAP_OK) {
-        rec->status = (uint8_t)mst;
-        s_last_skip = (uint32_t)mst;
-        s_diag_wr++;
-        return;
-    }
-
-    /* Plan exact-once per-row processing via shared 8-slot LRU Photo Pipeline SDK */
-    s5_cdu_plan_pass(&s_cdu_tracker, &s_cdu_fr, s_cfg_gen, do_lut,
-                     lut17_cdu_fp_cb, &s_cdu_fr, &s_cdu_plan);
-    if (s_cdu_plan.action == S5_CDU_ACT_SKIP_DUP) {
-        rec->status = 5u;
-        s_diag_wr++;
-        return;
-    }
-    if (s_cdu_plan.action == S5_CDU_ACT_SKIP_EST || s_cdu_plan.slice_count == 0u) {
-        rec->status = 7u;
-        s_last_skip = 7u;
-        s_diag_wr++;
-        return;
-    }
-
     /* Capture first 4 raw Y & C bytes (invalidate 1 line first if cached) */
-    s5_cdu_row_inv(s_api, s_cdu_fr.y_va, s_cdu_fr.c_va, 32u,
-                   s_cdu_fr.y_cached, s_cdu_fr.c_cached);
-    rec->y_sample = *(const volatile uint32_t *)(uintptr_t)s_cdu_fr.y_va;
-    rec->c_sample = *(const volatile uint32_t *)(uintptr_t)s_cdu_fr.c_va;
+    s5_cdu_row_inv(s_api, pass->y_va, pass->c_va, 32u, pass->y_cached, pass->c_cached);
+    rec->y_sample = *(const volatile uint32_t *)(uintptr_t)pass->y_va;
+    rec->c_sample = *(const volatile uint32_t *)(uintptr_t)pass->c_va;
 
     /* Start s5_prof.h hardware profiling session (1ms RTOS tick @ 0x08AB6394 + PMCCNTR + MMU PAR) */
     static const char *const PROF_NAMES[PROF_PH_CNT] = { "inv", "pix", "cln", "wait", "stmp" };
-    s5_prof_begin(&s_cur_prof, PROF_NAMES, (uint8_t)PROF_PH_CNT, s_cdu_raw.w, s_cdu_raw.h,
-                  s_cdu_fr.y_va, s_lut_buf ? (uint32_t)(uintptr_t)s_lut_buf->ycbcr : 0u);
+    s5_prof_begin(&s_cur_prof, PROF_NAMES, (uint8_t)PROF_PH_CNT, pass->w, pass->h,
+                  pass->y_va, s_lut_buf ? (uint32_t)(uintptr_t)s_lut_buf->ycbcr : 0u);
     s_cur_prof.unit_phase_idx = PROF_PH_PIX;
-    s_cur_prof.flags          = (uint8_t)((s_cdu_fr.y_cached ? 1u : 0u) | (s_cdu_fr.c_cached ? 2u : 0u));
+    s_cur_prof.flags          = rec->cached;
 
     /* Apply NEON SIMD 17^3/33^3 Direct-YCbCr tetrahedral LUT (+ optional 3-core SMP & 2x2 Bayer) */
     if (do_lut) {
         rec->grid = s_lut_grid;
         int use_dith = (s_dither != 0);
-        if (s_cdu_raw.is_nv16) {
-            for (uint32_t si = 0u; si < s_cdu_plan.slice_count; ++si) {
-                const S5CduSlice *sl = &s_cdu_plan.slices[si];
-                apply_lut17_nv16(sl->y_va, sl->c_va, s_cdu_raw.w, sl->h, sl->ys, sl->cs,
-                                 s_cdu_fr.y_cached, s_cdu_fr.c_cached, use_dith,
+        if (pass->is_nv16) {
+            for (uint32_t si = 0u; si < pass->slice_count; ++si) {
+                const S5PhotoSlice *sl = &pass->slices[si];
+                apply_lut17_nv16(sl->y_va, sl->c_va, pass->w, sl->h, sl->ys, sl->cs,
+                                 pass->y_cached, pass->c_cached, use_dith,
                                  sl->dith_mul, sl->dith_add, &s_cur_prof);
             }
         } else {
-            const S5CduSlice *sl = &s_cdu_plan.slices[0];
+            const S5PhotoSlice *sl = &pass->slices[0];
             uint32_t tc0 = s5_prof_cyc();
-            apply_lut17_nv12(sl->y_va, sl->c_va, s_cdu_raw.w, sl->h, sl->ys, sl->cs,
-                             s_cdu_fr.y_cached, s_cdu_fr.c_cached, use_dith);
+            apply_lut17_nv12(sl->y_va, sl->c_va, pass->w, sl->h, sl->ys, sl->cs,
+                             pass->y_cached, pass->c_cached, use_dith);
             s5_prof_add_cyc(&s_cur_prof, PROF_PH_PIX, s5_prof_cyc() - tc0);
         }
     }
 
     /* Apply Retro 35mm Film Camera Quartz Red Date Stamp AFTER LUT (never on decimated est view) */
-    if (do_stamp && !s_cdu_raw.decimated) {
+    if (do_stamp && !pass->decimated) {
         uint32_t ts0 = s5_prof_cyc();
-        apply_quartz_date_stamp(s_cdu_fr.y_va, s_cdu_fr.c_va, s_cdu_raw.w, s_cdu_raw.h,
-                                s_cdu_raw.y_stride, s_cdu_raw.c_stride,
-                                s_cdu_raw.fmt_48, s_cdu_fr.y_cached, s_cdu_fr.c_cached,
-                                (!do_lut || s_cdu_plan.skip_step > 1u));
+        apply_quartz_date_stamp(pass->y_va, pass->c_va, pass->w, pass->h,
+                                pass->y_stride, pass->c_stride,
+                                pass->is_nv16 ? 1u : 0u, pass->y_cached, pass->c_cached,
+                                (!do_lut || pass->skip_step > 1u));
         s5_prof_add_cyc(&s_cur_prof, PROF_PH_STMP, s5_prof_cyc() - ts0);
     }
-    s5_dsb_sy();
 
     s5_prof_end(&s_cur_prof);
     rec->dt_ms = s_cur_prof.dt_ms;
 
     /* Preserve the largest still frame (e.g. 6000x4000) so smaller previews (1920x1280) never clobber it */
-    if (!s_cdu_raw.decimated &&
-        (s_prof.dim_w == 0u || (s_cdu_raw.w * s_cdu_raw.h) >= (s_prof.dim_w * s_prof.dim_h)))
+    if (!pass->decimated &&
+        (s_prof.dim_w == 0u || (pass->w * pass->h) >= (s_prof.dim_w * s_prof.dim_h)))
         s5_prof_copy(&s_prof, &s_cur_prof);
 
-    rec->status = (s_cdu_plan.action == S5_CDU_ACT_BAKE_REMAINDER) ? 6u : 0u;
+    rec->status = (pass->action == S5_PHOTO_ACT_BAKE_REMAINDER) ? 6u : 0u;
     s_diag_wr++;
 
-    /* In stamp-only mode (!do_lut), row 0 was never invalidated during pixel processing; pass
-     * do_inv=1 so post_fp reflects DRAM rather than stale L1 cache lines. */
-    uint32_t post_fp = s5_cdu_sample_row0_fp(s_api, s_cdu_fr.y_va, s_cdu_fr.c_va, s_cdu_raw.w,
-                                             s_cdu_fr.y_cached, s_cdu_fr.c_cached, do_lut ? 0 : 1);
-    s5_cdu_commit_pass(&s_cdu_tracker, &s_cdu_fr, &s_cdu_plan, s_cfg_gen, post_fp);
-
-    if (!s_cdu_raw.decimated)
+    if (!pass->decimated)
         s_jpg_hits++;
     s_last_skip = 0u;
-    s_last_w    = s_cdu_raw.w;
-    s_last_h    = s_cdu_raw.h;
+    s_last_w    = pass->w;
+    s_last_h    = pass->h;
+
+    pass->modified        = 1u;
+    pass->touched_partial = do_lut ? 0u : 1u;
 }
 
-static uint32_t lut17_cdu_hook_a(void *param) {
-    s5_atomic_fetch_add_u32(&s_cdu_busy, 1u);
-    s_calls_a++;
-    s5_cdu_lock_acquire(&s_cdu_lock, s_api);
-    lut17_cdu_process('A', param);
-    s5_cdu_lock_release(&s_cdu_lock);
-    s5_atomic_fetch_add_u32(&s_cdu_busy, 0xFFFFFFFFu);
-    return s_next_cdu_a ? s_next_cdu_a(param) : 0x12Cu;
-}
-
-static uint32_t lut17_cdu_hook_b(void *param) {
-    s5_atomic_fetch_add_u32(&s_cdu_busy, 1u);
-    s_calls_b++;
-    s5_cdu_lock_acquire(&s_cdu_lock, s_api);
-    lut17_cdu_process('B', param);
-    s5_cdu_lock_release(&s_cdu_lock);
-    s5_atomic_fetch_add_u32(&s_cdu_busy, 0xFFFFFFFFu);
-    return s_next_cdu_b ? s_next_cdu_b(param) : 0x12Cu;
-}
-
-/* Hot-unload & warm-reboot cleanup: drain CDU -> shutdown SMP workers -> restore LV Slot 1 -> free heap */
+/* Hot-unload & warm-reboot cleanup: detach Photo effect (drains CDU & drops DAG refcount) ->
+ * shutdown SMP workers -> restore LV Slot 1 -> free heap */
 static void lut17_on_deinit(void) {
     s_enabled = 0;
     s_lv_sync = 0;
     s5_dmb_sy();
 
-    /* 1. Wait up to 500 ms for any active CDU JPEG encode hook to exit */
-    for (uint32_t wait_ms = 0u; s_cdu_busy != 0u && wait_ms < 500u; wait_ms += 2u) {
-        if (s_api && s_api->yield_ms)
-            s_api->yield_ms(2u);
+    /* 1. Detach from Core Photo Pipeline Service (drains any in-flight CDU pass under Core lock) */
+    if (s_photo_h != S5_PHOTO_INVALID_HANDLE && s_api &&
+        s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, photo_unregister) + sizeof(s_api->photo_unregister)) &&
+        s_api->photo_unregister) {
+        (void)s_api->photo_unregister(s_photo_h);
+        s_photo_h = S5_PHOTO_INVALID_HANDLE;
     }
 
     /* 2. Shut down SMP worker tasks cleanly before our code/stack memory is zeroed */
@@ -2272,25 +2224,6 @@ static void lut17_on_deinit(void) {
         s_lut_buf = 0;
     }
     s_lut_ready = 0u;
-}
-
-/* Still-Pipeline Hardware Stage DAG Serialization Post-Hooks (via common/s5_photo_cdu.h) */
-static void lut17_dag_serialize_cdu(void *ctx, uint32_t *out_count) {
-    if (!((s_enabled && s_lut_ready && s_lut_buf != 0 && s_strength > 0) || s_stamp_fmt > 0))
-        return;
-    s_dag_ser_hits += s5_still_dag_serialize_cdu(ctx, out_count);
-}
-
-static void lut17_dag_hook_norm(void *ctx, uint32_t *out_count) {
-    if (s_next_dag_norm)
-        s_next_dag_norm(ctx, out_count);
-    lut17_dag_serialize_cdu(ctx, out_count);
-}
-
-static void lut17_dag_hook_alt(void *ctx, uint32_t *out_count) {
-    if (s_next_dag_alt)
-        s_next_dag_alt(ctx, out_count);
-    lut17_dag_serialize_cdu(ctx, out_count);
 }
 
 /* Live View / Playback 3D-LUT hooks inside 0x066AE6EC (via common/s5_lv_lut.h) */
@@ -2316,14 +2249,17 @@ static int flush_diag_log(void) {
         return -1;
     uint32_t pos = 0u;
     const uint32_t cap = (uint32_t)sizeof(s_log_buf);
-    str_append(s_log_buf, &pos, cap, "=== LUT17 CDU JPEG Hook + Profiler Log ===\r\n");
-    str_append(s_log_buf, &pos, cap, "hooks: A=");
-    str_append_u32(s_log_buf, &pos, cap, s_id_cdu_a != S5_HOOK_INVALID_ID ? 1u : 0u);
-    str_append(s_log_buf, &pos, cap, " B=");
-    str_append_u32(s_log_buf, &pos, cap, s_id_cdu_b != S5_HOOK_INVALID_ID ? 1u : 0u);
+    uint32_t dag_ref = 0u;
+    uint32_t dag_hits = (s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, photo_get_dag_stats) + sizeof(s_api->photo_get_dag_stats)) &&
+                         s_api->photo_get_dag_stats)
+                        ? s_api->photo_get_dag_stats(&dag_ref) : 0u;
+    str_append(s_log_buf, &pos, cap, "=== LUT17 Core Photo Pipeline + Profiler Log ===\r\n");
+    str_append(s_log_buf, &pos, cap, "photo: h=");
+    str_append_i32(s_log_buf, &pos, cap, s_photo_h);
     str_append(s_log_buf, &pos, cap, " DAG=");
-    str_append_u32(s_log_buf, &pos, cap, s_id_dag_norm != S5_HOOK_INVALID_ID ? 1u : 0u);
-    str_append_u32(s_log_buf, &pos, cap, s_id_dag_alt != S5_HOOK_INVALID_ID ? 1u : 0u);
+    str_append_u32(s_log_buf, &pos, cap, dag_ref);
+    str_append(s_log_buf, &pos, cap, "/");
+    str_append_u32(s_log_buf, &pos, cap, dag_hits);
     str_append(s_log_buf, &pos, cap, " LV=");
     str_append_u32(s_log_buf, &pos, cap, s_id_hlg != S5_HOOK_INVALID_ID ? 1u : 0u);
     str_append_u32(s_log_buf, &pos, cap, s_id_style != S5_HOOK_INVALID_ID ? 1u : 0u);
@@ -2334,8 +2270,6 @@ static int flush_diag_log(void) {
     str_append_u32(s_log_buf, &pos, cap, s_calls_b);
     str_append(s_log_buf, &pos, cap, " baked=");
     str_append_u32(s_log_buf, &pos, cap, s_jpg_hits);
-    str_append(s_log_buf, &pos, cap, " ser=");
-    str_append_u32(s_log_buf, &pos, cap, s_dag_ser_hits);
     str_append(s_log_buf, &pos, cap, " grid=");
     str_append_u32(s_log_buf, &pos, cap, (uint32_t)s_lut_grid);
     str_append(s_log_buf, &pos, cap, " lut=");
@@ -2453,7 +2387,7 @@ static int32_t get_i32(void *ctx) { return *(int32_t *)ctx; }
 static void set_enabled(void *ctx, int32_t v) {
     (void)ctx;
     s_enabled = v ? 1 : 0;
-    s_cfg_gen++;
+    lut17_sync_photo_state();
     sync_liveview_isp();
 }
 
@@ -2516,13 +2450,13 @@ static void set_strength(void *ctx, int32_t v) {
 static void set_dither(void *ctx, int32_t v) {
     (void)ctx;
     s_dither = v ? 1 : 0;
-    s_cfg_gen++;
+    lut17_sync_photo_state();
 }
 
 static void set_all_styles(void *ctx, int32_t v) {
     (void)ctx;
     s_all_styles = v ? 1 : 0;
-    s_cfg_gen++;
+    lut17_sync_photo_state();
     sync_liveview_isp();
 }
 
@@ -2537,7 +2471,7 @@ static void set_stamp_fmt(void *ctx, int32_t v) {
     if (v < 0) v = 0;
     if (v > 6) v = 6;
     s_stamp_fmt = v;
-    s_cfg_gen++;
+    lut17_sync_photo_state();
 }
 
 static void format_stamp_fmt(void *ctx, char *buf, uint32_t max_len) {
@@ -2556,7 +2490,7 @@ static void set_stamp_size(void *ctx, int32_t v) {
     if (v < 0) v = 0;
     if (v > 2) v = 2;
     s_stamp_size = v;
-    s_cfg_gen++;
+    lut17_sync_photo_state();
 }
 
 static void set_smp_en(void *ctx, int32_t v) {
@@ -2578,8 +2512,8 @@ static void format_status(void *ctx, char *buf, uint32_t max_len) {
     (void)ctx;
     uint32_t pos = 0u;
     uint32_t tot = s_calls_a + s_calls_b;
-    if (s_id_cdu_a == S5_HOOK_INVALID_ID && s_id_cdu_b == S5_HOOK_INVALID_ID) {
-        str_append(buf, &pos, max_len, "CDU挂钩失败");
+    if (s_photo_h == S5_PHOTO_INVALID_HANDLE) {
+        str_append(buf, &pos, max_len, "照片管线注册失败");
     } else if ((!s_enabled || !s_lut_ready) && s_stamp_fmt == 0) {
         str_append(buf, &pos, max_len, "CDU待机");
     } else if (s_jpg_hits > 0u) {
@@ -2607,10 +2541,7 @@ static void format_status(void *ctx, char *buf, uint32_t max_len) {
         str_append(buf, &pos, max_len, " 跳:");
         str_append_u32(buf, &pos, max_len, s_last_skip);
     } else {
-        str_append(buf, &pos, max_len, "CDU:");
-        if (s_id_cdu_a != S5_HOOK_INVALID_ID) str_append(buf, &pos, max_len, "A");
-        if (s_id_cdu_b != S5_HOOK_INVALID_ID) str_append(buf, &pos, max_len, "B");
-        str_append(buf, &pos, max_len, " 拍:0张");
+        str_append(buf, &pos, max_len, "PH:OK 拍:0张");
     }
 }
 
@@ -2623,7 +2554,6 @@ int s5_plugin_init(const S5CoreApi *api) {
     if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
         return -1;
     s_api = api;
-    s5_cdu_tracker_reset(&s_cdu_tracker);
     s5_lv_lut_init(&s_lv, api, s_beef_act);
     s5_smp_pool_init(&s_smp, s_w_stk, (uint32_t)sizeof(s_w_stk[0]), 4u);
 
@@ -2643,17 +2573,22 @@ int s5_plugin_init(const S5CoreApi *api) {
                      &s_id_lv_apply, (void **)&s_next_lv_apply) != S5_HOOK_OK)
         return -2;
 
-    /* Attach CDU Hardware JPEG Encoder hooks in static 03_program (0B PB3 touch!) */
-    (void)api->hook_bl(S5_VA_CDU_ENC_CALL_A, (void *)lut17_cdu_hook_a,
-                       &s_id_cdu_a, (void **)&s_next_cdu_a);
-    (void)api->hook_bl(S5_VA_CDU_ENC_CALL_B, (void *)lut17_cdu_hook_b,
-                       &s_id_cdu_b, (void **)&s_next_cdu_b);
-
-    /* Attach still-pipeline DAG serialization post-hooks (prevents Main-YUV <-> MPF Resizer race!) */
-    (void)api->hook_bl(S5_VA_DAG_BUILD_NORMAL, (void *)lut17_dag_hook_norm,
-                       &s_id_dag_norm, (void **)&s_next_dag_norm);
-    (void)api->hook_bl(S5_VA_DAG_BUILD_ALT, (void *)lut17_dag_hook_alt,
-                       &s_id_dag_alt, (void **)&s_next_dag_alt);
+    /* Register with Core Photo Processing Pipeline Service (100% oblivious to CDU & DAG!) */
+    if (api->struct_size < (uint32_t)(offsetof(S5CoreApi, photo_register) + sizeof(api->photo_register)) ||
+        !api->photo_register)
+        return -2;
+    static const S5PhotoEffectSpec photo_spec = {
+        .plugin_fourcc = FOURCC_LUT17,
+        .flags         = S5_PHOTO_FLAG_DECIMATED_NV16 | S5_PHOTO_FLAG_NV12,
+        .min_w         = 1024u,
+        .min_h         = 512u,
+        .ctx           = 0,
+        .process       = lut17_on_photo_pass,
+    };
+    s_photo_h = api->photo_register(&photo_spec);
+    if (s_photo_h == S5_PHOTO_INVALID_HANDLE)
+        return -2;
+    lut17_sync_photo_state();
 
     if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
         api->register_deinit) {

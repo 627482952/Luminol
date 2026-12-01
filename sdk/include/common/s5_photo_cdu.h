@@ -43,7 +43,7 @@
 
 #define S5_CDU_PREV_SLOTS       8u          /* Cross-channel LRU (CH 0/1 x 4 queued jobs in 0x06716660) */
 #define S5_CDU_MAX_STRIDE       65408u      /* Max 128B-aligned uint16_t (24MP k=3 -> 18048 .. 8192 k=7) */
-#define S5_CDU_MAX_SLICES       8u          /* Max 7 remainder phases (k<=8) + 1 phase-0 tail slice */
+#define S5_CDU_MAX_SLICES       S5_PHOTO_MAX_SLICES /* Max 7 remainder phases (k<=8) + 1 phase-0 tail slice */
 #define S5_DAG_MAX_STAGES       32u         /* Max hardware stages in still DAG bitmask */
 
 typedef uint32_t (*s5_cdu_enc_fn)(void *param);
@@ -158,8 +158,76 @@ static inline uint32_t s5_still_dag_add_edges(uint32_t *dep_arr,
     return added;
 }
 
+/* Stable Kahn topological sort enforcing the DC-S5 0x063FD3B8 single-pass forward-scan
+ * invariant (every bit b in stage[i].dep_mask MUST satisfy b < i).
+ * Preserves original relative order of all unconstrained stages.
+ * Returns:
+ *   0 = cyclic / invalid (dep_arr left untouched)
+ *   1 = reordered (out_new_to_old / out_old_to_new populated, dep_arr remapped to new indices)
+ *   2 = already strictly topologically ordered (identity permutation, no stage moves needed) */
+static __attribute__((unused, noinline)) int s5_still_dag_topo_order(
+    uint32_t *dep_arr, uint32_t count,
+    uint8_t out_new_to_old[S5_DAG_MAX_STAGES],
+    uint8_t out_old_to_new[S5_DAG_MAX_STAGES]) {
+    if (!dep_arr || !out_new_to_old || !out_old_to_new ||
+        count < 1u || count > S5_DAG_MAX_STAGES)
+        return 0;
+
+    int already_ok = 1;
+    for (uint32_t i = 0u; i < count; ++i) {
+        uint32_t allowed = (i == 0u) ? 0u : ((1u << i) - 1u);
+        if ((dep_arr[i] & ~allowed) != 0u) {
+            already_ok = 0;
+            break;
+        }
+    }
+    if (already_ok) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            out_new_to_old[i] = (uint8_t)i;
+            out_old_to_new[i] = (uint8_t)i;
+        }
+        return 2;
+    }
+
+    uint32_t valid_mask = (count == 32u) ? 0xFFFFFFFFu : ((1u << count) - 1u);
+    uint32_t placed     = 0u;
+
+    for (uint32_t new_i = 0u; new_i < count; ++new_i) {
+        int32_t pick = -1;
+        for (uint32_t u = 0u; u < count; ++u) {
+            if ((placed & (1u << u)) != 0u)
+                continue;
+            if (((dep_arr[u] & valid_mask) & ~placed) == 0u) {
+                pick = (int32_t)u;
+                break;
+            }
+        }
+        if (pick < 0)
+            return 0;
+        out_new_to_old[new_i] = (uint8_t)pick;
+        out_old_to_new[pick]  = (uint8_t)new_i;
+        placed |= (1u << (uint32_t)pick);
+    }
+
+    uint32_t new_dep[S5_DAG_MAX_STAGES];
+    for (uint32_t new_i = 0u; new_i < count; ++new_i) {
+        uint32_t old_m    = dep_arr[out_new_to_old[new_i]];
+        uint32_t remapped = old_m & ~valid_mask;
+        for (uint32_t b = 0u; b < count; ++b) {
+            if ((old_m & (1u << b)) != 0u)
+                remapped |= (1u << out_old_to_new[b]);
+        }
+        new_dep[new_i] = remapped;
+    }
+    for (uint32_t i = 0u; i < count; ++i)
+        dep_arr[i] = new_dep[i];
+
+    return 1;
+}
+
 /* Firmware post-hook adapter for BL 0x0653F322 (@ 0x065406CA) and BL 0x0653FD8C (@ 0x065406A4).
- * Stack usage: ~296 B (uses uint8_t kind_arr[32], strictly safe under 512 B RTOS stack cap). */
+ * Enforces cycle-free Resizer->CDU edges AND stable topological reordering so 0x063FD3B8's
+ * single-pass forward scan never deadlocks on forward dependency bits (b > i). */
 static inline uint32_t s5_still_dag_serialize_cdu(void *ctx, uint32_t *out_count) {
     if (!ctx || !out_count)
         return 0u;
@@ -175,12 +243,15 @@ static inline uint32_t s5_still_dag_serialize_cdu(void *ctx, uint32_t *out_count
     uint8_t  kind_arr[S5_DAG_MAX_STAGES];
     uint32_t y_arr[S5_DAG_MAX_STAGES];
     uint32_t dep_arr[S5_DAG_MAX_STAGES];
+    uint32_t pair_mask = 0u;
 
     for (uint32_t i = 0u; i < count; ++i) {
         const uint8_t *st = stages + i * 0xE0u;
         dep_arr[i] = *(const uint32_t *)(st + 0x0Cu);
         uint32_t k = *(const uint32_t *)(st + 0x10u);
         kind_arr[i] = (k <= 255u) ? (uint8_t)k : 0xFFu;
+        if (k == 1u && st[0x2Eu] != 0u && (i + 1u) < count)
+            pair_mask |= (1u << i);
         uint32_t y  = 0u;
         if (k == 1u || k == 4u || k == 5u) {
             uint32_t desc_va = *(const uint32_t *)(st + 0xCCu);
@@ -193,10 +264,90 @@ static inline uint32_t s5_still_dag_serialize_cdu(void *ctx, uint32_t *out_count
     }
 
     uint32_t added = s5_still_dag_add_edges(dep_arr, kind_arr, y_arr, count);
-    if (added != 0u) {
+    if (added == 0u)
+        return 0u;
+
+    /* Keep paired Resizers (r, r+1 per 0x06406EA6) together ahead of CDU stage e */
+    if (pair_mask != 0u) {
+        for (uint32_t e = 0u; e < count; ++e) {
+            if (kind_arr[e] != 4u && kind_arr[e] != 5u)
+                continue;
+            for (uint32_t r = 0u; (r + 1u) < count; ++r) {
+                if ((pair_mask & (1u << r)) == 0u || (dep_arr[e] & (1u << r)) == 0u)
+                    continue;
+                uint32_t r2 = r + 1u;
+                if (r2 == e || (dep_arr[e] & (1u << r2)) != 0u)
+                    continue;
+                uint32_t reach = dep_arr[r2];
+                for (uint32_t iter = 0u; iter < count; ++iter) {
+                    uint32_t prev = reach;
+                    for (uint32_t k = 0u; k < count; ++k) {
+                        if ((reach & (1u << k)) != 0u)
+                            reach |= dep_arr[k];
+                    }
+                    if (reach == prev)
+                        break;
+                }
+                if ((reach & (1u << e)) == 0u)
+                    dep_arr[e] |= (1u << r2);
+            }
+        }
+    }
+
+    uint8_t new_to_old[S5_DAG_MAX_STAGES];
+    uint8_t old_to_new[S5_DAG_MAX_STAGES];
+    int ord = s5_still_dag_topo_order(dep_arr, count, new_to_old, old_to_new);
+    if (ord == 0)
+        return 0u;
+
+    if (ord == 2) {
         for (uint32_t e = 0u; e < count; ++e) {
             if (kind_arr[e] == 4u || kind_arr[e] == 5u)
                 *(uint32_t *)(stages + e * 0xE0u + 0x0Cu) = dep_arr[e];
+        }
+        return added;
+    }
+
+    /* Zero-extra-stack in-place word-wise cycle permutation of 0xE0-byte stages */
+    uint32_t visited = 0u;
+    for (uint32_t start = 0u; start < count; ++start) {
+        if ((visited & (1u << start)) != 0u)
+            continue;
+        if ((uint32_t)new_to_old[start] == start) {
+            visited |= (1u << start);
+            continue;
+        }
+        for (uint32_t w = 0u; w < (0xE0u / 4u); ++w) {
+            uint32_t cur   = start;
+            uint32_t saved = ((uint32_t *)(stages + cur * 0xE0u))[w];
+            for (;;) {
+                uint32_t src = (uint32_t)new_to_old[cur];
+                if (src == start) {
+                    ((uint32_t *)(stages + cur * 0xE0u))[w] = saved;
+                    break;
+                }
+                ((uint32_t *)(stages + cur * 0xE0u))[w] =
+                    ((uint32_t *)(stages + src * 0xE0u))[w];
+                cur = src;
+            }
+        }
+        uint32_t cur = start;
+        do {
+            visited |= (1u << cur);
+            cur = (uint32_t)new_to_old[cur];
+        } while (cur != start);
+    }
+
+    for (uint32_t i = 0u; i < count; ++i)
+        *(uint32_t *)(stages + i * 0xE0u + 0x0Cu) = dep_arr[i];
+
+    /* Remap ctx->cfg stage-index references (0x1F0..0x208) used by 0x06542C5A / 0x0654284C / 0x0654090C */
+    uint32_t cfg_va = s5_rd_u32le((const uint8_t *)ctx + 0x24u);
+    if (cfg_va >= 0x06000000u && (cfg_va & 3u) == 0u) {
+        for (uint32_t off = 0x1F0u; off <= 0x208u; off += 4u) {
+            uint32_t old_idx = *(const uint32_t *)(uintptr_t)(cfg_va + off);
+            if (old_idx < count && (uint32_t)old_to_new[old_idx] != old_idx)
+                *(uint32_t *)(uintptr_t)(cfg_va + off) = (uint32_t)old_to_new[old_idx];
         }
     }
     return added;
@@ -478,17 +629,7 @@ typedef enum {
     S5_CDU_ACT_BAKE_REMAINDER = 4, /* Full-frame Pass 2 after Pass 1 (phases 1..k-1 + phase-0 tail) */
 } S5CduAction;
 
-typedef struct {
-    uint32_t y_va;
-    uint32_t c_va;
-    uint32_t h;          /* Row count in this slice */
-    uint32_t ys;         /* Effective Y stride between consecutive rows of this slice */
-    uint32_t cs;         /* Effective C stride between consecutive rows of this slice */
-    uint32_t dith_mul;   /* 2x2 Bayer parity: (row * dith_mul + dith_add) & 1 */
-    uint32_t dith_add;
-    uint32_t phys_row0;  /* First physical frame row of this slice (0..H-1) */
-    uint32_t phys_step;  /* Physical row increment per slice row (1 for full, k for strided) */
-} S5CduSlice;
+typedef S5PhotoSlice S5CduSlice;
 
 typedef struct {
     S5CduAction action;

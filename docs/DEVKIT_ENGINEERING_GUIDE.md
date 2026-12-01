@@ -205,7 +205,7 @@
 
 ### 4.2 ISP 监看 LUT / 静态直出 JPEG / 照片管线 SDK（参考 [`PHOTO_PIPELINE_GUIDE.md`](PHOTO_PIPELINE_GUIDE.md) 与 `plugins/lut17.c`）
 
-> 完整 8 大实机深坑、MCU-8 境界、`s5_photo_cdu.h` / `s5_lv_lut.h` / `s5_smp_pool.h` 三层零开销公共 SDK 接入模板已沉淀至 **[`PHOTO_PIPELINE_GUIDE.md`](PHOTO_PIPELINE_GUIDE.md)**。
+> 完整 8 大实机深坑、MCU-8 境界、Core 照片管线服务（`api->photo_register` + 拓扑重排 Still DAG）与 `s5_lv_lut.h` / `s5_smp_pool.h` 零开销公共 SDK 接入模板已沉淀至 **[`PHOTO_PIPELINE_GUIDE.md`](PHOTO_PIPELINE_GUIDE.md)**。
 
 #### (1) 静态直出 JPEG 的唯一真机入口：CDU 硬件编码器 `03_program @ 0x068243C0` `[实机][反汇编]`
 - **彻底废弃旧入口 `07_postboot3 @ 0x877537A2`**：实机实证静态拍照 0 次触发该地址，且 `07_postboot3` 实跑于 Cached Low-VA `0x07707000`。
@@ -223,7 +223,7 @@
   | `+0x74` | `u32` | `0xFFFFFFFF` 唯一标记硬件码控估算 Pass（注意 `+0x58` 在正式编码也会置 1，不可作为试压判据） |
 
 #### (2) 直出像素处理避坑与性能最佳实践 `[实机][反汇编][QEMU]`
-1. **Still DAG 串行化防 MPF 二次叠染**：后置挂接 `0x065406CA` / `0x065406A4` 并调用 `s5_still_dag_serialize_cdu()`，强制共享同一 `y_addr` 的 MPF/Postview Resizer (`kind=1`) 先于 CDU (`kind=4/5`) 读完干净原图，彻底消除拍后预览二次叠染。
+1. **Core 托管 Still DAG 拓扑串行化防 MPF 二次叠染与 `0x063FD3B8` 死锁**：`S5_DK.BIN`（[`s5_photo.c`](../sdk/src/s5_photo.c)）按 `s_dag_refcount > 0` 统一挂接 `0x065406CA` / `0x065406A4` 并调用带 Kahn 拓扑重排的 `s5_still_dag_serialize_cdu()`，将 MPF/Postview Resizer (`kind=1`) 移至 CDU (`kind=4/5`) 之前并同步重映射 `ctx->cfg[0x1F0..0x208]`，同时满足 `0x063FD3B8` 单遍正向扫描 `bit < i` 不变量，插件通过 `api->photo_register(&spec)` 即可 100% 无感接入。
 2. **8 槽跨通道 LRU + 纯 JPEG 隔行试压精确一次（Exact-Once）**：
    - **绝不可在遇到 `160×120` EXIF 缩略图或 `ERR_GEOM` 时清空去重缓存**（`160×120` 缩略图常在同通道的 Pass 1 与 Pass 2 之间插队）。统一采用 `s5_photo_cdu.h` 的 **8 槽跨通道 LRU + 行 0 FNV-1a 指纹 + `baked_step` + `S5CduLock` 票据锁**。
    - **纯 JPEG 隔行试压**：按 `(stride × k, MCU-8 ±16)` 识别隔行估算视图（24MP `stride=18048`），对紧凑 `Y|C` 布局钳位在 `c_va` 之前，试压仅烘焙 Phase 0（不盖水印），Pass 2 补烤剩余行相与 Phase 0 尾行并按物理行保持 2×2 Bayer 奇偶相位；局部算子（如纯水印）采样 `post_fp` 须传 `do_inv=1`。

@@ -549,7 +549,7 @@ def main() -> None:
             key(b0=K_SET)
             assert "A:\\LUT17.LOG" in sd, f"Manual export LUT17.LOG failed! files={list(sd.keys())}"
             log_txt = sd["A:\\LUT17.LOG"].decode("utf-8", errors="replace")
-            assert "baked=1" in log_txt and "DAG=11" in log_txt and f"{W}x{H}" in log_txt, f"Unexpected LUT17.LOG:\n{log_txt}"
+            assert "baked=1" in log_txt and "DAG=1/0" in log_txt and f"{W}x{H}" in log_txt, f"Unexpected LUT17.LOG:\n{log_txt}"
 
             # Atomic core_shutdown() restores ALL 7 hooks (CDU A/B + DAG norm/alt + LV HLG/style/apply BLs) to exact stock bytes!
             _, rem = vq.run_thumb(g, core_shutdown_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
@@ -1030,13 +1030,16 @@ def main() -> None:
         #       EXIF thumb -> CH 0 1920x1280 MPF preview -> CH 0 Shot 2 Pass 1 -> Shot 1/2 Pass 2!
         #   9C. Size-limited non-estimate final retry (param+0x58==1, param+0x74==0x200000): skipped!
         #   9D. Sequential different-step decimated estimates (k=3 then k=2) -> full pass: bit-exact!
-        qb, g, h, _ = boot_mode(1)  # 17^3 TealOrange + Bayer ON
+        qb, g, h, key = boot_mode(1)  # 17^3 TealOrange + Bayer ON (cursor at Row 1: LUT槽位)
         try:
-            # 9A. DAG serialization post-hooks @ VA_DAG_BUILD_NORMAL & VA_DAG_BUILD_ALT
+            # 9A. Core Photo Service DAG serialization @ VA_DAG_BUILD_NORMAL & VA_DAG_BUILD_ALT
+            #     Verifies topological reorder + ctx->cfg[0x1F0..0x208] remap + faithful 0x063FD3B8
+            #     single-pass forward-scan completion + refcount==0 zero-overhead stock bypass!
             DAG_CTX = 0x0E010000
             DAG_STAGES = 0x0E010100
             DAG_DESCS = 0x0E012000
             DAG_CNT_PTR = 0x0E013000
+            DAG_CFG = 0x0E013400
 
             DESC_MAIN = DAG_DESCS + 0x000
             DESC_EST  = DAG_DESCS + 0x100
@@ -1047,8 +1050,21 @@ def main() -> None:
                 gg.wmem(DESC_MAIN, struct.pack("<IIII", 1, 0, 0x10000000, 0x10200000))
                 gg.wmem(DESC_EST,  struct.pack("<IIII", 1, 0, 0x90000000, 0x90200000))  # Bank 1 alias!
                 gg.wmem(DESC_MPF,  struct.pack("<IIII", 1, 0, 0x12000000, 0x12100000))
+
+                # Populate ctx->cfg stage index slots (0x1F0..0x208 matching 0x0653F322)
+                cfg_buf = bytearray(0x220)
+                struct.pack_into("<I", cfg_buf, 0x1F0, 1)     # Auto Review Resizer
+                struct.pack_into("<I", cfg_buf, 0x1F4, 3)     # MPF Preview Resizer (will remap 3 -> 2!)
+                struct.pack_into("<I", cfg_buf, 0x1F8, 0xFF)  # Unused sentinel
+                struct.pack_into("<I", cfg_buf, 0x1FC, 0)     # Unused zero
+                struct.pack_into("<I", cfg_buf, 0x200, 5)     # Downstream Resizer
+                struct.pack_into("<I", cfg_buf, 0x204, 4)     # CDU Final
+                struct.pack_into("<I", cfg_buf, 0x208, 3)     # Last Resizer (will remap 3 -> 2!)
+                gg.wmem(DAG_CFG, bytes(cfg_buf))
+
                 ctx_buf = bytearray(0x40)
                 struct.pack_into("<I", ctx_buf, 0x14, DAG_STAGES)
+                struct.pack_into("<I", ctx_buf, 0x24, DAG_CFG)
                 gg.wmem(DAG_CTX, bytes(ctx_buf))
 
                 stages = bytearray(6 * 0xE0)
@@ -1057,17 +1073,42 @@ def main() -> None:
                     struct.pack_into("<I", stages, base + 0x00, 1)
                     struct.pack_into("<I", stages, base + 0x0C, dep)
                     struct.pack_into("<I", stages, base + 0x10, kind)
+                    struct.pack_into("<I", stages, base + 0x20, 0xA0 + idx)  # Integrity marker
                     struct.pack_into("<I", stages, base + 0xCC, src_desc)
 
                 set_stage(0, 0,        0x0B, 0)          # ISP capture
                 set_stage(1, 1 << 0,   1,    DESC_MAIN)  # Auto Review Resizer (pristine Main YUV)
-                set_stage(2, 1 << 0,   4,    DESC_EST)   # CDU Main Estimate (races with Stage 1 & 3!)
+                set_stage(2, 1 << 0,   4,    DESC_EST)   # CDU Main Estimate (initially BEFORE Stage 3!)
                 set_stage(3, 1 << 0,   1,    DESC_MAIN)  # MPF Preview Resizer (0x0653F5BC race!)
                 set_stage(4, 1 << 2,   5,    DESC_MAIN)  # CDU Main Final (depends on Stage 2)
                 set_stage(5, 1 << 4,   1,    DESC_MAIN)  # Downstream Resizer depending on Stage 4 (cycle test!)
                 gg.wmem(DAG_STAGES, bytes(stages))
                 gg.wmem(DAG_CNT_PTR, struct.pack("<I", 6))
                 gg.wreg(15, gg.rreg(14) & ~1)
+
+            def sim_fw_063fd3b8(deps_list: list[int]) -> tuple[list[int], list[int]]:
+                """Faithful replica of 03_program.bin @ 0x063FD3B8..0x063FD4BE single-pass forward scan."""
+                n = len(deps_list)
+                st = [1] * n
+                fin = [-1] * n
+                step = 0
+                for _ in range(n + 1):
+                    done_mask = 0  # Cleared at top of every scan pass!
+                    launched = False
+                    for i in range(n):
+                        if st[i] == 1 and (deps_list[i] & ~done_mask) == 0:
+                            st[i] = 2
+                            launched = True
+                        if st[i] == 4:
+                            done_mask |= (1 << i)
+                    if not launched:
+                        break
+                    for i in range(n):
+                        if st[i] == 2:
+                            st[i] = 4
+                            fin[i] = step
+                    step += 1
+                return st, fin
 
             h[VA_DAG_FN_NORMAL] = build_mock_dag
             h[VA_DAG_FN_ALT] = build_mock_dag
@@ -1079,22 +1120,46 @@ def main() -> None:
                 vq.run_thumb(g, dag_call, 0x0A002FF0, {dag_call + 4}, h, r0=DAG_CTX, r1=DAG_CNT_PTR)
                 g.unbp(dag_call + 4)
                 deps = [struct.unpack("<I", g.rmem(DAG_STAGES + i * 0xE0 + 0x0C, 4))[0] for i in range(6)]
-                assert deps[2] == ((1 << 0) | (1 << 1) | (1 << 3)), (
-                    f"{dag_label}: CDU Est stage 2 dep_mask wrong: 0x{deps[2]:x} (expected 0x0b)"
+                kinds = [struct.unpack("<I", g.rmem(DAG_STAGES + i * 0xE0 + 0x10, 4))[0] for i in range(6)]
+                marks = [struct.unpack("<I", g.rmem(DAG_STAGES + i * 0xE0 + 0x20, 4))[0] for i in range(6)]
+                # Expected topological order: orig [0, 1, 3, 2, 4, 5] (orig-3 moved ahead of CDU Est orig-2!)
+                assert marks == [0xA0, 0xA1, 0xA3, 0xA2, 0xA4, 0xA5], (
+                    f"{dag_label}: Unexpected topological stage order marks={[hex(m) for m in marks]}"
                 )
-                assert deps[4] == ((1 << 2) | (1 << 1) | (1 << 3)), (
-                    f"{dag_label}: CDU Final stage 4 dep_mask wrong: 0x{deps[4]:x} (expected 0x0e)"
+                assert kinds == [0x0B, 1, 1, 4, 5, 1], f"{dag_label}: kind array mismatch: {kinds}"
+                assert deps[3] == ((1 << 0) | (1 << 1) | (1 << 2)), (
+                    f"{dag_label}: Reordered CDU Est (idx 3) dep_mask wrong: 0x{deps[3]:x} (expected 0x07)"
                 )
-                assert deps[3] == (1 << 0) and deps[5] == (1 << 4), (
+                assert deps[4] == ((1 << 1) | (1 << 2) | (1 << 3)), (
+                    f"{dag_label}: Reordered CDU Final (idx 4) dep_mask wrong: 0x{deps[4]:x} (expected 0x0e)"
+                )
+                assert deps[2] == (1 << 0) and deps[5] == (1 << 4), (
                     f"{dag_label}: Resizer dep_mask mutated unexpectedly: {deps}"
                 )
-                # Verify strict DAG acyclicity (Kahn topological sort must visit all 6 stages)
-                done_mask = 0
-                for _ in range(6):
-                    for i in range(6):
-                        if not (done_mask & (1 << i)) and (deps[i] & ~done_mask) == 0:
-                            done_mask |= (1 << i)
-                assert done_mask == 0x3F, f"{dag_label}: Cycle detected in DAG deps={deps}!"
+                for i in range(6):
+                    allowed = 0 if i == 0 else ((1 << i) - 1)
+                    assert (deps[i] & ~allowed) == 0, f"{dag_label}: Forward dep bit in stage {i}: 0x{deps[i]:x}"
+                fw_st, fw_fin = sim_fw_063fd3b8(deps)
+                assert fw_st == [4] * 6, f"{dag_label}: 0x063FD3B8 simulator deadlocked! state={fw_st}, deps={deps}"
+                assert fw_fin[1] < fw_fin[3] and fw_fin[2] < fw_fin[3] and fw_fin[3] < fw_fin[4] < fw_fin[5]
+                cfg_vals = struct.unpack("<7I", g.rmem(DAG_CFG + 0x1F0, 28))
+                assert cfg_vals == (1, 2, 0xFF, 0, 5, 4, 2), (
+                    f"{dag_label}: ctx->cfg index remap wrong: {cfg_vals}"
+                )
+
+            # Verify zero-overhead refcount == 0 bypass when lut17 is disabled (stock parallel DAG untouched)
+            key(b0=0x04)  # UP -> Row 0 (启用直出LUT)
+            key(b0=K_SET) # OFF -> Core dag_serialize_refcount drops to 0
+            g.bp(VA_DAG_BUILD_NORMAL + 4)
+            vq.run_thumb(g, VA_DAG_BUILD_NORMAL, 0x0A002FF0, {VA_DAG_BUILD_NORMAL + 4}, h, r0=DAG_CTX, r1=DAG_CNT_PTR)
+            g.unbp(VA_DAG_BUILD_NORMAL + 4)
+            bypass_marks = [struct.unpack("<I", g.rmem(DAG_STAGES + i * 0xE0 + 0x20, 4))[0] for i in range(6)]
+            bypass_deps = [struct.unpack("<I", g.rmem(DAG_STAGES + i * 0xE0 + 0x0C, 4))[0] for i in range(6)]
+            bypass_cfg = struct.unpack("<7I", g.rmem(DAG_CFG + 0x1F0, 28))
+            assert bypass_marks == [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5], f"Bypass touched order: {bypass_marks}"
+            assert bypass_deps[2] == (1 << 0) and bypass_deps[4] == (1 << 2), f"Bypass touched deps: {bypass_deps}"
+            assert bypass_cfg == (1, 3, 0xFF, 0, 5, 4, 3), f"Bypass touched cfg: {bypass_cfg}"
+            key(b0=K_SET) # Re-enable ON for 9B-9D!
 
             # 9B. 8-slot LRU s_prev SAME-channel (CH 0) eviction resistance:
             #     Shot 1 Pass 1 -> 160x120 EXIF thumb -> 1920x1280 MPF -> Shot 2 Pass 1 -> Shot 1 & 2 Pass 2!

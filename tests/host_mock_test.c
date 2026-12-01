@@ -977,6 +977,69 @@ static void mock_smp_cb(void *ctx, uint32_t u0, uint32_t u1, uint32_t worker_idx
         mc->hit[u]++;
 }
 
+static uint32_t sim_fw_dag_063fd3b8(const uint32_t *deps, uint32_t count,
+                                     uint32_t *out_finish_order) {
+    uint8_t state[32];
+    for (uint32_t i = 0u; i < count; ++i) {
+        state[i] = 1u; /* pending */
+        if (out_finish_order) out_finish_order[i] = 0xFFFFFFFFu;
+    }
+    uint32_t step = 0u;
+    for (uint32_t round = 0u; round <= count; ++round) {
+        uint32_t done_mask = 0u; /* 0x063FD3C2: cleared at top of EVERY single-pass scan! */
+        int launched = 0;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (state[i] == 1u && (deps[i] & ~done_mask) == 0u) {
+                state[i] = 2u; /* dispatched */
+                launched = 1;
+            }
+            if (state[i] == 4u)
+                done_mask |= (1u << i); /* 0x063FD484: added AFTER checking stage[i]! */
+        }
+        if (!launched)
+            break;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (state[i] == 2u) {
+                state[i] = 4u;
+                if (out_finish_order) out_finish_order[i] = step;
+            }
+        }
+        step++;
+    }
+    uint32_t done_cnt = 0u;
+    for (uint32_t i = 0u; i < count; ++i)
+        if (state[i] == 4u) done_cnt++;
+    return done_cnt;
+}
+
+typedef struct {
+    uint32_t calls_a;
+    uint32_t calls_b;
+    uint8_t  last_dec_a;
+    uint8_t  last_dec_b;
+    uint8_t  last_step_a;
+    uint8_t  last_action_a;
+    uint32_t last_slices_a;
+} MockPhotoEffectCtx;
+
+static void mock_photo_effect_a(void *ctx, S5PhotoPass *pass) {
+    MockPhotoEffectCtx *mc = (MockPhotoEffectCtx *)ctx;
+    mc->calls_a++;
+    mc->last_dec_a    = pass->decimated;
+    mc->last_step_a   = pass->skip_step;
+    mc->last_action_a = pass->action;
+    mc->last_slices_a = pass->slice_count;
+    pass->modified    = 1u;
+}
+
+static void mock_photo_effect_b(void *ctx, S5PhotoPass *pass) {
+    MockPhotoEffectCtx *mc = (MockPhotoEffectCtx *)ctx;
+    mc->calls_b++;
+    mc->last_dec_b = pass->decimated;
+    pass->modified = 1u;
+    pass->touched_partial = 1u;
+}
+
 static void test_photo_pipeline_sdk(void) {
     /* 1. MC801 MMU Bank-0/Bank-1 address translation & safety bounds */
     int cached = -1;
@@ -1139,6 +1202,105 @@ static void test_photo_pipeline_sdk(void) {
     assert((deps[2] & (1u << 1)) == 0u);
     assert((deps[4] & (1u << 1)) != 0u);
     assert((deps[2] & (1u << 3)) == 0u); /* different y_pa untouched */
+
+    /* 5B. Real DC-S5 DAG A (0x0653F322) + 0x063FD3B8 single-pass forward-scan hang regression test!
+     * Stage 4 (CDU Est) initially sits BEFORE stages 5 & 6 (MPF/Postview Resizers). Adding 4<-5,6
+     * without topological reordering DEADLOCKS 0x063FD3B8 (<8 finish); s5_still_dag_topo_order()
+     * moves stages 5 & 6 before 4 and remaps dep_mask so all bits satisfy b < i and 8/8 finish! */
+    uint32_t d8_deps[8]  = { 0u, 0u, 0u, 0x03u, (1u << 3), (1u << 3), (1u << 5), (1u << 4) | (1u << 6) };
+    uint8_t  d8_kinds[8] = { 0x0Bu, 0x0Cu, 0x0Eu, 1u, 4u, 1u, 1u, 5u };
+    uint32_t d8_ys[8]    = { 0u, 0u, 0u, 0u, 0x20000000u, 0x20000000u, 0x20000000u, 0x20000000u };
+    uint32_t d8_fin[8];
+    uint32_t d8_added = s5_still_dag_add_edges(d8_deps, d8_kinds, d8_ys, 8u);
+    assert(d8_added == 3u); /* 4<-5, 4<-6, 7<-5 */
+    assert(sim_fw_dag_063fd3b8(d8_deps, 8u, d8_fin) < 8u); /* Unreordered forward-bit MUST deadlock! */
+
+    uint8_t new_to_old[S5_DAG_MAX_STAGES], old_to_new[S5_DAG_MAX_STAGES];
+    assert(s5_still_dag_topo_order(d8_deps, 8u, new_to_old, old_to_new) == 1);
+    assert(old_to_new[0] == 0u && old_to_new[1] == 1u && old_to_new[2] == 2u && old_to_new[3] == 3u);
+    assert(old_to_new[5] < old_to_new[4] && old_to_new[6] < old_to_new[4] && old_to_new[4] < old_to_new[7]);
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        uint32_t allowed = (i == 0u) ? 0u : ((1u << i) - 1u);
+        assert((d8_deps[i] & ~allowed) == 0u);
+    }
+    assert(sim_fw_dag_063fd3b8(d8_deps, 8u, d8_fin) == 8u);
+    assert(d8_fin[old_to_new[5]] < d8_fin[old_to_new[4]]);
+    assert(d8_fin[old_to_new[6]] < d8_fin[old_to_new[4]]);
+    assert(d8_fin[old_to_new[4]] < d8_fin[old_to_new[7]]);
+
+    /* 5C. Core Photo Pipeline Service (s5_photo.c): refcount, decimated filtering, owner cleanup */
+    s5_hook_init();
+    s5_photo_init();
+    uint32_t core_fp = 0x11223344u;
+    s5_photo_test_set_fp_cb(mock_cdu_fp_cb, &core_fp);
+
+    MockPhotoEffectCtx pctx;
+    memset(&pctx, 0, sizeof(pctx));
+    const S5PhotoEffectSpec spec_a = {
+        .plugin_fourcc = 0x4C555431u,
+        .flags         = S5_PHOTO_FLAG_DECIMATED_NV16 | S5_PHOTO_FLAG_NV12,
+        .min_w         = 1024u,
+        .min_h         = 512u,
+        .ctx           = &pctx,
+        .process       = mock_photo_effect_a,
+    };
+    const S5PhotoEffectSpec spec_b = {
+        .plugin_fourcc = 0x53544D50u,
+        .flags         = S5_PHOTO_FLAG_NV12, /* full-frame only (not decimated) */
+        .min_w         = 1024u,
+        .min_h         = 512u,
+        .ctx           = &pctx,
+        .process       = mock_photo_effect_b,
+    };
+
+    s5_photo_set_loading_owner(0);
+    S5PhotoHandle ha = s5_photo_register(&spec_a);
+    s5_photo_set_loading_owner(1);
+    S5PhotoHandle hb = s5_photo_register(&spec_b);
+    s5_photo_set_loading_owner(-1);
+    assert(ha >= 0 && hb >= 0 && ha != hb);
+
+    uint32_t dag_ref = 99u;
+    (void)s5_photo_get_dag_stats(&dag_ref);
+    assert(dag_ref == 2u);
+
+    /* Pass 1: decimated NV16 -> only Effect A runs; Pass 2: full NV16 -> both run; Pass 3 retry -> 0 run */
+    uint8_t ph_buf[0x80];
+    build_mock_cdu_param(ph_buf, 0u, 0x18000000u, 0x19000000u, 6000u, 520u, 6016u * 3u, 6016u * 3u, 1u, 1u, 0xFFFFFFFFu);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pctx.calls_a == 1u && pctx.calls_b == 0u && pctx.last_dec_a == 1u);
+
+    build_mock_cdu_param(ph_buf, 0u, 0x18000000u, 0x19000000u, 6000u, 1540u, 6016u, 6016u, 1u, 1u, 0x100000u);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pctx.calls_a == 2u && pctx.calls_b == 1u);
+    assert(pctx.last_action_a == S5_PHOTO_ACT_BAKE_REMAINDER && pctx.last_step_a == 3u && pctx.last_slices_a == 2u);
+    assert(pctx.last_dec_b == 0u);
+
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pctx.calls_a == 2u && pctx.calls_b == 1u); /* Exact retry skipped! */
+
+    /* Active refcount -> 0 triggers 0-overhead bypass */
+    assert(s5_photo_set_active(ha, 0) == 0);
+    (void)s5_photo_get_dag_stats(&dag_ref);
+    assert(dag_ref == 1u);
+    assert(s5_photo_set_active(hb, 0) == 0);
+    (void)s5_photo_get_dag_stats(&dag_ref);
+    assert(dag_ref == 0u);
+
+    build_mock_cdu_param(ph_buf, 0u, 0x18800000u, 0x19800000u, 1920u, 1280u, 1920u, 1920u, 1u, 0u, 0u);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pctx.calls_a == 2u && pctx.calls_b == 1u);
+
+    /* Re-activate both, then release owner 0 -> drops Effect A, preserves Effect B */
+    assert(s5_photo_set_active(ha, 1) == 0 && s5_photo_set_active(hb, 1) == 0);
+    s5_photo_release_owner(0);
+    (void)s5_photo_get_dag_stats(&dag_ref);
+    assert(dag_ref == 1u);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pctx.calls_a == 2u && pctx.calls_b == 2u);
+
+    s5_photo_shutdown();
+    s5_hook_remove_all();
 
     /* 6. Live View 9^3 LUT + Suppression + Playback AVIO suppression state machine */
     S5LvMockHw hw;

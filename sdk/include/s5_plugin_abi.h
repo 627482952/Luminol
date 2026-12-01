@@ -6,6 +6,7 @@
 #include "s5_ui_abi.h"
 #include "s5_kv_abi.h"
 #include "s5_heap_abi.h"
+#include "s5_photo_abi.h"
 
 /* ============================================================================
  * Lumix DC-S5 Relocatable Plugin ABI ("S5P1" / Core API v2) — Strictly Explicit LIST.TXT Only
@@ -136,6 +137,12 @@ typedef struct {
     void       *(*heap_alloc)(uint32_t size, uint32_t align);
     void        (*heap_free)(void *ptr);
     void        (*heap_get_stats)(S5HeapStats *out_stats);
+    /* Core Photo Processing Pipeline Service (unified CDU + 8-slot LRU + topological Still-DAG) */
+    S5PhotoHandle (*photo_register)(const S5PhotoEffectSpec *spec);
+    int           (*photo_unregister)(S5PhotoHandle h);
+    int           (*photo_set_active)(S5PhotoHandle h, int active);
+    void          (*photo_notify_cfg_changed)(S5PhotoHandle h);
+    uint32_t      (*photo_get_dag_stats)(uint32_t *out_refcount);
 } S5CoreApi;
 
 typedef int  (*s5_plugin_init_fn)(const S5CoreApi *api); /* return 0=ok */

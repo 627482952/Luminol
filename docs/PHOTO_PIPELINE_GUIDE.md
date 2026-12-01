@@ -1,20 +1,21 @@
 # Lumix DC-S5 (V2.90) 照片处理管线与公共 SDK 指南
 
-> **定位（照片处理领域唯一权威来源）**：系统沉淀 DC-S5 (`MC801` V2.90) 静态照片直出（CDU 硬件 JPEG 编码器 + Still DAG 串行化）、Live View 9³ 硬件 3D-LUT 与回放 AVIO 状态机、3 核 Cortex-A7 SMP uITRON 工作池，以及零额外开销公共 SDK 函数库（[`s5_photo_cdu.h`](../sdk/include/common/s5_photo_cdu.h) · [`s5_lv_lut.h`](../sdk/include/common/s5_lv_lut.h) · [`s5_smp_pool.h`](../sdk/include/common/s5_smp_pool.h)）的工程规范。  
+> **定位（照片处理领域唯一权威来源）**：系统沉淀 DC-S5 (`MC801` V2.90) 静态照片直出（Core 照片管线服务 + CDU 硬件编码 + 拓扑重排 Still DAG 串行化）、Live View 9³ 硬件 3D-LUT 与回放 AVIO 状态机、3 核 Cortex-A7 SMP uITRON 工作池，以及极简公共 ABI / SDK（[`s5_photo_abi.h`](../sdk/include/s5_photo_abi.h) · [`s5_photo_cdu.h`](../sdk/include/common/s5_photo_cdu.h) · [`s5_lv_lut.h`](../sdk/include/common/s5_lv_lut.h) · [`s5_smp_pool.h`](../sdk/include/common/s5_smp_pool.h)）的工程规范。  
 > **文档路由**：总览见 [`README.md`](../README.md)，AI Agent 速查见 [`AGENTS.md`](../AGENTS.md)，核心铁律见 [`DEVKIT_ENGINEERING_GUIDE.md`](DEVKIT_ENGINEERING_GUIDE.md)。  
 > **证据标注**：`[实机]` = DC-S5 V2.90 真机实测/日志；`[反汇编]` = 官方 `03_program.bin` ARMv7 反汇编；`[QEMU]` = Cortex-A7 仿真与宿主单元测试验证。
 
 ---
 
-## 一、为什么采用「Plan-Once / Execute-Tight」零开销抽象
+## 一、Core 级照片管线服务 +「Plan-Once / Execute-Tight」零开销抽象
 
-在 Cortex-A7 上处理 24MP（`6000×4000`）照片时，**像素热路径不能做逐像素或逐行回调封装**（间接跳转会打断 ARMv7-A NEON 流水线并触发寄存器溢写）。
+在 Cortex-A7 上处理 24MP（`6000×4000`）照片时，**像素热路径不能做逐像素或逐行回调封装**，而 CDU 钩子、CH 0/1 票据锁、8 槽跨通道 LRU 与 Still DAG 串行化属于所有照片插件共享的底层基础设施。
 
-Luminol 照片管线 SDK 采用 **三层纯内联头文件（Header-Only、Zero-FPU、Zero-libc、`-mno-unaligned-access` 安全）**，将「每帧 1 次的冷路径硬件协议」与「每像素的紧循环 NEON 算子」彻底分离：
+Luminol 将全部底层钩子与规划下沉至 **`S5_DK.BIN` Core 照片管线服务（[`s5_photo.c`](../sdk/src/s5_photo.c)）**，同时将高性能纯内联硬件算子保留在头文件库，实现 **上层 100% 无感、按帧零额外虚表开销**：
 
-| SDK 头文件 | 职责定位 | 硬件贴合与性能特征 |
+| 模块 / SDK 文件 | 职责定位 | 硬件贴合与性能特征 |
 | :--- | :--- | :--- |
-| [`common/s5_photo_cdu.h`](../sdk/include/common/s5_photo_cdu.h) | Still DAG 串行化 + CDU 双通道锁 + MMU 映射 + 8 槽跨通道 LRU 精确一次切片规划 | 每帧仅执行一次规划，输出裸切片 `S5CduSlice`（直接携带 `y_va / c_va / h / ys / cs / dith_mul / dith_add`），像素循环 **0 次虚表/回调开销** |
+| [`s5_photo_abi.h`](../sdk/include/s5_photo_abi.h) / [`s5_photo.c`](../sdk/src/s5_photo.c) | **Core 级统一照片管线服务**：管理 4 个共有底层 Hook、`dag_serialize_refcount`、CH 0/1 票据锁、MMU 映射与 8 槽 LRU | 上层插件只需 `api->photo_register(&spec)` 传入 `ctx + process(ctx, pass)`，**100% 感知不到 DAG/CDU 地址与参数**；多插件不重复扫描，全部关闭时 0 开销退回原厂并行；热卸载自动排空并回收 |
+| [`common/s5_photo_cdu.h`](../sdk/include/common/s5_photo_cdu.h) | Still DAG Kahn 拓扑重排 + `S5CduTracker` + MC801 MMU 翻译/行指纹纯内联库 | 被 Core 照片服务与宿主测试直接复用；输出零开销 `S5PhotoSlice` 数组，像素循环 **0 次间接回调开销** |
 | [`common/s5_lv_lut.h`](../sdk/include/common/s5_lv_lut.h) | Live View 9³ `0xBEEF` 硬件 3D-LUT 三钩状态机 + 抑制态延迟推送 + 回放 AVIO 抑制 | 仅在状态切换/VSync 触发；集成 `S5LvMockHw` 支持宿主白盒验证 |
 | [`common/s5_smp_pool.h`](../sdk/include/common/s5_smp_pool.h) | Core 0/1/2 uITRON 绑核工作池 + `pri + 4` 降权 + Dekker 无死锁屏障 + 热卸载退出 | 传静态 `.bss` 栈跳过内核堆分配；16 行动态 work-stealing 粒度（24MP 仅 250 次分片），空闲 0% CPU |
 
@@ -22,9 +23,13 @@ Luminol 照片管线 SDK 采用 **三层纯内联头文件（Header-Only、Zero-
 
 ## 二、DC-S5 照片处理管线 8 大实机深坑总录 `[实机][反汇编][QEMU]`
 
-### 1. 静态拍照 DAG 与 MPF/拍后预览 Resizer 并发竞态 `[反汇编][实机]`
-- **根因**：`03_program.bin` 两个静态拍照 DAG 构建点 **`0x065406CA` (`BL 0x0653F322`)** 与 **`0x065406A4` (`BL 0x0653FD8C`)** 会把读取**同一块物理 Main YUV**（`desc+0x08 == y_addr`）的 CDU 编码阶段（`kind == 4 / 5`）与 MPF/拍后预览 Resizer 阶段（`kind == 1`）同时派发，且两者之间**没有依赖边**。插件在 CDU Hook 中原地改写 Main YUV 时，并发运行的 Resizer 会读到半染或已染像素，生成的 `1920×1280` MPF / `1620×1080` 预览再进 CDU 时被**二次叠染（1.33×~2× LUT）**。
-- **解法**：后置挂接上述两个 `BL` 调用点并调用 `s5_still_dag_serialize_cdu()`。该函数对共享同一 `y_addr` 的 `(CDU e, Resizer r)` 做传递闭包防环校验后，写入 `stage[e].dep_mask |= (1u << r)`，强制 Resizer 先读完 100% 原始未染 Main YUV，再启动 CDU 原地烘焙。
+### 1. 静态拍照 DAG 与 MPF/拍后预览 Resizer 并发竞态 ＋ `0x063FD3B8` 正向扫描死锁 `[反汇编][实机]`
+- **竞态根因**：`03_program.bin` 两个静态拍照 DAG 构建点 **`0x065406CA` (`BL 0x0653F322`)** 与 **`0x065406A4` (`BL 0x0653FD8C`)** 会把读取**同一块物理 Main YUV**（`desc+0x08 == y_addr`）的 CDU 编码阶段（`kind == 4 / 5`）与 MPF/拍后预览 Resizer 阶段（`kind == 1`）同时派发，且两者之间**没有依赖边**。插件在 CDU Hook 中原地改写 Main YUV 时，并发运行的 Resizer 会读到半染或已染像素，生成的 `1920×1280` MPF / `1620×1080` 预览再进 CDU 时被**二次叠染（1.33×~2× LUT）**。
+- **隐藏硬限制（`0x063FD3B8..0x063FD4BE` 死锁根因）**：反汇编证明，松下 DAG 调度器每轮从下标 `0` 到 `count - 1` **单遍正向线性扫描**：每次进入先将 `done_mask (r7)` 清零，检查到 `stage[i]` 时仅比对 `(dep_mask & ~done_mask) == 0`，扫过 `stage[i]` 之后才若 `state == 4` 并入 `done_mask |= (1u << i)`。因此 **`stage[i].dep_mask` 中若出现任何高位 `bit >= i`（如 CDU Est 在下标 4 等待下标 5 的 MPF Resizer），该比特在检查瞬间永远为 0，即使 Resizer 已完成也永不发射，相机永久卡死在「正在写入」**。
+- **Core 统一解法**：Core 在 `0x065406CA` / `0x065406A4` 后置维护全局 **`s_dag_refcount`**（仅当至少 1 个需要串行化的照片效果处于激活态时触发一次，全部关闭时 0 开销退回原厂并行）：
+  1. 对共享同一 `y_addr` 的 `(CDU e, Resizer r)` 做传递闭包防环校验后添加边 `stage[e] <- stage[r]`（并保持 `0x06406EA6` 成对 Resizer 相邻）；
+  2. 运行 **Kahn 稳定拓扑排序（`s5_still_dag_topo_order()`）**，原地无额外栈字级置换 `0xE0` 字节 Stage 结构体，严格保证每个 Stage 的 `dep_mask` 仅含 `bit < i`；
+  3. 同步重映射 **`ctx->cfg`（`ctx+0x24`）中的 7 个 Stage 下标槽位（`0x1F0..0x208`）**，彻底兼容完成回调 `0x06542C5A` / `0x0654284C`。
 
 ### 2. 纯 JPEG 模式隔行试压与 MCU-8 边界陷阱（底部 30% 灰边） `[实机][反汇编][QEMU]`
 - **现象**：纯 JPEG（非 RAW+JPEG）拍照时，固件先以 `stride × k`（$k \in [2..8]$，24MP 典型 $k=3, \text{stride}=18048$）对同一缓冲做隔行码控估算，再全分辨率正式编码。
@@ -80,52 +85,48 @@ Luminol 照片管线 SDK 采用 **三层纯内联头文件（Header-Only、Zero-
 
 ---
 
-## 四、公共 SDK 快速接入模板
+## 四、极简照片插件快速接入模板（100% 无感 Core 托管）
 
 ```c
 #include "s5_plugin_abi.h"
-#include "common/s5_photo_cdu.h"
+#include "common/s5_photo_cdu.h" /* 仅需 s5_photo_style_matches_lut / s5_cdu_row_inv 等辅助内联函数 */
 #include "common/s5_lv_lut.h"
 #include "common/s5_smp_pool.h"
 
 static const S5CoreApi *s_api;
-static S5CduLock        s_cdu_lock;
-static S5CduTracker     s_cdu_tracker;
-static S5CduRawInfo     s_cdu_raw;    /* 放 static .bss（受 s_cdu_lock 保护），保持 RTOS 栈 <= 512 B */
-static S5CduFrame       s_cdu_fr;
-static S5CduPlan        s_cdu_plan;
-static S5LvLutState     s_lv;
+static S5PhotoHandle    s_photo_h = S5_PHOTO_INVALID_HANDLE;
 static S5SmpPool        s_smp __attribute__((aligned(64)));
 static uint32_t         s_w_stk[2][1024] __attribute__((aligned(64)));
-static uint16_t         s_beef_act[S5_LV_BEEF9_WORDS] __attribute__((aligned(64)));
-static uint32_t         s_cfg_gen = 1u;
 
-static uint32_t my_fp_cb(void *ctx, int do_inv) {
-    const S5CduFrame *fr = (const S5CduFrame *)ctx;
-    return s5_cdu_sample_row0_fp(s_api, fr->y_va, fr->c_va, fr->raw.w,
-                                 fr->y_cached, fr->c_cached, do_inv);
-}
+static void my_on_photo_pass(void *ctx, S5PhotoPass *pass) {
+    MyEffectCfg *cfg = (MyEffectCfg *)ctx;
+    if (!cfg->enabled)
+        return; /* 不修改 pass->modified，Core 不提交也不额外锁 Cache */
 
-static void my_cdu_process(void *param) {
-    s5_cdu_decode_raw(param, &s_cdu_raw);
-
-    if (s5_cdu_validate_and_map(&s_cdu_raw, 1024u, 512u, &s_cdu_fr) != S5_CDU_MAP_OK)
-        return;
-
-    s5_cdu_plan_pass(&s_cdu_tracker, &s_cdu_fr, s_cfg_gen, /*allow_decimated_nv16=*/1,
-                     my_fp_cb, &s_cdu_fr, &s_cdu_plan);
-    if (s_cdu_plan.action == S5_CDU_ACT_SKIP_DUP ||
-        s_cdu_plan.action == S5_CDU_ACT_SKIP_EST)
-        return;
-
-    for (uint32_t i = 0u; i < s_cdu_plan.slice_count; ++i) {
-        const S5CduSlice *sl = &s_cdu_plan.slices[i];
+    for (uint32_t i = 0u; i < pass->slice_count; ++i) {
+        const S5PhotoSlice *sl = &pass->slices[i];
         /* 用 s5_smp_pool_run(&s_smp, 1, sl->h, 16u, 64u, ...) 驱动 NEON 紧循环 */
-        my_process_slice(sl, &s_cdu_fr, s_cdu_plan.phys_h);
+        my_process_slice(sl, pass);
     }
-
-    uint32_t post_fp = s5_cdu_sample_row0_fp(s_api, s_cdu_fr.y_va, s_cdu_fr.c_va, s_cdu_raw.w,
-                                             s_cdu_fr.y_cached, s_cdu_fr.c_cached, 0);
-    s5_cdu_commit_pass(&s_cdu_tracker, &s_cdu_fr, &s_cdu_plan, s_cfg_gen, post_fp);
+    pass->modified        = 1u;
+    pass->touched_partial = 0u; /* 仅局部区域改写（如纯水印）时置 1，Core 自动 do_inv=1 采样指纹 */
 }
+
+int s5_plugin_init(const S5CoreApi *api) {
+    s_api = api;
+    s5_smp_pool_init(&s_smp, s_w_stk, (uint32_t)sizeof(s_w_stk[0]), 4u);
+
+    static const S5PhotoEffectSpec spec = {
+        .plugin_fourcc = 0x4D594658u,
+        .flags         = S5_PHOTO_FLAG_DECIMATED_NV16 | S5_PHOTO_FLAG_NV12,
+        .min_w         = 1024u,
+        .min_h         = 512u,
+        .ctx           = &g_my_cfg,
+        .process       = my_on_photo_pass,
+    };
+    s_photo_h = api->photo_register(&spec);
+    return (s_photo_h == S5_PHOTO_INVALID_HANDLE) ? -1 : 0;
+}
+
+/* 参数切换时通知 Core 刷新活跃态与 cfg_gen；卸载时 api->photo_unregister(s_photo_h) */
 ```
