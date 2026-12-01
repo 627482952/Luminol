@@ -480,6 +480,7 @@ def main() -> None:
             "# Optional plugins (uncomment to enable in Luminol):\n"
             "# sfx.s5p\n"
             "# menu_bg.s5p\n"
+            "# flash.s5p\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
             "# lidareye.s5p\n"
             "# neontst.s5p\n"
