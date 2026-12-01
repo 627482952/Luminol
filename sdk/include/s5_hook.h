@@ -21,8 +21,8 @@
  *   4. 16-Region Hardware Redline Firewall + Thumb-2 PC-relative safety check.
  * ============================================================================ */
 
-#define S5_HOOK_MAX_SITES              32u  /* Max distinct hooked firmware sites */
-#define S5_HOOK_MAX_NODES              64u  /* Max total hook nodes across all chains */
+#define S5_HOOK_MAX_SITES              128u /* Max distinct hooked firmware sites */
+#define S5_HOOK_MAX_NODES              256u /* Max total hook nodes across all chains */
 #define S5_HOOK_INVALID_ID             (-1)
 
 #define S5_HOOK_OK                     (0)

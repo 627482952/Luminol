@@ -224,6 +224,33 @@ static void test_hook_engine(void) {
     trace_reset(); assert(fn_c(0) == 104); assert(strcmp(g_trace, "C*") == 0);
     assert(s5_hook_remove(id_c) == S5_HOOK_OK);
     assert(s5_hook_site_count() == 0u && s5_hook_active_count() == 0u);
+
+    /* Capacity & trampoline pool boundary test: fill all S5_HOOK_MAX_SITES (128) sites & S5_HOOK_MAX_NODES (256) nodes */
+    static void *cap_next[S5_HOOK_MAX_NODES];
+    S5HookId cap_id = S5_HOOK_INVALID_ID;
+    const uint32_t cap_base = 0x06550000u; /* Safely outside all 49 protected regions */
+    for (uint32_t i = 0u; i < S5_HOOK_MAX_SITES; ++i) {
+        cap_next[i] = (void *)fn_stock;
+        assert(s5_hook_inline(cap_base + i * 8u, (void *)fn_a, &cap_id, &cap_next[i]) == S5_HOOK_OK);
+    }
+    assert(s5_hook_site_count() == S5_HOOK_MAX_SITES && s5_hook_active_count() == S5_HOOK_MAX_SITES);
+    assert(s5_hook_inline(cap_base + S5_HOOK_MAX_SITES * 8u, (void *)fn_a, &id_bad, &dummy_slot) == S5_HOOK_ERR_FULL);
+
+    for (uint32_t i = 0u; i < S5_HOOK_MAX_NODES - S5_HOOK_MAX_SITES; ++i) {
+        uint32_t site_i = i % S5_HOOK_MAX_SITES;
+        uint32_t slot_i = S5_HOOK_MAX_SITES + i;
+        cap_next[slot_i] = 0;
+        assert(s5_hook_inline(cap_base + site_i * 8u, (void *)fn_b, &cap_id, &cap_next[slot_i]) == S5_HOOK_OK);
+    }
+    assert(s5_hook_site_count() == S5_HOOK_MAX_SITES && s5_hook_active_count() == S5_HOOK_MAX_NODES);
+    assert(s5_hook_inline(cap_base, (void *)fn_c, &id_bad, &dummy_slot) == S5_HOOK_ERR_FULL);
+
+    s5_hook_remove_all();
+    assert(s5_hook_site_count() == 0u && s5_hook_active_count() == 0u);
+    cap_next[0] = (void *)fn_stock;
+    assert(s5_hook_inline(cap_base, (void *)fn_a, &cap_id, &cap_next[0]) == S5_HOOK_OK);
+    assert(s5_hook_remove(cap_id) == S5_HOOK_OK);
+    assert(s5_hook_site_count() == 0u && s5_hook_active_count() == 0u);
 }
 
 static void test_ui_framework(void) {
