@@ -101,6 +101,13 @@ static const S5CoreApi g_core_api = {
     .file_seek                = s5_file_stream_seek,
     .file_close               = s5_file_stream_close,
     .dir_list                 = s5_dir_list,
+    .key_register             = s5_key_register,
+    .key_unregister           = s5_key_unregister,
+    .key_set_active           = s5_key_set_active,
+    .key_get_screen_state     = s5_key_get_screen_state,
+    .key_get_desc             = s5_key_get_desc,
+    .key_desc_count           = s5_key_desc_count,
+    .is_live_shooting_view    = s5_is_live_shooting_view,
 };
 
 static volatile S5BootstrapEnv *s_boot_env       = 0;
@@ -123,6 +130,7 @@ static void core_hook_power_off(void) {
         s5_devlink_shutdown();
         s5_ui_shutdown();
         s5_plugin_deinit_all();
+        s5_key_shutdown();
         s5_photo_shutdown();
         s5_hook_remove_all();
         s5_heap_shutdown();
@@ -150,6 +158,7 @@ int core_shutdown(void) {
     s5_devlink_shutdown();
     s5_ui_shutdown();
     s5_plugin_deinit_all();
+    s5_key_shutdown();
     s5_photo_shutdown();
     s5_hook_remove_all();
     s5_heap_shutdown();
@@ -212,6 +221,7 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     s5_kv_init(env->drive_idx);
     s5_heap_init();
     s5_photo_init();
+    s5_key_init();
     s5_plugin_mgr_init(&g_core_api);
 
     g_core_state.magic = CORE_MAGIC;

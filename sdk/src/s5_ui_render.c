@@ -234,6 +234,10 @@ static void ui_draw_rect(int32_t surf_h, int32_t x, int32_t y_top, int32_t w, in
 static void ui_draw_rrect(int32_t surf_h, int32_t x, int32_t y_top, int32_t w, int32_t h,
                           int32_t r, uint32_t modes) {
     if (w <= 0 || h <= 0) return;
+    if (r <= 0) {
+        ui_draw_rect(surf_h, x, y_top, w, h, modes);
+        return;
+    }
     if (r * 2 > w) r = w / 2;
     if (r * 2 > h) r = h / 2;
     int16_t x0 = (int16_t)x, x1 = (int16_t)(x + w);
@@ -300,6 +304,8 @@ static uint32_t ui_color_rgba(uint32_t color_id) {
         return 0x14161AFFu; /* #14161A */
     if (color_id == S5_UI_COL_MUTED)
         return 0xA2A8B2FFu; /* #A2A8B2 */
+    if (color_id == S5_UI_COL_AMBER)
+        return 0xF0AD14FFu; /* #F0AD14 Panasonic Amber */
     return 0xF4F6F9FFu;     /* #F4F6F9 */
 }
 
