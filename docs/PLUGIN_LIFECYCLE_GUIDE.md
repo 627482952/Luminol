@@ -292,7 +292,6 @@ SD 卡根目录 (A:\ 或 B:\)
     ├── menu_bg.s5p        # 可选：官方松下深色菜单 960x640 NEON 自定义壁纸
     ├── wfm.s5p            # 可选（deploy_sd.py sync-mods --enable-wfm）：硬件波形图与矢量示波器（3 处 Hook，含硬件透明度）
     ├── cinhud.s5p         # 可选：电影录制红框 + 顶部状态栏（默认顶部，可选底部）与 NTC 温度 HUD
-    ├── safefmt.s5p        # 可选：仅清空 DCIM 与单删 CACHE.DAT 的安全格式化（保护 SD 插件与 LUT）
     ├── dualiso.s5p        # 可选：机内手动双原生 ISO 档位锁定（32-bit 原子 CAS）
     ├── neontst.s5p        # 可选自检（默认注释）：SMP + NEON 硬件自检
     └── my_mod.s5p         # 只有显式写入 LIST.TXT 且满足 8.3 才会加载！

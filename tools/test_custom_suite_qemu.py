@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-r"""Real Cortex-A7 QEMU End-to-End Verification for the Luminol 6-Plugin Custom Suite.
+r"""Real Cortex-A7 QEMU End-to-End Verification for the Luminol 5-Plugin Custom Suite.
 
-Tests the REAL compiled ARMv7 Thumb-2 S5_DK.BIN + all 6 plugins simultaneously against
+Tests the REAL compiled ARMv7 Thumb-2 S5_DK.BIN + all 5 plugins simultaneously against
 real stock MC801 V2.90 03_program.bin + 05_postboot1.bin + 07_postboot3.bin:
 
-  1. Full 6-Plugin Simultaneous Boot (lut17, v_patch, wfm, cinhud, safefmt, dualiso):
-     - Verifies LIST.TXT loads all 6 plugins cleanly (loaded_count == 6, trace == "VWHFD"),
+  1. Full 5-Plugin Simultaneous Boot (lut17, v_patch, wfm, cinhud, dualiso):
+     - Verifies LIST.TXT loads all 5 plugins cleanly (loaded_count == 5, trace == "VWHD"),
        dualiso AUTO leaves 0x063029D0..0x063029D3 untouched, and Luminol menu renders cleanly.
   2. Fused v_patch.s5p (Default 200M Stock Passthrough -> 265M Toggle + 91 MiB Redline + Restore):
      - Verifies default boot keeps 200M (原厂) stock passthrough (ALL 6 VBV2 == 182400, stock ROM
@@ -14,29 +14,21 @@ real stock MC801 V2.90 03_program.bin + 05_postboot1.bin + 07_postboot3.bin:
      - Switches bitrate tier via Luminol UI to 265M: verifies 265M on 0x1054/0x1056 (29.97p),
        210M on 0x1055/0x1057 (25p), stock 200M passthrough (w[17]=1, VBV2=182400) on 0x1058/0x1059
        (5.9K 24p/23.98p 91 MiB redline!), rc12 scaling, rec_bps NTSC/PAL, and immutable pointers.
-  3. safefmt.s5p (Slot 1 A:\DCIM + Slot 2 B:\DCIM + mode_flags + Partial CACHE.DAT + 0xA411):
-     - Verifies healthy Slot 1 (A:\DCIM, drv=0x8C35D098) and Slot 2 (B:\DCIM, drv=0x8C47DFA8)
-       DCIM-only delete + mkdir + CACHE.DAT unlink + stock tail WITHOUT calling stock 0x063EACFA.
-     - Verifies job->mode_flags != 0 passthrough, partial-failure CACHE.DAT cleanup, low-level
-       eject code -> 0xA411 normalization & UI status text, plus unmounted & WP fallbacks.
-  4. cinhud.s5p (TOP Status Bar, REC Frame, 10h+ Timer, 3:2 Open Gate Guide, vw<64 Guard, Idle Pause):
+  3. cinhud.s5p (TOP Status Bar, REC Frame, 10h+ Timer, 3:2 Open Gate Guide, vw<64 Guard, Idle Pause):
      - Verifies TOP telemetry status bar, REC red border, HOT alert, 10h+ recording timer
        ("REC 12:34:56" via s5_str_append_u32), 3:2 Open Gate (0x00ED) vs 16:9 aspect-guide geometry,
        vw < 64 / vh < 64 viewport guards, idle Photo standby 2 Hz GPU redraw suppression via chained
        0x06475E62 heartbeat, and strict Playback auto-hide.
-  5. dualiso.s5p (AUTO No-Touch + 32-bit CAS Low-Nibble Preservation + rec_circ Mismatch Alarm):
+  4. dualiso.s5p (AUTO No-Touch + 32-bit CAS Low-Nibble Preservation + rec_circ Mismatch Alarm):
      - Verifies lock-free 32-bit LDREX/STREX CAS modifies ONLY bits [7:4]/[15:12] on 0x063029D0,
        preserving live firmware-updated low nibbles [3:0]/[11:8] and upper halfword [31:16] across
        mode switches (LOW -> HIGH) and dram_sleep/unload restoration.
      - Verifies LOW!H / HIGH!L red mismatch alarms trigger when rec_circ (0x08B442E6) disagrees
        even if lv_circ (0x08B442BA) matches.
-  6. wfm.s5p (WFM_MODE_OFF Passthrough + Active Hardware Opacity 50/75/100% Override):
+  5. wfm.s5p (WFM_MODE_OFF Passthrough + Active Hardware Opacity 50/75/100% Override):
      - Verifies real stock 0x0678D93E passes stock 75% untouched when WFM_MODE_OFF, and overrides
        cfg[0x20] to 50% (WFM & VSC) once WFM mode is active.
-  7. Clean Hot-Unload & Byte-for-Byte Stock Restoration across all plugins.
-  8. safefmt.s5p Fail-Closed Hook-Fail (-2) Abort:
-     - Verifies corrupting 0x063EAE94 causes s5_plugin_init() to return -2 (S5_PLG_ERR_INIT)
-       immediately without mounting the "安全格式化" tab.
+  6. Clean Hot-Unload & Byte-for-Byte Stock Restoration across all plugins.
 """
 
 from __future__ import annotations
@@ -79,21 +71,6 @@ STOCK_PROF_1056    = 0x06A08C34
 STOCK_PROF_1059    = 0x06A08D90
 VP_S74C_VBV2_ADDRS = [0x069C0FC4, 0x069C1710, 0x069C1E5C, 0x069C25A8, 0x069C2CF4, 0x069C3440]
 
-VA_FMT_BL          = 0x063EAE94
-VA_FMT_STOCK       = 0x063EACFA
-VA_SF_CHECK_DRIVE  = 0x0668794A
-VA_SF_WP_CHECK     = 0x064272F0
-VA_SF_FS_RMTREE    = 0x065D3DCA
-VA_SF_FS_MKDIR     = 0x065D3B3E
-VA_SF_FS_UNLINK    = 0x065D3984
-VA_SF_FS_RMDIR     = 0x065D3B84
-VA_SF_FS_UNMOUNT   = 0x06426F80
-VA_SF_FS_REMOUNT   = 0x063E374A
-VA_SF_FS_NOTIFY    = 0x063EA1EA
-VA_SF_RING_DONE    = 0x063EA800
-DRIVE_CTX_SLOT0    = 0x8C2C41C0 + 0 * 0x00120F10 + 0x00098ED8  # 0x8C35D098 (A:)
-DRIVE_CTX_SLOT1    = 0x8C2C41C0 + 1 * 0x00120F10 + 0x00098ED8  # 0x8C47DFA8 (B:)
-
 VA_DISO_WORD       = 0x063029D0
 VA_DISO_REC_U8     = 0x063029D0
 VA_DISO_MON_U8     = 0x063029D1
@@ -127,12 +104,6 @@ VA_VSC_DIS_HELPER  = 0x0678DB68
 VA_PB1_WFM_BL      = 0x0727BEC2
 
 
-def read_cstr(g: vq.GDB, va: int, max_len: int = 96) -> str:
-    raw = g.rmem(va, max_len)
-    nul = raw.find(b"\x00")
-    return (raw[:nul] if nul >= 0 else raw).decode("ascii", errors="replace")
-
-
 def elf_sym_offset(elf_path: Path, sym_name: str) -> int:
     with elf_path.open("rb") as f:
         elf = ELFFile(f)
@@ -154,7 +125,7 @@ def set_lv_state(g: vq.GDB, *, va_mode=1, screen_id=0x1001, menu=0, video=True, 
 
 def main() -> None:
     ap = vq.add_common_qemu_args(
-        argparse.ArgumentParser(description="Real Cortex-A7 QEMU E2E test for Luminol 6-plugin custom suite")
+        argparse.ArgumentParser(description="Real Cortex-A7 QEMU E2E test for Luminol 5-plugin custom suite")
     )
     args = ap.parse_args()
     t0 = time.perf_counter()
@@ -168,7 +139,7 @@ def main() -> None:
     ledger_addr = int(exp["g_plugin_ledger"], 16)
     unload_fn = int(exp["s5_plugin_unload"], 16) | 1
 
-    plugins = ["lut17.s5p", "v_patch.s5p", "wfm.s5p", "cinhud.s5p", "safefmt.s5p", "dualiso.s5p"]
+    plugins = ["lut17.s5p", "v_patch.s5p", "wfm.s5p", "cinhud.s5p", "dualiso.s5p"]
 
     with tempfile.TemporaryDirectory(prefix="s5-custom-qemu-") as td:
         td_path = Path(td)
@@ -185,7 +156,6 @@ def main() -> None:
             off = va - 0x06280000
             return prog_bytes[off : off + n]
 
-        stock_fmt_bl     = stock_prog(VA_FMT_BL)
         stock_wfm_cfg_bl = stock_prog(VA_AVIO_WFM_CFG_BL)
         stock_vsc_cfg_bl = stock_prog(VA_AVIO_VSC_CFG_BL)
         stock_prof_4b    = stock_prog(VA_VP_RCP_PROF)
@@ -243,90 +213,6 @@ def main() -> None:
 
             h[0x072A09B6] = hle_fdl_create_capture
 
-            # Safe Format HLE probes (including exact drive_ctx verification for Slot 1 & Slot 2)
-            sf_state: dict = {
-                "wp": 0, "check_rc": 0, "rmtree_rc": 0, "stock_calls": 0,
-                "rmtree": [], "mkdir": [], "unlink": [], "rmdir": [], "find_drvs": [],
-                "unmount": [], "remount": [], "notify": [], "cb": 0, "ring_done": 0,
-            }
-            SF_CB_ADDR = 0x0A003E80
-            g.wmem(SF_CB_ADDR, b"\x70\x47")  # bx lr
-
-            orig_fs_parse = h[0x06426DA6]
-            orig_fs_find  = h[0x065D3C72]
-
-            def hle_sf_fs_parse(gdb: vq.GDB) -> None:
-                p = read_cstr(gdb, gdb.rreg(0))
-                if p == "A:\\DCIM":
-                    gdb.wmem(gdb.rreg(1), struct.pack("<I", DRIVE_CTX_SLOT0))
-                    gdb.wmem(gdb.rreg(2), struct.pack("<I", gdb.rreg(0) + 2))
-                    gdb.wreg(0, 0)
-                    return
-                if p == "B:\\DCIM":
-                    gdb.wmem(gdb.rreg(1), struct.pack("<I", DRIVE_CTX_SLOT1))
-                    gdb.wmem(gdb.rreg(2), struct.pack("<I", gdb.rreg(0) + 2))
-                    gdb.wreg(0, 0)
-                    return
-                orig_fs_parse(gdb)
-
-            def hle_sf_fs_find(gdb: vq.GDB) -> None:
-                drv = gdb.rreg(0)
-                if drv in (DRIVE_CTX_SLOT0, DRIVE_CTX_SLOT1):
-                    sf_state["find_drvs"].append(drv)
-                    gdb.wmem(gdb.rreg(2), struct.pack("<I", 0))
-                    sp = gdb.rreg(13)
-                    out_cnt_p = struct.unpack("<I", gdb.rmem(sp, 4))[0]
-                    gdb.wmem(out_cnt_p, struct.pack("<I", 0))
-                    gdb.wreg(0, 0xA508)  # SF_ERR_NO_MORE_FILES (shallow empty/safe tree)
-                    return
-                orig_fs_find(gdb)
-
-            def hle_sf_stock(gdb: vq.GDB) -> None:
-                sf_state["stock_calls"] += 1
-
-            def hle_sf_wp(gdb: vq.GDB) -> None:
-                gdb.wreg(0, sf_state["wp"])
-
-            def hle_sf_chk(gdb: vq.GDB) -> None:
-                gdb.wreg(0, sf_state["check_rc"])
-
-            def hle_sf_rmtree(gdb: vq.GDB) -> None:
-                drv = gdb.rreg(0)
-                rel = read_cstr(gdb, gdb.rreg(1))
-                out_bytes_va = gdb.rreg(3)
-                sf_state["rmtree"].append((drv, rel))
-                if out_bytes_va:
-                    gdb.wmem(out_bytes_va, struct.pack("<Q", 64 * 1024 * 1024))
-                gdb.wreg(0, sf_state["rmtree_rc"])
-
-            def hle_sf_mkdir(gdb: vq.GDB) -> None:
-                sf_state["mkdir"].append((gdb.rreg(0), read_cstr(gdb, gdb.rreg(1))))
-                gdb.wreg(0, 0)
-
-            def hle_sf_unlink(gdb: vq.GDB) -> None:
-                sf_state["unlink"].append((gdb.rreg(0), read_cstr(gdb, gdb.rreg(1))))
-                gdb.wreg(0, 0)
-
-            def hle_sf_rmdir(gdb: vq.GDB) -> None:
-                sf_state["rmdir"].append((gdb.rreg(0), read_cstr(gdb, gdb.rreg(1))))
-                gdb.wreg(0, 0)
-
-            def hle_sf_unmount(gdb: vq.GDB) -> None:
-                sf_state["unmount"].append(gdb.rreg(0))
-
-            def hle_sf_remount(gdb: vq.GDB) -> None:
-                sf_state["remount"].append((gdb.rreg(0), gdb.rreg(1)))
-                gdb.wreg(0, 0)
-
-            def hle_sf_notify(gdb: vq.GDB) -> None:
-                sf_state["notify"].append(gdb.rreg(0))
-
-            def hle_sf_ring_done(gdb: vq.GDB) -> None:
-                sf_state["ring_done"] += 1
-
-            def hle_sf_cb(gdb: vq.GDB) -> None:
-                sf_state["cb"] += 1
-
             # WFM opacity driver HLE probes (captures cfg[0x20] written by real 0x0678D93E + wfm.s5p BL hooks!)
             wfm_cfg_log: list[tuple[str, int]] = []
 
@@ -348,20 +234,6 @@ def main() -> None:
             def hle_nop_ret1(gdb: vq.GDB) -> None:
                 gdb.wreg(0, 1)
 
-            h[0x06426DA6]        = hle_sf_fs_parse
-            h[0x065D3C72]        = hle_sf_fs_find
-            h[VA_FMT_STOCK]      = hle_sf_stock
-            h[VA_SF_WP_CHECK]    = hle_sf_wp
-            h[VA_SF_CHECK_DRIVE] = hle_sf_chk
-            h[VA_SF_FS_RMTREE]   = hle_sf_rmtree
-            h[VA_SF_FS_MKDIR]    = hle_sf_mkdir
-            h[VA_SF_FS_UNLINK]   = hle_sf_unlink
-            h[VA_SF_FS_RMDIR]    = hle_sf_rmdir
-            h[VA_SF_FS_UNMOUNT]  = hle_sf_unmount
-            h[VA_SF_FS_REMOUNT]  = hle_sf_remount
-            h[VA_SF_FS_NOTIFY]   = hle_sf_notify
-            h[VA_SF_RING_DONE]   = hle_sf_ring_done
-            h[SF_CB_ADDR]        = hle_sf_cb
             h[VA_WFM_SET_CFG]    = hle_wfm_set_cfg
             h[VA_VSC_SET_CFG]    = hle_vsc_set_cfg
             h[VA_WFM_SET_RECT]   = hle_nop_ret0
@@ -372,7 +244,7 @@ def main() -> None:
             h[0x064502F4]        = hle_nop_ret1
             g.wmem(0x08CC4B76, bytes([1]))
 
-            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E, VA_FMT_BL + 4, VA_UI_HEARTBEAT_BL + 4]:
+            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E, VA_UI_HEARTBEAT_BL + 4]:
                 g.bp(a)
 
             def key(b0: int = 0) -> None:
@@ -412,18 +284,18 @@ def main() -> None:
                 assert rc == 0, f"Unload {name} failed: rc={rc}"
 
             # ------------------------------------------------------------------
-            # Test 1: Boot all 6 plugins simultaneously + dualiso AUTO no-touch
+            # Test 1: Boot all 5 plugins simultaneously + dualiso AUTO no-touch
             # ------------------------------------------------------------------
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             led = vq.read_ledger(g, ledger_addr)
-            assert led["loaded_count"] == 6, f"Expected 6 loaded plugins, got: {led}"
-            assert led["trace"] == "VWHFD", f"Unexpected trace '{led['trace']}' (expected 'VWHFD')"
+            assert led["loaded_count"] == 5, f"Expected 5 loaded plugins, got: {led}"
+            assert led["trace"] == "VWHD", f"Unexpected trace '{led['trace']}' (expected 'VWHD')"
             assert struct.unpack("<I", g.rmem(VA_DISO_WORD, 4))[0] == 0xCCBB0A05, (
                 "dualiso must NOT touch 0x063029D0 while in default AUTO!"
             )
             cinhud_base = next(r["load_base"] for r in led["records"] if r["name"] == "cinhud.s5p")
-            print(f"[PASS] Test 1 (Full 6-Plugin Boot): loaded=6/6, trace='{led['trace']}', dualiso AUTO untouched")
+            print(f"[PASS] Test 1 (Full 5-Plugin Boot): loaded=5/5, trace='{led['trace']}', dualiso AUTO untouched")
 
             # ------------------------------------------------------------------
             # Test 2: Fused v_patch.s5p — Default 200M -> 265M Toggle + 91 MiB Redline
@@ -482,76 +354,7 @@ def main() -> None:
             print("[PASS] Test 2 (Fused v_patch.s5p): default 200M stock -> 265M/210M + 0x1059 91MiB guard + 0x067E6DD8 + rec_limit OK")
 
             # ------------------------------------------------------------------
-            # Test 3: safefmt.s5p — Slot 1 (A:\DCIM), Slot 2 (B:\DCIM), mode_flags, partial CACHE.DAT, 0xA411
-            # ------------------------------------------------------------------
-            job_va = SCRATCH + 0x100
-            res_va = SCRATCH + 0x200
-
-            def run_format(slot: int = 0, mode_flags: int = 0) -> tuple[int, int]:
-                g.wmem(job_va, struct.pack("<IIIIBBH", 0, 0x1234, slot, SF_CB_ADDR | 1, mode_flags, 0, 0))
-                g.wmem(res_va, b"\x00" * 20)
-                vq.run_thumb(g, VA_FMT_BL, 0x0A002FF0, {VA_FMT_BL + 4}, h, r0=job_va, r1=res_va)
-                return struct.unpack("<HH", g.rmem(res_va, 4))
-
-            # 3a. Slot 1 (A:\DCIM)
-            st_rc, st_prog = run_format(slot=0)
-            assert st_rc == 0 and st_prog == 100, f"Slot 1 safe format failed: st={st_rc}, prog={st_prog}"
-            assert sf_state["stock_calls"] == 0, "Stock full format must NOT be called on healthy Slot 1!"
-            assert sf_state["rmtree"] == [(DRIVE_CTX_SLOT0, "\\DCIM")]
-            assert sf_state["mkdir"]  == [(DRIVE_CTX_SLOT0, "\\DCIM")]
-            assert sf_state["unlink"] == [(DRIVE_CTX_SLOT0, "\\PRIVATE\\PANA_GRP\\PAVC\\LUMIX\\CACHE.DAT")]
-            assert sf_state["unmount"] == [0] and sf_state["remount"] == [(DRIVE_CTX_SLOT0, 0)] and sf_state["notify"] == [0]
-            assert sf_state["cb"] == 1 and sf_state["ring_done"] == 1
-
-            # 3b. Slot 2 (B:\DCIM) regression test (explicitly requested in PR #13 review!)
-            st2_rc, st2_prog = run_format(slot=1)
-            assert st2_rc == 0 and st2_prog == 100, f"Slot 2 safe format failed: st={st2_rc}, prog={st2_prog}"
-            assert sf_state["stock_calls"] == 0, "Stock full format must NOT be called on healthy Slot 2!"
-            assert sf_state["rmtree"][-1]  == (DRIVE_CTX_SLOT1, "\\DCIM")
-            assert sf_state["mkdir"][-1]   == (DRIVE_CTX_SLOT1, "\\DCIM")
-            assert sf_state["unlink"][-1]  == (DRIVE_CTX_SLOT1, "\\PRIVATE\\PANA_GRP\\PAVC\\LUMIX\\CACHE.DAT")
-            assert sf_state["unmount"][-1] == 1 and sf_state["remount"][-1] == (DRIVE_CTX_SLOT1, 1) and sf_state["notify"][-1] == 1
-
-            # 3c. job->mode_flags != 0 passthrough to stock formatter
-            unlink_before = len(sf_state["unlink"])
-            run_format(slot=0, mode_flags=1)
-            assert sf_state["stock_calls"] == 1, "mode_flags != 0 MUST passthrough to stock formatter!"
-            assert len(sf_state["unlink"]) == unlink_before
-
-            # 3d. Partial delete failure STILL attempts CACHE.DAT cleanup (prevents ghost thumbnails!)
-            sf_state["rmtree_rc"] = 0xA402
-            mkdir_before = len(sf_state["mkdir"])
-            st_part, _ = run_format(slot=0)
-            sf_state["rmtree_rc"] = 0
-            assert st_part == 0xA402, f"Expected partial error 0xA402, got 0x{st_part:X}"
-            assert len(sf_state["mkdir"]) == mkdir_before, "mkdir must be skipped after rmtree error"
-            assert len(sf_state["unlink"]) == unlink_before + 1, "Partial failure MUST still attempt CACHE.DAT unlink!"
-
-            # 3e. Low-level card-ejected code (0x000C) -> normalized 0xA411 + UI status mapping
-            sf_state["rmtree_rc"] = 0x000C
-            unlink_ej_before = len(sf_state["unlink"])
-            st_ej, _ = run_format(slot=0)
-            sf_state["rmtree_rc"] = 0
-            assert st_ej == 0xA411, f"Expected normalized 0xA411 card-ejected error, got 0x{st_ej:X}"
-            assert len(sf_state["unlink"]) == unlink_ej_before, "CACHE.DAT unlink must be skipped when card ejected"
-            open_tab(4)  # Tab 4: 安全格式化
-            _, _, sf_texts = render_lv()
-            assert any("0xA411" in t for t in sf_texts), f"Expected 0xA411 status text in safefmt UI, got {sf_texts}"
-            key(K_BACK)
-
-            # 3f. Fallback on unmounted card & WP switch
-            sf_state["check_rc"] = 0xA404
-            run_format(slot=0)
-            assert sf_state["stock_calls"] == 2, "Unmounted card must fall back to stock format!"
-            sf_state["check_rc"] = 0
-            sf_state["wp"] = 1
-            run_format(slot=1)
-            assert sf_state["stock_calls"] == 3, "Write-protected Slot 2 card must pass through to stock format!"
-            sf_state["wp"] = 0
-            print("[PASS] Test 3 (safefmt.s5p): Slot1(A:) & Slot2(B:) DCIM-only + mode_flags + partial CACHE.DAT + 0xA411 + WP/unmounted OK")
-
-            # ------------------------------------------------------------------
-            # Test 4: cinhud.s5p — TOP Bar, REC Frame, 10h+ Timer, 3:2 Open Gate, vw<64 Guard, Idle Pause
+            # Test 3: cinhud.s5p — TOP Bar, REC Frame, 10h+ Timer, 3:2 Open Gate, vw<64 Guard, Idle Pause
             # ------------------------------------------------------------------
             set_lv_state(g, video=True, rec=True)
             g.wmem(VA_RTOS_TICK_MS, struct.pack("<I", 15000))
@@ -564,18 +367,18 @@ def main() -> None:
             bot_bar_px = int((canvas.fb[550:582, 300:660, :3].max(axis=2) > 0.01).sum())
             assert top_bar_px > 50 and bot_bar_px == 0, f"Expected TOP default status bar (top={top_bar_px}, bot={bot_bar_px})"
 
-            # 4a. 10h+ Recording Timer (s5_str_append_u32: 12h 34m 56s -> "REC 12:34:56", NOT "REC 2:34:56")
+            # 3a. 10h+ Recording Timer (s5_str_append_u32: 12h 34m 56s -> "REC 12:34:56", NOT "REC 2:34:56")
             g.wmem(VA_RTOS_TICK_MS, struct.pack("<I", 15000 + (12 * 3600 + 34 * 60 + 56) * 1000))
             _, _, txt_12h = render_lv()
             assert "REC 12:34:56" in txt_12h, f"Expected 10h+ timer 'REC 12:34:56', got {txt_12h}"
 
-            # 4b. HOT alert (0x08CC84C5 = 1)
+            # 3b. HOT alert (0x08CC84C5 = 1)
             g.wmem(VA_HEAT_WARN, bytes([1]))
             pd_hot, fd_hot, txt_hot = render_lv()
             assert pd_hot >= 10 and fd_hot >= 3 and any("HOT" in t for t in txt_hot), f"HOT alert failed: {txt_hot}"
             g.wmem(VA_HEAT_WARN, bytes([0]))
 
-            # 4c. 3:2 Open Gate Aspect Guide vs 16:9 Letterbox
+            # 3c. 3:2 Open Gate Aspect Guide vs 16:9 Letterbox
             set_lv_state(g, video=True, rec=False)
             open_tab(3)  # Tab 3: 录制HUD
             key(K_DOWN); key(0)    # Row 1: 电影画幅辅助线
@@ -605,7 +408,7 @@ def main() -> None:
                 key(K_CENTER); key(0)
             key(K_BACK)
 
-            # 4d. vw < 64 & vh < 64 guard directly on compiled Thumb-2 ch_hud_render
+            # 3d. vw < 64 & vh < 64 guard directly on compiled Thumb-2 ch_hud_render
             cinhud_elf = DEVKIT_ROOT / "build" / "plg_cinhud.elf"
             ch_render_va = (cinhud_base + elf_sym_offset(cinhud_elf, "ch_hud_render")) | 1
             canvas.path_draws = 0
@@ -616,9 +419,9 @@ def main() -> None:
                 f"cinhud vw<64/vh<64 guard failed (pd={canvas.path_draws}, fd={canvas.fdl_draws})"
             )
 
-            # 4e. Idle Photo Standby 2 Hz GPU redraw suppression via chained 0x06475E62 heartbeat
-            # Temporarily disable dualiso badge (Tab 5 Row 2) so only cinhud HUD can tick commit_ui
-            open_tab(5)
+            # 3e. Idle Photo Standby 2 Hz GPU redraw suppression via chained 0x06475E62 heartbeat
+            # Temporarily disable dualiso badge (Tab 4 Row 2) so only cinhud HUD can tick commit_ui
+            open_tab(4)
             key(K_DOWN); key(0)
             key(K_DOWN); key(0)
             key(K_CENTER); key(0)  # 取景器增益角标 -> OFF
@@ -638,24 +441,24 @@ def main() -> None:
             heartbeat(50_002_200)
             assert counts["commit_ui"] > c_idle_0, "cinhud must wake HUD immediately when returning to Video mode!"
 
-            # Re-enable dualiso badge for Test 5
-            open_tab(5)
+            # Re-enable dualiso badge for Test 4
+            open_tab(4)
             key(K_DOWN); key(0)
             key(K_DOWN); key(0)
             key(K_CENTER); key(0)
             key(K_BACK)
 
-            # 4f. Playback auto-hide
+            # 3f. Playback auto-hide
             set_lv_state(g, va_mode=2, screen_id=0x3001, video=True, rec=False)
             pd_pb, fd_pb, _ = render_lv()
             assert pd_pb == 0 and fd_pb == 0, f"Playback must hide ALL HUDs, got pd={pd_pb}, fd={fd_pb}"
-            print("[PASS] Test 4 (cinhud.s5p): TOP bar, 12:34:56 10h+ timer, 3:2 Open Gate, vw<64 guard, idle pause & playback hide OK")
+            print("[PASS] Test 3 (cinhud.s5p): TOP bar, 12:34:56 10h+ timer, 3:2 Open Gate, vw<64 guard, idle pause & playback hide OK")
 
             # ------------------------------------------------------------------
-            # Test 5: dualiso.s5p — 32-bit CAS Low-Nibble Preservation + rec_circ Mismatch Alarm
+            # Test 4: dualiso.s5p — 32-bit CAS Low-Nibble Preservation + rec_circ Mismatch Alarm
             # ------------------------------------------------------------------
             set_lv_state(g, video=True, rec=False)
-            open_tab(5)  # Tab 5: 双原生ISO, Row 0: 双原生ISO锁定 (0=AUTO -> 1=LOW)
+            open_tab(4)  # Tab 4: 双原生ISO, Row 0: 双原生ISO锁定 (0=AUTO -> 1=LOW)
             key(K_CENTER); key(0)
             w_low = struct.unpack("<I", g.rmem(VA_DISO_WORD, 4))[0]
             assert w_low == 0xCCBB1A15, f"Expected LOW CAS 0xCCBB1A15, got 0x{w_low:08X}"
@@ -681,7 +484,7 @@ def main() -> None:
             assert "HIGH!L" in txt_hi_bad, f"Expected 'HIGH!L' alarm on rec_circ mismatch, got {txt_hi_bad}"
 
             # Verify LOW!H alarm when lv_circ==0 && rec_circ==1!
-            open_tab(5)
+            open_tab(4)
             key(K_CENTER); key(0)  # HIGH -> AUTO
             key(K_CENTER); key(0)  # AUTO -> LOW
             key(K_BACK)
@@ -690,12 +493,12 @@ def main() -> None:
             _, _, txt_lo_bad = render_lv()
             assert "LOW!H" in txt_lo_bad, f"Expected 'LOW!H' alarm on rec_circ mismatch, got {txt_lo_bad}"
 
-            # Mutate live low nibbles again before Test 7 unload/dram_sleep restore check!
+            # Mutate live low nibbles again before Test 6 unload/dram_sleep restore check!
             g.wmem(VA_DISO_WORD, struct.pack("<I", 0xEEFF1E19))
-            print("[PASS] Test 5 (dualiso.s5p): 32-bit CAS preserves live [3:0]/[11:8] + HIGH!L/LOW!H rec_circ alarm OK")
+            print("[PASS] Test 4 (dualiso.s5p): 32-bit CAS preserves live [3:0]/[11:8] + HIGH!L/LOW!H rec_circ alarm OK")
 
             # ------------------------------------------------------------------
-            # Test 6: wfm.s5p — WFM_MODE_OFF Passthrough + Active 50% Opacity Override
+            # Test 5: wfm.s5p — WFM_MODE_OFF Passthrough + Active 50% Opacity Override
             # ------------------------------------------------------------------
             # Set opacity to 50% while mode is still OFF -> real 0x0678D93E must passthrough stock 75%!
             open_tab(2)  # Tab 2: 波形图
@@ -722,19 +525,16 @@ def main() -> None:
             g.wmem(sp0, struct.pack("<I", 198))
             vq.run_thumb(g, VA_AVIO_WFM_HELPER, sp0, {RET_TRAP}, h, r0=2, r1=672, r2=384, r3=264, lr=RET_TRAP)
             assert wfm_cfg_log == [("WFM", 50), ("VSC", 50)], f"Expected 50% WFM+VSC opacity override, got {wfm_cfg_log}"
-            print("[PASS] Test 6 (wfm.s5p HW Opacity): WFM_MODE_OFF passthrough 75% + Active 50% (WFM & VSC) OK")
+            print("[PASS] Test 5 (wfm.s5p HW Opacity): WFM_MODE_OFF passthrough 75% + Active 50% (WFM & VSC) OK")
 
             # ------------------------------------------------------------------
-            # Test 7: Clean Hot-Unload & Stock Byte-for-Byte Restoration
+            # Test 6: Clean Hot-Unload & Stock Byte-for-Byte Restoration
             # ------------------------------------------------------------------
             unload_plugin("v_patch.s5p")
             vbv_restored = [struct.unpack("<I", g.rmem(a, 4))[0] for a in VP_S74C_VBV2_ADDRS]
             assert vbv_restored == [182400] * 6, f"VBV2 not restored to stock 182400: {vbv_restored}"
             assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FA, "0x067E6DD8 not restored on v_patch unload!"
             assert g.rmem(VA_VP_RCP_PROF, 4) == stock_prof_4b, "v_patch hook not restored!"
-
-            unload_plugin("safefmt.s5p")
-            assert g.rmem(VA_FMT_BL, 4) == stock_fmt_bl, "0x063EAE94 not restored on safefmt unload!"
 
             unload_plugin("dualiso.s5p")
             w_restored = struct.unpack("<I", g.rmem(VA_DISO_WORD, 4))[0]
@@ -749,63 +549,9 @@ def main() -> None:
 
             unload_plugin("cinhud.s5p")
             assert g.rmem(VA_UI_HEARTBEAT_BL, 4) != stock_hb_bl  # s5_ui_mgr heartbeat still chained
-            print("[PASS] Test 7 (Clean Unload & Restore): VBV2=182400, Dual ISO=0xEEFF0E09 (live nibbles kept), all hooks stock!")
+            print("[PASS] Test 6 (Clean Unload & Restore): VBV2=182400, Dual ISO=0xEEFF0E09 (live nibbles kept), all hooks stock!")
 
-        # ----------------------------------------------------------------------
-        # Test 8: safefmt.s5p Fail-Closed Hook-Fail (-2) Abort (Isolated Sub-Boot)
-        # ----------------------------------------------------------------------
-        sd_fail = {
-            "A:\\S5_DK.BIN":        mod_bin.read_bytes(),
-            "A:\\MODS\\LIST.TXT":   b"safefmt.s5p\n",
-            "A:\\MODS\\safefmt.s5p": (mods_dir / "safefmt.s5p").read_bytes(),
-        }
-        with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_safefmt_fail") as qb2:
-            g2 = qb2.gdb
-            g2.wmem(RET_TRAP, b"\x00\xbf\x00\xbf")
-            g2.wmem(0x064C3CDE, bytes.fromhex("0120bde8f081"))
-            g2.bp(RET_TRAP)
-            vq.enable_normal_mmu(g2, trap=RET_TRAP)
-
-            # Corrupt 0x063EAE94 with NOP;NOP so hook_bl() fails with S5_HOOK_ERR_NOT_BL!
-            g2.wmem(VA_FMT_BL, b"\x00\xbf\x00\xbf")
-
-            vg2 = vq.OpenVGCanvas(960, 640)
-            h2, _, _ = vq.make_hle(sd_fail, vg2)
-            fail_texts: list[str] = []
-            orig_fdl2 = h2[0x072A09B6]
-
-            def hle_fdl2(gdb: vq.GDB) -> None:
-                raw = gdb.rmem(gdb.rreg(1), 128).split(b"\x00", 1)[0]
-                fail_texts.append(raw.decode("utf-8", errors="replace"))
-                orig_fdl2(gdb)
-
-            h2[0x072A09B6] = hle_fdl2
-            for a in list(h2) + [0x064759CA, 0x0685942E]:
-                g2.bp(a)
-
-            g2.wmem(0x0A003000, struct.pack("<II", 3, 1))
-            vq.run_thumb(g2, 0x064759C6, 0x0A002FF0, {0x064759CA}, h2, r0=0x0A003000)
-            led2 = vq.read_ledger(g2, ledger_addr)
-            assert led2["loaded_count"] == 0 and led2["failed_count"] == 1, f"Expected fail-closed abort, got {led2}"
-            rec0 = led2["records"][0]
-            assert rec0["name"] == "safefmt.s5p" and rec0["status"] == 6 and rec0["init_rc"] == -2, (
-                f"Expected safefmt init_rc == -2 (S5_PLG_ERR_INIT), got {rec0}"
-            )
-            assert led2["trace"] == "", f"Aborted safefmt must not push trace, got {led2['trace']!r}"
-
-            # Open Luminol menu -> confirm "安全格式化" L1 tab was NEVER mounted, while the
-            # format-specific hook-failure Toast warning IS visibly surfaced to the user!
-            vq.run_thumb(g2, 0x0685942A, 0x0A002FF0, {0x0685942E}, h2, r0=0, r1=1)
-            vq.run_thumb(g2, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h2, r0=1, r1=2, lr=RET_TRAP)
-            assert "安全格式化" not in fail_texts, (
-                f"Hook-failed safefmt must NEVER mount menu tab! Rendered texts: {fail_texts}"
-            )
-            assert any("安全格式化Hook失败" in t for t in fail_texts), (
-                f"Expected format-specific hook-failure Toast warning, got: {fail_texts}"
-            )
-            print("[PASS] Test 8 (safefmt.s5p Fail-Closed -2): hook_bl fail -> init_rc=-2, 0 menu tabs, warning Toast shown!")
-
-    print(f"[DONE] ALL 8/8 LUMINOL CUSTOM SUITE QEMU E2E TESTS PASSED in {time.perf_counter() - t0:.1f}s")
+    print(f"[DONE] ALL 6/6 LUMINOL CUSTOM SUITE QEMU E2E TESTS PASSED in {time.perf_counter() - t0:.1f}s")
 
 
 if __name__ == "__main__":

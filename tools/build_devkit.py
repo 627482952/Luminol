@@ -543,7 +543,6 @@ def main() -> None:
             "# Optional / custom suite plugins (uncomment to enable in Luminol):\n"
             "# wfm.s5p\n"
             "# cinhud.s5p\n"
-            "# safefmt.s5p\n"
             "# dualiso.s5p\n"
             "# sfx.s5p\n"
             "# menu_bg.s5p\n"
