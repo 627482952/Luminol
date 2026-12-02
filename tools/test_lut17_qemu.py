@@ -24,6 +24,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -317,6 +318,22 @@ def main() -> None:
     fw_bin = args.firmware
     mod_bin = args.mod_bin
     lut17_bin = args.mods_dir / "lut17.s5p"
+    # Verify strip cache maintenance uses DCCIMVAC (c7, c14, 1) rather than DCIMVAC (c7, c6, 1)
+    # so upstream photo plugins chained in s5_photo.c never have dirty cache lines dropped.
+    lut17_blob = lut17_bin.read_bytes()
+    _plg_sz = struct.unpack_from("<I", lut17_blob, 12)[0]
+    _plg_code = lut17_blob[32 : 32 + _plg_sz]
+    _dcimvac, _dccimvac = 0, 0
+    for _off in range(0, len(_plg_code) - 2, 2):
+        _hw1, _hw2 = struct.unpack_from("<HH", _plg_code, _off)
+        if _hw1 == 0xEE07:
+            if (_hw2 & 0x0FFF) == 0x0F36:
+                _dcimvac += 1
+            elif (_hw2 & 0x0FFF) == 0x0F3E:
+                _dccimvac += 1
+    assert _dcimvac == 0 and _dccimvac > 0, (
+        f"lut17.s5p cache maintenance gate failed: DCIMVAC={_dcimvac}, DCCIMVAC={_dccimvac}"
+    )
     mod_man = json.loads(args.mod_manifest.read_text(encoding="utf-8"))
     exp = mod_man["exported_symbols"]
     ledger_addr = int(exp["g_plugin_ledger"], 16)
@@ -595,6 +612,9 @@ def main() -> None:
             assert "A:\\LUT17.LOG" in sd, f"Manual export LUT17.LOG failed! files={list(sd.keys())}"
             log_txt = sd["A:\\LUT17.LOG"].decode("utf-8", errors="replace")
             assert "baked=1" in log_txt and "DAG=1/0" in log_txt and f"{W}x{H}" in log_txt, f"Unexpected LUT17.LOG:\n{log_txt}"
+            assert "pri=222" in log_txt and "mono=1" in log_txt and f"rows(m/w0/w1): {H}/0/0" in log_txt, (
+                f"Expected V2 pri=222, mono=1, and exact non-double-counted rows={H}/0/0 in LUT17.LOG:\n{log_txt}"
+            )
 
             # Atomic core_shutdown() restores ALL 7 hooks (CDU A/B + DAG norm/alt + LV HLG/style/apply BLs) to exact stock bytes!
             _, rem = vq.run_thumb(g, core_shutdown_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
@@ -1591,6 +1611,314 @@ def main() -> None:
         finally:
             qb.__exit__(None, None, None)
 
+        # --- Scenario 13: NV12 Vertical-Transition Chroma Averaging (17^3 & 33^3 NEON + Scalar Tail) + 33^3 Mono ---
+        import zlib as _z13
+
+        def make_y_to_cb_s5l(grid: int, title: str) -> bytes:
+            """Synthetic S5L where every node maps (Y,Cb,Cr) -> (Y_in, Cb_out=Y_in, Cr_out=128)."""
+            step = 8 if grid == 33 else 16
+            beef = bytearray(bake_s5l.S5L_BEEF9_SIZE)
+            struct.pack_into("<HH", beef, 0, 0xBEEF, 1)
+            ycbcr = bytearray(grid * grid * grid * 4)
+            idx = 0
+            for _cr in range(grid):
+                for _cb in range(grid):
+                    for yi in range(grid):
+                        yv = 255 if yi == grid - 1 else (yi * step)
+                        struct.pack_into("<I", ycbcr, idx * 4, yv | (yv << 8) | (128 << 16))
+                        idx += 1
+            body = bytes(beef) + bytes(ycbcr)
+            crc = _z13.crc32(body) & 0xFFFFFFFF
+            flags = bake_s5l.S5L_FLAG_BEEF9 | (bake_s5l.S5L_FLAG_YCBCR33 if grid == 33 else bake_s5l.S5L_FLAG_YCBCR17)
+            hdr = bytearray(bake_s5l.S5L_HEADER_SIZE)
+            struct.pack_into("<4I", hdr, 0, bake_s5l.S5L_MAGIC, bake_s5l.S5L_VERSION, flags, crc)
+            t_b = title.encode("ascii")[:23]
+            hdr[16:16 + len(t_b)] = t_b
+            return bytes(hdr) + body
+
+        s5l_ycb17 = make_y_to_cb_s5l(17, "NV12 Y2Cb 17")
+        s5l_ycb33 = make_y_to_cb_s5l(33, "NV12 Y2Cb 33")
+        s5l_bw33  = bake_s5l.bake_s5l_bytes(bake_s5l.preset_bw_trix, "Tri-X BW 33", grid_size=33)
+
+        sd_nv12 = {
+            "A:\\S5_DK.BIN": mod_bin.read_bytes(),
+            "A:\\MODS\\LIST.TXT": b"lut17.s5p\n",
+            "A:\\MODS\\lut17.s5p": lut17_bin.read_bytes(),
+            "A:\\LUT\\001.S5L": s5l_ycb17,
+            "A:\\LUT\\002.S5L": s5l_ycb33,
+            "A:\\LUT\\003.S5L": s5l_bw33,
+        }
+        W13, H13, S13 = 1026, 512, 1152  # 1026 = 64*16 + 2 (hits NEON + scalar tail!), 1152 = 9*128 HW stride
+        nv12_y_in = bytearray(S13 * H13)
+        nv12_c_in = bytearray(S13 * (H13 // 2))  # Neutral Cb=0, Cr=0 (signed)
+        # Pair 0 (rows 0,1): Y0=0 (Cb=-128), Y1=240 (Cb=+112) -> exact (-128 + 112) >> 1 = -8 (0xF8)
+        nv12_y_in[0 * S13 : 0 * S13 + W13] = bytes([0]) * W13
+        nv12_y_in[1 * S13 : 1 * S13 + W13] = bytes([240]) * W13
+        # Pair 1 (rows 2,3): Y0=127 (Cb=-1), Y1=128 (Cb=0) -> exact (-1 + 0) >> 1 = -1 (0xFF)
+        nv12_y_in[2 * S13 : 2 * S13 + W13] = bytes([127]) * W13
+        nv12_y_in[3 * S13 : 3 * S13 + W13] = bytes([128]) * W13
+        # Pair 2 (rows 4,5): Y0=0 (Cb=-128), Y1=16 (Cb=-112) -> exact (-128 + -112) >> 1 = -120 (0x88)
+        nv12_y_in[4 * S13 : 4 * S13 + W13] = bytes([0]) * W13
+        nv12_y_in[5 * S13 : 5 * S13 + W13] = bytes([16]) * W13
+
+        qb, g, h, c, _, key = boot_lut17(sd_nv12)
+        try:
+            # Turn Bayer dither OFF (Page 2 row 7) so Y=127 interpolates deterministically
+            key(b0=0)
+            for _ in range(7):
+                key(b0=K_DOWN)
+            key(b0=K_SET)  # Bayer dither OFF
+            for _ in range(6):
+                key(b0=0x04)  # UP -> row 1 (当前LUT, currently 1 = 001.S5L 17^3)
+
+            for label, mode_step in (("17^3", False), ("33^3", True)):
+                if mode_step:
+                    key(b1=0x02)  # 1 -> 2 (002.S5L 33^3)
+                g.wmem(Y_ADDR, bytes(nv12_y_in))
+                g.wmem(C_ADDR, bytes(nv12_c_in))
+                run_shot(qb, g, h, w=W13, hgt=H13, site=VA_CDU_B, fmt_48=0, stride=S13, read_back=False)
+                out_c0 = g.rmem(C_ADDR + 0 * S13, W13)
+                out_c1 = g.rmem(C_ADDR + 1 * S13, W13)
+                out_c2 = g.rmem(C_ADDR + 2 * S13, W13)
+                exp_p0 = bytes([0xF8, 0x00]) * (W13 // 2)  # Cb=-8, Cr=0
+                exp_p1 = bytes([0xFF, 0x00]) * (W13 // 2)  # Cb=-1, Cr=0
+                exp_p2 = bytes([0x88, 0x00]) * (W13 // 2)  # Cb=-120, Cr=0
+                assert out_c0 == exp_p0, (
+                    f"NV12 {label} pair0 (Y=0/240) chroma mismatch! got head={out_c0[:4].hex()} tail={out_c0[-4:].hex()}"
+                )
+                assert out_c1 == exp_p1, (
+                    f"NV12 {label} pair1 (Y=127/128) chroma rounding mismatch! got head={out_c1[:4].hex()} tail={out_c1[-4:].hex()}"
+                )
+                assert out_c2 == exp_p2, (
+                    f"NV12 {label} pair2 (Y=0/16) chroma mismatch! got head={out_c2[:4].hex()} tail={out_c2[-4:].hex()}"
+                )
+
+            # 33^3 Monochrome B&W fast path (mode 2 -> 3): verify NV16 & NV12 max_chroma == 0 and mono=1 in log!
+            key(b1=0x02)  # 2 -> 3 (003.S5L 33^3 Tri-X BW)
+            g.wmem(Y_ADDR, orig_y)
+            g.wmem(C_ADDR, orig_c)
+            bw33_y, bw33_c = run_shot(qb, g, h, site=VA_CDU_B, fmt_48=1)
+            assert max(bw33_c) == 0 and min(bw33_c) == 0, "33^3 NV16 mono chroma not exact 0!"
+            g.wmem(Y_ADDR, orig_y)
+            g.wmem(C_ADDR, orig_c[:W * (H // 2)])
+            _, bw33_nv12_c = run_shot(qb, g, h, site=VA_CDU_B, fmt_48=0)
+            assert max(bw33_nv12_c[:W * (H // 2)]) == 0, "33^3 NV12 mono chroma not exact 0!"
+            for _ in range(9):
+                key(b0=K_DOWN)  # row 1 -> row 10 (导出诊断日志)
+            key(b0=K_SET)
+            log13 = sd_nv12.get("A:\\LUT17.LOG", b"").decode("utf-8", errors="replace")
+            assert "grid=33" in log13 and "mono=1" in log13 and "pri=222" in log13, f"Bad 33^3 mono log:\n{log13}"
+            print("[PASS] QEMU Test 13 (NV12 17^3/33^3 Vertical Chroma Avg NEON+Tail=0-LSB EXACT + 33^3 Mono NV16/NV12): 100% PASS!")
+        finally:
+            qb.__exit__(None, None, None)
+
+        # --- Scenario 14: Luminol Exit (Back / DeleteLong / Touch / Half-Shutter), Screen-Gated HUD & AF Mode Hijack ---
+        qb, g, h, c, canvas, key = boot_lut17()
+        try:
+            g.wmem(0x08AA45B5, b"\x00")
+            g.wmem(0x08CC1864, b"\x00")
+
+            def set_gui_screen(
+                screen_id: int,
+                *,
+                rec: int = 1,
+                busy: int = 0,
+                lv_act: int = 1,
+                disp_en: int = 1,
+                disp_supp: int = 0,
+                disp_mode: int = 1,
+            ) -> None:
+                g.wmem(0x08A9288C, struct.pack("<H", screen_id))
+                g.wmem(0x08AA1110, struct.pack("<I", rec))
+                g.wmem(0x08AA1120, struct.pack("<I", busy))
+                g.wmem(0x08A928B4, struct.pack("<I", lv_act))
+                g.wmem(0x08AA0F96, struct.pack("<B", disp_en))
+                g.wmem(0x08AA0FF8, struct.pack("<I", disp_supp))
+                g.wmem(0x08AA0CA7, struct.pack("<B", disp_mode))
+
+            def seed_liveview_bg() -> np.ndarray:
+                """Draw a rich synthetic Live View landscape + subtle bottom exposure strip."""
+                yy = np.linspace(0.0, 1.0, 640, dtype=np.float32)[:, None]
+                xx = np.linspace(0.0, 1.0, 960, dtype=np.float32)[None, :]
+                r = np.clip(0.16 + 0.58 * (1.0 - yy) * xx + 0.12 * np.sin(xx * 6.0), 0.0, 1.0)
+                gg = np.clip(0.24 + 0.42 * np.sin(yy * 2.8) + 0.18 * (1.0 - xx), 0.0, 1.0)
+                b = np.clip(0.45 + 0.40 * (1.0 - yy) * (1.0 - 0.5 * xx), 0.0, 1.0)
+                fb = np.ones((640, 960, 4), dtype=np.float32)
+                fb[:, :, 0] = r
+                fb[:, :, 1] = gg
+                fb[:, :, 2] = b
+                # Subtle simulated camera bottom HUD bar (y=568..640) & top icon bar (y=0..52)
+                fb[568:640, :, :3] *= 0.28
+                fb[0:52, :, :3] *= 0.55
+                canvas.fb[:, :, :] = fb
+                return fb.copy()
+
+            def phys_tick(b0: int = 0, b1: int = 0, touch: int = 0, b0_rep: int = 0) -> int:
+                pkt = bytearray(0x58)
+                struct.pack_into("<I", pkt, 4, b0)
+                struct.pack_into("<I", pkt, 8, b0_rep)
+                struct.pack_into("<I", pkt, 0x14, b1)
+                struct.pack_into("<I", pkt, 0x4C, touch)
+                g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
+                _, rv = vq.run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+                return rv
+
+            def read_exif_sw_hud() -> str:
+                E_APP1, E_HDR, E_CUR, E_TAG = 0x0E010000, 0x0E011000, 0x0E011100, 0x0E011200
+                g.wmem(E_APP1, b"\x00" * 0x280)
+                g.wmem(E_HDR, struct.pack("<III", 0, E_APP1, 0))
+                g.wmem(E_CUR, struct.pack("<6I", 0, 0, 0, 0, 0, 0x200))
+                g.wmem(E_TAG, struct.pack("<HHIII", 0x0131, 2, 0, 0, 0x078B25D9))
+                _, rc_ex = vq.run_thumb(g, VA_PB3_EXIF_SW_FN, RET_TRAP, {RET_TRAP}, h,
+                                        r0=E_HDR, r1=0x20, r2=E_CUR, r3=E_TAG, lr=RET_TRAP)
+                assert rc_ex == 0
+                _, _, cnt_ex, _ = struct.unpack("<HHII", g.rmem(E_APP1 + 0x20, 12))
+                return g.rmem(E_APP1 + 0x200, cnt_ex).decode("ascii")
+
+            # 14.0. Luminol Control Panel exit via Back (b0 0x80), Long-Delete (b1 0x1000),
+            #       Touchscreen Back (pkt[19] 0x40), and Half-Shutter S1 (b0 0x100 close + passthrough)!
+            set_gui_screen(0x5020, rec=1, busy=1, lv_act=0, disp_en=0, disp_supp=1, disp_mode=1)
+            assert phys_tick(b0=0x00000080) == 1, "KEY_DELETE (b0 0x80) did not consume Back inside Luminol!"
+            orig_before = c["orig_phys"]
+            assert phys_tick(b0=0) == 0 and c["orig_phys"] == orig_before + 1, "Luminol did not close after KEY_DELETE!"
+
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            assert phys_tick(b1=0x00001000) == 1, "KEY_DELETE_LONG (b1 0x1000) did not consume inside Luminol!"
+            orig_before = c["orig_phys"]
+            assert phys_tick(b0=0) == 0 and c["orig_phys"] == orig_before + 1, "Luminol did not close after KEY_DELETE_LONG!"
+
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            assert phys_tick(touch=0x00000040) == 1, "Touchscreen Back (pkt[19] 0x40) did not consume inside Luminol!"
+            orig_before = c["orig_phys"]
+            assert phys_tick(b0=0) == 0 and c["orig_phys"] == orig_before + 1, "Luminol did not close after Touch Back!"
+
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            orig_before = c["orig_phys"]
+            assert phys_tick(b0=0x00000100) == 0, "Half-Shutter S1 inside Luminol was blocked instead of passing through!"
+            assert c["orig_phys"] == orig_before + 1, "Half-Shutter S1 inside Luminol did not reach native firmware gate!"
+            orig_before = c["orig_phys"]
+            assert phys_tick(b0=0) == 0 and c["orig_phys"] == orig_before + 1, "Luminol remained open after Half-Shutter S1!"
+
+            # 14A. Settings / Setup Menu (0x5020) hides LUT HUD completely AND ignores AF Mode trigger!
+            assert phys_tick(b0=0x00200000) == 0, "AF Mode button (b0=0x00200000) should pass through on Settings Menu!"
+            bg_ref = seed_liveview_bg()
+            vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert np.allclose(canvas.fb[:, :, :3], bg_ref[:, :, :3], atol=1e-5), \
+                "LUT HUD leaked pixels onto Settings / Main Menu screen!"
+
+            # 14B. Switch to Live View Shooting (0x1001): press real DC-S5 [•] AF Mode (b0=0x00200000) -> opens picker!
+            set_gui_screen(0x1001, rec=1, busy=0, lv_act=1, disp_en=1, disp_supp=0, disp_mode=1)
+            vg_pre = canvas.snapshot_vg_state()
+            bg_ref = seed_liveview_bg()
+            assert phys_tick(b0=0x00200000) == 1, "DC-S5 AF Mode (b0=0x00200000) hotkey did not open HUD picker!"
+            # Hold auto-repeat (b0_rep=0x00200000) MUST consume without bounce-closing the picker!
+            assert phys_tick(b0=0, b0_rep=0x00200000) == 1, "AF Mode auto-repeat was not consumed!"
+            vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert canvas.snapshot_vg_state() == vg_pre, "OpenVG state leak in HUD picker!"
+            # Right side of Live View (x >= 450) MUST remain 100% untouched (proves ZERO solid vgClear!)
+            assert np.allclose(canvas.fb[:, 450:, :3], bg_ref[:, 450:, :3], atol=1e-5), \
+                "HUD picker overwrote unobstructed right Live View area (possible vgClear leak)!"
+            # Inside card center (e.g. y=200, x=200) MUST differ from background AND stay translucent (not pure 0!)
+            diff_in_card = np.abs(canvas.fb[200:260, 120:320, :3] - bg_ref[200:260, 120:320, :3]).max()
+            assert diff_in_card > 0.05, "LUT selector card did not render (or bounce-closed on repeat)!"
+            # Fresh second press of [•] (b0=0x00200000) closes picker cleanly
+            assert phys_tick(b0=0x00200000) == 1, "Second AF Mode press did not close HUD picker!"
+            bg_ref = seed_liveview_bg()
+            vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert np.allclose(canvas.fb[80:480, :, :3], bg_ref[80:480, :, :3], atol=1e-5), \
+                "HUD picker did not close cleanly on second AF Mode press!"
+            # Legacy bit (b0=0x00020000) still works as an alias to open picker for 14C
+            assert phys_tick(b0=0x00020000) == 1, "Legacy AF Mode alias (b0=0x00020000) did not open HUD picker!"
+            bg_ref = seed_liveview_bg()
+            vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert np.abs(canvas.fb[200:260, 120:320, :3] - bg_ref[200:260, 120:320, :3]).max() > 0.05
+            canvas.save_png(DEVKIT_ROOT / "out" / "lut17_picker_open.png")
+
+            # 14C. Switch LUT via Dial CW (b1=0x02) -> verify ZERO dial leak into 0x0663E3A6, then LEFT x4 -> 80%
+            orig_before = c["orig_phys"]
+            assert phys_tick(b1=0x02) == 1, "DIAL_R not consumed by expanded HUD picker!"
+            # Same-tick dial dispatch (0x0663E3A6) MUST ALSO be blocked!
+            vq.run_thumb(g, 0x0663E3A6, 0x0A002FF0, {RET_TRAP}, h, r0=0x0A002FF0 + 0x48, lr=RET_TRAP)
+            assert c["orig_phys"] == orig_before, "Dial event leaked past HUD into native camera 0x0663E3A6!"
+            phys_tick(b0=0)
+            for _ in range(4):
+                assert phys_tick(b0=0x01) == 1  # LEFT x4 -> 80%
+            # Render updated expanded picker showing slot 2/8 (Cinema TealOrange) @ 80%
+            seed_liveview_bg()
+            vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            canvas.save_png(DEVKIT_ROOT / "out" / "lut17_picker_open.png")
+            ex_after = read_exif_sw_hud()
+            assert "Cinema TealOrange" in ex_after and "(80%)" in ex_after, f"Unexpected EXIF after HUD pick: {ex_after!r}"
+
+            # 14D. Half-Shutter S1 (b0=0x00000100) MUST collapse picker to 1-line badge AND pass through (rv == 0)!
+            orig_before = c["orig_phys"]
+            assert phys_tick(b0=0x00000100) == 0, "Half-Shutter S1 was blocked instead of passing through!"
+            assert c["orig_phys"] == orig_before + 1, "Half-Shutter S1 did not reach native firmware gate!"
+            bg_ref = seed_liveview_bg()
+            vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert canvas.snapshot_vg_state() == vg_pre, "OpenVG state leak in HUD badge!"
+            # Card upper area (y=80..480) MUST be completely clear now (only minimal bottom-left 1-line pill drawn!)
+            assert np.allclose(canvas.fb[80:480, :, :3], bg_ref[80:480, :, :3], atol=1e-5), \
+                "Collapsed LUT picker left stale pixels in upper area!"
+            badge_diff = np.abs(canvas.fb[520:565, 20:320, :3] - bg_ref[520:565, 20:320, :3]).max()
+            assert badge_diff > 0.05, "Collapsed 1-line LUT badge was not rendered!"
+            canvas.save_png(DEVKIT_ROOT / "out" / "lut17_picker_badge.png")
+
+            # Verify shooting with Cinema TealOrange @ 80% selected from HUD actually bakes pixels accurately!
+            g.wmem(Y_ADDR, orig_y)
+            g.wmem(C_ADDR, orig_c)
+            p_y, p_c = run_shot(qb, g, h, site=VA_CDU_B)
+            rp_y, rp_c = eval_ground_truth_rmse(orig_y, orig_c, p_y, p_c, bake_s5l.preset_teal_orange, 0.8)
+            assert rp_y < 1.0 and rp_c < 1.0, f"HUD-selected LUT shoot RMSE too high: {rp_y:.3f}/{rp_c:.3f}"
+
+            # 14E. Playback (0x3001, disp_mode=2) & Return to Settings (0x5020) hide HUD completely AND ignore trigger!
+            for label_scr, scr_id, dm in (("Playback", 0x3001, 2), ("Settings", 0x5020, 1)):
+                set_gui_screen(scr_id, disp_mode=dm)
+                assert phys_tick(b0=0x00200000) == 0, f"AF Mode trigger should pass through during {label_scr}!"
+                bg_ref = seed_liveview_bg()
+                vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+                assert np.allclose(canvas.fb[:, :, :3], bg_ref[:, :, :3], atol=1e-5), \
+                    f"LUT HUD drew over {label_scr} screen!"
+
+            # 14F. Surgical bit-level consume (AF Mode + Half-Shutter S1) + Luminol Key Learn -> Lens Fn rebind
+            set_gui_screen(0x1001, rec=1, busy=0, lv_act=1, disp_en=1, disp_supp=0, disp_mode=1)
+            orig_before = c["orig_phys"]
+            # Both AF Mode (0x00200000) & Half-Shutter S1 (0x00000100) in one packet:
+            # AF Mode toggles picker open and is surgically stripped; S1 collapses picker and passes through to firmware!
+            assert phys_tick(b0=0x00200000 | 0x00000100) == 0, "Concurrent AF Mode + S1 should pass S1 through!"
+            assert c["orig_phys"] == orig_before + 1, "S1 did not reach native firmware gate!"
+            pkt_b0_after = struct.unpack("<I", g.rmem(0x0A002FF0 + 0x48 + 4, 4))[0]
+            assert pkt_b0_after == 0x00000100, f"Expected surgical strip 0x00000100, got 0x{pkt_b0_after:08X}"
+
+            # Open Luminol -> L1(LEFT) -> 全局设置(DOWN) -> L2(RIGHT) -> 按键映射(DOWN x2) -> Row 0 (RIGHT) -> SET (Learn)
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            assert phys_tick(b0=0) == 1
+            for seq_b0 in (0x01, K_DOWN, 0x02, K_DOWN, K_DOWN, 0x02, K_SET):
+                assert phys_tick(b0=seq_b0) == 1, f"Luminol key nav step 0x{seq_b0:X} failed"
+            # Learn dialog active -> capture Lens Fn (b1=0x8000)
+            assert phys_tick(b1=0x8000) == 1, "Key Learn did not capture Lens Fn!"
+            # Exit Luminol via Half-Shutter S1 -> back to Live View
+            assert phys_tick(b0=0x00000100) == 0
+            assert phys_tick(b0=0) == 0
+
+            # Now Lens Fn (b1=0x8000) MUST open the LUT picker HUD, and old AF Mode (0x00200000) MUST pass through!
+            assert phys_tick(b1=0x8000) == 1, "Rebound Lens Fn did not open LUT picker!"
+            bg_ref = seed_liveview_bg()
+            vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert not np.allclose(canvas.fb[:, :, :3], bg_ref[:, :, :3], atol=1e-5), \
+                "LUT picker did not render after Lens Fn Key Learn!"
+            assert phys_tick(b0=0x00000100) == 0, "Half-Shutter S1 did not collapse rebound picker!"
+            orig_before = c["orig_phys"]
+            assert phys_tick(b0=0x00200000) == 0 and c["orig_phys"] == orig_before + 1, \
+                "Old AF Mode key should pass through after rebinding to Lens Fn!"
+
+            print(
+                f"[PASS] QEMU Test 14 (Luminol Exit + Screen-Gated HUD + Surgical Consume + Key Learn Rebind + AF/LensFn Hijack): "
+                f"shoot @80% RMSE={rp_y:.3f}/{rp_c:.3f} -> out/lut17_picker_open.png & out/lut17_picker_badge.png!"
+            )
+        finally:
+            qb.__exit__(None, None, None)
+
         # Save side-by-side comparison PNG (Original | 100% TealOrange 17^3+Bayer | 50% Strength)
         im_orig = nv16_to_pil(orig_y, orig_c, W, H, scale=2)
         im_100  = nv16_to_pil(to100_y, to100_c, W, H, scale=2)
@@ -1601,7 +1929,7 @@ def main() -> None:
         cmp.paste(im_50, (im_orig.width * 2 + 16, 0))
         cmp_path = DEVKIT_ROOT / "out" / "lut17_qemu_compare.png"
         cmp.save(cmp_path)
-        print(f"[DONE] All 12/12 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
+        print(f"[DONE] All 14/14 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
 
 
 if __name__ == "__main__":

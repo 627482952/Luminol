@@ -4,13 +4,13 @@
 
 > 对应当前实机可用实现：[plugins/v_patch.c](../plugins/v_patch.c) 与 L2 QEMU 回归套件 [tools/test_vpatch_qemu.py](../tools/test_vpatch_qemu.py)。
 >
-> **最新进展（79 处原地写入 = Open Gate + 6 组 400M ALL-I）**：在 19-halfword 6K/5.9K 基线验证通过后，`plugins/v_patch.c` 已在不扩表、不重定向表指针、不改 6K/5.9K HEVC 200M 码控的前提下，按完全相同的原地等长成对替换范式扩展至 **73 halfwords + 6 uint32 (`0x067E6DD8` `0x03FA -> 0x03FC`) = 79 处写入**，替换 NTSC MOV 中 8 对冗余 8-bit 槽位，同时开放 **6K Open Gate / 5.9K (200M HEVC)** 与 **6 组 4K/C4K/4K-A 400M 4:2:2 10-bit ALL-I**，并通过 `dram_sleep` (`0x0644F9BE`) 与 DevLink `register_deinit()` 双路径 100% 原子还原。
+> **最新进展（融合架构：6 处 Hook + 零 Hook `0x067E6DD8` 格式表直写 + 零 Hook VBV2/实时菜单同步）**：在 19-halfword 与 79-write 基线沉淀的防踩坑约束之上，`plugins/v_patch.c` 已升级为融合版视频解锁插件（统一 `v_patch.s5p`，`A:\VPAT.LOG` 回读）：保留 **100% 原厂模式不覆写**，无损扩展 **64 项 NTSC/PAL MOV 菜单**（含 **6K/5.4K Open Gate**、**5.9K**、**6 组 4K/C4K/4K-A 400M ALL-I** 与 **3 组 FHD ALL-I**）与录制不限时；默认保持保守 **`200M (原厂)`** 码控（原厂 `w[]` 与 VBV2 `182,400` 100% 透传），用户可按需手动开启 `250M` / `265M` VBV2 提速（严格限定于 `0x1054..0x1057`，**5.9K 24p/23.98p `0x1058`/`0x1059` 与 6K OG `0x00ED` 永久锁死在 91 MiB 原厂红线透传**）；完整保留原厂 6 道前置硬件/模式安全护栏（`0x06462892..0x06462960` + HDMI RAW）、启动预填 12 槽不可变码控表、录制态（`0x0B3939D8`）防误改锁，并通过 `dram_sleep` (`0x0644F9BE`) 与 DevLink `register_deinit()` 双路径 100% 原子还原。
 
 ---
 
-## 一、最终实机可用方案速览（为什么 19-halfword 原地写内存直接通了）
+## 一、历史基线回顾（为什么先收敛到 19-halfword 原地写内存再演进融合版）
 
-在不动 NAND 底座固件、0 视频函数 Hook、0 UI 面板的前提下，[plugins/v_patch.c](../plugins/v_patch.c) 直接按 **Lumix Tool (`rileydeacon/s5-unlocker`)** 方案对 MC801 V2.9 内存执行最小侵入的原地半字写入：
+早期阶段，[plugins/v_patch.c](../plugins/v_patch.c) 先按 **Lumix Tool (`rileydeacon/s5-unlocker`)** 方案对 MC801 V2.9 内存执行最小侵入的原地半字写入以隔离变量、定位实机根因（随后才在严格锚点、预填不可变槽与 91 MiB 红线护栏下演进为当前的 **6 处 Hook + 零 Hook `0x067E6DD8` 格式表直写** 融合版）：
 
 1. **先校验 13 处 MC801 V2.9 固件锚点**（11 处 `03_program` 核心锚点全部匹配才允许写入；2 处动态表锚点 `0x08A68C4C == 0x00CE`、`0x08A6844C == 0x00CE` 分别保护活动模板与实时 UI 表）。
 2. **原地写入精确 19 个 halfword**（每次写入后执行 `dmb sy` + `dcache_clean_inv`，代码段追加 `icache_sync_smp`）：

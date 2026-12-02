@@ -80,6 +80,7 @@ MBURST_SITES = (
     (0x067363DE, 4, "MB_OVERLAP_SKIP"),
     (0x066D1B92, 4, "MB_SEQ_SKIP"),
     (0x06710F66, 4, "MB_ARM_HOOK"),
+    (0x064C63F8, 4, "TB_UART_POLL"),
 )
 
 FN2_SITES = (
@@ -120,21 +121,41 @@ def enable_all_4_modules_via_ui(g: vq.GDB, h: dict) -> None:
     key(0)
     key(K_CENTER)  # Dismiss HSS modal dialog ("知道了")
     key(0)
-    key(K_DOWN)    # Row 1: 旧副厂灯兼容
+    key(K_DOWN)    # Row 1: 跳闪标志识别 (default ON)
     key(0)
-    key(K_DOWN)    # Row 2: 回退锁单闪功率
+    key(K_DOWN)    # Row 2: 应用对焦距离 (default ON)
     key(0)
-    key(K_DOWN)    # Row 3: 帧率策略
+    key(K_DOWN)    # Row 3: 回退锁单闪功率
     key(0)
-    key(K_CENTER)  # Row 3 -> 插灯120(EVF)
+    key(K_DOWN)    # Row 4: 帧率策略 (EVF120-only)
     key(0)
-    key(K_DOWN)    # Row 4: M档连拍修复
+    key(K_CENTER)  # Row 4 -> 插灯120(EVF)
     key(0)
-    key(K_CENTER)  # Row 4 -> ON
-    key(0)
-    key(K_DOWN)    # Row 5: Fn2实时预览
+    key(K_DOWN)    # Row 5: M档连拍修复
     key(0)
     key(K_CENTER)  # Row 5 -> ON
+    key(0)
+    key(K_DOWN)    # Row 6: TTL连拍模式
+    key(0)
+    key(K_CENTER)  # Row 6 -> 快速(首张测光)
+    key(0)
+    key(K_DOWN)    # Row 7: Fn2实时预览
+    key(0)
+    key(K_CENTER)  # Row 7 -> ON
+    key(0)
+
+    # Also exercise the new "使用帮助" L2 tab (L2 index 3) and multi-page help dialog!
+    key(K_LEFT)    # LIST -> L2 rail (index 0: 功能开关)
+    key(0)
+    key(K_UP)      # Wrap to L2 index 3: 使用帮助
+    key(0)
+    key(K_RIGHT)   # L2 -> LIST (Row 0: TTL模式怎么选)
+    key(0)
+    key(K_CENTER)  # Open Help Dialog Page 1/2 (default btn = 下一页)
+    key(0)
+    key(K_CENTER)  # Advance to Help Dialog Page 2/2 (default btn = 关闭)
+    key(0)
+    key(K_CENTER)  # Close Help Dialog
     key(0)
 
 
@@ -218,7 +239,7 @@ def main() -> None:
             assert led["loaded_count"] == 1 and led["trace"] == "F", f"Boot failed: {led}"
             rec = led["records"][0]
             arena_sz = rec["payload_size"] + rec["bss_size"]
-            assert arena_sz < 16384, f"flash.s5p arena too large: {arena_sz} B"
+            assert arena_sz < 24576, f"flash.s5p arena too large: {arena_sz} B"
             assert g.rmem(VA_POWER_OFF, 4) != stock_power_off, "0x0644F9BE hook not installed!"
             assert_all_stock(g, prog_bytes, "Boot default OFF")
             print(f"[PASS] QEMU Test 1 (Boot flash.s5p): trace='F', arena={arena_sz} B, all modules default OFF")
@@ -226,7 +247,7 @@ def main() -> None:
             # Test 2: Enable all 4 modules via Luminol UI
             enable_all_4_modules_via_ui(g, h)
             assert_all_active(g, prog_bytes)
-            print("[PASS] QEMU Test 2 (UI Enable All 4 Modules): TTL Adaptive + FLASH120 + 8x MBURST + Fn2 active")
+            print("[PASS] QEMU Test 2 (UI Enable All Modules): TTL Adaptive + FLASH120 + 9x MBURST/TTL-Burst + Fn2 active")
 
             # Test 3: DevLink Hot-Unload (`s5_plugin_unload("flash.s5p")` -> `flash_on_deinit`)
             name_va = SCRATCH + 0x300
@@ -234,7 +255,7 @@ def main() -> None:
             _, rc_un = vq.run_thumb(g, unload_fn, 0x0A002FF0, {RET_TRAP}, h, r0=name_va, lr=RET_TRAP)
             assert rc_un == 0, f"s5_plugin_unload('flash.s5p') failed: rc={rc_un}"
             assert_all_stock(g, prog_bytes, "Hot-Unload deinit")
-            print("[PASS] QEMU Test 3 (Hot-Unload deinit): all raw patches, TBL0/18, and 9 hooks restored byte-for-byte")
+            print("[PASS] QEMU Test 3 (Hot-Unload deinit): all raw patches, TBL0/18, and 11 hooks restored byte-for-byte")
 
         # ------------------------------------------------------------------
         # Run B: Boot -> Enable all 4 modules -> Warm-Reboot dram_sleep (0x0644F9BE)

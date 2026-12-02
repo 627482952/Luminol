@@ -9,13 +9,13 @@
 
 | 组件 | 关键量化指标（已实机 + QEMU 验证） |
 | :--- | :--- |
-| **SSOT 注册表** (`registry/s5_v29.json`) | `69` Thumb-2 函数符号（含官方 1.75 GiB DRAM 分配器 4 API）+ `8` RAM 变量/数组 + `20` Hook 指纹（含 `ui_heartbeat_call` 与 `pb1_page_compose_0/1`）+ `47` 固件保护区间 |
+| **SSOT 注册表** (`registry/s5_v29.json`) | `71` Thumb-2 函数符号（含官方 1.75 GiB DRAM 分配器 4 API 与 `AVIO_SetWfm`）+ `10` RAM 变量/数组 + `21` Hook 指纹（含 `ui_heartbeat_call`、`pb1_wfm_update_call` 与 `pb1_page_compose_0/1`）+ `47` 固件保护区间 |
 | **底座固件** (`S5___V29_DEVKIT_BASE.bin`) | `90,238,464 B`；UPD 外壳 `0x0300` (Ver 3.0 → `S5___V30.BIN`) / 机身显示 `0x0200` (Ver 2.0 @ `0x063B0000/02`)；47/48 分区与官方 0 字节差异 |
 | **机内硬门禁** (Safe-Updater v2.1) | `0x070F8000` (`5,224 B`，SHA-256 `592421bf...`)；**48 个核心保护区（`1,965,678 B`）** + 23 不可解锁硬锁分区；通道 4 与附件 UPD v2 自动直通 |
 | **核心运行时** (`A:\S5_DK.BIN`) | `payload ≈ 39,168 B` + `bss ≈ 94,484 B` = `133,652 / 262,144 B`（含 `s5_heap` 与 USB-C PTP DevLink 运行时，余量 `~125 KiB`）；官方原生 FDL 矢量字库（0 TTF 依赖）；`Zero-FPU` / `Zero-ARM-BLX` / `max_stack <= 1,024 B` |
 | **插件竞技场与托管动态 DRAM 堆** | 3 段 Best-Fit **可合并**插件竞技场总容量 **`1,012 KiB`** = Arena 0 `0x07205000` (`392K`) + Arena 1 `0x07140000` (`512K`) + Arena 2 `0x070DD000` (`108K`)；独立 **`256 KiB` DevLink 暂存区**（`0x071C0000`，详见 [`docs/DEVLINK_USB_PTP.md`](docs/DEVLINK_USB_PTP.md)）；**Core 托管 `16 MiB` Bank-0 Cached 动态 DRAM 堆**（按需向官方 `0x067E2E80` 批发 1 句柄，带 `0x07200000` `"S5HP"` 热重启防泄漏守卫，QEMU/早启动自动回退 `4.92 MiB` `07_postboot3` 尾洞 `0x079FC000..0x07EE6FFF`）；最多 `16` 个并发插件 |
 | **运行时防火墙** (`s5_redlines.h`) | **`49` 个不可 Hook 红线区间**（47 固件红线 + `0x070F8000` 门禁 + `0x070FA000` Loader）；动态 Hook 上限 `128` 站 / `256` 节点 |
-| **自动化验证矩阵** | `doctor.py` 12 项体检 + 9 大 QEMU 套件（L2: `core` 14 / `neon` 15 / `vpatch` 6 / `lut17` 8 / `sfx` 6 / `devlink` 10 / `menubg` 5；L3: `pvc03v` 6 实机锚点 + `deploy`） |
+| **自动化验证矩阵** | `doctor.py` 12 项体检 + 14 大 QEMU 套件（L2: `core` 14 / `fdl_cjk` 12 / `neon` 15 / `vpatch` 12 / `lut17` 14 / `sfx` 6 / `flash` 4 / `menubg` 5 / `wfm` 8 / `custom` 6 / `lidareye` 5 / `devlink` 10；L3: `pvc03v` 6 实机锚点 + `deploy`） |
 
 ---
 
@@ -109,11 +109,14 @@ Offset  Size  Field          说明
 
 | 插件 | 默认启用 | 核心功能与挂载方式 |
 | :--- | :---: | :--- |
-| **`lut17.s5p`** | 是 | **17³ & 33³ Direct-YCbCr 3D LUT 直出机内 JPEG**（Opt-in NEON + 3 核 SMP + 2×2 Bayer 抖动）+ 9³ 硬件 ISP 监看同步 + 复古石英红日期水印；`146.8 KiB` S5L 3D 表按需从 Core 动态 DRAM 堆分配（自身 `.bss` 仅 `32.1 KiB`，支持 `register_deinit` 排空 SMP 线程与 ISP 复原）；通过 [`tools/bake_s5l.py`](tools/bake_s5l.py) 烘焙严格 8.3 `.S5L` 放入 `A:\LUT\` |
-| **`v_patch.s5p`** | 是 | 原地内存视频解锁（0 视频函数 Hook，仅 1 处 `dram_sleep` 关机钩子 + `register_deinit` 热卸载还原，带 Luminol `视频解锁` 一级标签页供机内实时开关、锚点/写入状态查看与重新校验，开关持久化至统一 A/B KV）：校验 13 处 MC801 V2.9 固件锚点后原地写入 79 处（4 份等长联动表 + 录制不限时 `0x068261B6` + 6 处 `0x067E6DD8` MOV 格式跳转表），在 NTSC MOV 下开放 **6K Open Gate (`5952×3968 23.98p`) / 5.9K (`5888×3312 23.98p`) 200M HEVC** 与 **6 组 4K/C4K/4K-A 400M 4:2:2 10-bit ALL-I**（保留全部原厂 10-bit 模式，零触碰 47 保护区；详见 [`docs/VPATCH_OPENGATE_PITFALLS.md`](docs/VPATCH_OPENGATE_PITFALLS.md)） |
+| **`lut17.s5p`** | 是 | **17³ & 33³ Direct-YCbCr 3D LUT 直出机内 JPEG**（Opt-in `softfp` 交错 NEON + 黑白单通道 L1 快路径 + `pri=222` 干净退出 3 核 SMP + Core-0 16 ms 礼让 + 64B 条带 `DCCIMVAC`/`DCCMVAC` + 2×2 Bayer 抖动）+ 9³ 硬件 ISP 监看同步 + EXIF `0x0131` 写入 + 原生 `dir_list` 发现与 `.VLT`/`.CUB`/`.CUBE` 在机烘焙缓存 + 复古石英红日期水印；`146.8 KiB` S5L 3D 表按需从 Core 动态 DRAM 堆分配（`.bss <= 64 KiB`，支持热卸载/休眠全量排空） |
+| **`v_patch.s5p`** | 是 | **融合版全功能视频解锁 + 5.9K/OpenGate 码控**（**6 处 Hook + 零 Hook `0x067E6DD8` 格式表直写** + 零 Hook VBV2/实时菜单同步，KV 命名空间保持 `v_patch`，支持 `A:\VPAT.LOG` 回读）：先校验 11 处核心锚点 + 13 处格式表锚点 + 6 处 VBV2 锚点，默认保守 **`200M (原厂)`** 码控（可选手动切换 `250M` / `265M` VBV2 提速，仅作用于 `0x1054..0x1057`；5.9K 24p/23.98p `0x1058`/`0x1059` 与 6K OG `0x00ED` 永久严守 91 MiB 原厂红线）；完整保留原厂 6 道硬件/模式前置护栏（`0x06462892..0x06462960` + HDMI RAW）、12 槽启动预填不可变码控表、录制态（`0x0B3939D8`）禁改码率/VBV2 锁、无损追加 64 项 NTSC/PAL MOV 菜单（含 6 组 4K/C4K/4K-A 400M ALL-I 与 3 组 FHD ALL-I）与不限时录制，支持热卸载与 `dram_sleep` 100% 原子还原（详见 [`docs/VPATCH_OPENGATE_PITFALLS.md`](docs/VPATCH_OPENGATE_PITFALLS.md)） |
 | **`sfx.s5p`** | 可选 (`--enable-sfx`) | **28 槽原生 48 kHz 流式机身提示音管理与 DMA 安全对焦音静音**：内置纯整数 RIFF/WAV 解析与 4 KiB 流式 16.16 定点在线重采样（静音缓冲与各槽 PCM 均按需经 `api->heap_alloc()` 落入 `16 MiB` 官方动态 DRAM 堆，自身 `.bss` 仅 `5.4 KiB`），从 `A:\SFX\00.WAV..27.WAV`（回退 `DEF.WAV` / `B:\`）加载自定义 16-bit WAV（自动附加 `>= 2 KiB` 静音尾防 2× 环形 DMA 爆音），支持单槽试听、KV 持久化与一键还原 |
 | **`flash.s5p`** | 可选 | **闪光灯四合一优化**（详见 [`docs/FLASH_PLUGIN_GUIDE.md`](docs/FLASH_PLUGIN_GUIDE.md)）：TTL 延迟优化（自适应 v4.5 / 稳妥单闪 / 双闪提速）、120Hz 传感器帧率策略（FLASH120）、M 档机械高速连拍修复（MBURST v1.4）、Fn2 环境光实时预览与机内曝光参数调校，通过 `api->register_deinit()` 与 `0x0644F9BE` 双保险在热卸载/关机前自动逐字节还原原厂指令 |
 | **`menu_bg.s5p`** | 可选 | **官方松下菜单 `960×640` RGB565 NEON 动态背景**：挂接 `05_postboot1` 页面合成器（`0x072895F8`/`0x0728962E`），启用时按需经 `api->heap_alloc()` 申请 `1.17 MiB` 壁纸缓冲（关闭或热卸载立即归还堆内存），从 `A:\BG\01.S5B..08.S5B`（[`tools/make_bg.py`](tools/make_bg.py) 生成）加载壁纸，提供 NEON 8 像素缓存条带混合（`15~22 ms`）、半透明磨砂斑马纹（`0x111111`）、精确 `alpha=0xFE` 哨兵防重染与 4 角 LiveView 零功耗门控 + LVF/非 `960×640` 自动停用 |
+| **`wfm.s5p`** | 可选 (`--enable-wfm`) | **硬件波形图与矢量示波器（`AVIO_SetWfm`）**：共 **3 处链式 BL Hook**（`05_postboot1 @ 0x0727BEC2` 每帧调度 + `03_program @ 0x0678DA14` WFM / `0x0678D9AC` VSC 硬件透明度钩子，0 裸写 SMC、`.bss` 仅 `64 B`），内置 PB1 延迟加载自愈与冷启空框门控，直驱 Venus Engine 硬件叠加层 `0x0678DA82` 并支持 **100%/75%/50% 硬件透明度调节**（仅改透明度时自动 `AVIO_SetWfm(0,0,0,0,0)` 脉冲绕过原厂 5 参数去重；`OFF` 态原厂透传），覆盖亮度波形图与矢量示波器（LCD/EVF 圆形自适应、HDMI 精确对齐实发硬件矩形）、4 角停靠、拍照/菜单/回放自动避让、可选 OpenVG 外部 1px 边框 + IRE/十字刻度、KV 持久化与纯 RAM 热卸载/关机复原 |
+| **`cinhud.s5p`** | 可选 | **电影录制监控 HUD**：基于 `ui_register_hud()` + 1 处轻量 `0x06475E62` 心跳钩子（拍照待机空闲时暂停 2 Hz GPU 重绘省电）提供录制红框指示、多画幅辅助线（自适应 3:2 Open Gate / 4:3 变形 / 17:9 C4K / 16:9，带 `vw/vh < 64` 护栏）与**顶部状态栏**（默认顶部，可选底部；含电池电压、主板 NTC Table-B 实时温度、高温 `HOT` 告警、10h+ 录制计时与自动隐藏），`Zero-FPU` 极简 `.bss` |
+| **`dualiso.s5p`** | 可选 | **手动双原生 ISO 锁定**：基于无锁 32-bit ARMv7 `LDREX/STREX` 原子 CAS 直接操作 4B 对齐 `0x063029D0`（仅改 `[7:4]`/`[15:12]`，完整保留原厂动态低半字节 `[3:0]`/`[11:8]` 与高 16 位；`AUTO` 态零写入），在机内切换低/高双原生 ISO 增益档位并提供同时监测 `LV` (`0x08B442BA`) 与 `Rec` (`0x08B442E6`) 电路失配的 `LOW!H`/`HIGH!L` 角标告警，支持热卸载与 `dram_sleep` 无损原子还原 |
 | **`lidareye.s5p`** | 可选（不稳定测试版） | **LidarEye S5D 激光对焦解锁（不稳定测试版，待实机联调）**：链式 BL 挂接 `09_postboot5` 唯一调用点 `0x07F6163E`（`bl 0x07F60C68`），绕过 `0x07F60C80..0x07F60C96` 的 S5D 机型门禁，将 USB-C PTP `0x9416` 下的 `0x03010031`/`0x03010032` 直接转发至 `03_program @ 0x065D2710`（`cat=4, cmd=0x68/0x69`）；并可选仅重定向 `09_postboot5` 内 5 处常量池指针（`0x07F70134/07F74174/07F80768/07F80C5C/07F810A0`）至只读影子块实现零改 `eep_fix` 的 USB/PTP `DC-S5D` 型号伪装，提供实时指令计数/参数遥测与热卸载/关机全量还原 |
 | **`neontst.s5p`** | 自测专用 | Cortex-A7 4 核 VFPv4-D32 + NEONv2 寄存器保存/恢复与 `~478 KiB` 多段竞技场压力测试，写入 `A:\NEON.LOG`（实机 `15/15 PASS`） |
 

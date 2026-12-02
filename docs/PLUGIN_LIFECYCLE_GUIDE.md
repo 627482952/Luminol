@@ -56,7 +56,7 @@ flowchart LR
 
 ### 2. 核查目标地址与三层内存资源预算
 
-- 查阅唯一真相源 [`registry/s5_v29.json`](../registry/s5_v29.json)（`69` 函数符号 + `8` RAM 变量 + `20` Hook 指纹；完整子系统地址见 [`S5_HARDWARE_AND_FIRMWARE_ARCH.md`](S5_HARDWARE_AND_FIRMWARE_ARCH.md)）。
+- 查阅唯一真相源 [`registry/s5_v29.json`](../registry/s5_v29.json)（`71` 函数符号 + `10` RAM 变量 + `21` Hook 指纹；完整子系统地址见 [`S5_HARDWARE_AND_FIRMWARE_ARCH.md`](S5_HARDWARE_AND_FIRMWARE_ARCH.md)）。
 - **Hook 双硬红线**：不得落入 **49 个运行时保护区**（47 固件保护区 + `0x070F8000` Safe-Updater v2.1 `5,224 B` + `0x070FA000` Stage-1 Loader，命中返 `-2`）；`hook_inline()` 目标前 4B 序言不得含 PC 相对加载/分支/`IT` 块（命中返 `-5`，请改对其调用点用 `hook_bl()`）。
 - **三层内存资源预算（代码与大数据彻底分离）**：
   - **Tier 0 — 3 段可合并插件竞技场（`1,012 KiB`，仅放代码与小型静态状态）**：`Arena 0 (392K @ 0x07205000)` + `Arena 1 (512K @ 0x07140000)` + `Arena 2 (108K @ 0x070DD000)`，采用 **Best-Fit + 卸载立即合并空闲段** 分配器（支持任意顺序热卸载且零中段空洞泄漏），上限 `16` 个并发插件；单 `.s5p` 链接上限 `384 KiB`（单包 DevLink 热推送上限 `256 KiB - 32 B`），推荐单插件 `.bss <= 64 KiB`（超出构建会发出优化警告）。
@@ -247,7 +247,7 @@ int s5_plugin_init(const S5CoreApi *api) {
 # 日常插件迭代：重编 S5_DK.BIN + 全部 plugins/*.c -> out/mods/*.s5p + 静态安全审计
 python3 tools/build_devkit.py --mod-only
 
-# 构建并跑全部 L2 + L3 QEMU 自动化测试（7 套件详解见 TESTING_AND_QEMU_GUIDE.md）
+# 构建并跑全部 L2 + L3 QEMU 自动化测试（14 套件详解见 TESTING_AND_QEMU_GUIDE.md）
 python3 tools/build_devkit.py --mod-only --all-tests
 ```
 
@@ -286,10 +286,13 @@ SD 卡根目录 (A:\ 或 B:\)
 ├── S5_DK.LOG              # 核心启动自检日志
 └── MODS\
     ├── LIST.TXT           # 严格显式启用清单（行序 = init 序 = Hook 链序 = UI 序）
-    ├── lut17.s5p          # 默认启用：17³/33³ 直出 JPEG LUT + 实时监看同步 + 时间水印
-    ├── v_patch.s5p        # 默认启用：视频不限时 + 6K OG/5.9K/400M ALL-I 原地解锁
+    ├── lut17.s5p          # 默认启用：17³/33³ 直出 JPEG LUT（pri=222 3核SMP + 交错NEON + 黑白快路径）+ 实时监看 + 时间水印
+    ├── v_patch.s5p        # 默认启用：融合版视频解锁（6 处 Hook + 零 Hook 0x067E6DD8 格式表直写，默认 200M 原厂 / 可选 250M/265M）
     ├── sfx.s5p            # 可选（deploy_sd.py sync-mods --enable-sfx）：28 槽 48 kHz 提示音
     ├── menu_bg.s5p        # 可选：官方松下深色菜单 960x640 NEON 自定义壁纸
+    ├── wfm.s5p            # 可选（deploy_sd.py sync-mods --enable-wfm）：硬件波形图与矢量示波器（3 处 Hook，含硬件透明度）
+    ├── cinhud.s5p         # 可选：电影录制红框 + 顶部状态栏（默认顶部，可选底部）与 NTC 温度 HUD
+    ├── dualiso.s5p        # 可选：机内手动双原生 ISO 档位锁定（32-bit 原子 CAS）
     ├── neontst.s5p        # 可选自检（默认注释）：SMP + NEON 硬件自检
     └── my_mod.s5p         # 只有显式写入 LIST.TXT 且满足 8.3 才会加载！
 ```
