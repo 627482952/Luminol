@@ -104,10 +104,8 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install ARMv7 bare-metal toolchain, host GCC & QEMU
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc gcc-arm-none-eabi qemu-system-arm
+      - name: Install ARMv7 bare-metal toolchain, host GCC, QEMU & zip
+        uses: ./.github/actions/setup-apt-toolchain
 
       - name: Install Python dependencies
         run: |
@@ -266,11 +264,9 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install ARMv7 toolchain, host GCC & QEMU
+      - name: Install ARMv7 toolchain, host GCC, QEMU & zip
         if: steps.fw.outputs.available == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc gcc-arm-none-eabi qemu-system-arm
+        uses: ./.github/actions/setup-apt-toolchain
 
       - name: Install Python dependencies
         if: steps.fw.outputs.available == 'true'
