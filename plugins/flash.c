@@ -974,7 +974,7 @@ static int tb_is_locked(void) {
     return 1;
 }
 
-static void tb_resend_cached_power(void) {
+static int tb_resend_cached_power(void) {
     *(volatile uint8_t *)(uintptr_t)ADDR_TB_PWR_BYTE = s_tb.cached_pwr_byte;
     const volatile uint8_t *uc = (const volatile uint8_t *)(uintptr_t)ADDR_TB_UART_CTRL;
     if (uc[1] == 2u && uc[0] != 2u) {
@@ -983,7 +983,9 @@ static void tb_resend_cached_power(void) {
         else
             ((void (*)(void))(uintptr_t)FN_TB_UART_TX_CMD03)();
         s_tb.tx_hits++;
+        return 1;
     }
+    return 0;
 }
 
 static int tb_pipeline_idle(void) {
@@ -1060,8 +1062,8 @@ static uint32_t mb_hook_overlap_skip(uint32_t r0, uint32_t r1, uint32_t r2, uint
         return 0u;
     }
     if (tb_is_locked()) {
-        tb_resend_cached_power();
-        s_tb.tx_sent_frame = 1u;
+        if (tb_resend_cached_power())
+            s_tb.tx_sent_frame = 1u;
         return 0u;
     }
     return s_next_mb[5] ? s_next_mb[5](r0, r1, r2, r3) : 0u;
@@ -1073,8 +1075,8 @@ static uint32_t mb_hook_seq_skip(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t
         return 0u;
     }
     if (tb_is_locked()) {
-        tb_resend_cached_power();
-        s_tb.tx_sent_frame = 1u;
+        if (tb_resend_cached_power())
+            s_tb.tx_sent_frame = 1u;
         return 0u;
     }
     return s_next_mb[6] ? s_next_mb[6](r0, r1, r2, r3) : 0u;
@@ -1107,21 +1109,23 @@ static uint32_t mb_hook_arm_hook(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t
             if (hss_cfg != 0u || (pwr_byte & 1u) != 0u) {
                 s_tb.last_fail = 6u; /* HSS -> stay stock */
                 tb_unlock();
-            } else if (arm_now != 0u && bact != 0u) {
-                s_tb.cached_pwr_byte = pwr_byte;
-                s_tb.cached_cap_b0   = (*(const volatile uint8_t *)(uintptr_t)(ADDR_TB_HOTSHOE + 0x12u)) & 1u;
-                s_tb.cached_sent_pwr = *(const volatile uint16_t *)(uintptr_t)ADDR_TB_DIAG_PWR;
-                s_tb.last_shot_ts    = now_ts;
-                s_tb.burst_shots     = 1u;
-                s_tb.tx_sent_frame   = 0u;
-                s_tb.last_fail       = 0u;
-                s_tb.locked          = 1u;
-                s_tb.shot1_locks++;
+            } else {
+                s_tb.last_fail = 0u;
+                if (arm_now != 0u && bact != 0u) {
+                    s_tb.cached_pwr_byte = pwr_byte;
+                    s_tb.cached_cap_b0   = (*(const volatile uint8_t *)(uintptr_t)(ADDR_TB_HOTSHOE + 0x12u)) & 1u;
+                    s_tb.cached_sent_pwr = *(const volatile uint16_t *)(uintptr_t)ADDR_TB_DIAG_PWR;
+                    s_tb.last_shot_ts    = now_ts;
+                    s_tb.burst_shots     = 1u;
+                    s_tb.tx_sent_frame   = 0u;
+                    s_tb.locked          = 1u;
+                    s_tb.shot1_locks++;
+                }
             }
         } else {
             /* Shot 2..N: reuse Shot 1 TTL power and re-arm hardware X-sync */
             if (!s_tb.tx_sent_frame)
-                tb_resend_cached_power();
+                (void)tb_resend_cached_power();
             s_tb.tx_sent_frame = 0u;
             s_tb.last_shot_ts  = now_ts;
             s_tb.burst_shots++;
@@ -1169,6 +1173,7 @@ static int burst_hooks_sync(void) {
 
     if (!need_uart) {
         tb_unlock();
+        s_tb.last_fail = 0u;
         if (s_id_ttl_uart != S5_HOOK_INVALID_ID) {
             (void)s_api->hook_remove(s_id_ttl_uart);
             s_id_ttl_uart   = S5_HOOK_INVALID_ID;
@@ -1750,6 +1755,7 @@ static void fl_set_ttl_burst(void *ctx, int32_t v) {
     int32_t en = v ? 1 : 0;
     *(int32_t *)ctx = en;
     tb_unlock();
+    s_tb.last_fail = 0u;
     int ok = burst_hooks_sync();
     if (!ok) {
         *(int32_t *)ctx = prev;
