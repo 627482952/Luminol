@@ -24,6 +24,7 @@
 #include "s5_plugin_abi.h"
 #include "s5_kv_abi.h"
 #include "s5_sdk.h"
+#include "common/s5_bits.h"
 
 #define VA_ONLINE_MANUAL_CALL   0x0685942Au
 #define VA_SOFT_KEY_CALL        0x064759C6u
@@ -98,6 +99,12 @@ static uint32_t     s_last_diag_flush_ms = 0u;
 
 static int32_t  s_loading_owner = -1;
 static uint32_t s_last_commit_ms = 0u;
+static volatile uint32_t s_ui_cb_depth = 0u;
+
+int s5_ui_is_cb_active(void) {
+    s5_dmb_sy();
+    return s_ui_cb_depth != 0u;
+}
 #ifndef S5_HOST_TEST
 static uint32_t s_poll_seq = 0u;
 static uint32_t s_last_consumed_seq = 0u;
@@ -407,6 +414,7 @@ static void ui_sync_active_content_page(int reset_list_cursor) {
         s_nav[0].scroll_top = 0u;
     }
     ui_clamp_nav_top();
+    s5_dmb_sy();
 }
 
 /* ========================= VALUE FORMATTING & HASHING ========================= */
@@ -525,6 +533,7 @@ void s5_ui_rollback_owner(int32_t owner_slot) {
         s_focus_zone = S5_UI_FOCUS_L1;
     }
     ui_clamp_nav_top();
+    s5_dmb_sy();
 }
 
 static S5UiHandle ui_alloc_page_slot(const char *title, uint32_t plugin_fourcc, int8_t parent_page, uint8_t level) {
@@ -763,6 +772,9 @@ void s5_ui_open(S5UiHandle page) {
     g_ui_state.visible = 1u;
     g_ui_diag.captured = 0u;
     s5_ui_diag_event("OPEN", (uint32_t)page, g_ui_state.gpu_ready, g_ui_state.egl_epoch);
+#ifndef S5_HOST_TEST
+    s5_ui_ensure_cjk_font();
+#endif
     ui_commit_now(1);
 }
 
@@ -784,9 +796,18 @@ void s5_ui_close(int save_cfg) {
 /* ========================= INTERACTION & NAVIGATION ========================= */
 
 static void ui_adjust_item(S5UiHandle item, int dir, int is_set) {
-    if (item < 0 || (uint32_t)item >= S5_UI_MAX_ITEMS || !s_items[item].used) return;
+    if (item < 0 || (uint32_t)item >= S5_UI_MAX_ITEMS) return;
+    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+    s5_dmb_sy();
+    if (!s_items[item].used) {
+        s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+        return;
+    }
     S5UiItemSpec *sp = &s_items[item].spec;
-    if (sp->flags & S5_UI_FLAG_DISABLED) return;
+    if (sp->flags & S5_UI_FLAG_DISABLED) {
+        s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+        return;
+    }
 
     switch (sp->kind) {
     case S5_UI_TOGGLE: {
@@ -844,9 +865,13 @@ static void ui_adjust_item(S5UiHandle item, int dir, int is_set) {
     default:
         break;
     }
+    s5_dmb_sy();
+    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
 }
 
 void s5_ui_reset_defaults(void) {
+    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+    s5_dmb_sy();
     for (uint32_t i = 0u; i < S5_UI_MAX_ITEMS; ++i) {
         if (!s_items[i].used || !s_items[i].spec.set_val) continue;
         S5UiItemSpec *sp = &s_items[i].spec;
@@ -856,6 +881,8 @@ void s5_ui_reset_defaults(void) {
         else if (sp->kind == S5_UI_INT)
             sp->set_val(sp->ctx, (int32_t)sp->int_min);
     }
+    s5_dmb_sy();
+    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
     s5_key_reset_defaults();
     g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
     s5_ui_toast("已恢复默认", 1200u);
@@ -919,15 +946,21 @@ int s5_ui_handle_key(uint32_t key) {
 
     /* 1. If control panel is closed, let active HUDs inspect the key first */
     if (!g_ui_state.visible) {
+        s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+        s5_dmb_sy();
         for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) {
             if (s_huds[h].used && s_huds[h].visible && s_huds[h].spec.on_key) {
                 if (s_huds[h].spec.on_key(s_huds[h].spec.ctx, key)) {
+                    s5_dmb_sy();
+                    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
                     g_ui_state.key_events++;
                     ui_commit_now(1);
                     return 1;
                 }
             }
         }
+        s5_dmb_sy();
+        s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
         return 0;
     }
 
@@ -1109,15 +1142,37 @@ void s5_ui_on_poll_tick(uint32_t elapsed_ms) {
         }
     }
 
-    /* 4. Active HUD periodic refresh */
-    for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) {
-        if (!s_huds[h].used || !s_huds[h].visible || s_huds[h].spec.refresh_ms == 0u)
-            continue;
-        uint32_t period = s_huds[h].spec.refresh_ms;
-        if (period < S5_UI_MIN_REFRESH_MS) period = S5_UI_MIN_REFRESH_MS;
-        if ((g_ui_state.now_ms - s_huds[h].last_check_ms) >= period) {
-            s_huds[h].last_check_ms = g_ui_state.now_ms;
-            need_redraw = 1;
+    /* 4. Active HUD periodic refresh (gated out while Luminol menu is open,
+     *    and out of Playback / Stock Menu / Dialogs on real HW) */
+    int hud_tick_ok = g_ui_state.visible ? 0 : 1;
+#ifndef S5_HOST_TEST
+    if (hud_tick_ok) {
+        uint8_t  va_m = *(const volatile uint8_t  *)(uintptr_t)0x08AA0CA7u;
+        uint16_t scr  = *(const volatile uint16_t *)(uintptr_t)0x0B392E98u;
+        if (va_m == 2u || (scr != 0u && scr != 0x1001u)) {
+            hud_tick_ok = 0;
+        } else if (scr == 0x1001u) {
+            if (*(const volatile uint8_t  *)(uintptr_t)0x0B392E90u != 0u ||
+                *(const volatile uint8_t  *)(uintptr_t)0x0B392E91u != 0u ||
+                *(const volatile uint8_t  *)(uintptr_t)0x0B392E92u != 0u ||
+                *(const volatile uint16_t *)(uintptr_t)0x0B392E94u != 0u ||
+                *(const volatile uint8_t  *)(uintptr_t)0x0B392ED3u != 0u ||
+                *(const volatile uint8_t  *)(uintptr_t)0x0B392ED4u != 0u) {
+                hud_tick_ok = 0;
+            }
+        }
+    }
+#endif
+    if (hud_tick_ok) {
+        for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) {
+            if (!s_huds[h].used || !s_huds[h].visible || s_huds[h].spec.refresh_ms == 0u)
+                continue;
+            uint32_t period = s_huds[h].spec.refresh_ms;
+            if (period < S5_UI_MIN_REFRESH_MS) period = S5_UI_MIN_REFRESH_MS;
+            if ((g_ui_state.now_ms - s_huds[h].last_check_ms) >= period) {
+                s_huds[h].last_check_ms = g_ui_state.now_ms;
+                need_redraw = 1;
+            }
         }
     }
 
@@ -1185,6 +1240,8 @@ int s5_ui_cfg_load(void) {
     }
 
     uint32_t applied = 0u;
+    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+    s5_dmb_sy();
     for (uint32_t i = 0u; i < S5_UI_MAX_ITEMS; ++i) {
         if (!s_items[i].used) continue;
         S5UiItemSpec *sp = &s_items[i].spec;
@@ -1200,6 +1257,8 @@ int s5_ui_cfg_load(void) {
             applied++;
         }
     }
+    s5_dmb_sy();
+    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
 
     applied += (uint32_t)s5_key_cfg_load();
 
@@ -1875,6 +1934,7 @@ static void ui_hook_heartbeat(void) {
     if (hw != 0u) {
         if (!s_hw_ms_init || (hw - s_last_hb_ms) >= 50u) {
             s_last_hb_ms = hw;
+            s5_ui_ensure_cjk_font();
             if (g_ui_state.visible || g_ui_state.dialog_open ||
                 s_toast_msg[0] || g_ui_state.dirty || s5_ui_has_active_huds()) {
                 s5_ui_on_poll_tick(0u);
@@ -2068,7 +2128,12 @@ static int __attribute__((used, noinline)) ui_hook_phys_gate_with_pkt(uint32_t *
 
     if (s5_key_has_active_hooks() && pkt && s_key_dispatched_seq != s_poll_seq) {
         s_key_dispatched_seq = s_poll_seq;
-        if (s5_key_dispatch_pkt(pkt)) {
+        s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+        s5_dmb_sy();
+        int key_consumed = s5_key_dispatch_pkt(pkt);
+        s5_dmb_sy();
+        s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+        if (key_consumed) {
             s_last_consumed_seq = s_poll_seq;
             s_hud_blocked_seq = s_poll_seq;
             g_ui_state.blocked_phys_events++;
@@ -2142,7 +2207,12 @@ static int ui_intercept_phys_pkt(uint32_t *pkt) {
         return 1;
     if (s5_key_has_active_hooks() && pkt && s_key_dispatched_seq != s_poll_seq) {
         s_key_dispatched_seq = s_poll_seq;
-        if (s5_key_dispatch_pkt(pkt)) {
+        s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+        s5_dmb_sy();
+        int key_consumed = s5_key_dispatch_pkt(pkt);
+        s5_dmb_sy();
+        s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+        if (key_consumed) {
             s_last_consumed_seq = s_poll_seq;
             s_hud_blocked_seq = s_poll_seq;
             g_ui_state.blocked_phys_events++;
@@ -2246,6 +2316,7 @@ void s5_ui_init(void) {
 
     s_loading_owner = -1;
     s_last_commit_ms = 0u;
+    s_ui_cb_depth = 0u;
 #ifndef S5_HOST_TEST
     s_poll_seq = 1u;
     s_last_consumed_seq = 0u;
@@ -2300,6 +2371,9 @@ void s5_ui_install_hooks(void) {
 }
 
 void s5_ui_shutdown(void) {
+#ifndef S5_HOST_TEST
+    s5_ui_render_shutdown();
+#endif
     g_ui_state.visible = 0u;
     g_ui_state.dialog_open = 0u;
     s_dialog.active = 0u;

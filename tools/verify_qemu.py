@@ -1275,10 +1275,14 @@ def main() -> None:
             va: prog_raw[va - 0x06280000:va - 0x06280000 + 4]
             for va in (0x065406A4, 0x065406CA, 0x066AE702, 0x066AE7C4, 0x066AE7DC, 0x0677A6E6, 0x06890D38)
         }
-        stock_vpatch_sites = {
+        stock_vpatch_hook_sites = {
             va: prog_raw[va - 0x06280000:va - 0x06280000 + 4]
-            for va in (0x06826102, 0x067E6DA4, 0x0646287E, 0x06693104, 0x065AF25C, 0x065A6742, 0x0656DDAA)
+            for va in (0x06826102, 0x0646287E, 0x06693104, 0x065AF25C, 0x065A6742, 0x0656DDAA)
         }
+        stock_vpatch_zerohook_sites = {
+            0x067E6DA4: prog_raw[0x067E6DA4 - 0x06280000:0x067E6DA4 - 0x06280000 + 4],
+        }
+        stock_vpatch_sites = {**stock_vpatch_hook_sites, **stock_vpatch_zerohook_sites}
 
         # Authentic DC-S5 V2.9 physical load layout (verified from 03_program.bin @ 0x06F52BB4 / 0x06F52BD4):
         # 07_postboot3 loads at Low-VA 0x07707000 and is automatically mirrored at High-VA 0x87707000 by MMU!
@@ -1389,12 +1393,17 @@ def main() -> None:
             assert all(r["name"] != "neontst.s5p" for r in led["records"])
             print("[PASS] QEMU Test 5B (Explicit LIST.TXT + Unlisted Isolation): loaded=[lut17.s5p, v_patch.s5p], neontst.s5p untouched!")
 
-            # Verify all 3 lut17 hooks are live, while headless v_patch installs 0 video function hooks!
+            # Verify all lut17 hooks & fused v_patch 6 hooks are live, while 0x067E6DA4 remains zero-hook
+            # (0x067E6DD8 format table is written directly without hooking 0x067E6DA4)!
             for va, exp_b in stock_lut17_sites.items():
                 assert g.rmem(va, 4) != exp_b, f"Expected live lut17 hook @ 0x{va:08X}!"
-            for va, exp_b in stock_vpatch_sites.items():
-                assert g.rmem(va, 4) == exp_b, f"Unexpected dynamic video hook @ 0x{va:08X}!"
-            # Verify headless v_patch runtime hot-patch @ 0x068261B6 makes 0x06826102 return 0 (unlimited)
+            for va, exp_b in stock_vpatch_hook_sites.items():
+                assert g.rmem(va, 4) != exp_b, f"Expected live fused v_patch hook @ 0x{va:08X}!"
+            for va, exp_b in stock_vpatch_zerohook_sites.items():
+                assert g.rmem(va, 4) == exp_b, f"Expected 0x{va:08X} to remain zero-hook!"
+            assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FC, "0x067E6DD8 format table not patched!"
+            # Verify fused v_patch hook @ 0x06826102 returns 0 (unlimited) while keeping 0x068261B6 stock
+            assert struct.unpack("<H", g.rmem(0x068261B6, 2))[0] == 0x4628
             _, rtl_rv = run_thumb(g, 0x06826102, 0x0A002FF0, {RET_TRAP}, h, r0=0, lr=RET_TRAP)
             assert rtl_rv == 0, f"v_patch rec_time_limit expected 0, got {rtl_rv}"
 
@@ -1407,9 +1416,10 @@ def main() -> None:
             assert g.rmem(0x0685942A, 4) == stock_om_bytes
             assert g.rmem(0x073636F2, 4) == stock_osdstr_bytes
             assert g.rmem(0x073636AC, 4) == stock_osdchr_bytes
+            assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FA, "core_shutdown failed to restore 0x067E7074!"
             for va, exp_b in {**stock_lut17_sites, **stock_vpatch_sites}.items():
                 assert g.rmem(va, 4) == exp_b, f"core_shutdown failed to restore 0x{va:08X}!"
-            print("[PASS] QEMU Test 6 (Forward Load [lut17, v_patch] + 3 lut17 Hooks / 0 Video Hooks + Atomic Restore): 100% PASS!")
+            print("[PASS] QEMU Test 6 (Forward Load [lut17, v_patch] + lut17/v_patch 6 Hooks + 0x067E6DA4 Zero-Hook + Atomic Restore): 100% PASS!")
 
         # Test 7: Reversed LIST.TXT Order [v_patch.s5p, lut17.s5p]
         sd_7 = {
@@ -1809,29 +1819,29 @@ def main() -> None:
 
             # Boot #1: Stage-1 loads S5_DK.BIN + [lut17, v_patch] via phys key poll (0x06642F5C)
             assert struct.unpack("<H", g.rmem(0x068261B6, 2))[0] == 0x4628
-            assert struct.unpack("<HH", g.rmem(0x06F15E94, 4)) == (0x00D2, 0x80D2)
-            assert struct.unpack("<H", g.rmem(0x07089624, 2))[0] == 0x00D2
             assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FA
+            for va, exp_b in stock_vpatch_sites.items():
+                assert g.rmem(va, 4) == exp_b
             run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
             assert g.rmem(0x070FC000 + 12, 1) == b"\x01", "Boot #1 failed to set env->loaded=1"
             assert g.rmem(0x0644F9BE, 4) != stock_power_off_bytes, "0x0644F9BE power-off hook not installed!"
-            assert struct.unpack("<H", g.rmem(0x068261B6, 2))[0] == 0x2000
-            assert struct.unpack("<HH", g.rmem(0x06F15E94, 4)) == (0x00ED, 0x80ED)
-            assert struct.unpack("<H", g.rmem(0x07089624, 2))[0] == 0x00ED
+            assert struct.unpack("<H", g.rmem(0x068261B6, 2))[0] == 0x4628
+            for va, exp_b in stock_vpatch_hook_sites.items():
+                assert g.rmem(va, 4) != exp_b, f"Fused v_patch hook @ 0x{va:08X} not active on Boot #1!"
+            for va, exp_b in stock_vpatch_zerohook_sites.items():
+                assert g.rmem(va, 4) == exp_b, f"0x{va:08X} must remain zero-hook on Boot #1!"
             assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FC
-            assert b"VPAT_OG anc=11/13 wr=39/79 g=110011" in sd_14.get("A:\\VPAT.LOG", b"")
+            assert b"VPAT anc=11/11 hk=6/6 fmt=13/13" in sd_14.get("A:\\VPAT.LOG", b"")
             log1 = sd_14.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
             assert "bt=00000001 po=1" in log1, f"Boot #1 S5_DK.LOG missing bt/po: {log1!r}"
             led14a = read_ledger(g, ledger_addr)
             assert led14a["records"][0]["name"] == "lut17.s5p" and led14a["records"][1]["name"] == "v_patch.s5p"
 
-            # Power Switch OFF -> camera invokes 0x0644F9BE (v_patch restores OpenGate+ALL-I writes, then core restores hooks!)
+            # Power Switch OFF -> camera invokes 0x0644F9BE (v_patch restores 6 hooks + 0x067E6DD8, then core restores hooks!)
             run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert c["power_off_dram_sleep"] == 1, "Stock 0x0644F9BE body did not run after teardown!"
             assert g.rmem(0x070FC000 + 12, 1) == b"\x00", "env->loaded was NOT cleared on power-off!"
             assert struct.unpack("<H", g.rmem(0x068261B6, 2))[0] == 0x4628
-            assert struct.unpack("<HH", g.rmem(0x06F15E94, 4)) == (0x00D2, 0x80D2)
-            assert struct.unpack("<H", g.rmem(0x07089624, 2))[0] == 0x00D2
             assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FA
             assert g.rmem(0x0644F9BE, 4) == stock_power_off_bytes
             assert g.rmem(0x06642F5C, 4) == stock_phys_gate_bl

@@ -14,7 +14,9 @@
  *   - Zero FPU/VFP instructions in Core, zero malloc, zero per-frame GPU handle leaks
  */
 #include "s5_ui_abi.h"
+#include "s5_heap_abi.h"
 #include "s5_sdk.h"
+#include "common/s5_bits.h"
 
 /* Khronos OpenVG 1.1 / EGL 1.4 hardware-verified constants (0x064DC988 / 0x064C3952) */
 #define EGL_SUCCESS            0x3000u
@@ -68,11 +70,38 @@
 #define F32_1_5                0x3FC00000u
 #define F32_2_0                0x40000000u
 
-/* Official Panasonic V2.90 FDL Vector Font Engine (05_postboot1) */
+/* Official Panasonic V2.90 FDL Vector Font Engine (05_postboot1)
+ * Verified from 05_postboot1.bin @ 0x07281F14..0x072822F2 & 0x072F52D6:
+ *   - 0x0B14BF44: FDL engine handle (0x072A9522), 10 font slots, 384 KiB pool @ 0x0ABC366C
+ *   - 0x0B14BF4C: Active mode-1 FDL font context used by 0x072A061C (text_create_path)
+ *   - 0x0B14BF50: Active stock font bank ID (0=Base/EN/EU, 1=JA, 2=SC, 3=TC, 4=KR, 5..7=other)
+ *   - 0x06F4968C: Stock FDL RTOS semaphore ID (0x00000138)
+ *   - Base font (Bank 0): 0x073D7BA4 (0x0005AB81 B, 2,411 glyphs: ASCII + symbols)
+ *   - SC font   (Bank 2): [20] osdover NAND 0x4138B4EC (= 0x0F12B4EC + 0x32260000),
+ *                         0x000FDAE4 B (21,107 glyphs: 100% Unicode CJK U+4E00..U+9FA5).
+ *     Read 512B-sector-aligned from 0x4138B400 (len 0x000FDC00, hdr @ +0xEC) so 0x068098B2
+ *     takes its pure aligned multi-sector DMA path with zero unaligned CPU head/tail copies! */
+#define S5_FDL_ENGINE_PTR_VA   0x0B14BF44u
+#define S5_FDL_CTX8_PTR_VA     0x0B14BF48u
 #define S5_FDL_CTX_PTR_VA      0x0B14BF4Cu
+#define S5_FDL_BANK_ID_VA      0x0B14BF50u
+#define S5_FDL_SEM_ID_VA       0x06F4968Cu
 #define S5_FDL_ENTRY_VA        0x072A09B6u
-#define S5_FDL_SIZE_MAIN       26u  /* Style 0: Header / list labels & values */
-#define S5_FDL_SIZE_SUB        20u  /* Style 1: Sub-captions / toast / hints */
+#define S5_FDL_OPEN_ENTRY_VA   0x072A50BAu
+#define S5_FDL_CLOSE_ENTRY_VA  0x072A5206u
+#define S5_FDL_BANK_SC         2u
+#define S5_FDL_BASE_FONT_VA    0x073D7BA4u
+#define S5_FDL_BASE_FONT_SIZE  0x0005AB81u
+#define S5_FDL_SC_NAND_ALIGN   0x4138B400u
+#define S5_FDL_SC_HDR_OFF      0x000000ECu
+#define S5_FDL_SC_FONT_SIZE    0x000FDAE4u
+#define S5_FDL_SC_READ_SIZE          0x000FDC00u
+#define S5_FDL_RTOS_SYSTIM_VA        0x08AB6394u /* Real-HW 1,000 Hz 1 ms monotonic SYSTIM counter */
+#define S5_FDL_CLOSE_WAIT_STEP_MS    2u
+#define S5_FDL_CLOSE_WAIT_MAX_ITERS  100u        /* 200 ms bounded quiescence wait against init/render */
+#define S5_FDL_REOPEN_MAX_FAILS      6u          /* Exponential backoff cap (250ms..8000ms) */
+#define S5_FDL_SIZE_MAIN             26u         /* Style 0: Header / list labels & values */
+#define S5_FDL_SIZE_SUB              20u         /* Style 1: Sub-captions / toast / hints */
 
 /* Design Tokens (IEEE-754 float32 bit patterns — ZERO FPU/VFP!) */
 static const uint32_t C_BLACK[4]        = { F32_0_0,     F32_0_0,     F32_0_0,     F32_1_0 };
@@ -95,6 +124,33 @@ static volatile uint32_t s_render_busy = 0u;
 static int32_t           s_cur_surf_h = 640;
 static S5UiHandle        s_render_vis_ids[S5_UI_MAX_ITEMS];
 static S5UiRailView      s_render_rail;
+
+#ifndef S5_HOST_TEST
+/* Dedicated Simplified-Chinese FDL context for non-CN cameras (UK/EU/US/JP/TC/KR/AR).
+ * Keeps Panasonic's 0x0D180800 buffer, 0x0B14BF4C handle, 0x0B14BF50 bank, and UTF-16 OSD untouched!
+ * All cross-task FDL state is declared volatile and paired with s5_dmb_sy() barriers. */
+static uint8_t *volatile s_sc_font_buf                = 0;
+static uint32_t          s_sc_desc[2];
+static uint32_t          s_base_desc[2];
+static volatile uint32_t s_fdl_sc_ctx                 = 0u;
+static volatile uint32_t s_fdl_sc_engine              = 0u;
+static volatile uint32_t s_fdl_sc_ctx_hdr0            = 0u;
+static volatile uint32_t s_fdl_sc_ctx_hdr2            = 0u;
+static volatile uint32_t s_fdl_sc_closing             = 0u;
+static volatile uint32_t s_fdl_sc_zombie_ctx          = 0u;
+static volatile uint32_t s_fdl_sc_zombie_eng          = 0u;
+static volatile uint32_t s_fdl_sc_zombie_hdr0         = 0u;
+static volatile uint32_t s_fdl_sc_zombie_hdr2         = 0u;
+static volatile uint32_t s_fdl_invalidated_ctx        = 0u;
+static uint8_t *volatile s_sc_zombie_font_buf         = 0;
+static volatile uint8_t  s_sc_load_failed             = 0u;
+static volatile uint32_t s_sc_init_busy               = 0u;
+static volatile uint32_t s_fdl_draw_busy              = 0u;
+static volatile uint32_t s_sc_reopen_fail_cnt         = 0u;
+static volatile uint32_t s_sc_reopen_backoff_until_ms = 0u;
+static volatile uint32_t s_sc_reopen_skip_calls       = 0u;
+static void ui_fdl_close_sc_ctx_for_sleep(void);
+#endif
 
 /* Exact integer -> IEEE-754 float32 bit-pattern converter (ZERO VFP/FPU!) */
 static uint32_t ui_i32_to_f32(int32_t v) {
@@ -138,6 +194,7 @@ static void ui_reset_gpu_handles(void) {
 }
 
 int s5_ui_is_rendering(void) {
+    s5_dmb_sy();
     return s_render_busy ? 1 : 0;
 }
 
@@ -147,6 +204,9 @@ void s5_ui_on_egl_context_lost(uint32_t dpy, uint32_t ctx, int is_terminate) {
         g_ui_state.egl_terminate_cnt++;
         g_ui_state.egl_epoch++;
         ui_reset_gpu_handles();
+#ifndef S5_HOST_TEST
+        ui_fdl_close_sc_ctx_for_sleep();
+#endif
         s5_ui_diag_event("ETRM", dpy, old_ctx, g_ui_state.visible);
         return;
     }
@@ -306,6 +366,12 @@ static uint32_t ui_color_rgba(uint32_t color_id) {
         return 0xA2A8B2FFu; /* #A2A8B2 */
     if (color_id == S5_UI_COL_AMBER)
         return 0xF0AD14FFu; /* #F0AD14 Panasonic Amber */
+    if (color_id == S5_UI_COL_GREEN)
+        return 0x3CE07AFFu; /* #3CE07A */
+    if (color_id == S5_UI_COL_RED)
+        return 0xF53B3BFFu; /* #F53B3B */
+    if (color_id == S5_UI_COL_CYAN)
+        return 0x33E6F2FFu; /* #33E6F2 */
     return 0xF4F6F9FFu;     /* #F4F6F9 */
 }
 
@@ -322,6 +388,558 @@ static int ui_fdl_ready(void) {
     if (*(const volatile uint16_t *)(uintptr_t)S5_FDL_ENTRY_VA == 0xFFFFu)
         return 0;
     return 1;
+#endif
+}
+
+#ifndef S5_HOST_TEST
+static int ui_fdl_hdr_valid(const uint8_t *p) {
+    static const uint8_t k_magic[9] = { 'F', 'D', 'L', ' ', 'F', 'o', 'n', 't', 0u };
+    if (!p) return 0;
+    for (uint32_t i = 0u; i < 9u; ++i) {
+        if (p[i] != k_magic[i]) return 0;
+    }
+    return 1;
+}
+
+static int ui_has_non_ascii(const char *s) {
+    if (!s) return 0;
+    const uint8_t *p = (const uint8_t *)s;
+    while (*p) {
+        if (*p >= 0x80u) return 1;
+        p++;
+    }
+    return 0;
+}
+
+/* Bounded ARMv7 32-bit LDREX/STREX compare-and-swap.
+ * Earlyclobber "=&r" on st guarantees STREX Rd != Rt && Rd != Rn (ARMv7 legal encoding). */
+static int ui_atomic_cas_u32(volatile uint32_t *ptr, uint32_t expected, uint32_t desired) {
+    uint32_t cur, st;
+    s5_dmb_sy();
+    for (uint32_t tries = 0u; tries < 64u; ++tries) {
+        __asm__ volatile(
+            "ldrex %0, [%2]\n\t"
+            "cmp   %0, %3\n\t"
+            "bne   1f\n\t"
+            "strex %1, %4, [%2]\n\t"
+            "b     2f\n\t"
+            "1:\n\t"
+            "clrex\n\t"
+            "mov   %1, #1\n\t"
+            "2:\n\t"
+            : "=&r"(cur), "=&r"(st)
+            : "r"(ptr), "r"(expected), "r"(desired)
+            : "cc", "memory");
+        if (cur != expected)
+            return 0;
+        if (st == 0u) {
+            s5_dmb_sy();
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint32_t ui_fdl_now_ms(void) {
+    uint32_t hw = *(const volatile uint32_t *)(uintptr_t)S5_FDL_RTOS_SYSTIM_VA;
+    return (hw != 0u) ? hw : g_ui_state.now_ms;
+}
+
+static void ui_fdl_reset_reopen_backoff(void) {
+    s_sc_reopen_fail_cnt         = 0u;
+    s_sc_reopen_backoff_until_ms = 0u;
+    s_sc_reopen_skip_calls       = 0u;
+    s5_dmb_sy();
+}
+
+static void ui_fdl_record_reopen_fail(void) {
+    uint32_t cnt = s_sc_reopen_fail_cnt + 1u;
+    if (cnt > S5_FDL_REOPEN_MAX_FAILS)
+        cnt = S5_FDL_REOPEN_MAX_FAILS;
+    s_sc_reopen_fail_cnt = cnt;
+    /* Exponential time backoff: 250ms, 500ms, 1000ms, 2000ms, 4000ms, 8000ms */
+    uint32_t delay_ms = 125u << cnt;
+    uint32_t now = ui_fdl_now_ms();
+    if (now != 0u) {
+        uint32_t until = now + delay_ms;
+        if (until == 0u) until = 1u;
+        s_sc_reopen_backoff_until_ms = until;
+    } else {
+        s_sc_reopen_backoff_until_ms = 0u;
+    }
+    /* Call-count fallback when SYSTIM/now_ms == 0: skip 16, 32, 64, 128, 256, 512 attempts */
+    s_sc_reopen_skip_calls = 8u << cnt;
+    s5_dmb_sy();
+}
+
+static int ui_fdl_reopen_backoff_active(void) {
+    if (s_sc_reopen_fail_cnt == 0u)
+        return 0;
+    uint32_t now   = ui_fdl_now_ms();
+    uint32_t until = s_sc_reopen_backoff_until_ms;
+    if (now != 0u && until != 0u)
+        return ((int32_t)(now - until) < 0) ? 1 : 0;
+    uint32_t rem = s_sc_reopen_skip_calls;
+    if (rem > 0u) {
+        (void)ui_atomic_cas_u32(&s_sc_reopen_skip_calls, rem, rem - 1u);
+        return 1;
+    }
+    return 0;
+}
+
+static int ui_fdl_wait_render_idle(void) {
+    for (uint32_t i = 0u; i < S5_FDL_CLOSE_WAIT_MAX_ITERS; ++i) {
+        s5_dmb_sy();
+        if (s_render_busy == 0u && s_fdl_draw_busy == 0u)
+            return 1;
+        s5_yield_ms(S5_FDL_CLOSE_WAIT_STEP_MS);
+    }
+    s5_dmb_sy();
+    return (s_render_busy == 0u && s_fdl_draw_busy == 0u) ? 1 : 0;
+}
+
+static int ui_fdl_sem_lock(uint32_t *out_sem) {
+    if (out_sem) *out_sem = 0u;
+    uint32_t sem = *(const volatile uint32_t *)(uintptr_t)S5_FDL_SEM_ID_VA;
+    if (sem < 1u || sem > 0x7FFEu)
+        return 0;
+    if (s5_fw_rtos_wai_sem(sem) != 0)
+        return 0;
+    if (out_sem) *out_sem = sem;
+    return 1;
+}
+
+static void ui_fdl_sem_unlock(uint32_t sem) {
+    if (sem >= 1u && sem <= 0x7FFEu)
+        (void)s5_fw_rtos_sig_sem(sem);
+}
+
+/* Open our dedicated mode-1 SC FDL context against Panasonic's live FDL engine (pure RAM, <0.1ms).
+ * Caller MUST hold s_sc_init_busy AND the stock FDL semaphore (0x06F4968C) and ensure s_sc_font_buf != NULL. */
+static int ui_fdl_open_sc_ctx_locked(uint32_t engine) {
+    uint8_t *font_buf = s_sc_font_buf;
+    s5_dmb_sy();
+    if (!font_buf || engine == 0u)
+        return 0;
+    if (*(const volatile uint16_t *)(uintptr_t)S5_FDL_OPEN_ENTRY_VA == 0xFFFFu)
+        return 0;
+    uint32_t ctx = s5_fw_fdl_open_font_mem(engine, s_sc_desc, 1u, s_base_desc, 0);
+    if (ctx == 0u)
+        return 0;
+
+    /* Mirror exact stock mode-1 properties (05_postboot1 @ 0x07282054..0x0728206E & 0x07282286..0x072822E2) */
+    static const uint8_t k_props[8] = { 0u, 1u, 2u, 4u, 5u, 0x32u, 0x3Cu, 0x2Bu };
+    static const uint8_t k_vals[8]  = { 0u, 0x18u, 0x18u, 0u, 0u, 0u, 0u, 1u };
+    for (uint32_t i = 0u; i < 8u; ++i)
+        (void)s5_fw_fdl_set_prop(ctx, (uint32_t)k_props[i], (uint32_t)k_vals[i], 0u);
+
+    /* Snapshot live FDL context header words (verified at 0x072A5224 / 0x072A523C) and publish
+     * s_fdl_sc_engine BEFORE s_fdl_sc_ctx with full barrier so readers observing ctx != 0
+     * are guaranteed to observe the matching engine and initialized properties. */
+    s_fdl_invalidated_ctx = 0u;
+    s_fdl_sc_ctx_hdr0     = ((ctx & 3u) == 0u) ? *(const volatile uint32_t *)(uintptr_t)ctx : 0u;
+    s_fdl_sc_ctx_hdr2     = ((ctx & 3u) == 0u) ? *(const volatile uint32_t *)(uintptr_t)(ctx + 8u) : 0u;
+    s_fdl_sc_engine       = engine;
+    s5_dmb_sy();
+    s_fdl_sc_ctx          = ctx;
+    s5_dmb_sy();
+    return 1;
+}
+
+/* Reap deferred zombie FDL context handle and/or 1 MiB font buffer retained after a prior
+ * render-busy timeout or wai_sem() failure. Caller MUST hold s_sc_init_busy == 1u. */
+static void ui_fdl_reap_zombies_locked(int wait_render) {
+    uint32_t zctx = s_fdl_sc_zombie_ctx;
+    s5_dmb_sy();
+    uint32_t zeng = s_fdl_sc_zombie_eng;
+    if (zctx != 0u) {
+        uint32_t live_eng  = *(const volatile uint32_t *)(uintptr_t)S5_FDL_ENGINE_PTR_VA;
+        uint32_t live_ctx8 = *(const volatile uint32_t *)(uintptr_t)S5_FDL_CTX8_PTR_VA;
+        uint32_t live_ctx1 = *(const volatile uint32_t *)(uintptr_t)S5_FDL_CTX_PTR_VA;
+        uint32_t zhdr0     = s_fdl_sc_zombie_hdr0;
+        uint32_t zhdr2     = s_fdl_sc_zombie_hdr2;
+        int still_valid = (zeng != 0u && live_eng == zeng &&
+                           zctx != live_ctx8 && zctx != live_ctx1 &&
+                           (zctx & 3u) == 0u && zhdr0 != 0u &&
+                           *(const volatile uint32_t *)(uintptr_t)zctx == zhdr0 &&
+                           *(const volatile uint32_t *)(uintptr_t)(zctx + 8u) == zhdr2);
+        if (!still_valid) {
+            /* Engine was torn down/rebuilt or zctx was already reclaimed by stock FDL_Deinit */
+            s_fdl_sc_zombie_ctx  = 0u;
+            s_fdl_sc_zombie_eng  = 0u;
+            s_fdl_sc_zombie_hdr0 = 0u;
+            s_fdl_sc_zombie_hdr2 = 0u;
+            s5_dmb_sy();
+        } else {
+            int idle = wait_render ? ui_fdl_wait_render_idle()
+                                   : (s_render_busy == 0u && s_fdl_draw_busy == 0u);
+            if (idle && *(const volatile uint16_t *)(uintptr_t)S5_FDL_CLOSE_ENTRY_VA != 0xFFFFu) {
+                uint32_t sem = 0u;
+                if (ui_fdl_sem_lock(&sem)) {
+                    if (*(const volatile uint32_t *)(uintptr_t)S5_FDL_ENGINE_PTR_VA == zeng &&
+                        zctx != *(const volatile uint32_t *)(uintptr_t)S5_FDL_CTX8_PTR_VA &&
+                        zctx != *(const volatile uint32_t *)(uintptr_t)S5_FDL_CTX_PTR_VA &&
+                        *(const volatile uint32_t *)(uintptr_t)zctx == zhdr0 &&
+                        *(const volatile uint32_t *)(uintptr_t)(zctx + 8u) == zhdr2) {
+                        (void)s5_fw_fdl_close_font(zctx);
+                        s5_ui_diag_event("FDLZ", zeng, zctx, 1u);
+                    }
+                    ui_fdl_sem_unlock(sem);
+                    s_fdl_sc_zombie_ctx  = 0u;
+                    s_fdl_sc_zombie_eng  = 0u;
+                    s_fdl_sc_zombie_hdr0 = 0u;
+                    s_fdl_sc_zombie_hdr2 = 0u;
+                    s5_dmb_sy();
+                }
+            }
+        }
+    }
+
+    uint8_t *zbuf = s_sc_zombie_font_buf;
+    s5_dmb_sy();
+    uint32_t inv_ctx = s_fdl_invalidated_ctx;
+    int inv_in_slot = (inv_ctx != 0u &&
+                       *(const volatile uint32_t *)(uintptr_t)S5_FDL_CTX_PTR_VA == inv_ctx);
+    if (zbuf != 0 && s_fdl_sc_ctx == 0u && s_fdl_sc_zombie_ctx == 0u && !inv_in_slot) {
+        int idle = wait_render ? ui_fdl_wait_render_idle()
+                               : (s_render_busy == 0u && s_fdl_draw_busy == 0u);
+        if (idle) {
+            s_sc_zombie_font_buf = 0;
+            s5_dmb_sy();
+            s5_heap_free(zbuf);
+            s5_ui_diag_event("FDLZ", (uint32_t)(uintptr_t)zbuf, 0u, 2u);
+        }
+    }
+}
+
+/* Free s_sc_font_buf safely; caller MUST hold s_sc_init_busy == 1 and have s_fdl_sc_ctx == 0.
+ * If render is still busy after bounded wait (or a zombie/invalidated ctx still references it),
+ * retain pointer in s_sc_zombie_font_buf for deferred cleanup so the 1 MiB buffer never leaks. */
+static void ui_fdl_free_font_buf_locked(void) {
+    uint8_t *buf = s_sc_font_buf;
+    if (!buf)
+        return;
+    s_sc_font_buf = 0;
+    s_sc_desc[0]  = 0u;
+    s_sc_desc[1]  = 0u;
+    s5_dmb_sy();
+    uint32_t inv_ctx = s_fdl_invalidated_ctx;
+    int inv_in_slot = (inv_ctx != 0u &&
+                       *(const volatile uint32_t *)(uintptr_t)S5_FDL_CTX_PTR_VA == inv_ctx);
+    if (s_fdl_sc_zombie_ctx == 0u && !inv_in_slot && ui_fdl_wait_render_idle()) {
+        s5_heap_free(buf);
+    } else {
+        s_sc_zombie_font_buf = buf;
+        s5_dmb_sy();
+        s5_ui_diag_event("FDLT", 3u, (uint32_t)(uintptr_t)buf, 0u);
+    }
+}
+
+/* Concurrency-safe close of s_fdl_sc_ctx (used by eglTerminate AND bank==2 SC language switch).
+ * Serializes against BOTH s_sc_init_busy and s_render_busy/s_fdl_draw_busy with bounded waits.
+ * On render-busy timeout or wai_sem() failure, retains the handle in s_fdl_sc_zombie_ctx for
+ * deferred cleanup (zero handle leak and zero use-after-free). */
+static void ui_fdl_close_sc_ctx_for_sleep(void) {
+    /* 1. Serialize against in-flight init/reopen via bounded wait on s_sc_init_busy */
+    int got_init_lock = 0;
+    for (uint32_t i = 0u; i < S5_FDL_CLOSE_WAIT_MAX_ITERS; ++i) {
+        if (__sync_lock_test_and_set(&s_sc_init_busy, 1u) == 0u) {
+            got_init_lock = 1;
+            break;
+        }
+        s5_yield_ms(S5_FDL_CLOSE_WAIT_STEP_MS);
+    }
+    if (!got_init_lock) {
+        /* s_fdl_sc_ctx remains intact for next close / heartbeat cleanup */
+        s5_ui_diag_event("FDLT", 1u, s_sc_init_busy, s_render_busy);
+        return;
+    }
+    s5_dmb_sy();
+
+    /* Reap any prior deferred zombie before closing the active context */
+    ui_fdl_reap_zombies_locked(1);
+
+    /* 2. Block new renders from grabbing s_fdl_sc_ctx via s_fdl_sc_closing WITHOUT discarding
+     *    the handle yet (allows an in-flight draw to invalidate s_fdl_sc_ctx if stock closed it!). */
+    uint32_t ctx = s_fdl_sc_ctx;
+    s5_dmb_sy();
+    uint32_t eng  = s_fdl_sc_engine;
+    uint32_t hdr0 = s_fdl_sc_ctx_hdr0;
+    uint32_t hdr2 = s_fdl_sc_ctx_hdr2;
+    ui_fdl_reset_reopen_backoff();
+
+    if (ctx == 0u) {
+        s_fdl_sc_engine   = 0u;
+        s_fdl_sc_ctx_hdr0 = 0u;
+        s_fdl_sc_ctx_hdr2 = 0u;
+        s5_dmb_sy();
+        __sync_lock_release(&s_sc_init_busy);
+        return;
+    }
+
+    s_fdl_sc_closing = 1u;
+    s5_dmb_sy();
+
+    /* 3. Drain any active render / FDL text draw BEFORE closing ctx (deadlock-free:
+     *    render only uses non-blocking TAS on s_sc_init_busy and we do not hold sem yet) */
+    int idle = ui_fdl_wait_render_idle();
+
+    /* Re-read s_fdl_sc_ctx after draining: an in-flight draw may have detected stock closing it! */
+    ctx = s_fdl_sc_ctx;
+    s5_dmb_sy();
+
+    if (ctx == 0u) {
+        s_fdl_sc_engine   = 0u;
+        s_fdl_sc_ctx_hdr0 = 0u;
+        s_fdl_sc_ctx_hdr2 = 0u;
+        s_fdl_sc_closing  = 0u;
+        s5_dmb_sy();
+        __sync_lock_release(&s_sc_init_busy);
+        return;
+    }
+
+    if (!idle) {
+        /* Atomically claim ctx from s_fdl_sc_ctx (CAS ctx -> 0) BEFORE publishing it as a zombie!
+         * Paired with Dekker check against s_fdl_invalidated_ctx so an in-flight draw that saw
+         * stock close ctx can NEVER have its invalidated handle republished into s_fdl_sc_zombie_ctx! */
+        if (ui_atomic_cas_u32(&s_fdl_sc_ctx, ctx, 0u)) {
+            s_fdl_sc_engine      = 0u;
+            s_fdl_sc_ctx_hdr0    = 0u;
+            s_fdl_sc_ctx_hdr2    = 0u;
+            s_fdl_sc_zombie_eng  = eng;
+            s_fdl_sc_zombie_hdr0 = hdr0;
+            s_fdl_sc_zombie_hdr2 = hdr2;
+            s5_dmb_sy();
+            s_fdl_sc_zombie_ctx  = ctx;
+            s5_dmb_sy();
+            if (s_fdl_invalidated_ctx == ctx) {
+                if (ui_atomic_cas_u32(&s_fdl_sc_zombie_ctx, ctx, 0u)) {
+                    s_fdl_sc_zombie_eng  = 0u;
+                    s_fdl_sc_zombie_hdr0 = 0u;
+                    s_fdl_sc_zombie_hdr2 = 0u;
+                }
+            }
+        }
+        s_fdl_sc_closing = 0u;
+        s5_ui_diag_event("FDLT", 2u, ctx, eng);
+        s5_dmb_sy();
+        __sync_lock_release(&s_sc_init_busy);
+        return;
+    }
+
+    /* 4. Render is idle: atomically claim s_fdl_sc_ctx and close if still valid & not invalidated */
+    int claimed = ui_atomic_cas_u32(&s_fdl_sc_ctx, ctx, 0u);
+    s_fdl_sc_engine   = 0u;
+    s_fdl_sc_ctx_hdr0 = 0u;
+    s_fdl_sc_ctx_hdr2 = 0u;
+    s5_dmb_sy();
+
+    if (claimed && s_fdl_invalidated_ctx != ctx && eng != 0u &&
+        *(const volatile uint32_t *)(uintptr_t)S5_FDL_ENGINE_PTR_VA == eng &&
+        *(const volatile uint16_t *)(uintptr_t)S5_FDL_CLOSE_ENTRY_VA != 0xFFFFu) {
+        uint32_t sem = 0u;
+        if (ui_fdl_sem_lock(&sem)) {
+            if (*(const volatile uint32_t *)(uintptr_t)S5_FDL_ENGINE_PTR_VA == eng) {
+                (void)s5_fw_fdl_close_font(ctx);
+                s5_ui_diag_event("FDLC", eng, ctx, *(const volatile uint32_t *)(uintptr_t)S5_FDL_BANK_ID_VA);
+            }
+            ui_fdl_sem_unlock(sem);
+        } else {
+            /* wai_sem() failed: never call sig_sem() or close unlocked; retain handle for deferred reap! */
+            s_fdl_sc_zombie_eng  = eng;
+            s_fdl_sc_zombie_hdr0 = hdr0;
+            s_fdl_sc_zombie_hdr2 = hdr2;
+            s5_dmb_sy();
+            s_fdl_sc_zombie_ctx  = ctx;
+            s5_dmb_sy();
+            s5_ui_diag_event("FDLS", 1u, eng, ctx);
+        }
+    }
+
+    s_fdl_sc_closing = 0u;
+    s5_dmb_sy();
+    __sync_lock_release(&s_sc_init_busy);
+    /* Keep s_sc_font_buf resident in s5_heap so wake-from-sleep reopens in <0.1ms with 0 NAND I/O! */
+}
+#endif
+
+/* Ensure Panasonic's built-in 21,107-glyph Simplified Chinese FDL font ([20] osdover NAND) is ready
+ * on non-CN cameras (UK/EU/US/JP/TC/KR/AR). MUST be called OUTSIDE eglSwapBuffers! */
+void s5_ui_ensure_cjk_font(void) {
+#ifndef S5_HOST_TEST
+    if (*(const volatile uint16_t *)(uintptr_t)S5_FDL_ENTRY_VA == 0xFFFFu)
+        return;
+
+    /* Opportunistic deferred cleanup for any zombie handle/font buffer retained after prior timeout/sem fail */
+    s5_dmb_sy();
+    if (s_fdl_sc_zombie_ctx != 0u || s_sc_zombie_font_buf != 0) {
+        if (__sync_lock_test_and_set(&s_sc_init_busy, 1u) == 0u) {
+            s5_dmb_sy();
+            ui_fdl_reap_zombies_locked(1);
+            s5_dmb_sy();
+            __sync_lock_release(&s_sc_init_busy);
+        }
+    }
+
+    uint32_t engine    = *(const volatile uint32_t *)(uintptr_t)S5_FDL_ENGINE_PTR_VA;
+    uint32_t stock_ctx = *(const volatile uint32_t *)(uintptr_t)S5_FDL_CTX_PTR_VA;
+    if (engine == 0u || stock_ctx == 0u)
+        return;
+    uint32_t bank = *(const volatile uint32_t *)(uintptr_t)S5_FDL_BANK_ID_VA;
+    if (bank == S5_FDL_BANK_SC) {
+        /* Stock camera uses Simplified Chinese Bank 2:
+         * if an extra SC ctx was opened earlier (e.g. EN -> SC switch), close it to return the FDL pool slot! */
+        s5_dmb_sy();
+        if (s_fdl_sc_ctx != 0u || s_sc_init_busy != 0u)
+            ui_fdl_close_sc_ctx_for_sleep();
+        return;
+    }
+    if (s_sc_load_failed != 0u)
+        return;
+
+    /* Snapshot volatile FDL state once with acquire barrier (ctx -> dmb -> engine) */
+    uint32_t snap_ctx = s_fdl_sc_ctx;
+    s5_dmb_sy();
+    uint32_t snap_eng = s_fdl_sc_engine;
+    if (snap_ctx != 0u && snap_eng == engine)
+        return;
+
+    /* Respect reopen backoff when font buffer is already resident (e.g. post-sleep wake) */
+    uint8_t *snap_buf = s_sc_font_buf;
+    s5_dmb_sy();
+    if (snap_buf != 0 && ui_fdl_reopen_backoff_active())
+        return;
+
+    if (__sync_lock_test_and_set(&s_sc_init_busy, 1u) != 0u)
+        return;
+    s5_dmb_sy();
+
+    /* Reap any pending zombie before allocating a new buffer or opening a new FDL slot */
+    ui_fdl_reap_zombies_locked(1);
+    if (s_fdl_sc_zombie_ctx != 0u || s_sc_zombie_font_buf != 0 ||
+        s_sc_load_failed != 0u ||
+        *(const volatile uint32_t *)(uintptr_t)S5_FDL_BANK_ID_VA == S5_FDL_BANK_SC) {
+        s5_dmb_sy();
+        __sync_lock_release(&s_sc_init_busy);
+        return;
+    }
+
+    /* Step 1: One-time sector-aligned NAND DMA read of [20] osdover SC FDL font into Core-owned s5_heap */
+    int newly_alloc = 0;
+    uint8_t *font_buf = s_sc_font_buf;
+    s5_dmb_sy();
+    if (!font_buf) {
+        if (!ui_fdl_hdr_valid((const uint8_t *)(uintptr_t)S5_FDL_BASE_FONT_VA)) {
+            s5_dmb_sy();
+            __sync_lock_release(&s_sc_init_busy);
+            return;
+        }
+        /* Core owner (-1) prevents a failing plugin init calling s5_heap_free_owner() from freeing this! */
+        uint8_t *buf = (uint8_t *)s5_heap_alloc_for_owner(S5_FDL_SC_READ_SIZE, 64u, -1);
+        if (!buf) {
+            s5_dmb_sy();
+            __sync_lock_release(&s_sc_init_busy);
+            return;
+        }
+        s5_dcache_clean_inv((uint32_t)(uintptr_t)buf, S5_FDL_SC_READ_SIZE);
+        int32_t rc = s5_fw_nand_read_cached(S5_FDL_SC_NAND_ALIGN, buf, S5_FDL_SC_READ_SIZE);
+        s5_dcache_inval((uint32_t)(uintptr_t)buf, S5_FDL_SC_READ_SIZE);
+        if (rc != 0 || !ui_fdl_hdr_valid(buf + S5_FDL_SC_HDR_OFF)) {
+            s5_heap_free(buf);
+            s_sc_load_failed = 1u;
+            s5_ui_diag_event("FDLE", (uint32_t)rc, bank, engine);
+            s5_dmb_sy();
+            __sync_lock_release(&s_sc_init_busy);
+            return;
+        }
+        s_sc_desc[0]   = (uint32_t)(uintptr_t)(buf + S5_FDL_SC_HDR_OFF);
+        s_sc_desc[1]   = S5_FDL_SC_FONT_SIZE;
+        s_base_desc[0] = S5_FDL_BASE_FONT_VA;
+        s_base_desc[1] = S5_FDL_BASE_FONT_SIZE;
+        s5_dmb_sy();
+        s_sc_font_buf  = buf;
+        s5_dmb_sy();
+        newly_alloc    = 1;
+    }
+
+    /* Step 2: Open dedicated mode-1 SC context against current FDL engine (re-opens cleanly after sleep!) */
+    uint32_t cur_ctx = s_fdl_sc_ctx;
+    s5_dmb_sy();
+    uint32_t cur_eng = s_fdl_sc_engine;
+    uint32_t cur_fw_eng = *(const volatile uint32_t *)(uintptr_t)S5_FDL_ENGINE_PTR_VA;
+    if (cur_fw_eng != 0u && (cur_ctx == 0u || cur_eng != cur_fw_eng)) {
+        s_fdl_sc_ctx      = 0u;
+        s5_dmb_sy();
+        s_fdl_sc_engine   = 0u;
+        s_fdl_sc_ctx_hdr0 = 0u;
+        s_fdl_sc_ctx_hdr2 = 0u;
+        s5_dmb_sy();
+
+        uint32_t sem = 0u;
+        if (!ui_fdl_sem_lock(&sem)) {
+            /* wai_sem() failed: abort cleanly and NEVER call sig_sem()! */
+            s5_ui_diag_event("FDLS", 2u, cur_fw_eng, bank);
+            if (newly_alloc)
+                ui_fdl_free_font_buf_locked();
+            else
+                ui_fdl_record_reopen_fail();
+        } else {
+            uint32_t live_eng  = *(const volatile uint32_t *)(uintptr_t)S5_FDL_ENGINE_PTR_VA;
+            uint32_t live_bank = *(const volatile uint32_t *)(uintptr_t)S5_FDL_BANK_ID_VA;
+            int ok = (live_eng != 0u && live_bank != S5_FDL_BANK_SC)
+                ? ui_fdl_open_sc_ctx_locked(live_eng) : 0;
+            uint32_t opened_ctx = s_fdl_sc_ctx;
+            ui_fdl_sem_unlock(sem);
+
+            if (ok) {
+                ui_fdl_reset_reopen_backoff();
+                s5_ui_diag_event("FDLO", live_eng, opened_ctx, live_bank);
+            } else if (live_eng != 0u && live_bank != S5_FDL_BANK_SC) {
+                if (newly_alloc) {
+                    /* Initial Step 2 open failed after allocating 1 MiB font buffer: free it immediately! */
+                    ui_fdl_free_font_buf_locked();
+                    s_sc_load_failed = 1u;
+                } else {
+                    ui_fdl_record_reopen_fail();
+                    if (s_sc_reopen_fail_cnt >= S5_FDL_REOPEN_MAX_FAILS) {
+                        ui_fdl_free_font_buf_locked();
+                        s_sc_load_failed = 1u;
+                    }
+                }
+                s5_ui_diag_event("FDLF", live_eng, live_bank, (uint32_t)newly_alloc);
+            } else if (newly_alloc && live_bank == S5_FDL_BANK_SC) {
+                ui_fdl_free_font_buf_locked();
+            }
+        }
+    }
+
+    s5_dmb_sy();
+    __sync_lock_release(&s_sc_init_busy);
+#endif
+}
+
+/* Pure-RAM teardown for dram_sleep (0x0644F9BE): ZERO RTOS semaphore, ZERO NAND I/O, ZERO FDL calls! */
+void s5_ui_render_shutdown(void) {
+#ifndef S5_HOST_TEST
+    s_fdl_sc_ctx                 = 0u;
+    s_fdl_sc_engine              = 0u;
+    s_fdl_sc_ctx_hdr0            = 0u;
+    s_fdl_sc_ctx_hdr2            = 0u;
+    s_fdl_sc_closing             = 0u;
+    s_fdl_sc_zombie_ctx          = 0u;
+    s_fdl_sc_zombie_eng          = 0u;
+    s_fdl_sc_zombie_hdr0         = 0u;
+    s_fdl_sc_zombie_hdr2         = 0u;
+    s_fdl_invalidated_ctx        = 0u;
+    s_sc_zombie_font_buf         = 0;
+    s_sc_font_buf                = 0;
+    s_sc_load_failed             = 0u;
+    s_sc_init_busy               = 0u;
+    s_fdl_draw_busy              = 0u;
+    s_sc_reopen_fail_cnt         = 0u;
+    s_sc_reopen_backoff_until_ms = 0u;
+    s_sc_reopen_skip_calls       = 0u;
+    s5_dmb_sy();
 #endif
 }
 
@@ -367,7 +985,164 @@ static void ui_draw_fdl_str(int32_t surf_h, uint32_t color_id, uint32_t style,
 
     uint8_t sz = ui_style_px(style);
     uint8_t desc[12] = { sz, sz, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+#ifndef S5_HOST_TEST
+    volatile uint32_t *const ctx_slot = (volatile uint32_t *)(uintptr_t)S5_FDL_CTX_PTR_VA;
+    uint32_t orig_ctx    = 0u;
+    uint32_t orig_ctx8   = 0u;
+    uint32_t used_sc_ctx = 0u;
+    uint32_t used_eng    = 0u;
+    uint32_t used_bank   = 0u;
+    int swapped = 0;
+    int draw_counted = 0;
+
+    if (ui_has_non_ascii(utf8)) {
+        /* Mark FDL draw active + full barrier BEFORE checking s_fdl_sc_closing / snapshotting
+         * s_fdl_sc_ctx so ui_fdl_close_sc_ctx_for_sleep() cannot close sc_ctx underneath us! */
+        s5_atomic_fetch_add_u32(&s_fdl_draw_busy, 1u);
+        s5_dmb_sy();
+        draw_counted = 1;
+
+        uint32_t eng  = *(const volatile uint32_t *)(uintptr_t)S5_FDL_ENGINE_PTR_VA;
+        uint32_t bank = *(const volatile uint32_t *)(uintptr_t)S5_FDL_BANK_ID_VA;
+        if (eng != 0u && bank != S5_FDL_BANK_SC && s_fdl_sc_closing == 0u) {
+            /* Snapshot volatile FDL state once with acquire barrier (ctx -> dmb -> engine) */
+            uint32_t sc_ctx = s_fdl_sc_ctx;
+            s5_dmb_sy();
+            uint32_t sc_eng = s_fdl_sc_engine;
+            uint8_t *font_buf = s_sc_font_buf;
+            uint8_t  load_failed = s_sc_load_failed;
+
+            /* Pure-RAM instant reopen if camera woke from sleep with s_sc_font_buf still resident;
+             * gated by exponential backoff so failures never hammer eglSwapBuffers every frame. */
+            if ((sc_ctx == 0u || sc_eng != eng) &&
+                font_buf != 0 && load_failed == 0u &&
+                !ui_fdl_reopen_backoff_active()) {
+                if (__sync_lock_test_and_set(&s_sc_init_busy, 1u) == 0u) {
+                    s5_dmb_sy();
+                    /* Non-blocking zombie check: discards stale post-FDL_Deinit zombies on wake,
+                     * while refusing to open a duplicate slot if a live zombie awaits heartbeat reap. */
+                    ui_fdl_reap_zombies_locked(0);
+                    uint32_t re_ctx = s_fdl_sc_ctx;
+                    s5_dmb_sy();
+                    uint32_t re_eng = s_fdl_sc_engine;
+                    uint8_t *re_buf = s_sc_font_buf;
+                    if (s_fdl_sc_zombie_ctx == 0u && s_fdl_sc_closing == 0u &&
+                        (re_ctx == 0u || re_eng != eng) &&
+                        re_buf != 0 && s_sc_load_failed == 0u) {
+                        s_fdl_sc_ctx      = 0u;
+                        s5_dmb_sy();
+                        s_fdl_sc_engine   = 0u;
+                        s_fdl_sc_ctx_hdr0 = 0u;
+                        s_fdl_sc_ctx_hdr2 = 0u;
+                        s5_dmb_sy();
+                        uint32_t sem = 0u;
+                        if (ui_fdl_sem_lock(&sem)) {
+                            uint32_t live_eng  = *(const volatile uint32_t *)(uintptr_t)S5_FDL_ENGINE_PTR_VA;
+                            uint32_t live_bank = *(const volatile uint32_t *)(uintptr_t)S5_FDL_BANK_ID_VA;
+                            if (live_eng != 0u && live_bank != S5_FDL_BANK_SC) {
+                                if (ui_fdl_open_sc_ctx_locked(live_eng)) {
+                                    ui_fdl_reset_reopen_backoff();
+                                } else {
+                                    ui_fdl_record_reopen_fail();
+                                    s5_ui_diag_event("FDLR", live_eng, s_sc_reopen_fail_cnt, live_bank);
+                                }
+                            }
+                            ui_fdl_sem_unlock(sem);
+                        } else {
+                            ui_fdl_record_reopen_fail();
+                            s5_ui_diag_event("FDLS", 3u, eng, bank);
+                        }
+                    }
+                    s5_dmb_sy();
+                    __sync_lock_release(&s_sc_init_busy);
+
+                    /* Refresh snapshot after reopen attempt */
+                    sc_ctx = s_fdl_sc_ctx;
+                    s5_dmb_sy();
+                    sc_eng = s_fdl_sc_engine;
+                }
+            }
+
+            if (s_fdl_sc_closing == 0u && sc_ctx != 0u && sc_eng == eng) {
+                /* Serialize snapshot of (engine, ctx8, bank, ctx1) + swap against stock
+                 * FDL_SelectFontBank() / FDL_Deinit() via FDL sem 0x138 (released BEFORE
+                 * calling s5_fw_text_create_path() so zero self-deadlock!). */
+                uint32_t swap_sem = 0u;
+                if (ui_fdl_sem_lock(&swap_sem)) {
+                    uint32_t live_eng  = *(const volatile uint32_t *)(uintptr_t)S5_FDL_ENGINE_PTR_VA;
+                    uint32_t live_bank = *(const volatile uint32_t *)(uintptr_t)S5_FDL_BANK_ID_VA;
+                    uint32_t live_ctx8 = *(const volatile uint32_t *)(uintptr_t)S5_FDL_CTX8_PTR_VA;
+                    uint32_t cur       = *ctx_slot;
+                    int bail_null = (cur == 0u);
+                    if (!bail_null && live_eng == eng && live_bank == bank &&
+                        live_bank != S5_FDL_BANK_SC && cur != sc_ctx &&
+                        s_fdl_sc_closing == 0u && s_fdl_sc_ctx == sc_ctx) {
+                        if (ui_atomic_cas_u32(ctx_slot, cur, sc_ctx)) {
+                            orig_ctx    = cur;
+                            orig_ctx8   = live_ctx8;
+                            used_sc_ctx = sc_ctx;
+                            used_eng    = live_eng;
+                            used_bank   = live_bank;
+                            swapped     = 1;
+                        }
+                    }
+                    ui_fdl_sem_unlock(swap_sem);
+                    if (bail_null) {
+                        s5_dmb_sy();
+                        s5_atomic_fetch_add_u32(&s_fdl_draw_busy, 0xFFFFFFFFu);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+#endif
     uint32_t path = s5_fw_text_create_path(desc, utf8);
+#ifndef S5_HOST_TEST
+    if (swapped && orig_ctx != 0u) {
+        /* Acquire FDL sem 0x138 (already released by s5_fw_text_create_path() -> zero deadlock!)
+         * to make stock_changed check + 0x0B14BF4C CAS restore atomic with respect to stock
+         * FDL_SelectFontBank() / FDL_Deinit(). If wai_sem() fails (sem_ok == 0), NEVER run an
+         * unlocked CAS restore (would reopen the ABA window) and NEVER call sig_sem() — invalidate
+         * used_sc_ctx cleanly instead! */
+        uint32_t rest_sem = 0u;
+        int sem_ok = ui_fdl_sem_lock(&rest_sem);
+        int stock_changed = 0;
+        int cas_ok = 0;
+        if (sem_ok) {
+            s5_dmb_sy();
+            stock_changed =
+                (*(const volatile uint32_t *)(uintptr_t)S5_FDL_ENGINE_PTR_VA != used_eng) ||
+                (*(const volatile uint32_t *)(uintptr_t)S5_FDL_CTX8_PTR_VA   != orig_ctx8) ||
+                (*(const volatile uint32_t *)(uintptr_t)S5_FDL_BANK_ID_VA    != used_bank);
+            if (!stock_changed) {
+                cas_ok = ui_atomic_cas_u32(ctx_slot, used_sc_ctx, orig_ctx);
+            }
+            ui_fdl_sem_unlock(rest_sem);
+        }
+        if (!sem_ok || stock_changed || !cas_ok) {
+            /* Record invalidation BEFORE CAS-clearing active & zombie slots (Dekker-paired with
+             * ui_fdl_close_sc_ctx_for_sleep() so an invalidated handle can NEVER be republished
+             * as a zombie, reused (UAF), or double-closed!). */
+            s_fdl_invalidated_ctx = used_sc_ctx;
+            s5_dmb_sy();
+            if (ui_atomic_cas_u32(&s_fdl_sc_ctx, used_sc_ctx, 0u)) {
+                (void)ui_atomic_cas_u32(&s_fdl_sc_engine, used_eng, 0u);
+            }
+            if (ui_atomic_cas_u32(&s_fdl_sc_zombie_ctx, used_sc_ctx, 0u)) {
+                (void)ui_atomic_cas_u32(&s_fdl_sc_zombie_eng, used_eng, 0u);
+            }
+            uint32_t reason = !sem_ok ? 3u : (stock_changed ? 1u : 2u);
+            s5_ui_diag_event("FDLI", used_sc_ctx, *ctx_slot,
+                             (*(const volatile uint32_t *)(uintptr_t)S5_FDL_BANK_ID_VA << 16) |
+                             reason);
+        }
+    }
+    if (draw_counted) {
+        s5_dmb_sy();
+        s5_atomic_fetch_add_u32(&s_fdl_draw_busy, 0xFFFFFFFFu);
+    }
+#endif
     if (path == 0u)
         return;
 
@@ -447,7 +1222,10 @@ void s5_ui_gfx_fill_rrect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t r,
         ui_u8_to_f32((uint8_t)((rgba8      ) & 0xFFu)),
     };
     ui_set_solid(g_ui_state.paint_fill, col);
-    ui_draw_rrect(s_cur_surf_h, x, y, w, h, r, VG_FILL_PATH);
+    if (r <= 0)
+        ui_draw_rect(s_cur_surf_h, x, y, w, h, VG_FILL_PATH);
+    else
+        ui_draw_rrect(s_cur_surf_h, x, y, w, h, r, VG_FILL_PATH);
 }
 
 void s5_ui_gfx_draw_text(int32_t x, int32_t y, uint8_t style, uint8_t color_id, const char *utf8) {
@@ -1019,7 +1797,7 @@ out_restore:
 
 out_unlock:
 #ifndef S5_HOST_TEST
-    __asm__ volatile("dmb sy" ::: "memory");
+    s5_dmb_sy();
     __sync_lock_release(&s_render_busy);
 #else
     s_render_busy = 0u;
