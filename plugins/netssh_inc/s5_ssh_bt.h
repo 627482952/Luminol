@@ -104,6 +104,13 @@ static void s5_ssh_bt_init(const S5CoreApi *api) {
         s_ssh_bt_hdl = api->bt_register_cb(ssh_bt_on_event, 0);
 }
 
+static void s5_ssh_bt_deinit(const S5CoreApi *api) {
+    if (s_ssh_bt_hdl >= 0 && api && api->bt_unregister_cb) {
+        (void)api->bt_unregister_cb(s_ssh_bt_hdl);
+        s_ssh_bt_hdl = -1;
+    }
+}
+
 static void sb_mac(char *buf, uint32_t *pos, uint32_t cap, const uint8_t a[6]) {
     for (uint32_t i = 0u; i < 6u; ++i) {
         if (i > 0u) sb_ch(buf, pos, cap, ':');

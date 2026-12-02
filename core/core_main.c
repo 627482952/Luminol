@@ -11,6 +11,7 @@
 #include "s5_sdk.h"
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
+#include "s5_devlink.h"
 
 #define CORE_MAGIC              0x33524F43u /* "COR3" */
 #define VA_UNSAFE_PCREL_SITE    0x06832924u /* Real stock cbz r0 -> MUST reject (-5) */
@@ -86,40 +87,56 @@ static const S5CoreApi g_core_api = {
     .kv_del               = s5_kv_del,
     .kv_clear_self        = s5_kv_clear_self,
     .kv_flush             = s5_kv_flush,
-    .file_validate_83     = s5_file_validate_83,
-    .file_open            = s5_file_open,
-    .file_read            = s5_file_read,
-    .file_write           = s5_file_write,
-    .file_close           = s5_file_close,
-    .fw_sha256            = s5_fw_sha256,
-    .hw_cold_reboot       = core_cold_reboot,
-    .net_set_enabled      = s5_net_set_enabled,
-    .net_is_enabled       = s5_net_is_enabled,
-    .net_get_status       = s5_net_get_status,
-    .net_tcp_listen       = s5_net_tcp_listen,
-    .net_tcp_unlisten     = s5_net_tcp_unlisten,
-    .net_tcp_connect      = s5_net_tcp_connect,
-    .net_tcp_send         = s5_net_tcp_send,
-    .net_tcp_close        = s5_net_tcp_close,
-    .net_poll             = s5_net_poll,
-    .net_udp_open         = s5_net_udp_open,
-    .net_udp_sendto       = s5_net_udp_sendto,
-    .net_udp_close        = s5_net_udp_close,
-    .bt_set_enabled       = s5_bt_set_enabled,
-    .bt_get_status        = s5_bt_get_status,
-    .bt_register_cb       = s5_bt_register_cb,
-    .bt_unregister_cb     = s5_bt_unregister_cb,
-    .bt_hci_send          = s5_bt_hci_send,
-    .bt_scan_start        = s5_bt_scan_start,
-    .bt_scan_stop         = s5_bt_scan_stop,
-    .bt_adv_start         = s5_bt_adv_start,
-    .bt_adv_stop          = s5_bt_adv_stop,
-    .net_zc_tx_alloc      = s5_net_zc_tx_alloc,
-    .net_zc_tx_free       = s5_net_zc_tx_free,
-    .net_zc_tx_send_tcp   = s5_net_zc_tx_send_tcp,
-    .net_zc_tx_send_udp   = s5_net_zc_tx_send_udp,
-    .net_zc_rx_retain     = s5_net_zc_rx_retain,
-    .net_zc_rx_release    = s5_net_zc_rx_release,
+    .register_deinit      = s5_plugin_register_deinit,
+    .heap_alloc               = s5_heap_alloc,
+    .heap_free                = s5_heap_free,
+    .heap_get_stats           = s5_heap_get_stats,
+    .photo_register           = s5_photo_register,
+    .photo_unregister         = s5_photo_unregister,
+    .photo_set_active         = s5_photo_set_active,
+    .photo_notify_cfg_changed = s5_photo_notify_cfg_changed,
+    .photo_get_dag_stats      = s5_photo_get_dag_stats,
+    .photo_set_exif           = s5_photo_set_exif,
+    .file_open                = s5_file_open,
+    .file_read                = s5_file_stream_read,
+    .file_write               = s5_file_stream_write,
+    .file_seek                = s5_file_stream_seek,
+    .file_close               = s5_file_stream_close,
+    .dir_list                 = s5_dir_list,
+    .file_validate_83         = s5_file_validate_83,
+    .fw_sha256                = s5_fw_sha256,
+    .hw_cold_reboot           = core_cold_reboot,
+    .net_set_enabled          = s5_net_set_enabled,
+    .net_is_enabled           = s5_net_is_enabled,
+    .net_get_status           = s5_net_get_status,
+    .net_tcp_listen           = s5_net_tcp_listen,
+    .net_tcp_unlisten         = s5_net_tcp_unlisten,
+    .net_tcp_connect          = s5_net_tcp_connect,
+    .net_tcp_send             = s5_net_tcp_send,
+    .net_tcp_close            = s5_net_tcp_close,
+    .net_poll                 = s5_net_poll,
+    .net_udp_open             = s5_net_udp_open,
+    .net_udp_sendto           = s5_net_udp_sendto,
+    .net_udp_close            = s5_net_udp_close,
+    .bt_set_enabled           = s5_bt_set_enabled,
+    .bt_get_status            = s5_bt_get_status,
+    .bt_register_cb           = s5_bt_register_cb,
+    .bt_unregister_cb         = s5_bt_unregister_cb,
+    .bt_hci_send              = s5_bt_hci_send,
+    .bt_scan_start            = s5_bt_scan_start,
+    .bt_scan_stop             = s5_bt_scan_stop,
+    .bt_adv_start             = s5_bt_adv_start,
+    .bt_adv_stop              = s5_bt_adv_stop,
+    .net_zc_tx_alloc          = s5_net_zc_tx_alloc,
+    .net_zc_tx_free           = s5_net_zc_tx_free,
+    .net_zc_tx_send_tcp       = s5_net_zc_tx_send_tcp,
+    .net_zc_tx_send_udp       = s5_net_zc_tx_send_udp,
+    .net_zc_rx_retain         = s5_net_zc_rx_retain,
+    .net_zc_rx_release        = s5_net_zc_rx_release,
+    .net_udp_get_port         = s5_net_udp_get_port,
+    .net_wifi_ctrl            = s5_net_wifi_ctrl,
+    .net_send_phys            = s5_net_send_phys,
+    .bt_adv_raw               = s5_bt_adv_raw,
 };
 
 static volatile S5BootstrapEnv *s_boot_env       = 0;
@@ -140,8 +157,12 @@ static void core_hook_power_off(void) {
     if (__sync_lock_test_and_set(&s_powering_off, 1u) == 0u) {
         s5_log_str("[core] pwr_off -> unload for warm-boot reload\n");
         s5_net_shutdown();
+        s5_devlink_shutdown();
         s5_ui_shutdown();
+        s5_plugin_deinit_all();
+        s5_photo_shutdown();
         s5_hook_remove_all();
+        s5_heap_shutdown();
         s_hk_power_off = S5_HOOK_INVALID_ID;
         s_next_power_off = 0;
 
@@ -164,8 +185,12 @@ static void core_hook_power_off(void) {
 
 int core_shutdown(void) {
     s5_net_shutdown();
+    s5_devlink_shutdown();
     s5_ui_shutdown();
+    s5_plugin_deinit_all();
+    s5_photo_shutdown();
     s5_hook_remove_all();
+    s5_heap_shutdown();
     s_hk_power_off = S5_HOOK_INVALID_ID;
     s_next_power_off = 0;
     return (int)s5_hook_active_count();
@@ -177,8 +202,12 @@ static void core_cold_reboot(void) {
     s5_log_str("[core] cold_reboot requested\n");
     (void)s5_kv_flush();
     s5_net_shutdown();
+    s5_devlink_shutdown();
     s5_ui_shutdown();
+    s5_plugin_deinit_all();
+    s5_photo_shutdown();
     s5_hook_remove_all();
+    s5_heap_shutdown();
     s_hk_power_off = S5_HOOK_INVALID_ID;
     s_next_power_off = 0;
 #ifndef S5_HOST_TEST
@@ -195,7 +224,7 @@ static void core_append_str(char *buf, uint32_t *pos, uint32_t cap, const char *
 }
 
 static void core_append_hex8(char *buf, uint32_t *pos, uint32_t cap, uint32_t v) {
-    static const char HEX[16] = "0123456789ABCDEF";
+    static const char HEX[] = "0123456789ABCDEF";
     for (int sh = 28; sh >= 0 && *pos + 1u < cap; sh -= 4)
         buf[(*pos)++] = HEX[(v >> sh) & 0xFu];
     buf[*pos] = '\0';
@@ -241,6 +270,8 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     s5_hook_init();
     s5_ui_init();
     s5_kv_init(env->drive_idx);
+    s5_heap_init();
+    s5_photo_init();
     s5_net_init();
     s5_plugin_mgr_init(&g_core_api);
 
@@ -265,6 +296,9 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     /* 3. Install pure-C dynamic UI hooks (Online Manual 0x0685942A, 4-way phys key
      *    anti-penetration, soft key, poll ticker, eglSwapBuffers, & self-healing postboot1). */
     s5_ui_install_hooks();
+
+    /* 3B. Install USB-C PTP DevLink hook (09_postboot5 @ 0x07F6943E, self-healing via poll ticker). */
+    s5_devlink_init();
 
     /* 4. Install tail power-off / dram_sleep teardown hook (0x0644F9BE) so warm reboots
      *    (power switch OFF -> ON without pulling battery) cleanly unload hooks & reload SD! */

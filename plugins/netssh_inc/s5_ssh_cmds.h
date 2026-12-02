@@ -917,13 +917,13 @@ static void cmd_handle_log_file(const S5CoreApi *api, SshServer *srv, const char
     }
     uint32_t total = 0u;
     while (total < 16384u) {
-        uint32_t got = 0u;
-        if (api->file_read(fd, s_cmd_out, 512u, &got) != 0 || got == 0u) break;
+        uint32_t got = api->file_read(fd, s_cmd_out, 512u);
+        if (got == 0u) break;
         (void)ssh_send_chan_data(srv, s_cmd_out, got, 0);
         total += got;
         if (got < 512u) break;
     }
-    (void)api->file_close(fd);
+    api->file_close(fd);
     cmd_finish(srv, from_shell, 0u);
 }
 
@@ -936,28 +936,26 @@ static void cmd_handle_crc32(const S5CoreApi *api, SshServer *srv, const char *a
         cmd_finish(srv, from_shell, 1u);
         return;
     }
+    if (api->file_validate_83(path) != 0) {
+        ssh_send_chan_str(srv, "ERR open failed (check FAT32 8.3 path & SD card)\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
     uint32_t fd = 0u;
-    if (api->file_open(path, 0u, &fd) != 0) {
+    if (api->file_open(path, S5_FOPEN_READ, &fd) != 0) {
         ssh_send_chan_str(srv, "ERR open failed (check FAT32 8.3 path & SD card)\n", 1);
         cmd_finish(srv, from_shell, 1u);
         return;
     }
     uint32_t total = 0u, crc = 0u;
-    int io_err = 0;
     for (;;) {
-        uint32_t got = 0u;
-        if (api->file_read(fd, s_cmd_out, 512u, &got) != 0) { io_err = 1; break; }
+        uint32_t got = api->file_read(fd, s_cmd_out, 512u);
         if (got == 0u) break;
         crc = ssh_crc32_update(crc, (const uint8_t *)s_cmd_out, got);
         total += got;
         if (got < 512u) break;
     }
-    (void)api->file_close(fd);
-    if (io_err) {
-        ssh_send_chan_str(srv, "ERR read failed\n", 1);
-        cmd_finish(srv, from_shell, 1u);
-        return;
-    }
+    api->file_close(fd);
     uint32_t p = 0u;
     sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "crc32=0x");
     sb_hex8(s_cmd_out, &p, sizeof(s_cmd_out), crc);

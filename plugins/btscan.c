@@ -221,6 +221,22 @@ static void ui_action_clear(void *ctx) {
     s_api->ui_invalidate();
 }
 
+static void btscan_deinit(void) {
+    if (!s_api) return;
+    if (s_scan_en) {
+        (void)s_api->bt_scan_stop();
+        s_scan_en = 0;
+    }
+    if (s_adv_en) {
+        (void)s_api->bt_adv_stop();
+        s_adv_en = 0;
+    }
+    if (s_bt_hdl >= 0) {
+        (void)s_api->bt_unregister_cb(s_bt_hdl);
+        s_bt_hdl = -1;
+    }
+}
+
 __attribute__((section(".text.s5_plugin_init")))
 int s5_plugin_init(const S5CoreApi *api) {
     if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR || api->struct_size < sizeof(S5CoreApi))
@@ -228,6 +244,7 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_api = api;
     s_bt_en = 0; s_scan_en = 0; s_adv_en = 0; s_mode = S5_BT_SCAN_MODE_BLE;
     btscan_clear_devs();
+    if (api->register_deinit) (void)api->register_deinit(btscan_deinit);
 
     s_bt_hdl = api->bt_register_cb(btscan_on_event, 0);
 

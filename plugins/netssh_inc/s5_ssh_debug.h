@@ -219,9 +219,9 @@ static void dbg_handle_trace_add(const S5CoreApi *api, SshServer *srv, const cha
         }
     }
 
-    /* Prevent recursive self-hooking into DevKit Core (0x07100000..0x07267000) */
+    /* Prevent recursive self-hooking into DevKit Core & all 3 Plugin Arenas (keeps 0x070F8000..0x070FFFFF on redline guard) */
     uint32_t low = (addr >= 0x80000000u && addr < 0xC0000000u) ? (addr - 0x80000000u) : addr;
-    if (low >= S5_MOD_LOAD_ADDR && low < 0x07267000u) {
+    if ((low >= 0x070DD000u && low < 0x070F8000u) || (low >= S5_MOD_LOAD_ADDR && low < 0x07267000u)) {
         ssh_send_chan_str(srv, "ERR refusing to trace DevKit core/plugin arena (recursion guard)\n", 1);
         cmd_finish(srv, from_shell, 1u);
         return;

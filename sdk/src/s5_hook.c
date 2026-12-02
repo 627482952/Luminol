@@ -15,7 +15,12 @@
 #include "s5_sdk.h"
 
 #define TRAMP_SLOT_BYTES   32u
-#define POOL_MAX_SLOTS     64u
+#define POOL_MAX_SLOTS     128u
+
+_Static_assert(POOL_MAX_SLOTS * TRAMP_SLOT_BYTES <= S5_LOW_TRAMP_POOL_SIZE,
+               "POOL_MAX_SLOTS exceeds S5_LOW_TRAMP_POOL_SIZE");
+_Static_assert(POOL_MAX_SLOTS * TRAMP_SLOT_BYTES <= S5_HIGH_TRAMP_POOL_SIZE,
+               "POOL_MAX_SLOTS exceeds S5_HIGH_TRAMP_POOL_SIZE");
 
 typedef struct {
     uint8_t  in_use;
@@ -33,7 +38,7 @@ typedef struct {
 
 typedef struct {
     uint8_t  in_use;
-    uint8_t  reserved;
+    int8_t   owner_slot;      /* -1 = core/system, 0..15 = plugin slot */
     int16_t  site_idx;
     int16_t  prev_node;
     int16_t  next_node;
@@ -45,6 +50,8 @@ static S5HookSite s_sites[S5_HOOK_MAX_SITES];
 static S5HookNode s_nodes[S5_HOOK_MAX_NODES];
 static uint8_t    s_low_pool_used[POOL_MAX_SLOTS];
 static uint8_t    s_high_pool_used[POOL_MAX_SLOTS];
+static int32_t    s_hook_loading_owner = -1;
+static volatile uint32_t s_hook_lock   = 0u;
 
 #ifdef S5_HOST_TEST
 static uint8_t s_host_low_pool[POOL_MAX_SLOTS * TRAMP_SLOT_BYTES] __attribute__((aligned(4)));
@@ -57,6 +64,26 @@ static inline void mem_barrier(void) {
 #endif
 }
 
+static void hook_lock_acquire(void) {
+#ifndef S5_HOST_TEST
+    while (__sync_lock_test_and_set(&s_hook_lock, 1u) != 0u) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+    __asm__ volatile("dmb sy" ::: "memory");
+#else
+    (void)s_hook_lock;
+#endif
+}
+
+static void hook_lock_release(void) {
+#ifndef S5_HOST_TEST
+    __asm__ volatile("dmb sy" ::: "memory");
+    __sync_lock_release(&s_hook_lock);
+#else
+    (void)s_hook_lock;
+#endif
+}
+
 static void write_next_slot(void **slot, void *val) {
     if (!slot) return;
     *(void *volatile *)slot = val;
@@ -64,30 +91,44 @@ static void write_next_slot(void **slot, void *val) {
 }
 
 void s5_hook_init(void) {
+    s_hook_lock = 0u;
+    s_hook_loading_owner = -1;
     for (uint32_t i = 0u; i < S5_HOOK_MAX_SITES; ++i) {
         s_sites[i].in_use = 0u;
         s_sites[i].head_node = -1;
         s_sites[i].tail_node = -1;
     }
-    for (uint32_t i = 0u; i < S5_HOOK_MAX_NODES; ++i)
+    for (uint32_t i = 0u; i < S5_HOOK_MAX_NODES; ++i) {
         s_nodes[i].in_use = 0u;
+        s_nodes[i].owner_slot = -1;
+    }
     for (uint32_t i = 0u; i < POOL_MAX_SLOTS; ++i) {
         s_low_pool_used[i]  = 0u;
         s_high_pool_used[i] = 0u;
     }
 }
 
+void s5_hook_set_loading_owner(int32_t owner_slot) {
+    hook_lock_acquire();
+    s_hook_loading_owner = owner_slot;
+    hook_lock_release();
+}
+
 uint32_t s5_hook_active_count(void) {
+    hook_lock_acquire();
     uint32_t n = 0u;
     for (uint32_t i = 0u; i < S5_HOOK_MAX_NODES; ++i)
         if (s_nodes[i].in_use) n++;
+    hook_lock_release();
     return n;
 }
 
 uint32_t s5_hook_site_count(void) {
+    hook_lock_acquire();
     uint32_t n = 0u;
     for (uint32_t i = 0u; i < S5_HOOK_MAX_SITES; ++i)
         if (s_sites[i].in_use) n++;
+    hook_lock_release();
     return n;
 }
 
@@ -281,6 +322,7 @@ static int append_node_to_site(int site_idx, void *replacement, S5HookId *out_id
     int16_t old_tail = s->tail_node;
 
     n->in_use       = 1u;
+    n->owner_slot   = (int8_t)s_hook_loading_owner;
     n->site_idx     = (int16_t)site_idx;
     n->prev_node    = old_tail;
     n->next_node    = -1;
@@ -307,7 +349,7 @@ static int append_node_to_site(int site_idx, void *replacement, S5HookId *out_id
  * Public API: s5_hook_bl() & s5_hook_inline() (Chained in LIST.TXT order!)
  * ============================================================================ */
 
-int s5_hook_bl(uint32_t callsite_addr, void *replacement, S5HookId *out_id, void **next_fn_slot) {
+static int hook_bl_unlocked(uint32_t callsite_addr, void *replacement, S5HookId *out_id, void **next_fn_slot) {
     if (!replacement || !out_id || !next_fn_slot || (callsite_addr & 1u))
         return S5_HOOK_ERR_INVAL;
     if (s5_addr_is_protected(callsite_addr, 4u))
@@ -364,6 +406,7 @@ int s5_hook_bl(uint32_t callsite_addr, void *replacement, S5HookId *out_id, void
 
     S5HookNode *n = &s_nodes[nidx];
     n->in_use       = 1u;
+    n->owner_slot   = (int8_t)s_hook_loading_owner;
     n->site_idx     = (int16_t)sidx;
     n->prev_node    = -1;
     n->next_node    = -1;
@@ -383,7 +426,14 @@ int s5_hook_bl(uint32_t callsite_addr, void *replacement, S5HookId *out_id, void
     return S5_HOOK_OK;
 }
 
-int s5_hook_inline(uint32_t func_addr, void *replacement, S5HookId *out_id, void **next_fn_slot) {
+int s5_hook_bl(uint32_t callsite_addr, void *replacement, S5HookId *out_id, void **next_fn_slot) {
+    hook_lock_acquire();
+    int rc = hook_bl_unlocked(callsite_addr, replacement, out_id, next_fn_slot);
+    hook_lock_release();
+    return rc;
+}
+
+static int hook_inline_unlocked(uint32_t func_addr, void *replacement, S5HookId *out_id, void **next_fn_slot) {
     uint32_t target = func_addr & ~1u;
     if (!replacement || !out_id || !next_fn_slot || target == 0u)
         return S5_HOOK_ERR_INVAL;
@@ -480,6 +530,7 @@ int s5_hook_inline(uint32_t func_addr, void *replacement, S5HookId *out_id, void
 
     S5HookNode *n = &s_nodes[nidx];
     n->in_use       = 1u;
+    n->owner_slot   = (int8_t)s_hook_loading_owner;
     n->site_idx     = (int16_t)sidx;
     n->prev_node    = -1;
     n->next_node    = -1;
@@ -499,7 +550,14 @@ int s5_hook_inline(uint32_t func_addr, void *replacement, S5HookId *out_id, void
     return S5_HOOK_OK;
 }
 
-int s5_hook_remove(S5HookId id) {
+int s5_hook_inline(uint32_t func_addr, void *replacement, S5HookId *out_id, void **next_fn_slot) {
+    hook_lock_acquire();
+    int rc = hook_inline_unlocked(func_addr, replacement, out_id, next_fn_slot);
+    hook_lock_release();
+    return rc;
+}
+
+static int hook_remove_unlocked(S5HookId id) {
     if (id < 0 || id >= (S5HookId)S5_HOOK_MAX_NODES || !s_nodes[id].in_use)
         return S5_HOOK_ERR_INVAL;
 
@@ -544,9 +602,32 @@ int s5_hook_remove(S5HookId id) {
     return S5_HOOK_OK;
 }
 
+int s5_hook_remove(S5HookId id) {
+    hook_lock_acquire();
+    int rc = hook_remove_unlocked(id);
+    hook_lock_release();
+    return rc;
+}
+
 void s5_hook_remove_all(void) {
+    hook_lock_acquire();
     for (uint32_t i = 0u; i < S5_HOOK_MAX_NODES; ++i)
-        if (s_nodes[i].in_use) (void)s5_hook_remove((S5HookId)i);
+        if (s_nodes[i].in_use) (void)hook_remove_unlocked((S5HookId)i);
+    hook_lock_release();
+}
+
+uint32_t s5_hook_remove_owner(int32_t owner_slot) {
+    if (owner_slot < 0) return 0u;
+    hook_lock_acquire();
+    uint32_t removed = 0u;
+    for (uint32_t i = 0u; i < S5_HOOK_MAX_NODES; ++i) {
+        if (s_nodes[i].in_use && s_nodes[i].owner_slot == (int8_t)owner_slot) {
+            if (hook_remove_unlocked((S5HookId)i) == S5_HOOK_OK)
+                removed++;
+        }
+    }
+    hook_lock_release();
+    return removed;
 }
 
 #ifdef S5_HOST_TEST

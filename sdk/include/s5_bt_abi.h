@@ -47,6 +47,7 @@
 #define S5_NET_MSG_BT_HCI_TX      0x0021u /* payload: raw H4 packet (1..S5_BT_MAX_HCI_PKT) */
 #define S5_NET_MSG_BT_SCAN_CFG    0x0022u /* payload: S5BtScanCfg */
 #define S5_NET_MSG_BT_ADV_CFG     0x0023u /* payload: S5BtAdvCfg */
+#define S5_NET_MSG_BT_ADV_RAW     0x0024u /* payload: S5BtAdvRawCfg (connectable ADV_IND + ScanRsp) */
 
 /* Ring message types (Linux -> RTOS) */
 #define S5_NET_MSG_BT_STATUS      0x8020u /* payload: S5BtStatus */
@@ -78,6 +79,16 @@ typedef struct {
     char     name[S5_BT_ADV_NAME_MAX];    /* Complete Local Name (AD Type 0x09) */
     uint8_t  mfg_data[S5_BT_ADV_MFG_MAX]; /* Manufacturer Specific Data (AD Type 0xFF) */
 } S5BtAdvCfg;
+
+typedef struct {
+    uint8_t  enable;                      /* 1 = start BLE advertising, 0 = stop */
+    uint8_t  connectable;                 /* 0 = ADV_NONCONN_IND, 1 = ADV_IND (connectable) */
+    uint16_t interval_ms;                 /* e.g. 100..200 ms */
+    uint8_t  adv_len;                     /* 0..31 raw AD bytes (Flags/128-bit UUID/MfgData...) */
+    uint8_t  scan_rsp_len;                /* 0..31 raw Scan Response bytes (e.g. DeviceName) */
+    uint8_t  adv_data[31];
+    uint8_t  scan_rsp_data[31];
+} S5BtAdvRawCfg;
 
 /* Public Bluetooth status snapshot (returned by api->bt_get_status & S5_BT_EV_STATUS) */
 typedef struct {
@@ -123,6 +134,9 @@ int s5_bt_hci_send(const uint8_t *h4_pkt, uint32_t len);
 int s5_bt_scan_start(uint8_t active, uint16_t interval_ms, uint16_t window_ms, uint8_t mode);
 int s5_bt_scan_stop(void);
 int s5_bt_adv_start(const char *name, const uint8_t *mfg_data, uint8_t mfg_len, uint16_t interval_ms);
+int s5_bt_adv_raw(uint8_t connectable, uint16_t interval_ms,
+                  const uint8_t *adv_data, uint8_t adv_len,
+                  const uint8_t *scan_rsp, uint8_t scan_rsp_len);
 int s5_bt_adv_stop(void);
 
 #endif /* S5_BT_ABI_H */

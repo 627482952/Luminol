@@ -20,7 +20,7 @@ import struct
 import sys
 from pathlib import Path
 
-from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
+DEVKIT_ROOT = Path(__file__).resolve().parent.parent
 
 
 def parse_hex(v: str | int) -> int:
@@ -46,24 +46,13 @@ def decode_thumb_bl(insn_bytes: bytes, pc: int) -> int | None:
     return (pc + 4 + imm25) & 0xFFFFFFFF
 
 
-def verify_against_binaries(reg: dict, dec_dir: Path) -> tuple[bool, list[str]]:
-    md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
-    domains = reg["target"]["domains"]
-    bins: dict[str, bytes] = {}
-    for dname, dinfo in domains.items():
-        comp = dinfo.get("component")
-        if comp:
-            p = dec_dir / comp
-            if not p.is_file():
-                return False, [f"[FAIL] Missing decrypted component: {p}"]
-            bins[dname] = p.read_bytes()
-
+def verify_memory_map(reg: dict) -> tuple[bool, list[str]]:
+    """Verify all memory_map regions are mutually disjoint and disjoint from protected_regions."""
     protected = [(r["name"], parse_hex(r["lo"]), parse_hex(r["hi"])) for r in reg["protected_regions"]]
     mm = reg["target"]["memory_map"]
     lines: list[str] = []
     ok = True
 
-    # 1. Check all memory_map entries are mutually disjoint AND disjoint from 14 Ch4 protected regions
     items = [(k, parse_hex(v["addr"]), parse_hex(v["addr"]) + parse_hex(v["size"])) for k, v in mm.items()]
     for i in range(len(items)):
         n1, lo1, hi1 = items[i]
@@ -78,6 +67,26 @@ def verify_against_binaries(reg: dict, dec_dir: Path) -> tuple[bool, list[str]]:
                 lines.append(f"[FAIL] Memory '{n1}' overlaps protected Ch4 region '{pname}'!")
     if ok:
         lines.append(f"[PASS] Memory map: 0 internal overlaps, 0 overlaps with {len(protected)} protected regions")
+    return ok, lines
+
+
+def verify_against_binaries(reg: dict, dec_dir: Path) -> tuple[bool, list[str]]:
+    from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
+
+    md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
+    domains = reg["target"]["domains"]
+    bins: dict[str, bytes] = {}
+    for dname, dinfo in domains.items():
+        comp = dinfo.get("component")
+        if comp:
+            p = dec_dir / comp
+            if not p.is_file():
+                return False, [f"[FAIL] Missing decrypted component: {p}"]
+            bins[dname] = p.read_bytes()
+
+    protected = [(r["name"], parse_hex(r["lo"]), parse_hex(r["hi"])) for r in reg["protected_regions"]]
+    lines: list[str] = []
+    ok = True
 
     # 2. Verify In-Camera Safe-To-Flash Gate in S5___V29_SAFE_UPDATER's 03_program.bin (if present)
     gate_va = parse_hex(reg["target"]["safe_updater_gate_va"])
@@ -183,7 +192,7 @@ def generate_all(reg: dict, out_dir: Path) -> None:
     # 1. Linker scripts for Minimal Stage-1 Bootstrapper, Stage-2 Core Runtime & Relocatable .S5P Plugins
     write_linker_script(out_dir / "s5_loader.ld", "LOADER_CODE", mm["loader_code"]["addr"], mm["loader_code"]["size"], "ldr_soft_key_boot", ".text.ldr_soft_key_boot")
     write_linker_script(out_dir / "s5_mod.ld", "MOD_CODE", mm["mod_code"]["addr"], mm["mod_code"]["size"], "s5_devkit_main", ".text.s5_devkit_main")
-    write_linker_script(out_dir / "s5_plugin.ld", "PLUGIN_CODE", "0x00000000", "0x00040000", "s5_plugin_init", ".text.s5_plugin_init")
+    write_linker_script(out_dir / "s5_plugin.ld", "PLUGIN_CODE", "0x00000000", "0x00060000", "s5_plugin_init", ".text.s5_plugin_init")
 
     # 2. Typed ELF STT_FUNC Thumb-2 symbol bindings (.S) — prevents GNU ld ARM-BLX bug!
     asm_lines = [
@@ -300,12 +309,16 @@ def generate_all(reg: dict, out_dir: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="S5 DevKit SSOT SDK Generator & Verifier")
-    ap.add_argument("--registry", type=Path, required=True)
-    ap.add_argument("--out-dir", type=Path, required=True)
+    ap.add_argument("--registry", type=Path, default=DEVKIT_ROOT / "registry" / "s5_v29.json")
+    ap.add_argument("--out-dir", type=Path, default=DEVKIT_ROOT / "sdk" / "include" / "generated")
     ap.add_argument("--verify-dec-dir", type=Path, default=None)
     args = ap.parse_args()
 
     reg = json.loads(args.registry.read_text(encoding="utf-8"))
+    ok, mm_report = verify_memory_map(reg)
+    print("\n".join(mm_report))
+    if not ok:
+        sys.exit(1)
     if args.verify_dec_dir:
         ok, report = verify_against_binaries(reg, args.verify_dec_dir)
         print("\n".join(report))

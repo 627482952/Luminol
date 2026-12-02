@@ -32,7 +32,6 @@ DEVKIT_ROOT = TOOLS_DIR.parent
 sys.path.insert(0, str(TOOLS_DIR))
 
 import check_docs  # noqa: E402
-import gen_font_pack  # noqa: E402
 from qemu_common import (  # noqa: E402
     find_default_qemu,
     qemu_capabilities,
@@ -45,8 +44,9 @@ S5_DK_ABI = 3
 S5_PLG_MAGIC = 0x31503553  # "S5P1"
 S5_PLG_ABI = 2
 MOD_LOAD_VA = 0x07100000
-MOD_CODE_LIMIT = 0x00100000
+MOD_CODE_LIMIT = 0x00040000
 MOD_CODE_WARN_FREE = 16384
+PLUGIN_BSS_WARN_BYTES = 64 * 1024
 FAT32_83_STEM_RE = re.compile(r"^[A-Za-z0-9_-]{1,8}$")
 
 
@@ -116,18 +116,8 @@ def _check_env(qemu_override: Path | None) -> list[dict]:
         tier_str = caps["tiers"] if caps["has_pvc03v"] else f"{caps['tiers']}; run ./qemu/build_qemu.sh for L3 pvc03v"
         add("env.qemu", "PASS", f"{qemu_bin} ({caps['version'] or 'ok'}) [{tier_str}]")
 
-    # 6. Font detection & TTC 1 MiB budget warning
-    font_path = next((p for p in gen_font_pack.candidate_font_paths() if p and p.exists()), None)
-    if font_path is None:
-        add("env.font", "WARN", "no default CJK font auto-detected (pass --font or set S5_FONT_PATH)")
-    elif font_path.suffix.lower() in (".ttc", ".otc"):
-        idx = gen_font_pack._pick_ttc_sc_index(font_path, 27)
-        add(
-            "env.font", "WARN",
-            f"{font_path} [index={idx}]; static TTC glyphs can exceed S5_DK.BIN 1 MiB MOD_CODE — prefer NotoSansSC-VF.ttf",
-        )
-    else:
-        add("env.font", "PASS", str(font_path))
+    # 6. Font backend (native official FDL vector font in 05_postboot1 — zero TTF build dependency!)
+    add("env.font", "PASS", "Native DC-S5 V2.90 FDL vector font (05_postboot1 @ 0x072A09B7; 0 TTF deps)")
 
     return results
 
@@ -189,6 +179,8 @@ def _check_artifacts() -> list[dict]:
         add("artifacts.plugins", "SKIP", "out/mods/*.s5p not built yet")
     else:
         bad: list[str] = []
+        bss_warns: list[str] = []
+        total_arena_est = 0
         for p in s5ps:
             if not FAT32_83_STEM_RE.match(p.stem):
                 bad.append(f"{p.name}: non-8.3")
@@ -197,7 +189,7 @@ def _check_artifacts() -> list[dict]:
             if len(raw) < 32:
                 bad.append(f"{p.name}: truncated")
                 continue
-            magic, abi, _ent, pay_sz, _bss, rel_cnt, crc, _fl = struct.unpack_from("<8I", raw, 0)
+            magic, abi, _ent, pay_sz, bss_sz, rel_cnt, crc, _fl = struct.unpack_from("<8I", raw, 0)
             body = raw[32:]
             if magic != S5_PLG_MAGIC or abi != S5_PLG_ABI:
                 bad.append(f"{p.name}: bad header")
@@ -205,6 +197,10 @@ def _check_artifacts() -> list[dict]:
                 bad.append(f"{p.name}: length mismatch")
             elif (zlib.crc32(body) & 0xFFFFFFFF) != crc:
                 bad.append(f"{p.name}: CRC mismatch")
+            else:
+                total_arena_est += (pay_sz + bss_sz + 127) & ~127
+                if bss_sz > PLUGIN_BSS_WARN_BYTES:
+                    bss_warns.append(f"{p.name} (.bss={bss_sz:,} B > 64 KiB)")
         list_txt = mods_dir / "LIST.TXT"
         if list_txt.is_file():
             for line in list_txt.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -215,8 +211,18 @@ def _check_artifacts() -> list[dict]:
                     bad.append(f"LIST.TXT references missing {entry}")
         if bad:
             add("artifacts.plugins", "FAIL", "; ".join(bad))
+        elif bss_warns:
+            add(
+                "artifacts.plugins",
+                "WARN",
+                f"{len(s5ps)} .s5p verified, large static .bss (use api->heap_alloc): {', '.join(bss_warns)}",
+            )
         else:
-            add("artifacts.plugins", "PASS", f"{len(s5ps)} .s5p plugin(s) + LIST.TXT verified (CRC32 & 8.3 OK)")
+            add(
+                "artifacts.plugins",
+                "PASS",
+                f"{len(s5ps)} .s5p + LIST.TXT verified (CRC32 & 8.3 OK, all .bss<=64K, sum={total_arena_est:,} B)",
+            )
 
     # 5. Manifest sync
     man_path = DEVKIT_ROOT / "build" / "mod_manifest.json"

@@ -441,8 +441,9 @@ def main() -> None:
             # 2) mem_read, peek, raw binary mem_dump (2048 B bit-exact)
             r_mr, o_mr, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["mem_read 0x08D10000 32"], ssh_env, cid=2)
             assert r_mr == 0 and b"08D10000: 07 24 41" in o_mr, f"mem_read: {r_mr} {o_mr!r}"
+            ver_u16 = struct.unpack("<H", g.rmem(0x063B0000, 2))[0]
             r_pk, o_pk, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["peek 0x063B0000 16"], ssh_env, cid=3)
-            assert r_pk == 0 and b"0x0290" in o_pk, f"peek: {r_pk} {o_pk!r}"
+            assert r_pk == 0 and f"0x{ver_u16:04X}".encode() in o_pk, f"peek: {r_pk} {o_pk!r}"
             r_md, o_md, e_md = run_ssh_with_qemu_bridge(g, pump_tick, ["mem_dump 0x08D10000 2048"], ssh_env, cid=0)
             assert r_md == 0 and o_md == mem_fix, f"mem_dump mismatch: rc={r_md} len={len(o_md)} err={e_md!r}"
 
@@ -482,11 +483,11 @@ def main() -> None:
             # ------------------------------------------------------------------
             # Test 4C: Fast Remote Debug Suite (trace_add/read/del, mem_find, mem_snap/diff, watch, call, bootguard, mem_map)
             # ------------------------------------------------------------------
-            # Seed a clean 8-byte Thumb-2 test function in non-redline 03_program cave @ 0x070E0000:
+            # Seed a clean 10-byte Thumb-2 test function in non-redline 05_postboot1 tail @ 0x076E0000:
             #   push.w {r4, lr}  (2d e9 10 40)
             #   adds   r0, r0, r1 (40 18)
             #   pop.w  {r4, pc}  (bd e8 10 80)
-            test_fn_addr = 0x070E0000
+            test_fn_addr = 0x076E0000
             test_fn_code = bytes([0x2D, 0xE9, 0x10, 0x40, 0x40, 0x18, 0xBD, 0xE8, 0x10, 0x80])
             g.wmem(test_fn_addr, test_fn_code)
 

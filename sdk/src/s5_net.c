@@ -30,7 +30,8 @@ typedef struct {
 
 typedef struct {
     uint8_t       used;
-    uint8_t       pad[3];
+    uint8_t       pad;
+    uint16_t      bound_port;
     s5_net_udp_cb on_event;
     void         *ctx;
 } S5NetUdp;
@@ -423,9 +424,10 @@ int s5_net_udp_open(uint16_t local_port, uint32_t flags, s5_net_udp_cb on_event,
     }
     if (uid < 0) return S5_NET_ERR_FULL;
 
-    s_net.udps[uid].used     = 1u;
-    s_net.udps[uid].on_event = on_event;
-    s_net.udps[uid].ctx      = ctx;
+    s_net.udps[uid].used       = 1u;
+    s_net.udps[uid].bound_port = local_port;
+    s_net.udps[uid].on_event   = on_event;
+    s_net.udps[uid].ctx        = ctx;
 
     S5NetUdpOpenReq req;
     req.local_port = local_port;
@@ -458,8 +460,69 @@ int s5_net_udp_close(int32_t udp_id) {
     if (!s_net.enabled) return S5_NET_ERR_DISABLED;
     if (udp_id < 0 || (uint32_t)udp_id >= S5_NET_MAX_UDP || !s_net.udps[udp_id].used)
         return S5_NET_ERR_NOT_FOUND;
-    s_net.udps[udp_id].used = 0u;
+    s_net.udps[udp_id].used       = 0u;
+    s_net.udps[udp_id].bound_port = 0u;
     return net_tx_push(S5_NET_MSG_UDP_CLOSE, udp_id, 0, 0u);
+}
+
+uint16_t s5_net_udp_get_port(int32_t udp_id) {
+    if (!s_net.enabled || udp_id < 0 || (uint32_t)udp_id >= S5_NET_MAX_UDP || !s_net.udps[udp_id].used)
+        return 0u;
+    return s_net.udps[udp_id].bound_port;
+}
+
+int s5_net_wifi_ctrl(const S5NetWifiCtrlReq *req) {
+    if (!s_net.enabled) return S5_NET_ERR_DISABLED;
+    if (!req || req->mode > S5_NET_WIFI_MODE_AP) return S5_NET_ERR_INVAL;
+    return net_tx_push(S5_NET_MSG_WIFI_CTRL, 0, req, (uint16_t)sizeof(*req));
+}
+
+static int net_phys_range_allowed(uint32_t pa, uint32_t len) {
+    if (len == 0u || len > S5_NET_SEND_PHYS_MAX_LEN) return 0;
+    if ((pa & 31u) != 0u) return 0;
+    uint32_t end = pa + len;
+    if (end <= pa) return 0; /* 32-bit wrap */
+    /* 1. PB3 heap fallback cave (strictly after s5_net 384K SHM @ 0x87A00000..0x87A5FFFF) */
+    if (pa >= 0x87A60000u && end <= 0x87EE7000u) return 1;
+    /* 2. Bank-0 RTOS data / OSD / s5_heap / LiveView DRAM (strictly after 09_postboot5/21_osddata) */
+    if (pa >= 0x88A67000u && end <= 0xC0000000u) return 1;
+    /* 3. Bank-1 High DRAM (dram_alloc >= 0x40000000 -> phys 0xC0000000..0xFFFE0000) */
+    if (pa >= 0xC0000000u && end <= 0xFFFE0000u) return 1;
+    return 0;
+}
+
+int s5_net_send_phys(int32_t handle, const S5NetSendPhysDesc *desc) {
+    if (!s_net.enabled) return S5_NET_ERR_DISABLED;
+    if (!desc || desc->len == 0u || desc->len > S5_NET_SEND_PHYS_MAX_LEN) return S5_NET_ERR_INVAL;
+    if ((desc->phys_addr & 31u) != 0u) return S5_NET_ERR_INVAL;
+    if (desc->proto == S5_NET_ZC_PROTO_TCP) {
+        if (handle < 0 || (uint32_t)handle >= S5_NET_MAX_CONNS || !s_net.conns[handle].used)
+            return S5_NET_ERR_NOT_FOUND;
+    } else if (desc->proto == S5_NET_ZC_PROTO_UDP) {
+        if (handle < 0 || (uint32_t)handle >= S5_NET_MAX_UDP || !s_net.udps[handle].used)
+            return S5_NET_ERR_NOT_FOUND;
+        if (desc->peer_port == 0u) return S5_NET_ERR_INVAL;
+    } else {
+        return S5_NET_ERR_INVAL;
+    }
+
+    /* Normalize RTOS Low-VA Bank-0 (0x07A6../0x08A6..0x3FFF) & Bank-1 (0x4000..0x6FFF)
+     * to MN2WS0310 physical bus DRAM address (0x80000000..0xFFFE0000) for CPU3 /dev/mem.
+     * Hard-reject 0x70000000..0x7FFFFFFF (on-chip SRAM / GIC / MMIO). */
+    uint32_t raw_addr = desc->phys_addr;
+    if (raw_addr >= 0x70000000u && raw_addr < 0x80000000u) return S5_NET_ERR_INVAL;
+    uint32_t bus_pa   = (raw_addr < 0x70000000u) ? (raw_addr | 0x80000000u) : raw_addr;
+    if (!net_phys_range_allowed(bus_pa, desc->len)) return S5_NET_ERR_INVAL;
+
+#ifndef S5_HOST_TEST
+    /* Flush RTOS L1/L2 D-Cache for Bank-0 Cached Low-VA buffers before CPU3 reads DRAM */
+    if (bus_pa < 0xC0000000u)
+        s5_dcache_clean(bus_pa - 0x80000000u, desc->len);
+#endif
+    S5NetSendPhysDesc out = *desc;
+    out.phys_addr = bus_pa;
+    net_dmb();
+    return net_tx_push(S5_NET_MSG_SEND_PHYS, handle, &out, (uint16_t)sizeof(out));
 }
 
 /* ========================= PLAN A: ZERO-COPY POOL ======================== */
@@ -702,6 +765,25 @@ int s5_bt_adv_start(const char *name, const uint8_t *mfg_data, uint8_t mfg_len, 
     return net_tx_push(S5_NET_MSG_BT_ADV_CFG, 0, &cfg, (uint16_t)sizeof(cfg));
 }
 
+int s5_bt_adv_raw(uint8_t connectable, uint16_t interval_ms,
+                  const uint8_t *adv_data, uint8_t adv_len,
+                  const uint8_t *scan_rsp, uint8_t scan_rsp_len) {
+    if (!s_net.enabled) return S5_NET_ERR_DISABLED;
+    if (adv_len > 31u || scan_rsp_len > 31u) return S5_NET_ERR_INVAL;
+    if ((adv_len > 0u && !adv_data) || (scan_rsp_len > 0u && !scan_rsp)) return S5_NET_ERR_INVAL;
+    S5BtAdvRawCfg cfg;
+    uint8_t *p = (uint8_t *)&cfg;
+    for (uint32_t i = 0u; i < sizeof(cfg); ++i) p[i] = 0u;
+    cfg.enable       = 1u;
+    cfg.connectable  = connectable ? 1u : 0u;
+    cfg.interval_ms  = interval_ms ? interval_ms : 150u;
+    cfg.adv_len      = adv_len;
+    cfg.scan_rsp_len = scan_rsp_len;
+    for (uint8_t i = 0u; i < adv_len; ++i)      cfg.adv_data[i]      = adv_data[i];
+    for (uint8_t i = 0u; i < scan_rsp_len; ++i) cfg.scan_rsp_data[i] = scan_rsp[i];
+    return net_tx_push(S5_NET_MSG_BT_ADV_RAW, 0, &cfg, (uint16_t)sizeof(cfg));
+}
+
 int s5_bt_adv_stop(void) {
     if (!s_net.enabled) return S5_NET_ERR_DISABLED;
     S5BtAdvCfg cfg;
@@ -794,7 +876,15 @@ int s5_net_poll(void) {
             int32_t uid = fh.handle;
             if (uid >= 0 && (uint32_t)uid < S5_NET_MAX_UDP && s_net.udps[uid].used) {
                 int32_t rc = 0;
-                if (fh.len >= 4u) {
+                uint16_t bport = s_net.udps[uid].bound_port;
+                if (fh.len >= sizeof(S5NetUdpAck)) {
+                    S5NetUdpAck ack;
+                    const uint8_t *s = rx_tmp;
+                    uint8_t *d = (uint8_t *)&ack;
+                    for (uint32_t i = 0u; i < sizeof(ack); ++i) d[i] = s[i];
+                    rc    = ack.rc;
+                    bport = ack.bound_port;
+                } else if (fh.len >= 4u) {
                     const uint8_t *s = rx_tmp;
                     uint8_t *d = (uint8_t *)&rc;
                     for (uint32_t i = 0u; i < 4u; ++i) d[i] = s[i];
@@ -803,7 +893,27 @@ int s5_net_poll(void) {
                     s5_net_udp_cb cb = s_net.udps[uid].on_event;
                     void *ctx = s_net.udps[uid].ctx;
                     s_net.udps[uid].used = 0u;
+                    s_net.udps[uid].bound_port = 0u;
                     if (cb) cb(ctx, uid, S5_NET_EV_CLOSED, 0u, 0u, 0, 0u);
+                } else {
+                    s_net.udps[uid].bound_port = bport;
+                }
+            }
+        } else if (fh.type == S5_NET_MSG_SEND_PHYS_DONE && fh.len >= sizeof(S5NetSendPhysDone)) {
+            S5NetSendPhysDone done;
+            const uint8_t *s = rx_tmp;
+            uint8_t *d = (uint8_t *)&done;
+            for (uint32_t i = 0u; i < sizeof(done); ++i) d[i] = s[i];
+            int32_t h = fh.handle;
+            if (done.proto == S5_NET_ZC_PROTO_TCP) {
+                if (h >= 0 && (uint32_t)h < S5_NET_MAX_CONNS && s_net.conns[h].used && s_net.conns[h].on_event) {
+                    s_net.conns[h].on_event(s_net.conns[h].ctx, h, S5_NET_EV_PHYS_DONE,
+                                            (const uint8_t *)&done, (uint32_t)sizeof(done));
+                }
+            } else if (done.proto == S5_NET_ZC_PROTO_UDP) {
+                if (h >= 0 && (uint32_t)h < S5_NET_MAX_UDP && s_net.udps[h].used && s_net.udps[h].on_event) {
+                    s_net.udps[h].on_event(s_net.udps[h].ctx, h, S5_NET_EV_PHYS_DONE,
+                                           0u, 0u, (const uint8_t *)&done, (uint32_t)sizeof(done));
                 }
             }
         } else if (fh.type == S5_NET_MSG_UDP_RECV && fh.len >= sizeof(S5NetUdpDgramHdr)) {

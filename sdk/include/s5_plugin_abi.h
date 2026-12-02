@@ -5,6 +5,9 @@
 #include "s5_hook.h"
 #include "s5_ui_abi.h"
 #include "s5_kv_abi.h"
+#include "s5_heap_abi.h"
+#include "s5_photo_abi.h"
+#include "s5_fs_abi.h"
 #include "s5_net_abi.h"
 #include "s5_bt_abi.h"
 
@@ -23,11 +26,26 @@
  *     strictly match LIST.TXT line order!
  * ============================================================================ */
 
-#define S5_PLUGIN_HDR_MAGIC       0x31503553u  /* "S5P1" */
-#define S5_PLUGIN_ABI_MAJOR       2u
-#define S5_PLUGIN_ARENA_ADDR      0x07208000u
-#define S5_PLUGIN_ARENA_SIZE      0x0005F000u  /* ~380 KB RWX */
-#define S5_PLUGIN_MAX_COUNT       16u
+#define S5_PLUGIN_HDR_MAGIC        0x31503553u  /* "S5P1" */
+#define S5_PLUGIN_ABI_MAJOR        2u
+#define S5_PLUGIN_ARENA_ADDR       0x07205000u  /* Arena 0 primary: 392 KB RWX (0x07205000..0x07266FFF) */
+#define S5_PLUGIN_ARENA_SIZE       0x00062000u
+#define S5_PLUGIN_ARENA1_ADDR      0x07140000u  /* Arena 1 core-tail: 512 KB contiguous RWX (0x07140000..0x071BFFFF) */
+#define S5_PLUGIN_ARENA1_SIZE      0x00080000u
+#define S5_DEVLINK_STAGE_ADDR      0x071C0000u  /* DevLink USB RX staging buffer: 256 KB (0x071C0000..0x071FFFFF) */
+#define S5_DEVLINK_STAGE_SIZE      0x00040000u
+#define S5_PLUGIN_ARENA2_ADDR      0x070DD000u  /* Arena 2 pre-gate cave: 108 KB RWX (0x070DD000..0x070F7FFF) */
+#define S5_PLUGIN_ARENA2_SIZE      0x0001B000u
+/* Real-HW verified 07_postboot3 tail cave (0x079FC000..0x07EE6FFF, 4.92 MiB RW, 0B NAND patch) */
+#define S5_PB3_BASE_ADDR           0x07707000u  /* 07_postboot3.bin cached Low-VA load base */
+#define S5_PB3_LOAD_MAGIC          0x44414F4Cu  /* "LOAD" header magic once TID 254 loads postboot3 */
+#define S5_NET_SHM_CAVE_ADDR       0x87A00000u  /* 384 KiB cross-CPU s5_net/s5_bt SHM + Plan A ZC pool */
+#define S5_NET_SHM_CAVE_SIZE       0x00060000u
+#define S5_PB3_HEAP_FALLBACK_ADDR  0x07A60000u  /* 4.53 MiB PB3 tail cave fallback heap (after s5_net SHM) */
+#define S5_PB3_HEAP_FALLBACK_SIZE  0x00487000u
+#define S5_PLUGIN_ARENA_SEG_COUNT  3u
+#define S5_PLUGIN_ARENA_TOTAL_SIZE (S5_PLUGIN_ARENA_SIZE + S5_PLUGIN_ARENA1_SIZE + S5_PLUGIN_ARENA2_SIZE) /* 1,012 KB */
+#define S5_PLUGIN_MAX_COUNT        16u
 #define S5_PLUGIN_NAME_MAX        32u
 #define S5_PLUGIN_TRACE_MAX       64u
 
@@ -38,6 +56,17 @@
 #define S5_PLG_ERR_OOM            4u
 #define S5_PLG_ERR_RELOC          5u
 #define S5_PLG_ERR_INIT           6u
+#define S5_PLG_UNLOADED           7u
+
+/* Streaming File I/O flags & seek origins (compatible with Panasonic FS whence 1/2/4) */
+#ifndef S5_FOPEN_READ
+#define S5_FOPEN_READ    0u
+#define S5_FOPEN_WRITE   1u
+#define S5_FOPEN_MKDIR   2u
+#define S5_SEEK_SET      0u
+#define S5_SEEK_CUR      1u
+#define S5_SEEK_END      2u
+#endif
 
 /* 32-byte header at offset 0 of every *.s5p file:
  *   [S5PluginHeader (32 B)] [payload (payload_size B, 4B-aligned)] [relocs (reloc_count * 4 B)]
@@ -115,50 +144,75 @@ typedef struct {
     int         (*kv_del)(S5KvHandle h, const char *key);
     int         (*kv_clear_self)(S5KvHandle h);
     int         (*kv_flush)(void);
-    /* Streaming FAT32-8.3-checked DMA-safe Filesystem + Crypto + Cold Reboot */
-    int         (*file_validate_83)(const char *path);
-    int         (*file_open)(const char *path, uint32_t write_mode, uint32_t *out_fd);
-    int         (*file_read)(uint32_t fd, void *dst, uint32_t len, uint32_t *out_read);
-    int         (*file_write)(uint32_t fd, const void *src, uint32_t len, uint32_t *out_written);
-    int         (*file_close)(uint32_t fd);
-    void        (*fw_sha256)(const void *data, uint32_t len, uint8_t *out32);
-    void        (*hw_cold_reboot)(void);
+    /* Hot-Reload lifecycle extension (check struct_size in older ABI v2 plugins) */
+    int         (*register_deinit)(void (*deinit_fn)(void));
+    /* Managed Dynamic DRAM Heap (16 MiB official Bank-0 Cached slab + PB3 fallback; auto-reclaimed per plugin) */
+    void       *(*heap_alloc)(uint32_t size, uint32_t align);
+    void        (*heap_free)(void *ptr);
+    void        (*heap_get_stats)(S5HeapStats *out_stats);
+    /* Core Photo Processing Pipeline Service (unified CDU + 8-slot LRU + topological Still-DAG + EXIF) */
+    S5PhotoHandle (*photo_register)(const S5PhotoEffectSpec *spec);
+    int           (*photo_unregister)(S5PhotoHandle h);
+    int           (*photo_set_active)(S5PhotoHandle h, int active);
+    void          (*photo_notify_cfg_changed)(S5PhotoHandle h);
+    uint32_t      (*photo_get_dag_stats)(uint32_t *out_refcount);
+    int           (*photo_set_exif)(S5PhotoHandle h, const char *note);
+    /* Streaming Filesystem I/O + Seek (zero 16 MiB buffer copy; hardware whence mapped 1/2/4) */
+    int           (*file_open)(const char *path, uint32_t flags, uint32_t *out_fd);
+    uint32_t      (*file_read)(uint32_t fd, void *dst, uint32_t len);
+    int           (*file_write)(uint32_t fd, const void *data, uint32_t len);
+    int           (*file_seek)(uint32_t fd, int32_t offset, uint32_t whence);
+    void          (*file_close)(uint32_t fd);
+    /* Native Directory Enumeration (FAT32 + exFAT streaming via 0x065D3C72/0x065D3D62) */
+    int           (*dir_list)(const char *dir_path, s5_dir_cb cb, void *ctx);
+    /* FAT32-8.3 Validator + Native SHA-256 + Hardware Cold Reboot */
+    int           (*file_validate_83)(const char *path);
+    void          (*fw_sha256)(const void *data, uint32_t len, uint8_t *out32);
+    void          (*hw_cold_reboot)(void);
     /* General-Purpose Cross-CPU Network Layer (0 overhead when disabled) */
-    int         (*net_set_enabled)(int enable);
-    int         (*net_is_enabled)(void);
-    int         (*net_get_status)(S5NetStatus *out);
-    int         (*net_tcp_listen)(uint16_t port, s5_net_accept_cb on_accept, s5_net_event_cb on_event, void *ctx);
-    int         (*net_tcp_unlisten)(int32_t listener_id);
-    int         (*net_tcp_connect)(uint32_t ipv4_be, uint16_t port, s5_net_event_cb on_event, void *ctx);
-    int         (*net_tcp_send)(int32_t conn_id, const void *data, uint32_t len);
-    int         (*net_tcp_close)(int32_t conn_id);
-    int         (*net_poll)(void);
-    /* UDP Datagram Socket API (for KCP, live telemetry, LAN discovery, NTP, etc.) */
-    int         (*net_udp_open)(uint16_t local_port, uint32_t flags, s5_net_udp_cb on_event, void *ctx);
-    int         (*net_udp_sendto)(int32_t udp_id, uint32_t peer_ipv4_be, uint16_t peer_port,
-                                  const void *data, uint32_t len);
-    int         (*net_udp_close)(int32_t udp_id);
-    /* First-Class Cross-CPU Bluetooth Layer API (MT6630 /dev/stpbt HCI + BLE/Classic Discovery) */
-    int         (*bt_set_enabled)(int enable, uint32_t flags);
-    int         (*bt_get_status)(S5BtStatus *out);
-    int         (*bt_register_cb)(s5_bt_event_cb on_event, void *ctx);
-    int         (*bt_unregister_cb)(int32_t handle);
-    int         (*bt_hci_send)(const uint8_t *h4_pkt, uint32_t len);
-    int         (*bt_scan_start)(uint8_t active, uint16_t interval_ms, uint16_t window_ms, uint8_t mode);
-    int         (*bt_scan_stop)(void);
-    int         (*bt_adv_start)(const char *name, const uint8_t *mfg_data, uint8_t mfg_len, uint16_t interval_ms);
-    int         (*bt_adv_stop)(void);
+    int           (*net_set_enabled)(int enable);
+    int           (*net_is_enabled)(void);
+    int           (*net_get_status)(S5NetStatus *out);
+    int           (*net_tcp_listen)(uint16_t port, s5_net_accept_cb on_accept, s5_net_event_cb on_event, void *ctx);
+    int           (*net_tcp_unlisten)(int32_t listener_id);
+    int           (*net_tcp_connect)(uint32_t ipv4_be, uint16_t port, s5_net_event_cb on_event, void *ctx);
+    int           (*net_tcp_send)(int32_t conn_id, const void *data, uint32_t len);
+    int           (*net_tcp_close)(int32_t conn_id);
+    int           (*net_poll)(void);
+    /* UDP Datagram Socket API (for KCP, DTLS-SRTP, live telemetry, LAN discovery, NTP, etc.) */
+    int           (*net_udp_open)(uint16_t local_port, uint32_t flags, s5_net_udp_cb on_event, void *ctx);
+    int           (*net_udp_sendto)(int32_t udp_id, uint32_t peer_ipv4_be, uint16_t peer_port,
+                                    const void *data, uint32_t len);
+    int           (*net_udp_close)(int32_t udp_id);
+    /* First-Class Cross-CPU Bluetooth Layer API (MT6630 /dev/stpbt HCI + BLE/Classic Discovery/Adv) */
+    int           (*bt_set_enabled)(int enable, uint32_t flags);
+    int           (*bt_get_status)(S5BtStatus *out);
+    int           (*bt_register_cb)(s5_bt_event_cb on_event, void *ctx);
+    int           (*bt_unregister_cb)(int32_t handle);
+    int           (*bt_hci_send)(const uint8_t *h4_pkt, uint32_t len);
+    int           (*bt_scan_start)(uint8_t active, uint16_t interval_ms, uint16_t window_ms, uint8_t mode);
+    int           (*bt_scan_stop)(void);
+    int           (*bt_adv_start)(const char *name, const uint8_t *mfg_data, uint8_t mfg_len, uint16_t interval_ms);
+    int           (*bt_adv_stop)(void);
     /* Plan A: Fixed-Slot Zero-Copy Packet Pool API (64 x 2 KiB TX + 64 x 2 KiB RX) */
-    void       *(*net_zc_tx_alloc)(int32_t *out_slot);
-    void        (*net_zc_tx_free)(int32_t slot_id);
-    int         (*net_zc_tx_send_tcp)(int32_t slot_id, int32_t conn_id, uint32_t len);
-    int         (*net_zc_tx_send_udp)(int32_t slot_id, int32_t udp_id, uint32_t peer_ipv4_be,
-                                      uint16_t peer_port, uint32_t len);
-    int         (*net_zc_rx_retain)(const void *buf);
-    void        (*net_zc_rx_release)(int32_t slot_id);
+    void         *(*net_zc_tx_alloc)(int32_t *out_slot);
+    void          (*net_zc_tx_free)(int32_t slot_id);
+    int           (*net_zc_tx_send_tcp)(int32_t slot_id, int32_t conn_id, uint32_t len);
+    int           (*net_zc_tx_send_udp)(int32_t slot_id, int32_t udp_id, uint32_t peer_ipv4_be,
+                                        uint16_t peer_port, uint32_t len);
+    int           (*net_zc_rx_retain)(const void *buf);
+    void          (*net_zc_rx_release)(int32_t slot_id);
+    /* Network v2 extensions: UDP bound port query, standalone AP control, Plan B phys TX, raw BLE ADV/ScanRsp */
+    uint16_t      (*net_udp_get_port)(int32_t udp_id);
+    int           (*net_wifi_ctrl)(const S5NetWifiCtrlReq *req);
+    int           (*net_send_phys)(int32_t handle, const S5NetSendPhysDesc *desc);
+    int           (*bt_adv_raw)(uint8_t connectable, uint16_t interval_ms,
+                                const uint8_t *adv_data, uint8_t adv_len,
+                                const uint8_t *scan_rsp, uint8_t scan_rsp_len);
 } S5CoreApi;
 
-typedef int (*s5_plugin_init_fn)(const S5CoreApi *api); /* return 0=ok */
+typedef int  (*s5_plugin_init_fn)(const S5CoreApi *api); /* return 0=ok */
+typedef void (*s5_plugin_deinit_fn)(void);
 
 typedef struct {
     char     name[S5_PLUGIN_NAME_MAX];
@@ -187,9 +241,16 @@ typedef struct {
 
 extern S5PluginLedger g_plugin_ledger;
 
-void s5_plugin_mgr_init(const S5CoreApi *api);
-int  s5_plugin_mgr_load_list(void);
-void s5_plugin_trace_push(char tag);
-void s5_plugin_trace_clear(void);
+void     s5_plugin_mgr_init(const S5CoreApi *api);
+int      s5_plugin_mgr_load_list(void);
+int      s5_plugin_register_deinit(s5_plugin_deinit_fn deinit_fn);
+int      s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_len,
+                            uint32_t *out_slot, uint32_t *out_load_base, int32_t *out_init_rc);
+int      s5_plugin_unload(const char *name);
+void     s5_plugin_deinit_all(void);
+int32_t  s5_plugin_find_owner_by_pc(uintptr_t pc);
+uint32_t s5_plugin_arena_free_bytes(void);
+void     s5_plugin_trace_push(char tag);
+void     s5_plugin_trace_clear(void);
 
 #endif /* S5_PLUGIN_ABI_H */

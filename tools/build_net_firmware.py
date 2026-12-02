@@ -122,7 +122,12 @@ cp "$WORK/after.txt" "{wsl_out}.after.txt"
     if os.name == "nt":
         subprocess.run(["wsl", "-d", distro, "-u", "root", "--", "bash", "-s"], input=script.encode("utf-8"), check=True)
     else:
-        subprocess.run(["bash", "-s"], input=script.encode("utf-8"), check=True)
+        if os.geteuid() == 0:
+            subprocess.run(["bash", "-s"], input=script.encode("utf-8"), check=True)
+        else:
+            uid, gid = os.getuid(), os.getgid()
+            script_sudo = script + f'chown {uid}:{gid} "{wsl_out}" "{wsl_out}.before.txt" "{wsl_out}.after.txt"\n'
+            subprocess.run(["sudo", "bash", "-s"], input=script_sudo.encode("utf-8"), check=True)
 
     raw_sqfs = out_rfs1.read_bytes()
     assert raw_sqfs[:4] == b"hsqs", "Repacked rootfs1 missing SquashFS 'hsqs' magic!"

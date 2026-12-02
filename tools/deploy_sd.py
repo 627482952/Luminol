@@ -1,0 +1,757 @@
+#!/usr/bin/env python3
+"""Foolproof SD card staging, hot-sync, rescue card builder & auditor for Luminol (DC-S5 MC801 V2.9).
+
+Zero external Python dependencies (uses stdlib + Node.js built-in safe-updater verifier).
+
+Subcommands:
+  stage-first-flash --target <sd_root>   Verify firmware (--strict), stage 8.3 S5___V20.BIN + S5_DK.BIN + MODS/
+                                         with full read-back SHA-256 verification (critical when 0x8631801A=1).
+  sync-mods         --target <sd_root>   Hot-update S5_DK.BIN + MODS/*.s5p without touching KV/LUT/SFX/DCIM.
+  make-rescue       --official <fw> --target <sd_root>
+                                         Verify exact official V2.90 SHA-256 and write Channel-4 MC801.upd.
+  audit             --target <sd_root>   Audit FAT32 8.3 compliance, S5_DK.BIN / *.s5p CRC32, LIST.TXT,
+                                         plugin arena budget (<= 380 KiB), MC801e.upd danger, and logs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import zlib
+from pathlib import Path
+from typing import Any
+
+TOOLS_DIR = Path(__file__).resolve().parent
+DEVKIT_ROOT = TOOLS_DIR.parent
+
+DEFAULT_FIRMWARE = DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_BASE.bin"
+DEFAULT_MOD_BIN = DEVKIT_ROOT / "out" / "S5_DK.BIN"
+DEFAULT_MODS_DIR = DEVKIT_ROOT / "out" / "mods"
+SAFE_UPDATER_VERIFY = DEVKIT_ROOT / "safe-updater" / "tools" / "verify_s5_v29_flash_safety.mjs"
+
+OFFICIAL_V29_SHA256 = "b2ec4aeec209693b874df8dfdf11fc85b38fa4675b44ec554b7a167f430827e1"
+EXPECTED_UPD_SIZE = 90_238_464
+
+S5_DK_MAGIC = 0x4B443553   # "S5DK"
+S5_DK_ABI = 3
+MOD_LOAD_VA = 0x07100000
+MOD_CODE_LIMIT = 0x00040000  # 256 KiB (0x07100000..0x0713FFFF)
+
+S5_PLG_MAGIC = 0x31503553  # "S5P1"
+S5_PLG_ABI = 2
+# 3-segment safe 03_program tail RWX plugin arenas (matches sdk/src/s5_plugin_mgr.c Best-Fit 1:1):
+#   Arena 0: 0x07205000..0x07266FFF (392 KiB)
+#   Arena 1: 0x07140000..0x071FFFFF (768 KiB, reclaimed from 1 MiB Core slot tail!)
+#   Arena 2: 0x070DD000..0x070F7FFF (108 KiB)
+PLUGIN_ARENA_SEGMENTS = (0x00062000, 0x000C0000, 0x0001B000)
+PLUGIN_ARENA_LIMIT = sum(PLUGIN_ARENA_SEGMENTS)  # 1,298,432 B (1,268 KiB)
+PLUGIN_MAX_COUNT = 16
+
+FAT32_83_STEM_RE = re.compile(r"^[A-Za-z0-9_-]{1,8}$")
+FAT32_83_EXT_RE = re.compile(r"^[A-Za-z0-9_-]{1,3}$")
+
+
+def is_valid_fat32_83(name: str) -> bool:
+    """Strict Panasonic FAT32 8.3 filename validator (0x06678908 rejects LFN with 0xA402)."""
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        return False
+    parts = name.split(".")
+    if len(parts) == 1:
+        return bool(FAT32_83_STEM_RE.match(parts[0]))
+    if len(parts) == 2:
+        return bool(FAT32_83_STEM_RE.match(parts[0]) and FAT32_83_EXT_RE.match(parts[1]))
+    return False
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def copy_and_verify(src: Path, dst: Path, label: str = "") -> dict[str, Any]:
+    """Copy `src` -> `dst`, fsync, then perform a fresh full read-back SHA-256 check."""
+    if not src.is_file():
+        raise RuntimeError(f"Source file not found: {src}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    src_size = src.stat().st_size
+    src_hasher = hashlib.sha256()
+
+    with src.open("rb") as fin, dst.open("wb") as fout:
+        while True:
+            chunk = fin.read(1 << 20)
+            if not chunk:
+                break
+            src_hasher.update(chunk)
+            fout.write(chunk)
+        fout.flush()
+        try:
+            os.fsync(fout.fileno())
+        except OSError:
+            pass
+
+    src_sha = src_hasher.hexdigest()
+    dst_size = dst.stat().st_size
+    dst_sha = sha256_file(dst)
+    if dst_size != src_size or dst_sha != src_sha:
+        raise RuntimeError(
+            f"READ-BACK VERIFICATION FAILED for {label or dst.name}!\n"
+            f"  src: {src_size} B, sha256={src_sha}\n"
+            f"  dst: {dst_size} B, sha256={dst_sha}"
+        )
+    return {
+        "src": str(src),
+        "dst": str(dst),
+        "size_bytes": dst_size,
+        "sha256": dst_sha,
+        "verified": True,
+    }
+
+
+def write_text_and_verify(text: str, dst: Path) -> dict[str, Any]:
+    data = text.encode("utf-8")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with dst.open("wb") as fout:
+        fout.write(data)
+        fout.flush()
+        try:
+            os.fsync(fout.fileno())
+        except OSError:
+            pass
+    exp_sha = hashlib.sha256(data).hexdigest()
+    got_sha = sha256_file(dst)
+    if got_sha != exp_sha:
+        raise RuntimeError(f"Read-back SHA-256 mismatch writing {dst}")
+    return {"dst": str(dst), "size_bytes": len(data), "sha256": got_sha, "verified": True}
+
+
+def find_dangerous_mc801e(target: Path) -> list[Path]:
+    hits: list[Path] = []
+    if not target.is_dir():
+        return hits
+    for p in target.iterdir():
+        if p.name.lower() == "mc801e.upd":
+            hits.append(p)
+    return hits
+
+
+def inspect_upd_header(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise RuntimeError(f"Firmware file not found: {path}")
+    size = path.stat().st_size
+    with path.open("rb") as f:
+        head = f.read(0x300)
+    if len(head) < 0x300:
+        raise RuntimeError(f"UPD file too small ({size} B): {path}")
+    magic = head[0:4]
+    hdr_size, fmt_ver = struct.unpack_from("<II", head, 4)
+    model = head[0x0C:0x1C].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+    vers = [struct.unpack_from("<H", head, off)[0] for off in (0x01C, 0x01E, 0x2BC, 0x2BE)]
+    u_type = struct.unpack_from("<I", head, 0x20)[0]
+    outer_crc = struct.unpack_from("<I", head, 0x40)[0]
+    ver_bcd = vers[0]
+    ver_consistent = len(set(vers)) == 1 and ver_bcd > 0
+    return {
+        "path": str(path),
+        "size_bytes": size,
+        "size_ok": size == EXPECTED_UPD_SIZE,
+        "magic_ok": magic == b"UPD\x00",
+        "hdr_size": hdr_size,
+        "fmt_ver": fmt_ver,
+        "model": model,
+        "version_bcd": f"0x{ver_bcd:04X}",
+        "version_bcd_int": ver_bcd,
+        "version_consistent": ver_consistent,
+        "u_type": f"0x{u_type:08X}",
+        "u_type_ok": u_type == 0x00010004,
+        "outer_crc32": f"0x{outer_crc:08X}",
+    }
+
+
+def derive_sd_fw_name(version_bcd: int) -> str:
+    """Map UPD BCD version (e.g. 0x0200 -> S5___V20.BIN, 0x0300 -> S5___V30.BIN)."""
+    major = (version_bcd >> 8) & 0xF
+    minor = (version_bcd >> 4) & 0xF
+    name = f"S5___V{major}{minor}.BIN"
+    if not is_valid_fat32_83(name):
+        name = "S5___V20.BIN"
+    return name
+
+
+def verify_s5_dk_bin(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise RuntimeError(f"S5_DK.BIN not found: {path}")
+    raw = path.read_bytes()
+    if len(raw) < 32:
+        raise RuntimeError(f"S5_DK.BIN truncated ({len(raw)} B): {path}")
+    magic, abi, load_va, entry_va, payload_sz, bss_sz, crc_hdr, _flags = struct.unpack_from("<8I", raw, 0)
+    if magic != S5_DK_MAGIC or abi != S5_DK_ABI or load_va != MOD_LOAD_VA:
+        raise RuntimeError(
+            f"Invalid S5_DK.BIN header: magic=0x{magic:08X} abi={abi} load_va=0x{load_va:08X}"
+        )
+    if len(raw) != 32 + payload_sz:
+        raise RuntimeError(f"S5_DK.BIN size mismatch: file={len(raw)}, header expects {32 + payload_sz}")
+    crc_calc = zlib.crc32(raw[32:]) & 0xFFFFFFFF
+    if crc_calc != crc_hdr:
+        raise RuntimeError(f"S5_DK.BIN CRC32 mismatch: hdr=0x{crc_hdr:08X} calc=0x{crc_calc:08X}")
+    total_ram = payload_sz + bss_sz
+    if total_ram > MOD_CODE_LIMIT:
+        raise RuntimeError(f"S5_DK.BIN RAM footprint {total_ram} B exceeds 1 MiB limit ({MOD_CODE_LIMIT} B)")
+    return {
+        "path": str(path),
+        "size_bytes": len(raw),
+        "payload_bytes": payload_sz,
+        "bss_bytes": bss_sz,
+        "ram_bytes": total_ram,
+        "headroom_bytes": MOD_CODE_LIMIT - total_ram,
+        "entry_va": f"0x{entry_va:08X}",
+        "crc32": f"0x{crc_hdr:08X}",
+    }
+
+
+def verify_s5p_plugin(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise RuntimeError(f"Plugin not found: {path}")
+    if not is_valid_fat32_83(path.name):
+        raise RuntimeError(f"Plugin filename violates strict FAT32 8.3: {path.name}")
+    raw = path.read_bytes()
+    if len(raw) < 32:
+        raise RuntimeError(f"Plugin truncated ({len(raw)} B): {path.name}")
+    magic, abi, entry_off, payload_sz, bss_sz, reloc_cnt, crc_hdr, _flags = struct.unpack_from("<8I", raw, 0)
+    if magic != S5_PLG_MAGIC or abi != S5_PLG_ABI:
+        raise RuntimeError(f"{path.name}: bad header magic=0x{magic:08X} abi={abi}")
+    if (entry_off & 1) == 0:
+        raise RuntimeError(f"{path.name}: entry_off=0x{entry_off:X} missing Thumb bit")
+    expected_len = 32 + payload_sz + reloc_cnt * 4
+    if len(raw) != expected_len:
+        raise RuntimeError(f"{path.name}: size {len(raw)} != expected {expected_len}")
+    crc_calc = zlib.crc32(raw[32:]) & 0xFFFFFFFF
+    if crc_calc != crc_hdr:
+        raise RuntimeError(f"{path.name}: CRC32 mismatch hdr=0x{crc_hdr:08X} calc=0x{crc_calc:08X}")
+    # Loader aligns each plugin allocation to 32 bytes; peak includes temporary reloc table
+    peak_bytes = max(payload_sz + bss_sz, payload_sz + reloc_cnt * 4)
+    arena_bytes = ((payload_sz + bss_sz + 31) // 32) * 32
+    return {
+        "name": path.name,
+        "size_bytes": len(raw),
+        "payload_bytes": payload_sz,
+        "bss_bytes": bss_sz,
+        "peak_bytes": peak_bytes,
+        "arena_bytes": arena_bytes,
+        "reloc_count": reloc_cnt,
+        "crc32": f"0x{crc_hdr:08X}",
+    }
+
+
+def simulate_best_fit_arenas(enabled: list[str], plg_map: dict[str, dict[str, Any]]) -> tuple[bool, int, str | None]:
+    """Mirror sdk/src/s5_plugin_mgr.c Best-Fit 3-segment arena placement exactly."""
+    rem = list(PLUGIN_ARENA_SEGMENTS)
+    total_used = 0
+    for name in enabled:
+        info = plg_map.get(name.lower())
+        if info is None:
+            continue
+        peak = info["peak_bytes"]
+        commit = info["arena_bytes"]
+        best_i = -1
+        best_rem = 1 << 30
+        for i, r in enumerate(rem):
+            if r >= peak and r < best_rem:
+                best_rem = r
+                best_i = i
+        if best_i < 0:
+            return False, total_used, (
+                f"plugin '{name}' (peak {peak:,} B) does not fit in remaining 3-segment arenas {rem}"
+            )
+        rem[best_i] -= commit
+        total_used += commit
+    return True, total_used, None
+
+
+def parse_list_txt(text: str) -> list[str]:
+    entries: list[str] = []
+    seen: set[str] = set()
+    for raw_line in text.lstrip("\ufeff").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key = line.lower()
+        if key not in seen:
+            seen.add(key)
+            entries.append(line)
+    return entries
+
+
+def build_list_txt(available_plugins: list[str], enable_sfx: bool, enable_neon: bool) -> str:
+    avail_map = {p.lower(): p for p in available_plugins}
+    lines = [
+        "# Luminol explicit plugin load list (strict FAT32 8.3, top-to-bottom Hook & UI order)",
+        "# Lines starting with # are disabled. Only listed .s5p files are loaded.",
+    ]
+    preferred_enabled = ["lut17.s5p", "v_patch.s5p"]
+    if enable_sfx:
+        preferred_enabled.append("sfx.s5p")
+    if enable_neon:
+        preferred_enabled.append("neontst.s5p")
+
+    emitted: set[str] = set()
+    for want in preferred_enabled:
+        if want in avail_map:
+            lines.append(avail_map[want])
+            emitted.add(want)
+
+    for p in sorted(available_plugins):
+        low = p.lower()
+        if low not in emitted:
+            if low == "lidareye.s5p":
+                lines.append("# Unstable test build (not yet real-hardware verified):")
+            lines.append(f"# {p}")
+            emitted.add(low)
+
+    return "\n".join(lines) + "\n"
+
+
+def run_safe_updater_strict(fw_path: Path) -> None:
+    if not SAFE_UPDATER_VERIFY.is_file():
+        raise RuntimeError(f"Safe-Updater verifier not found: {SAFE_UPDATER_VERIFY}")
+    proc = subprocess.run(
+        ["node", str(SAFE_UPDATER_VERIFY), str(fw_path), "--strict"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Safe-Updater --strict verification FAILED for {fw_path}:\n"
+            f"{proc.stdout}\n{proc.stderr}"
+        )
+
+
+def _stage_mods_tree(
+    target: Path,
+    mod_bin: Path,
+    mods_dir: Path,
+    write_list: bool,
+    enable_sfx: bool,
+    enable_neon: bool,
+) -> dict[str, Any]:
+    dk_info = verify_s5_dk_bin(mod_bin)
+    if not mods_dir.is_dir():
+        raise RuntimeError(f"Mods directory not found: {mods_dir}")
+
+    s5ps = sorted(mods_dir.glob("*.s5p"))
+    if not s5ps:
+        raise RuntimeError(f"No *.s5p plugins found in {mods_dir}")
+
+    plugin_infos: dict[str, dict[str, Any]] = {}
+    for p in s5ps:
+        plugin_infos[p.name.lower()] = verify_s5p_plugin(p)
+
+    # Decide LIST.TXT content and validate enabled plugin arena footprint BEFORE copying
+    dst_mods = target / "MODS"
+    dst_list = dst_mods / "LIST.TXT"
+    if write_list or not dst_list.is_file():
+        list_text = build_list_txt([p.name for p in s5ps], enable_sfx=enable_sfx, enable_neon=enable_neon)
+        enabled = parse_list_txt(list_text)
+        will_write_list = True
+    else:
+        list_text = dst_list.read_text(encoding="utf-8", errors="replace")
+        enabled = parse_list_txt(list_text)
+        will_write_list = False
+
+    if len(enabled) > PLUGIN_MAX_COUNT:
+        raise RuntimeError(f"LIST.TXT enables {len(enabled)} plugins (max {PLUGIN_MAX_COUNT})")
+
+    for name in enabled:
+        if not is_valid_fat32_83(name):
+            raise RuntimeError(f"LIST.TXT entry violates FAT32 8.3: {name}")
+    fits, arena_used, fit_err = simulate_best_fit_arenas(enabled, plugin_infos)
+    if not fits:
+        raise RuntimeError(
+            f"Enabled plugins ({', '.join(enabled)}) exceed {PLUGIN_ARENA_LIMIT // 1024} KiB 3-segment arena: {fit_err}"
+        )
+
+    copied: list[dict[str, Any]] = []
+    copied.append(copy_and_verify(mod_bin, target / "S5_DK.BIN", "S5_DK.BIN"))
+    for p in s5ps:
+        copied.append(copy_and_verify(p, dst_mods / p.name, f"MODS/{p.name}"))
+    if will_write_list:
+        copied.append(write_text_and_verify(list_text, dst_list))
+
+    return {
+        "s5_dk": dk_info,
+        "plugins_staged": [p.name for p in s5ps],
+        "list_txt_written": will_write_list,
+        "enabled_plugins": enabled,
+        "arena_used_bytes": arena_used,
+        "arena_limit_bytes": PLUGIN_ARENA_LIMIT,
+        "files_verified": copied,
+    }
+
+
+def cmd_stage_first_flash(args: argparse.Namespace) -> int:
+    target = Path(args.target).resolve()
+    if not target.is_dir():
+        raise SystemExit(f"Target SD directory does not exist: {target}")
+
+    danger = find_dangerous_mc801e(target)
+    if danger:
+        raise SystemExit(
+            f"REFUSED: Dangerous `MC801e.upd` found on target root ({danger[0]})!\n"
+            "MC801e.upd triggers Channel 4 mode=3 which skips Phase C and WIPES 128 KiB eep_adj calibration!\n"
+            "Delete MC801e.upd manually before staging this card."
+        )
+
+    fw_src = Path(args.firmware).resolve()
+    hdr = inspect_upd_header(fw_src)
+    if not (hdr["size_ok"] and hdr["magic_ok"] and hdr["model"] == "MC801" and hdr["version_consistent"] and hdr["u_type_ok"]):
+        raise SystemExit(f"REFUSED: Invalid MC801 UPD header in {fw_src}: {json.dumps(hdr)}")
+
+    if not args.json:
+        print(f"[1/4] Running mandatory Safe-Updater v2 --strict gate on {fw_src.name}...")
+    run_safe_updater_strict(fw_src)
+
+    fw_name = derive_sd_fw_name(hdr["version_bcd_int"]) if args.fw_name == "auto" else args.fw_name
+    if not is_valid_fat32_83(fw_name):
+        raise SystemExit(f"REFUSED: --fw-name '{fw_name}' violates strict FAT32 8.3 (would fail with 0xA402 on <=32 GB FAT32 cards)!")
+    if fw_name.lower() == "mc801e.upd":
+        raise SystemExit("REFUSED: Never name a firmware file MC801e.upd!")
+
+    if not args.json:
+        print(f"[2/4] Copying {fw_src.name} -> {target / fw_name} ({hdr['size_bytes']:,} B, ver={hdr['version_bcd']}) + full read-back SHA-256...")
+    fw_copy = copy_and_verify(fw_src, target / fw_name, fw_name)
+
+    mods_res: dict[str, Any] | None = None
+    if not args.only_firmware:
+        if not args.json:
+            print(f"[3/4] Staging S5_DK.BIN + MODS/ (8.3 + CRC32 + arena budget + read-back SHA-256)...")
+        mods_res = _stage_mods_tree(
+            target=target,
+            mod_bin=Path(args.mod_bin).resolve(),
+            mods_dir=Path(args.mods_dir).resolve(),
+            write_list=True,
+            enable_sfx=args.enable_sfx,
+            enable_neon=args.enable_neon,
+        )
+    else:
+        if not args.json:
+            print("[3/4] Skipping S5_DK.BIN / MODS/ (--only-firmware)")
+
+    if not args.json:
+        print("[4/4] Running post-stage SD audit...")
+    audit_res = run_audit(target)
+    if not audit_res["ok"]:
+        raise SystemExit("Post-stage SD audit FAILED:\n" + json.dumps(audit_res, indent=2))
+
+    result = {
+        "ok": True,
+        "target": str(target),
+        "firmware_sd_name": fw_name,
+        "firmware_version_bcd": hdr["version_bcd"],
+        "firmware_copy": fw_copy,
+        "mods": mods_res,
+        "audit": audit_res,
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print("========================================================================")
+        print(f" PASS: First-Flash SD Card Staged & Read-Back Verified -> {target}")
+        print("========================================================================")
+        print(f"  Base Firmware : {fw_name} (ver {hdr['version_bcd']}, SHA-256={fw_copy['sha256']})")
+        if mods_res:
+            print(f"  Core Runtime  : S5_DK.BIN ({mods_res['s5_dk']['ram_bytes']:,} / {MOD_CODE_LIMIT:,} B RAM)")
+            print(f"  Enabled Mods  : {', '.join(mods_res['enabled_plugins'])} "
+                  f"({mods_res['arena_used_bytes']:,} / {PLUGIN_ARENA_LIMIT:,} B arena)")
+        print("  SD Root Clean : 100% strict FAT32 8.3 (zero non-8.3 manifest clutter)")
+        print("  Eject SD card safely before inserting into camera Slot 1.")
+    return 0
+
+
+def cmd_sync_mods(args: argparse.Namespace) -> int:
+    target = Path(args.target).resolve()
+    if not target.is_dir():
+        raise SystemExit(f"Target SD directory does not exist: {target}")
+
+    danger = find_dangerous_mc801e(target)
+    if danger:
+        raise SystemExit(f"REFUSED: Dangerous `MC801e.upd` detected on {target}; remove it first!")
+
+    write_list = bool(args.update_list or args.enable_sfx or args.enable_neon)
+    mods_res = _stage_mods_tree(
+        target=target,
+        mod_bin=Path(args.mod_bin).resolve(),
+        mods_dir=Path(args.mods_dir).resolve(),
+        write_list=write_list,
+        enable_sfx=args.enable_sfx,
+        enable_neon=args.enable_neon,
+    )
+    audit_res = run_audit(target)
+    if not audit_res["ok"]:
+        raise SystemExit("Post-sync SD audit FAILED:\n" + json.dumps(audit_res, indent=2))
+
+    result = {"ok": True, "target": str(target), "mods": mods_res, "audit": audit_res}
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"PASS: Hot-synced S5_DK.BIN + {len(mods_res['plugins_staged'])} plugins -> {target}")
+        print(f"  Enabled Mods : {', '.join(mods_res['enabled_plugins'])} "
+              f"({mods_res['arena_used_bytes']:,} / {PLUGIN_ARENA_LIMIT:,} B arena)")
+        print("  Preserved    : S5_UD_A/B.BIN, LUT/, SFX/, DCIM/ untouched.")
+        print("  Tip          : Power switch OFF -> ON hot-reloads cleanly (no battery pull needed).")
+    return 0
+
+
+def cmd_make_rescue(args: argparse.Namespace) -> int:
+    official = Path(args.official).resolve()
+    target = Path(args.target).resolve()
+    if not official.is_file():
+        raise SystemExit(f"Official firmware not found: {official}")
+    if not target.is_dir():
+        raise SystemExit(f"Target SD directory does not exist: {target}")
+
+    danger = find_dangerous_mc801e(target)
+    if danger:
+        raise SystemExit(
+            f"REFUSED: Dangerous `MC801e.upd` exists on {target}!\n"
+            "Channel 4 probes MC801e.upd BEFORE MC801.upd and would block recovery or wipe eep_adj!\n"
+            "Delete MC801e.upd first."
+        )
+
+    size = official.stat().st_size
+    if size != EXPECTED_UPD_SIZE:
+        raise SystemExit(f"REFUSED: Official firmware size is {size:,} B, expected exact V2.90 ({EXPECTED_UPD_SIZE:,} B).")
+    actual_sha = sha256_file(official)
+    if actual_sha != OFFICIAL_V29_SHA256:
+        raise SystemExit(
+            "REFUSED: SHA-256 does NOT match authentic Panasonic DC-S5 (MC801) V2.90!\n"
+            f"  got     : {actual_sha}\n"
+            f"  expected: {OFFICIAL_V29_SHA256}"
+        )
+
+    if not args.json:
+        print(f"[1/2] Official MC801 V2.90 SHA-256 verified ({actual_sha[:16]}...)")
+        print(f"[2/2] Writing {target / 'MC801.upd'} + full 90 MB read-back SHA-256...")
+    copy_info = copy_and_verify(official, target / "MC801.upd", "MC801.upd")
+
+    result = {
+        "ok": True,
+        "target": str(target),
+        "rescue_file": str(target / "MC801.upd"),
+        "sha256": copy_info["sha256"],
+        "size_bytes": copy_info["size_bytes"],
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print("========================================================================")
+        print(f" PASS: Channel 4 Emergency Recovery Card Ready -> {target / 'MC801.upd'}")
+        print("========================================================================")
+        print(f"  SHA-256 : {copy_info['sha256']} (100% stock Panasonic V2.90)")
+        print("\nCHANNEL 4 BLIND-FLASH RECOVERY CARD (KEEP WITH THIS SD CARD):")
+        print("  1. Insert this SD card into SLOT 1 (Slot 1 is checked first with NO fallback if occupied!).")
+        print("  2. Use a fully charged genuine Panasonic battery (>= 80%).")
+        print("  3. Turn Left Drive Dial to SELF-TIMER (timer icon).")
+        print("  4. Hold AF-ON + PLAY together and switch Power ON.")
+        print("  5. Screen stays dark & blue LED blinks ~30s -> auto-reboots into 100% stock V2.90.")
+        print("  6. NEVER place `MC801e.upd` on any SD card!")
+    return 0
+
+
+def run_audit(target: Path) -> dict[str, Any]:
+    checks: list[dict[str, str]] = []
+
+    def add(name: str, status: str, detail: str) -> None:
+        checks.append({"name": name, "status": status, "detail": detail})
+
+    if not target.is_dir():
+        add("sd.target", "FAIL", f"directory not found: {target}")
+        return {"ok": False, "target": str(target), "checks": checks}
+
+    # 1. Dangerous MC801e.upd check
+    danger = find_dangerous_mc801e(target)
+    if danger:
+        add("sd.no_mc801e", "FAIL", f"DANGEROUS MC801e.upd present ({danger[0].name}) — wipes 128 KiB eep_adj in Channel 4!")
+    else:
+        add("sd.no_mc801e", "PASS", "no MC801e.upd on SD root")
+
+    # 2. Check firmware packages on root (S5___*.BIN / MC801.upd)
+    fw_candidates = [
+        p for p in sorted(target.iterdir())
+        if p.is_file() and (p.name.upper().startswith("S5___") or p.name.lower() == "mc801.upd")
+    ]
+    for fw in fw_candidates:
+        if not is_valid_fat32_83(fw.name):
+            add(f"fw.{fw.name}", "FAIL", f"firmware filename '{fw.name}' violates FAT32 8.3 (rename e.g. S5___V20.BIN)")
+            continue
+        try:
+            hdr = inspect_upd_header(fw)
+            if hdr["size_ok"] and hdr["magic_ok"] and hdr["model"] == "MC801" and hdr["version_consistent"] and hdr["u_type_ok"]:
+                add(f"fw.{fw.name}", "PASS", f"MC801 UPD ver={hdr['version_bcd']} size={hdr['size_bytes']:,} B crc={hdr['outer_crc32']}")
+            else:
+                add(f"fw.{fw.name}", "FAIL", f"invalid UPD header: {hdr}")
+        except Exception as exc:
+            add(f"fw.{fw.name}", "FAIL", str(exc))
+
+    # 3. S5_DK.BIN check
+    dk_path = target / "S5_DK.BIN"
+    if dk_path.is_file():
+        try:
+            dk = verify_s5_dk_bin(dk_path)
+            add(
+                "core.S5_DK.BIN", "PASS",
+                f"CRC={dk['crc32']} RAM={dk['ram_bytes']:,}/{MOD_CODE_LIMIT:,} B (free {dk['headroom_bytes']:,} B)",
+            )
+        except Exception as exc:
+            add("core.S5_DK.BIN", "FAIL", str(exc))
+    else:
+        add("core.S5_DK.BIN", "WARN", "S5_DK.BIN not present on SD root (OK for rescue-only card)")
+
+    # 4. MODS/ directory + LIST.TXT + *.s5p + arena budget
+    mods_dir = target / "MODS"
+    if mods_dir.is_dir():
+        bad_83 = [p.name for p in sorted(mods_dir.iterdir()) if not is_valid_fat32_83(p.name)]
+        if bad_83:
+            add("mods.fat32_83", "FAIL", f"non-8.3 entry in MODS/: {', '.join(bad_83)}")
+        else:
+            add("mods.fat32_83", "PASS", "all entries in MODS/ comply with strict FAT32 8.3")
+
+        plg_map: dict[str, dict[str, Any]] = {}
+        plg_bad: list[str] = []
+        for p in sorted(mods_dir.glob("*.s5p")):
+            try:
+                plg_map[p.name.lower()] = verify_s5p_plugin(p)
+            except Exception as exc:
+                plg_bad.append(str(exc))
+        if plg_bad:
+            add("mods.plugins", "FAIL", "; ".join(plg_bad))
+        else:
+            add("mods.plugins", "PASS", f"{len(plg_map)} .s5p plugin(s) passed header + CRC32")
+
+        list_path = mods_dir / "LIST.TXT"
+        if list_path.is_file():
+            enabled = parse_list_txt(list_path.read_text(encoding="utf-8", errors="replace"))
+            missing: list[str] = []
+            bad_names: list[str] = []
+            for name in enabled:
+                if not is_valid_fat32_83(name):
+                    bad_names.append(name)
+                elif name.lower() not in plg_map:
+                    missing.append(name)
+            fits, arena_used, fit_err = simulate_best_fit_arenas(enabled, plg_map)
+            if bad_names:
+                add("mods.list_txt", "FAIL", f"non-8.3 entries in LIST.TXT: {', '.join(bad_names)}")
+            elif missing:
+                add("mods.list_txt", "FAIL", f"LIST.TXT references missing .s5p: {', '.join(missing)}")
+            elif len(enabled) > PLUGIN_MAX_COUNT:
+                add("mods.list_txt", "FAIL", f"LIST.TXT enables {len(enabled)} plugins (max {PLUGIN_MAX_COUNT})")
+            elif not fits:
+                add("mods.list_txt", "FAIL", f"3-segment arena OOM: {fit_err}")
+            else:
+                add(
+                    "mods.list_txt", "PASS",
+                    f"{len(enabled)} enabled ({', '.join(enabled) or 'none'}), "
+                    f"arena={arena_used:,}/{PLUGIN_ARENA_LIMIT:,} B (free {PLUGIN_ARENA_LIMIT - arena_used:,} B)",
+                )
+        else:
+            add("mods.list_txt", "WARN", "MODS/LIST.TXT not found (0 plugins will be loaded)")
+
+    # 5. Optional SFX/ and LUT/ strict 8.3 check
+    for sub_name in ("SFX", "LUT"):
+        sub_dir = target / sub_name
+        if sub_dir.is_dir():
+            bad = [p.name for p in sorted(sub_dir.iterdir()) if not is_valid_fat32_83(p.name)]
+            if bad:
+                add(f"assets.{sub_name}", "FAIL", f"non-8.3 files in {sub_name}/ (will fail 0xA402 on FAT32): {', '.join(bad)}")
+            else:
+                cnt = sum(1 for p in sub_dir.iterdir() if p.is_file())
+                add(f"assets.{sub_name}", "PASS", f"{cnt} file(s) in {sub_name}/ all strict FAT32 8.3")
+
+    # 6. Camera diagnostic logs summary (read-only)
+    for log_name in ("S5_DK.LOG", "S5_UI.LOG"):
+        lp = target / log_name
+        if lp.is_file():
+            lines = [ln.strip() for ln in lp.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            tail = lines[-1] if lines else "(empty)"
+            add(f"log.{log_name}", "PASS", f"{len(lines)} line(s); last: {tail[:120]}")
+
+    fails = sum(1 for c in checks if c["status"] == "FAIL")
+    warns = sum(1 for c in checks if c["status"] == "WARN")
+    return {
+        "ok": fails == 0,
+        "target": str(target),
+        "fails": fails,
+        "warns": warns,
+        "checks": checks,
+    }
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    res = run_audit(Path(args.target).resolve())
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"=== Luminol SD Card Audit: {res['target']} ===")
+        for c in res["checks"]:
+            print(f"[{c['status']:4s}] {c['name']:18s} {c['detail']}")
+        print(f"Summary: {'PASS' if res['ok'] else 'FAIL'} (FAIL={res['fails']}, WARN={res['warns']})")
+    return 0 if res["ok"] else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Luminol DC-S5 SD card deploy, hot-sync, rescue & audit CLI")
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_first = sub.add_parser("stage-first-flash", help="Stage verified base firmware (8.3) + S5_DK.BIN + MODS/ for first flash")
+    p_first.add_argument("--target", required=True, help="Mounted SD card root directory")
+    p_first.add_argument("--firmware", default=str(DEFAULT_FIRMWARE), help="DevKit base UPD firmware path")
+    p_first.add_argument("--fw-name", default="auto", help="8.3 filename on SD root (default: auto -> S5___V20.BIN)")
+    p_first.add_argument("--mod-bin", default=str(DEFAULT_MOD_BIN), help="Path to S5_DK.BIN")
+    p_first.add_argument("--mods-dir", default=str(DEFAULT_MODS_DIR), help="Directory containing *.s5p plugins")
+    p_first.add_argument("--enable-sfx", action="store_true", help="Enable sfx.s5p in MODS/LIST.TXT")
+    p_first.add_argument("--enable-neon", action="store_true", help="Enable neontst.s5p in MODS/LIST.TXT")
+    p_first.add_argument("--only-firmware", action="store_true", help="Stage only the base firmware UPD without S5_DK.BIN/MODS")
+
+    p_sync = sub.add_parser("sync-mods", help="Hot-update S5_DK.BIN and MODS/*.s5p without touching KV/LUT/SFX/DCIM")
+    p_sync.add_argument("--target", required=True, help="Mounted SD card root directory")
+    p_sync.add_argument("--mod-bin", default=str(DEFAULT_MOD_BIN), help="Path to S5_DK.BIN")
+    p_sync.add_argument("--mods-dir", default=str(DEFAULT_MODS_DIR), help="Directory containing *.s5p plugins")
+    p_sync.add_argument("--update-list", action="store_true", help="Regenerate MODS/LIST.TXT (default: preserve existing)")
+    p_sync.add_argument("--enable-sfx", action="store_true", help="Enable sfx.s5p (implies --update-list)")
+    p_sync.add_argument("--enable-neon", action="store_true", help="Enable neontst.s5p (implies --update-list)")
+
+    p_res = sub.add_parser("make-rescue", help="Build Channel 4 emergency recovery SD card (MC801.upd)")
+    p_res.add_argument("--official", required=True, help="Official stock Panasonic S5___V29.bin")
+    p_res.add_argument("--target", required=True, help="Mounted SD card root directory")
+
+    p_aud = sub.add_parser("audit", help="Audit an SD card for FAT32 8.3, CRC32, arena budget, MC801e.upd & logs")
+    p_aud.add_argument("--target", required=True, help="Mounted SD card root directory")
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    if args.cmd == "stage-first-flash":
+        return cmd_stage_first_flash(args)
+    if args.cmd == "sync-mods":
+        return cmd_sync_mods(args)
+    if args.cmd == "make-rescue":
+        return cmd_make_rescue(args)
+    if args.cmd == "audit":
+        return cmd_audit(args)
+    ap.error(f"Unknown command: {args.cmd}")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

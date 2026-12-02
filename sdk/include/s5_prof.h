@@ -96,6 +96,8 @@ static inline const char *s5_prof_par_cache_tag(uint32_t par) {
  * 2. ARMv7-A SMP Atomics (LDREX / STREX — Works on Real SMP & QEMU Cortex-A7)
  * ============================================================================ */
 
+#ifndef S5_ATOMICS_DEFINED
+#define S5_ATOMICS_DEFINED 1
 static inline uint32_t s5_atomic_fetch_add_u32(volatile uint32_t *ptr, uint32_t val) {
     uint32_t old, tmp, st;
     __asm__ volatile(
@@ -138,6 +140,7 @@ static inline void s5_atomic_and_not_u32(volatile uint32_t *ptr, uint32_t mask) 
         : "r"(ptr), "r"(mask)
         : "cc", "memory");
 }
+#endif /* S5_ATOMICS_DEFINED */
 
 /* ============================================================================
  * 3. Zero-Dependency Buffer Formatters (for Log Output Without libc/snprintf)
@@ -178,7 +181,7 @@ static inline void s5_prof_append_i32(char *dst, uint32_t *pos, uint32_t cap, in
 }
 
 static inline void s5_prof_append_hex32(char *dst, uint32_t *pos, uint32_t cap, uint32_t v) {
-    static const char HEX[16] = "0123456789ABCDEF";
+    static const char HEX[] = "0123456789ABCDEF";
     for (int sh = 28; sh >= 0; sh -= 4) {
         if (*pos + 1u < cap)
             dst[(*pos)++] = HEX[(v >> sh) & 0xFu];

@@ -6,7 +6,7 @@ Suites:
     - core   : tools/verify_qemu.py           (14 core/UI/KV/EGL/warm-reboot scenarios)
     - neon   : tools/test_neon_qemu.py        (15 NEON/VFPv4-D32 tests)
     - vpatch : tools/test_vpatch_qemu.py      (6 video spec/bitrate/sanitizer tests)
-    - lut17  : tools/test_lut17_qemu.py       (5 pixel-exact 17^3 LUT + date-stamp tests)
+    - lut17  : tools/test_lut17_qemu.py       (8 pixel-exact 17^3/33^3 LUT, dedup, estimate-pass + date-stamp tests)
   L3 Full-Chain Hardware (-M pvc03v -smp 4):
     - pvc03v : tools/test_pvc03v_fullchain.py (loader1->program->RTOS->960x640 GUI + DRAM/NAND audit)
 
@@ -49,16 +49,21 @@ SUITE_META = (
     ("core",   "L2", "~18s", "14 core/UI/KV/EGL/Safe-Gate/warm-reboot scenarios"),
     ("neon",   "L2", " ~3s", "15 NEON/VFPv4-D32 tests (UI + postboot3 + single-step)"),
     ("vpatch", "L2", " ~3s", "6 video spec/bitrate/6K-guard/0x066B777E sanitizer tests"),
-    ("lut17",  "L2", "~16s", "5 pixel-exact 17^3 LUT + Pass-2 dedup + date-stamp tests"),
-    ("sfx",    "L2", " ~5s", "5 28-slot custom WAV SFX + DMA-safe focus mute + 3-plugin warm-reboot tests"),
-    ("netssh", "L2", " ~5s", "6 s5_net 0-overhead + live OpenSSH ssh.exe (get_file/send_file/8.3/reboot) tests"),
+    ("lut17",  "L2", "~16s", "8 pixel-exact 17^3/33^3 LUT + Pass-2 dedup + estimate-pass + date-stamp tests"),
+    ("sfx",    "L2", " ~5s", "5 28-slot custom WAV SFX + 3.50 MiB PB3 cave + 48kHz streaming + warm-reboot tests"),
+    ("flash",  "L2", " ~4s", "4 4-in-1 flash optimizer (TTL + FLASH120 + MBURST + Fn2) UI + hot-unload + warm-reboot tests"),
+    ("menubg", "L2", " ~4s", "5 1.42 MiB PB3 cave zero-copy OpenVG menu wallpaper + make_bg.py + hot-unload tests"),
+    ("lidareye","L2"," ~4s", "5 LidarEye (lidareye.s5p) 09_postboot5 S5D gate bypass + USB/PTP spoof tests"),
+    ("devlink","L2", " ~4s", "7 USB-C PTP DevLink hot-reload/unload/MEM_READ/FILE_IO/09_postboot5 hook tests"),
+    ("netssh", "L2", " ~5s", "6 s5_net 0-overhead + UDP/ZC + s5_bt + live SSH-2.0 (get_file/send_file/8.3/reboot) tests"),
     ("pvc03v", "L3", "~15s", "Full loader1->program->287-task RTOS->960x640 GUI + live DRAM/NAND audit"),
+    ("deploy", "L3", "~16s", "Offline SD staging/rescue/audit + live pvc03v SVC EEPROM backup & RAM unlock E2E"),
 )
 ALL_SUITES = tuple(s[0] for s in SUITE_META)
 TIER_MAP = {
     "all": ALL_SUITES,
-    "l2": ("core", "neon", "vpatch", "lut17", "sfx", "netssh"),
-    "l3": ("pvc03v",),
+    "l2": ("core", "neon", "vpatch", "lut17", "sfx", "flash", "menubg", "lidareye", "devlink", "netssh"),
+    "l3": ("pvc03v", "deploy"),
 }
 
 
@@ -146,12 +151,31 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_lut17_qemu.py"), *common]
     if suite == "sfx":
         return [sys.executable, str(TOOLS_DIR / "test_sfx_qemu.py"), *common]
+    if suite == "flash":
+        return [sys.executable, str(TOOLS_DIR / "test_flash_qemu.py"), *common]
+    if suite == "menubg":
+        return [sys.executable, str(TOOLS_DIR / "test_menubg_qemu.py"), *common]
+    if suite == "lidareye":
+        return [sys.executable, str(TOOLS_DIR / "test_lidareye_qemu.py"), *common]
+    if suite == "devlink":
+        return [sys.executable, str(TOOLS_DIR / "test_devlink_qemu.py"), *common]
     if suite == "netssh":
         return [sys.executable, str(TOOLS_DIR / "test_netssh_qemu.py"), *common]
     if suite == "pvc03v":
         cmd = [
             sys.executable, str(TOOLS_DIR / "test_pvc03v_fullchain.py"),
             "--firmware", str(args.firmware),
+            "--qemu", str(qemu_bin),
+        ]
+        if args.require_pvc03v:
+            cmd.append("--require-pvc03v")
+        return cmd
+    if suite == "deploy":
+        cmd = [
+            sys.executable, str(TOOLS_DIR / "test_deploy_e2e.py"),
+            "--firmware", str(args.firmware),
+            "--mod-bin", str(args.mod_bin),
+            "--mods-dir", str(args.mods_dir),
             "--qemu", str(qemu_bin),
         ]
         if args.require_pvc03v:

@@ -10,6 +10,10 @@
 #include "s5_sdk.h"
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
+#include "s5_devlink.h"
+#include "common/s5_photo_cdu.h"
+#include "common/s5_lv_lut.h"
+#include "common/s5_smp_pool.h"
 
 extern int s5_hook_test_thumb16_safe(uint16_t hw);
 extern int s5_hook_test_thumb32_safe(uint16_t hw1, uint16_t hw2);
@@ -39,12 +43,16 @@ static int      v_open_slot = -1;
 static uint32_t v_open_pos  = 0u;
 static int      v_sd_present = 1;
 static uint32_t v_commit_calls = 0u;
+static uint32_t v_mkdir_calls  = 0u;
+static char     v_last_mkdir[64];
 
 static void vsd_reset(void) {
     memset(v_files, 0, sizeof(v_files));
     v_open_slot = -1;
     v_open_pos = 0u;
     v_sd_present = 1;
+    v_mkdir_calls = 0u;
+    v_last_mkdir[0] = '\0';
 }
 
 static int vsd_find(const char *path) {
@@ -98,9 +106,11 @@ uint32_t s5_fw_fs_write(uint32_t fd, const void *b, uint32_t fl, uint32_t l, uin
     (void)fl; (void)z; assert(((uintptr_t)b & 31u) == 0u);
     int idx = (int)fd - 1;
     assert(idx >= 0 && idx < (int)VSD_MAX_FILES && v_files[idx].used);
-    assert(v_files[idx].len + l <= VSD_FILE_CAP);
-    memcpy(v_files[idx].data + v_files[idx].len, b, l);
-    v_files[idx].len += l;
+    assert(v_open_pos + l <= VSD_FILE_CAP);
+    memcpy(v_files[idx].data + v_open_pos, b, l);
+    v_open_pos += l;
+    if (v_open_pos > v_files[idx].len)
+        v_files[idx].len = v_open_pos;
     st[0] = 0u; st[1] = l;
     return 0u;
 }
@@ -115,7 +125,121 @@ uint32_t s5_fw_fs_read(uint32_t fd, void *b, uint32_t fl, uint32_t l, uint32_t z
     st[0] = 0u; st[1] = n;
     return 0u;
 }
+uint32_t s5_fw_fs_seek(uint32_t fd, uint32_t offset, uint32_t whence) {
+    int idx = (int)fd - 1;
+    assert(idx >= 0 && idx < (int)VSD_MAX_FILES && v_files[idx].used);
+    int32_t soff = (int32_t)offset;
+    int64_t np = -1;
+    int64_t flen = (int64_t)v_files[idx].len;
+    if (whence == 1u) {        /* Panasonic SEEK_SET */
+        if (soff < 0) return 0xA401u;
+        np = (int64_t)soff;
+    } else if (whence == 2u) { /* Panasonic SEEK_CUR */
+        np = (int64_t)v_open_pos + (int64_t)soff;
+    } else if (whence == 4u) { /* Panasonic SEEK_END */
+        if (soff > 0) return 0xA401u;
+        np = flen + (int64_t)soff;
+    } else {
+        return 0xA401u;
+    }
+    if (np < 0 || np > flen)
+        return 0xA401u;
+    v_open_pos = (uint32_t)np;
+    return 0u;
+}
+int32_t s5_fw_fs_mkdir(const char *path) {
+    v_mkdir_calls++;
+    strncpy(v_last_mkdir, path ? path : "", sizeof(v_last_mkdir) - 1u);
+    v_last_mkdir[sizeof(v_last_mkdir) - 1u] = '\0';
+    return 0;
+}
 uint32_t s5_fw_fs_close(uint32_t fd, uint32_t fl) { (void)fd; (void)fl; v_open_slot = -1; return 0u; }
+
+typedef struct {
+    const char *pattern;
+    uint16_t    flags;
+    uint16_t    max_count;
+    uint32_t    reserved;
+    void       *cb;
+    void       *cb_ctx;
+} HostFindSpec;
+
+static uint32_t v_find_close_calls = 0u;
+
+uint32_t s5_fw_fs_find_first(uint32_t drv, void *spec_20b, uint32_t *out_handle,
+                             void *out_entries, uint32_t *out_count,
+                             void *reserved_zero, uint32_t *out_extra) {
+    (void)drv; (void)out_entries; (void)reserved_zero;
+    HostFindSpec *sp = (HostFindSpec *)spec_20b;
+    assert(sp != NULL && sp->reserved == 0u && out_handle != NULL && out_count != NULL && out_extra != NULL);
+    *out_handle = 0x55AA0001u;
+    *out_extra  = 0u;
+    *out_count  = 0u;
+    if (!v_sd_present) return 0xA406u;
+
+    size_t plen = strlen(sp->pattern);
+    assert(plen >= 4u && plen <= 63u && sp->pattern[plen - 1u] == '*');
+    size_t pfx_len = plen - 1u; /* e.g. "A:\\" or "A:\\MODS\\" */
+
+    typedef int (*fw_cb_fn)(const uint8_t *raw128, const uintptr_t *info);
+    fw_cb_fn cb = (fw_cb_fn)sp->cb;
+    uintptr_t info[2] = { 0u, (uintptr_t)sp->cb_ctx };
+
+    char seen_dirs[VSD_MAX_FILES][16];
+    uint32_t seen_dir_cnt = 0u;
+    uint32_t emitted = 0u;
+
+    for (uint32_t i = 0u; i < VSD_MAX_FILES; ++i) {
+        if (!v_files[i].used) continue;
+        if (strncmp(v_files[i].path, sp->pattern, pfx_len) != 0) continue;
+        const char *rest = v_files[i].path + pfx_len;
+        const char *slash = strchr(rest, '\\');
+        uint8_t raw[128];
+        memset(raw, 0, sizeof(raw));
+        if (slash != NULL) {
+            size_t dlen = (size_t)(slash - rest);
+            if (dlen == 0u || dlen >= 16u) continue;
+            int dup = 0;
+            for (uint32_t j = 0u; j < seen_dir_cnt; ++j) {
+                if (strlen(seen_dirs[j]) == dlen && memcmp(seen_dirs[j], rest, dlen) == 0) { dup = 1; break; }
+            }
+            if (dup) continue;
+            memcpy(seen_dirs[seen_dir_cnt], rest, dlen);
+            seen_dirs[seen_dir_cnt][dlen] = '\0';
+            seen_dir_cnt++;
+            memcpy(raw, rest, dlen < 12u ? dlen : 12u);
+            size_t flen = pfx_len + dlen;
+            if (flen > 63u) flen = 63u;
+            memcpy(raw + 0x0Du, v_files[i].path, flen);
+            raw[0x58u] = (uint8_t)S5_DIR_ATTR_DIR;
+        } else {
+            size_t blen = strlen(rest);
+            memcpy(raw, rest, blen < 12u ? blen : 12u);
+            size_t flen = strlen(v_files[i].path);
+            if (flen > 63u) flen = 63u;
+            memcpy(raw + 0x0Du, v_files[i].path, flen);
+            uint32_t sz = v_files[i].len;
+            raw[0x50u] = (uint8_t)(sz & 0xFFu);
+            raw[0x51u] = (uint8_t)((sz >> 8) & 0xFFu);
+            raw[0x52u] = (uint8_t)((sz >> 16) & 0xFFu);
+            raw[0x53u] = (uint8_t)((sz >> 24) & 0xFFu);
+            raw[0x58u] = (uint8_t)S5_DIR_ATTR_ARCHIVE;
+        }
+        /* Timestamp: 2026-12-01 02:03:04 */
+        raw[0x5Cu] = (uint8_t)(2026u & 0xFFu); raw[0x5Du] = (uint8_t)(2026u >> 8);
+        raw[0x5Eu] = 12u; raw[0x60u] = 1u; raw[0x62u] = 2u; raw[0x64u] = 3u; raw[0x66u] = 4u;
+        emitted++;
+        if (cb && cb(raw, info) == 0) break;
+    }
+    *out_count = emitted;
+    return (emitted > 0u) ? 0u : 0xA508u;
+}
+
+uint32_t s5_fw_fs_find_close(uint32_t handle, uint32_t extra) {
+    (void)handle; (void)extra;
+    v_find_close_calls++;
+    return 0u;
+}
 uint32_t s5_fw_egl_query_surface(uint32_t d, uint32_t s, uint32_t a, int32_t *v) { (void)d; (void)s; *v = (a == 0x3057u) ? 960 : 640; return 1u; }
 void     s5_fw_vg_seti(uint32_t p, int32_t v) { (void)p; (void)v; }
 int32_t  s5_fw_vg_geti(uint32_t p) { (void)p; return 1; }
@@ -218,6 +342,33 @@ static void test_hook_engine(void) {
     assert(s5_hook_remove(id_a) == S5_HOOK_OK);
     trace_reset(); assert(fn_c(0) == 104); assert(strcmp(g_trace, "C*") == 0);
     assert(s5_hook_remove(id_c) == S5_HOOK_OK);
+    assert(s5_hook_site_count() == 0u && s5_hook_active_count() == 0u);
+
+    /* Capacity & trampoline pool boundary test: fill all S5_HOOK_MAX_SITES (128) sites & S5_HOOK_MAX_NODES (256) nodes */
+    static void *cap_next[S5_HOOK_MAX_NODES];
+    S5HookId cap_id = S5_HOOK_INVALID_ID;
+    const uint32_t cap_base = 0x06550000u; /* Safely outside all 49 protected regions */
+    for (uint32_t i = 0u; i < S5_HOOK_MAX_SITES; ++i) {
+        cap_next[i] = (void *)fn_stock;
+        assert(s5_hook_inline(cap_base + i * 8u, (void *)fn_a, &cap_id, &cap_next[i]) == S5_HOOK_OK);
+    }
+    assert(s5_hook_site_count() == S5_HOOK_MAX_SITES && s5_hook_active_count() == S5_HOOK_MAX_SITES);
+    assert(s5_hook_inline(cap_base + S5_HOOK_MAX_SITES * 8u, (void *)fn_a, &id_bad, &dummy_slot) == S5_HOOK_ERR_FULL);
+
+    for (uint32_t i = 0u; i < S5_HOOK_MAX_NODES - S5_HOOK_MAX_SITES; ++i) {
+        uint32_t site_i = i % S5_HOOK_MAX_SITES;
+        uint32_t slot_i = S5_HOOK_MAX_SITES + i;
+        cap_next[slot_i] = 0;
+        assert(s5_hook_inline(cap_base + site_i * 8u, (void *)fn_b, &cap_id, &cap_next[slot_i]) == S5_HOOK_OK);
+    }
+    assert(s5_hook_site_count() == S5_HOOK_MAX_SITES && s5_hook_active_count() == S5_HOOK_MAX_NODES);
+    assert(s5_hook_inline(cap_base, (void *)fn_c, &id_bad, &dummy_slot) == S5_HOOK_ERR_FULL);
+
+    s5_hook_remove_all();
+    assert(s5_hook_site_count() == 0u && s5_hook_active_count() == 0u);
+    cap_next[0] = (void *)fn_stock;
+    assert(s5_hook_inline(cap_base, (void *)fn_a, &cap_id, &cap_next[0]) == S5_HOOK_OK);
+    assert(s5_hook_remove(cap_id) == S5_HOOK_OK);
     assert(s5_hook_site_count() == 0u && s5_hook_active_count() == 0u);
 }
 
@@ -586,6 +737,10 @@ static uint8_t  s_udp_test_rx[64];
 static const uint8_t *s_udp_test_last_ptr = 0;
 static int      s_udp_test_do_retain = 0;
 static int32_t  s_udp_test_retained_slot = -1;
+static uint32_t s_tcp_phys_done_tok = 0u;
+static int32_t  s_tcp_phys_done_res = 0;
+static uint32_t s_udp_phys_done_tok = 0u;
+static int32_t  s_udp_phys_done_res = 0;
 
 static void net_test_udp_cb(void *ctx, int32_t uid, uint32_t ev,
                             uint32_t ip, uint16_t port, const uint8_t *d, uint32_t len) {
@@ -601,6 +756,10 @@ static void net_test_udp_cb(void *ctx, int32_t uid, uint32_t ev,
         }
     } else if (ev == S5_NET_EV_TICK) {
         s_udp_test_ticks++;
+    } else if (ev == S5_NET_EV_PHYS_DONE && d && len >= sizeof(S5NetSendPhysDone)) {
+        const S5NetSendPhysDone *dn = (const S5NetSendPhysDone *)d;
+        s_udp_phys_done_tok = dn->token;
+        s_udp_phys_done_res = dn->bytes_or_err;
     }
 }
 
@@ -616,6 +775,10 @@ static void net_test_event(void *ctx, int32_t cid, uint32_t ev, const uint8_t *d
         s_net_test_rx[s_net_test_rx_len] = '\0';
     } else if (ev == S5_NET_EV_CLOSED) {
         s_net_test_closed = 1;
+    } else if (ev == S5_NET_EV_PHYS_DONE && d && len >= sizeof(S5NetSendPhysDone)) {
+        const S5NetSendPhysDone *dn = (const S5NetSendPhysDone *)d;
+        s_tcp_phys_done_tok = dn->token;
+        s_tcp_phys_done_res = dn->bytes_or_err;
     }
 }
 
@@ -642,14 +805,14 @@ static void test_net_and_stream_fs(void) {
     assert(s5_file_validate_83("A:\\TOO_LONG_NAME.BIN") == S5_ERR_INVAL);
     assert(s5_file_validate_83("A:\\BAD.CUBE") == S5_ERR_INVAL);
     assert(s5_file_validate_83("A:\\BAD.DIR\\FILE.TXT") == S5_ERR_INVAL);
-    uint32_t fd = 0u, wn = 0u, rn = 0u;
-    assert(s5_file_open("A:\\TEST83.BIN", 1u, &fd) == S5_OK);
-    assert(s5_file_write(fd, "HELLO_NET", 9u, &wn) == S5_OK && wn == 9u);
-    assert(s5_file_close(fd) == S5_OK);
+    uint32_t fd = 0u;
+    assert(s5_file_open("A:\\TEST83.BIN", S5_FOPEN_WRITE, &fd) == S5_OK);
+    assert(s5_file_stream_write(fd, "HELLO_NET", 9u) == S5_OK);
+    s5_file_stream_close(fd);
     char rbuf[16] = { 0 };
-    assert(s5_file_open("A:\\TEST83.BIN", 0u, &fd) == S5_OK);
-    assert(s5_file_read(fd, rbuf, sizeof(rbuf), &rn) == S5_OK && rn == 9u);
-    assert(s5_file_close(fd) == S5_OK);
+    assert(s5_file_open("A:\\TEST83.BIN", S5_FOPEN_READ, &fd) == S5_OK);
+    assert(s5_file_stream_read(fd, rbuf, sizeof(rbuf)) == 9u);
+    s5_file_stream_close(fd);
     assert(memcmp(rbuf, "HELLO_NET", 9u) == 0);
 
     /* 2. s5_net strict zero-overhead disabled check */
@@ -823,10 +986,1088 @@ static void test_net_and_stream_fs(void) {
     assert(s5_net_udp_close(zuid) == S5_NET_OK);
     assert(s5_bt_unregister_cb(btl1) == S5_NET_OK && s5_bt_unregister_cb(btl2) == S5_NET_OK);
 
+    /* 3E. Network Stack v2: SHM_VERSION=2, UDP bound_port, WIFI_CTRL, BT_ADV_RAW, Plan B SEND_PHYS */
+    assert(hdr->version == 2u && S5_NET_MAX_CONNS == 12u && S5_NET_INBOUND_MAX == 8u && S5_NET_MAX_UDP == 6u);
+
+    /* Ephemeral UDP open (port 0) + S5NetUdpAck bound_port propagation */
+    int euid = s5_net_udp_open(0u, S5_NET_UDP_FLAG_REUSEADDR, net_test_udp_cb, 0);
+    assert(euid == 0 && s5_net_udp_get_port(euid) == 0u);
+    S5NetUdpAck uack = { 0, 49152u, 0u };
+    uint32_t vpos = hdr->rx_head;
+    fh.type = S5_NET_MSG_UDP_ACK; fh.len = (uint16_t)sizeof(uack); fh.handle = euid;
+    memcpy(rx + vpos, &fh, sizeof(fh)); vpos += (uint32_t)sizeof(fh);
+    memcpy(rx + vpos, &uack, sizeof(uack)); vpos += (uint32_t)sizeof(uack);
+    hdr->rx_head = vpos;
+    assert(s5_net_poll() == 1);
+    assert(s5_net_udp_get_port(euid) == 49152u);
+
+    /* Standalone Wi-Fi AP controller & raw 31B BLE ADV + ScanRsp */
+    S5NetWifiCtrlReq wreq;
+    memset(&wreq, 0, sizeof(wreq));
+    wreq.mode = S5_NET_WIFI_MODE_AP;
+    wreq.channel = 6u;
+    strcpy(wreq.ssid, "LUMIX-S5-LAB");
+    strcpy(wreq.psk, "12345678");
+    assert(s5_net_wifi_ctrl(&wreq) == S5_NET_OK);
+    wreq.mode = 99u;
+    assert(s5_net_wifi_ctrl(&wreq) == S5_NET_ERR_INVAL);
+
+    uint8_t raw_adv[31] = { 0x02u, 0x01u, 0x06u };
+    uint8_t raw_sr[9]   = { 0x08u, 0x09u, 'D', 'C', '-', 'S', '9', 0x0Au, 0x01u };
+    assert(s5_bt_adv_raw(1u, 100u, raw_adv, 31u, raw_sr, 9u) == S5_NET_OK);
+    assert(s5_bt_adv_raw(1u, 100u, raw_adv, 32u, raw_sr, 9u) == S5_NET_ERR_INVAL);
+
+    /* Plan B SEND_PHYS: strict DRAM whitelist + TCP/UDP handle=0 disambiguation */
+    S5NetAcceptEv aev0 = { 0, 0x0336A8C0u, 54322u, 0u };
+    vpos = hdr->rx_head;
+    fh.type = S5_NET_MSG_ACCEPT_EV; fh.len = (uint16_t)sizeof(aev0); fh.handle = 0;
+    memcpy(rx + vpos, &fh, sizeof(fh)); vpos += (uint32_t)sizeof(fh);
+    memcpy(rx + vpos, &aev0, sizeof(aev0)); vpos += (uint32_t)sizeof(aev0);
+    hdr->rx_head = vpos;
+    assert(s5_net_poll() == 1 && s_net_test_cid == 0);
+
+    S5NetSendPhysDesc pd;
+    memset(&pd, 0, sizeof(pd));
+    pd.len = 4096u; pd.token = 0x11223344u; pd.proto = S5_NET_ZC_PROTO_TCP;
+    /* Hard-reject EEPROM, MMIO, Linux RAM, SHM, unaligned */
+    pd.phys_addr = 0x062E0000u; assert(s5_net_send_phys(0, &pd) == S5_NET_ERR_INVAL);
+    pd.phys_addr = 0x7F000000u; assert(s5_net_send_phys(0, &pd) == S5_NET_ERR_INVAL);
+    pd.phys_addr = 0x80200000u; assert(s5_net_send_phys(0, &pd) == S5_NET_ERR_INVAL);
+    pd.phys_addr = 0x87A00000u; assert(s5_net_send_phys(0, &pd) == S5_NET_ERR_INVAL);
+    pd.phys_addr = 0x10E00004u; assert(s5_net_send_phys(0, &pd) == S5_NET_ERR_INVAL);
+    /* Accept Bank-0 Low-VA, PB3 fallback, and Bank-1 */
+    pd.phys_addr = 0x10E00000u; assert(s5_net_send_phys(0, &pd) == S5_NET_OK);
+    pd.phys_addr = 0x07A60000u; assert(s5_net_send_phys(0, &pd) == S5_NET_OK);
+    pd.proto = S5_NET_ZC_PROTO_UDP; pd.peer_ipv4_be = 0x0336A8C0u; pd.peer_port = 5004u;
+    pd.phys_addr = 0x42000000u; assert(s5_net_send_phys(0, &pd) == S5_NET_OK);
+
+    /* Both TCP handle 0 and UDP handle 0 receive their own PHYS_DONE via proto field */
+    s_tcp_phys_done_tok = 0u; s_tcp_phys_done_res = 0;
+    s_udp_phys_done_tok = 0u; s_udp_phys_done_res = 0;
+    S5NetSendPhysDone dn_tcp = { 0xAAAA0001u, 4096, S5_NET_ZC_PROTO_TCP, { 0, 0, 0 } };
+    S5NetSendPhysDone dn_udp = { 0xBBBB0002u, 2048, S5_NET_ZC_PROTO_UDP, { 0, 0, 0 } };
+    vpos = hdr->rx_head;
+    fh.type = S5_NET_MSG_SEND_PHYS_DONE; fh.len = (uint16_t)sizeof(dn_tcp); fh.handle = 0;
+    memcpy(rx + vpos, &fh, sizeof(fh)); vpos += (uint32_t)sizeof(fh);
+    memcpy(rx + vpos, &dn_tcp, sizeof(dn_tcp)); vpos += (uint32_t)sizeof(dn_tcp);
+    fh.type = S5_NET_MSG_SEND_PHYS_DONE; fh.len = (uint16_t)sizeof(dn_udp); fh.handle = 0;
+    memcpy(rx + vpos, &fh, sizeof(fh)); vpos += (uint32_t)sizeof(fh);
+    memcpy(rx + vpos, &dn_udp, sizeof(dn_udp)); vpos += (uint32_t)sizeof(dn_udp);
+    hdr->rx_head = vpos;
+    assert(s5_net_poll() == 2);
+    assert(s_tcp_phys_done_tok == 0xAAAA0001u && s_tcp_phys_done_res == 4096);
+    assert(s_udp_phys_done_tok == 0xBBBB0002u && s_udp_phys_done_res == 2048);
+    assert(s5_net_tcp_close(0) == S5_NET_OK);
+    assert(s5_net_udp_close(euid) == S5_NET_OK);
+
     /* 4. Disable -> ICC DISABLE kick & back to 0 overhead */
     assert(s5_net_set_enabled(0) == S5_NET_OK);
     assert(v_icc_last_op == S5_NET_ICC_DISABLE && s5_net_is_enabled() == 0);
     assert(hdr->rtos_enabled == 0u);
+}
+
+/* Mock Plugin Manager hooks for host DevLink transport tests (full ARMv7 .s5p hot-reload tested in L2 QEMU!) */
+static char     v_dl_last_push_name[32];
+static uint32_t v_dl_last_push_len = 0u;
+static uint8_t  v_dl_last_push_head[8];
+static char     v_dl_last_unload_name[32];
+static int      v_dl_push_rc = 0;
+
+int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_len,
+                       uint32_t *out_slot, uint32_t *out_load_base, int32_t *out_init_rc) {
+    strncpy(v_dl_last_push_name, name, sizeof(v_dl_last_push_name) - 1u);
+    v_dl_last_push_name[sizeof(v_dl_last_push_name) - 1u] = '\0';
+    v_dl_last_push_len = s5p_len;
+    uint32_t cpy = (s5p_len < sizeof(v_dl_last_push_head)) ? s5p_len : (uint32_t)sizeof(v_dl_last_push_head);
+    memcpy(v_dl_last_push_head, s5p_buf, cpy);
+    if (out_slot) *out_slot = 2u;
+    if (out_load_base) *out_load_base = 0x07140000u;
+    if (out_init_rc) *out_init_rc = 0;
+    return v_dl_push_rc;
+}
+
+int s5_plugin_unload(const char *name) {
+    strncpy(v_dl_last_unload_name, name, sizeof(v_dl_last_unload_name) - 1u);
+    v_dl_last_unload_name[sizeof(v_dl_last_unload_name) - 1u] = '\0';
+    return (strcmp(name, "missing.s5p") == 0) ? S5_ERR_INVAL : S5_OK;
+}
+
+uint32_t s5_plugin_arena_free_bytes(void) { return 524288u; }
+
+static S5PtpHdr v_ptp_cmd;
+static S5PtpHdr v_ptp_resp;
+static uint8_t  v_ptp_stage[4096];
+static uint8_t  v_ptp_tx_buf[4096];
+static uint32_t v_ptp_tx_len = 0u;
+static uint32_t v_ptp_resp_cnt = 0u;
+static uint32_t v_ptp_arm_cnt = 0u;
+static uint32_t v_ptp_fwd_cnt = 0u;
+
+static void *mock_get_tx(void) { return v_ptp_tx_buf; }
+static void  mock_send_data(void *buf, uint32_t len) { (void)buf; v_ptp_tx_len = len; }
+static void  mock_send_resp(void *buf) { (void)buf; v_ptp_resp_cnt++; }
+static void  mock_arm_out(void) { v_ptp_arm_cnt++; }
+static void  mock_fwd_stock(S5PtpMsg *m) { (void)m; v_ptp_fwd_cnt++; }
+
+static void dl_send_cmd(uint16_t op, uint32_t tid, uint32_t p0, uint32_t p1, uint32_t p2) {
+    memset(&v_ptp_cmd, 0, sizeof(v_ptp_cmd));
+    v_ptp_cmd.length   = 24u;
+    v_ptp_cmd.type     = 1u;
+    v_ptp_cmd.opcode   = op;
+    v_ptp_cmd.trans_id = tid;
+    v_ptp_cmd.param[0] = p0;
+    v_ptp_cmd.param[1] = p1;
+    v_ptp_cmd.param[2] = p2;
+    S5PtpMsg m = { 0u, 0u, S5_PTP_MSG_CMD, 0, 4u };
+    s5_devlink_handle_msg(&m);
+}
+
+static void dl_complete_data_in(void) {
+    S5PtpRxInfo done = { 1u, {0, 0, 0}, 0u, 0u };
+    S5PtpMsg m = { 0u, 0u, S5_PTP_MSG_DATA_DONE, &done, 4u };
+    s5_devlink_handle_msg(&m);
+}
+
+static void dl_complete_resp(void) {
+    S5PtpMsg m = { 0u, 0u, S5_PTP_MSG_RESP_DONE, 0, 4u };
+    s5_devlink_handle_msg(&m);
+}
+
+static void test_devlink_and_ownership(void) {
+    /* 1. Owner-tracked hook removal: slot 1 removed without touching core (-1) or slot 0 */
+    s5_hook_init();
+    S5HookId id_core = -1, id_p0 = -1, id_p1 = -1;
+    void *n_core = (void *)0x1111u, *n_p0 = (void *)0x2222u, *n_p1 = (void *)0x3333u;
+    s5_hook_set_loading_owner(-1);
+    assert(s5_hook_bl(0x064759C6u, (void *)0x07100101u, &id_core, &n_core) == S5_HOOK_OK);
+    s5_hook_set_loading_owner(0);
+    assert(s5_hook_bl(0x064759C6u, (void *)0x07100201u, &id_p0, &n_p0) == S5_HOOK_OK);
+    s5_hook_set_loading_owner(1);
+    assert(s5_hook_bl(0x064759C6u, (void *)0x07100301u, &id_p1, &n_p1) == S5_HOOK_OK);
+    s5_hook_set_loading_owner(-1);
+    assert(s5_hook_active_count() == 3u);
+    assert(s5_hook_remove_owner(1) == 1u);
+    assert(s5_hook_active_count() == 2u);
+    assert(s5_hook_remove_owner(0) == 1u);
+    assert(s5_hook_active_count() == 1u);
+    s5_hook_remove_all();
+
+    /* 2. Persistent ring log linearization */
+    s5_log_str("[test] line1\n");
+    s5_log_str("[test] line2\n");
+    char log_out[256];
+    uint32_t seq = 0u;
+    uint32_t ln = s5_log_read_linear(log_out, sizeof(log_out) - 1u, &seq);
+    log_out[ln] = '\0';
+    assert(seq >= 2u && strstr(log_out, "[test] line2") != 0);
+
+    /* 3. UI synthetic key injection */
+    s5_ui_init();
+    s5_ui_finalize_boot();
+    assert(!s5_ui_is_open());
+    s5_ui_inject_key(S5_UI_KEY_OPEN_PANEL);
+    assert(s5_ui_drain_injected_key() == 1 && s5_ui_is_open());
+    s5_ui_inject_key(S5_UI_KEY_CLOSE_PANEL);
+    assert(s5_ui_drain_injected_key() == 1 && !s5_ui_is_open());
+
+    /* 4. DevLink USB PTP state machine */
+    vsd_reset();
+    memset(&g_plugin_ledger, 0, sizeof(g_plugin_ledger));
+    g_plugin_ledger.magic = 0x474C5053u;
+    S5DevLinkTransport tr = {
+        .cmd_hdr      = &v_ptp_cmd,
+        .resp_hdr     = &v_ptp_resp,
+        .stage_buf    = v_ptp_stage,
+        .stage_cap    = (uint32_t)sizeof(v_ptp_stage),
+        .get_tx_buf   = mock_get_tx,
+        .send_data_in = mock_send_data,
+        .send_resp    = mock_send_resp,
+        .arm_data_out = mock_arm_out,
+        .fwd_stock    = mock_fwd_stock,
+    };
+    s5_devlink_init();
+    s5_devlink_set_transport(&tr);
+
+    /* Non-DevLink standard PTP opcode 0x1001 MUST pass directly to stock */
+    v_ptp_fwd_cnt = 0u;
+    dl_send_cmd(0x1001u, 1u, 0u, 0u, 0u);
+    assert(v_ptp_fwd_cnt == 1u);
+
+    /* PING (0x9D01) */
+    v_ptp_tx_len = 0u; v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_PING, 2u, 0u, 0u, 0u);
+    assert(v_ptp_tx_len == 12u + sizeof(S5DevLinkInfo));
+    S5DevLinkInfo info;
+    memcpy(&info, v_ptp_tx_buf + 12u, sizeof(info));
+    assert(info.magic == S5_DEVLINK_MAGIC && info.version == S5_DEVLINK_VERSION && info.arena_free_bytes == 524288u);
+    dl_complete_data_in();
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK && v_ptp_resp.trans_id == 2u);
+    dl_complete_resp();
+    assert(v_ptp_fwd_cnt == 2u); /* 0x0009C05B forwarded to stock for Bulk-OUT re-arm */
+
+    /* MEM_READ (0x9D04) MUST reject MMIO 0x70021000 */
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_MEM_READ, 3u, 0x70021000u, 64u, 0u);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_INVALID_PARAM);
+    dl_complete_resp();
+
+    /* PUSH_PLUGIN (0x9D05) across 2 USB Bulk-OUT chunks! */
+    v_ptp_arm_cnt = 0u; v_ptp_resp_cnt = 0u; v_dl_push_rc = 0;
+    dl_send_cmd(S5_PTP_OP_PUSH_PLUGIN, 4u, 0u, 44u, 0u);
+    assert(v_ptp_arm_cnt == 1u);
+    uint8_t chunk0[32];
+    memset(chunk0, 0, sizeof(chunk0));
+    uint32_t clen = 12u + 32u + 8u;
+    uint16_t ctype = 2u, cop = S5_PTP_OP_PUSH_PLUGIN;
+    uint32_t ctid = 4u;
+    memcpy(chunk0 + 0, &clen, 4u);
+    memcpy(chunk0 + 4, &ctype, 2u);
+    memcpy(chunk0 + 6, &cop, 2u);
+    memcpy(chunk0 + 8, &ctid, 4u);
+    memcpy(chunk0 + 12, "demo.s5p", 8u);
+    S5PtpRxInfo rx0 = { 0u, {0, 0, 0}, (uintptr_t)chunk0, 32u };
+    S5PtpMsg m0 = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx0, 4u };
+    s5_devlink_handle_msg(&m0);
+    assert(v_ptp_arm_cnt == 2u && v_ptp_resp_cnt == 0u);
+
+    uint8_t chunk1[20];
+    memset(chunk1, 0, sizeof(chunk1));
+    memcpy(chunk1 + 12, "S5P1DATA", 8u);
+    S5PtpRxInfo rx1 = { 1u, {0, 0, 0}, (uintptr_t)chunk1, 20u };
+    S5PtpMsg m1 = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx1, 4u };
+    s5_devlink_handle_msg(&m1);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK);
+    assert(strcmp(v_dl_last_push_name, "demo.s5p") == 0);
+    assert(v_dl_last_push_len == 8u && memcmp(v_dl_last_push_head, "S5P1DATA", 8u) == 0);
+    dl_complete_resp();
+
+    /* FILE_WRITE (0x9D09) MUST block MC801E.UPD, and allow A:\HELLO.TXT + FILE_READ roundtrip */
+    uint8_t fw_pkt[12 + 64 + 5];
+    memset(fw_pkt, 0, sizeof(fw_pkt));
+    clen = sizeof(fw_pkt); cop = S5_PTP_OP_FILE_WRITE; ctid = 5u;
+    memcpy(fw_pkt + 0, &clen, 4u); memcpy(fw_pkt + 4, &ctype, 2u);
+    memcpy(fw_pkt + 6, &cop, 2u);  memcpy(fw_pkt + 8, &ctid, 4u);
+    memcpy(fw_pkt + 12, "A:\\MC801E.UPD", 13u);
+    memcpy(fw_pkt + 12 + 64, "NOPE!", 5u);
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_FILE_WRITE, 5u, 69u, 0u, 0u);
+    S5PtpRxInfo rx_bad = { 1u, {0, 0, 0}, (uintptr_t)fw_pkt, (uint32_t)sizeof(fw_pkt) };
+    S5PtpMsg mb = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_bad, 4u };
+    s5_devlink_handle_msg(&mb);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_INVALID_PARAM);
+    dl_complete_resp();
+
+    memset(fw_pkt + 12, 0, 64u);
+    memcpy(fw_pkt + 12, "A:\\HELLO.TXT", 12u);
+    memcpy(fw_pkt + 12 + 64, "WORLD", 5u);
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_FILE_WRITE, 6u, 69u, 0u, 0u);
+    S5PtpRxInfo rx_ok = { 1u, {0, 0, 0}, (uintptr_t)fw_pkt, (uint32_t)sizeof(fw_pkt) };
+    S5PtpMsg mok = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_ok, 4u };
+    s5_devlink_handle_msg(&mok);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK);
+    dl_complete_resp();
+
+    /* SET_PATH + FILE_READ roundtrip */
+    uint8_t sp_pkt[12 + 64];
+    memset(sp_pkt, 0, sizeof(sp_pkt));
+    clen = sizeof(sp_pkt); cop = S5_PTP_OP_SET_PATH; ctid = 7u;
+    memcpy(sp_pkt + 0, &clen, 4u); memcpy(sp_pkt + 4, &ctype, 2u);
+    memcpy(sp_pkt + 6, &cop, 2u);  memcpy(sp_pkt + 8, &ctid, 4u);
+    memcpy(sp_pkt + 12, "A:\\HELLO.TXT", 12u);
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_SET_PATH, 7u, 0u, 0u, 0u);
+    S5PtpRxInfo rx_sp = { 1u, {0, 0, 0}, (uintptr_t)sp_pkt, (uint32_t)sizeof(sp_pkt) };
+    S5PtpMsg msp = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_sp, 4u };
+    s5_devlink_handle_msg(&msp);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK);
+    dl_complete_resp();
+
+    v_ptp_tx_len = 0u; v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_FILE_READ, 8u, 0u, 64u, 0u);
+    assert(v_ptp_tx_len == 12u + 5u && memcmp(v_ptp_tx_buf + 12u, "WORLD", 5u) == 0);
+    dl_complete_data_in();
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK &&
+           v_ptp_resp.param[0] == 5u && v_ptp_resp.param[1] == 1u);
+    dl_complete_resp();
+
+    /* Multi-chunk streaming FILE_WRITE (> 4 KiB stage cap!) + auto-mkdir + chunked FILE_READ */
+    assert(S5_OSD_FB_STRIDE == 1024u && S5_OSD_FB_BYTES == 1024u * 640u * 4u);
+    static uint8_t big_src[6000];
+    static uint8_t big_dst[6000];
+    for (uint32_t i = 0u; i < sizeof(big_src); ++i) big_src[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+
+    static uint8_t sw_pkt[12 + 64 + 3000];
+    /* Chunk 1: OPEN | MKDIR, path + first 2500 B */
+    memset(sw_pkt, 0, sizeof(sw_pkt));
+    clen = 12u + 64u + 2500u; cop = S5_PTP_OP_FILE_WRITE; ctid = 9u;
+    memcpy(sw_pkt + 0, &clen, 4u); memcpy(sw_pkt + 4, &ctype, 2u);
+    memcpy(sw_pkt + 6, &cop, 2u);  memcpy(sw_pkt + 8, &ctid, 4u);
+    memcpy(sw_pkt + 12, "A:\\SUB\\BIG.BIN", 14u);
+    memcpy(sw_pkt + 12 + 64, big_src, 2500u);
+    v_mkdir_calls = 0u; v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_FILE_WRITE, 9u, 64u + 2500u, S5_DEVLINK_FWR_OPEN | S5_DEVLINK_FWR_MKDIR, 0u);
+    S5PtpRxInfo rx_s1 = { 1u, {0, 0, 0}, (uintptr_t)sw_pkt, clen };
+    S5PtpMsg ms1 = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_s1, 4u };
+    s5_devlink_handle_msg(&ms1);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK && v_ptp_resp.param[1] == 2500u);
+    assert(v_mkdir_calls == 1u && strcmp(v_last_mkdir, "A:\\SUB") == 0);
+    dl_complete_resp();
+
+    /* Chunk 2: CONT, next 2000 B */
+    clen = 12u + 2000u; ctid = 10u;
+    memcpy(sw_pkt + 0, &clen, 4u); memcpy(sw_pkt + 8, &ctid, 4u);
+    memcpy(sw_pkt + 12, big_src + 2500u, 2000u);
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_FILE_WRITE, 10u, 2000u, S5_DEVLINK_FWR_CONT, 0u);
+    S5PtpRxInfo rx_s2 = { 1u, {0, 0, 0}, (uintptr_t)sw_pkt, clen };
+    S5PtpMsg ms2 = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_s2, 4u };
+    s5_devlink_handle_msg(&ms2);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK && v_ptp_resp.param[1] == 2000u);
+    dl_complete_resp();
+
+    /* Chunk 3: CONT | CLOSE, final 1500 B */
+    clen = 12u + 1500u; ctid = 11u;
+    memcpy(sw_pkt + 0, &clen, 4u); memcpy(sw_pkt + 8, &ctid, 4u);
+    memcpy(sw_pkt + 12, big_src + 4500u, 1500u);
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_FILE_WRITE, 11u, 1500u, S5_DEVLINK_FWR_CONT | S5_DEVLINK_FWR_CLOSE, 0u);
+    S5PtpRxInfo rx_s3 = { 1u, {0, 0, 0}, (uintptr_t)sw_pkt, clen };
+    S5PtpMsg ms3 = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_s3, 4u };
+    s5_devlink_handle_msg(&ms3);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK && v_ptp_resp.param[1] == 1500u);
+    dl_complete_resp();
+
+    /* Read back 6,000 B across 2 chunks (3000 + 3000) via SET_PATH + FILE_READ */
+    memset(sp_pkt + 12, 0, 64u);
+    clen = sizeof(sp_pkt); cop = S5_PTP_OP_SET_PATH; ctid = 12u;
+    memcpy(sp_pkt + 0, &clen, 4u); memcpy(sp_pkt + 6, &cop, 2u); memcpy(sp_pkt + 8, &ctid, 4u);
+    memcpy(sp_pkt + 12, "A:\\SUB\\BIG.BIN", 14u);
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_SET_PATH, 12u, 0u, 0u, 0u);
+    S5PtpRxInfo rx_sp2 = { 1u, {0, 0, 0}, (uintptr_t)sp_pkt, (uint32_t)sizeof(sp_pkt) };
+    S5PtpMsg msp2 = { 0u, 0u, S5_PTP_MSG_DATA_RX_A, &rx_sp2, 4u };
+    s5_devlink_handle_msg(&msp2);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK);
+    dl_complete_resp();
+
+    uint32_t got_tot = 0u;
+    for (uint32_t step = 0u; step < 3u; ++step) {
+        v_ptp_tx_len = 0u; v_ptp_resp_cnt = 0u;
+        dl_send_cmd(S5_PTP_OP_FILE_READ, 13u + step, got_tot, 2500u, 0u);
+        uint32_t chunk_n = (v_ptp_tx_len >= 12u) ? (v_ptp_tx_len - 12u) : 0u;
+        assert(got_tot + chunk_n <= sizeof(big_dst));
+        if (chunk_n > 0u) memcpy(big_dst + got_tot, v_ptp_tx_buf + 12u, chunk_n);
+        got_tot += chunk_n;
+        dl_complete_data_in();
+        assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK && v_ptp_resp.param[0] == chunk_n);
+        dl_complete_resp();
+        if (v_ptp_resp.param[1] == 1u) break;
+    }
+    assert(got_tot == sizeof(big_src) && memcmp(big_src, big_dst, sizeof(big_src)) == 0);
+
+    s5_devlink_set_transport(0);
+}
+
+static void test_heap_service(void) {
+    s5_heap_init();
+    S5HeapStats st;
+    s5_heap_get_stats(&st);
+    /* Lazy init: 0 bytes consumed until first allocation */
+    assert(st.backend == S5_HEAP_BACKEND_NONE && st.pool_size == 0u && st.alloc_count == 0u);
+
+    /* Allocate 3 blocks across 2 owners with varied alignments (default 64B, 256B, 4096B) */
+    void *a = s5_heap_alloc_for_owner(1000u, 0u, 1);
+    void *b = s5_heap_alloc_for_owner(8192u, 256u, 2);
+    void *c = s5_heap_alloc_for_owner(4000u, 4096u, 1);
+    assert(a != 0 && b != 0 && c != 0);
+    assert((((uintptr_t)a) & 63u) == 0u);
+    assert((((uintptr_t)b) & 255u) == 0u);
+    assert((((uintptr_t)c) & 4095u) == 0u);
+
+    memset(a, 0xAA, 1000u);
+    memset(b, 0xBB, 8192u);
+    memset(c, 0xCC, 4000u);
+
+    s5_heap_get_stats(&st);
+    assert(st.backend == S5_HEAP_BACKEND_HOST_MOCK);
+    assert(st.alloc_count == 3u && st.used_bytes > 0u);
+    uint32_t total = st.pool_size;
+
+    /* Free middle block B and verify immediate coalescing / reuse */
+    s5_heap_free(b);
+    s5_heap_get_stats(&st);
+    assert(st.alloc_count == 2u);
+
+    /* Owner 1 auto-reclaim MUST free both A and C cleanly & coalesce 100% back to full pool */
+    uint32_t freed_o1 = s5_heap_free_owner(1);
+    assert(freed_o1 == 2u);
+    s5_heap_get_stats(&st);
+    assert(st.alloc_count == 0u && st.used_bytes == 0u &&
+           st.free_bytes == total && st.largest_free == total);
+
+    /* Oversized allocation must cleanly return NULL without corrupting pool */
+    assert(s5_heap_alloc_for_owner(total + 4096u, 64u, 0) == 0);
+    s5_heap_get_stats(&st);
+    assert(st.alloc_count == 0u && st.free_bytes == total);
+
+    s5_heap_shutdown();
+    s5_heap_get_stats(&st);
+    assert(st.backend == S5_HEAP_BACKEND_NONE && st.pool_size == 0u);
+}
+
+static uint32_t mock_cdu_fp_cb(void *ctx, int do_inv) {
+    (void)do_inv;
+    return *(const uint32_t *)ctx;
+}
+
+static void build_mock_cdu_param(uint8_t buf[0x80], uint32_t ch, uint32_t y_addr, uint32_t c_addr,
+                                 uint32_t w, uint32_t h, uint32_t ys, uint32_t cs,
+                                 uint32_t fmt_48, uint32_t size_limit, uint32_t max_bytes) {
+    memset(buf, 0, 0x80u);
+    s5_wr_u32le(buf + 0x00u, ch);
+    s5_wr_u32le(buf + 0x04u, y_addr);
+    s5_wr_u32le(buf + 0x08u, c_addr);
+    s5_wr_u32le(buf + 0x20u, w);
+    s5_wr_u32le(buf + 0x24u, h);
+    s5_wr_u32le(buf + 0x28u, ys);
+    s5_wr_u32le(buf + 0x2Cu, cs);
+    s5_wr_u32le(buf + 0x48u, fmt_48);
+    s5_wr_u32le(buf + 0x58u, size_limit);
+    s5_wr_u32le(buf + 0x74u, max_bytes);
+}
+
+static uint32_t g_mock_lv_calls = 0u;
+static uint32_t g_mock_lv_last_slot = 99u;
+static uint32_t g_mock_lv_last_lcd = 99u;
+static uint32_t g_mock_lv_last_hdmi = 99u;
+
+static void mock_lv_apply_fn(uint32_t slot, uint32_t lcd_en, uint32_t hdmi_en) {
+    g_mock_lv_calls++;
+    g_mock_lv_last_slot = slot;
+    g_mock_lv_last_lcd  = lcd_en;
+    g_mock_lv_last_hdmi = hdmi_en;
+}
+
+static int mock_lv_hlg_fn(uint32_t style)   { return style == 0x0Cu ? 1 : 0; }
+static int mock_lv_style_fn(uint32_t style) { return style == 0x0Au ? 1 : 0; }
+
+typedef struct {
+    uint8_t hit[64];
+    uint32_t calls;
+} MockSmpCtx;
+
+static void mock_smp_cb(void *ctx, uint32_t u0, uint32_t u1, uint32_t worker_idx) {
+    MockSmpCtx *mc = (MockSmpCtx *)ctx;
+    assert(worker_idx == 0u);
+    mc->calls++;
+    for (uint32_t u = u0; u < u1; ++u)
+        mc->hit[u]++;
+}
+
+static uint32_t sim_fw_dag_063fd3b8(const uint32_t *deps, uint32_t count,
+                                     uint32_t *out_finish_order) {
+    uint8_t state[32];
+    for (uint32_t i = 0u; i < count; ++i) {
+        state[i] = 1u; /* pending */
+        if (out_finish_order) out_finish_order[i] = 0xFFFFFFFFu;
+    }
+    uint32_t step = 0u;
+    for (uint32_t round = 0u; round <= count; ++round) {
+        uint32_t done_mask = 0u; /* 0x063FD3C2: cleared at top of EVERY single-pass scan! */
+        int launched = 0;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (state[i] == 1u && (deps[i] & ~done_mask) == 0u) {
+                state[i] = 2u; /* dispatched */
+                launched = 1;
+            }
+            if (state[i] == 4u)
+                done_mask |= (1u << i); /* 0x063FD484: added AFTER checking stage[i]! */
+        }
+        if (!launched)
+            break;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (state[i] == 2u) {
+                state[i] = 4u;
+                if (out_finish_order) out_finish_order[i] = step;
+            }
+        }
+        step++;
+    }
+    uint32_t done_cnt = 0u;
+    for (uint32_t i = 0u; i < count; ++i)
+        if (state[i] == 4u) done_cnt++;
+    return done_cnt;
+}
+
+typedef struct {
+    uint32_t    calls_a;
+    uint32_t    calls_b;
+    uint8_t     last_dec_a;
+    uint8_t     last_dec_b;
+    uint8_t     last_step_a;
+    uint8_t     last_action_a;
+    uint32_t    last_slices_a;
+    const char *exif_a;
+    const char *exif_b;
+} MockPhotoEffectCtx;
+
+static void mock_photo_effect_a(void *ctx, S5PhotoPass *pass) {
+    MockPhotoEffectCtx *mc = (MockPhotoEffectCtx *)ctx;
+    mc->calls_a++;
+    mc->last_dec_a    = pass->decimated;
+    mc->last_step_a   = pass->skip_step;
+    mc->last_action_a = pass->action;
+    mc->last_slices_a = pass->slice_count;
+    if (mc->exif_a && pass->set_exif)
+        pass->set_exif(pass, mc->exif_a);
+    pass->modified    = 1u;
+}
+
+static void mock_photo_effect_b(void *ctx, S5PhotoPass *pass) {
+    MockPhotoEffectCtx *mc = (MockPhotoEffectCtx *)ctx;
+    mc->calls_b++;
+    mc->last_dec_b = pass->decimated;
+    if (mc->exif_b && pass->set_exif)
+        pass->set_exif(pass, mc->exif_b);
+    pass->modified = 1u;
+    pass->touched_partial = 1u;
+}
+
+typedef struct {
+    uint32_t    calls;
+    const char *text;
+    int         omit;
+} MockDynExifCtx;
+
+static void mock_photo_exif_dyn_cb(void *ctx, char *out_note, uint32_t cap) {
+    MockDynExifCtx *dc = (MockDynExifCtx *)ctx;
+    dc->calls++;
+    assert(cap == S5_PHOTO_EXIF_NOTE_MAX);
+    assert(out_note[0] == '\0');
+    if (dc->omit || !dc->text)
+        return;
+    snprintf(out_note, cap, "%s", dc->text);
+}
+
+static void test_photo_pipeline_sdk(void) {
+    /* 1. MC801 MMU Bank-0/Bank-1 address translation & safety bounds */
+    int cached = -1;
+    assert(s5_cdu_addr_to_cpu_va(0x0E100000u, 4096u, &cached) == 0x0E100000u && cached == 1);
+    assert(s5_cdu_addr_to_cpu_va(0x42000000u, 4096u, &cached) == 0xC2000000u && cached == 0);
+    assert(s5_cdu_addr_to_cpu_va(0x8E100000u, 4096u, &cached) == 0x0E100000u && cached == 1);
+    assert(s5_cdu_addr_to_cpu_va(0xC2000000u, 4096u, &cached) == 0xC2000000u && cached == 0);
+    assert(s5_cdu_addr_to_cpu_va(0x05000000u, 4096u, &cached) == 0u);
+    assert(s5_cdu_addr_to_cpu_va(0x0E100010u, 4096u, &cached) == 0u);
+    assert(s5_cdu_addr_to_cpu_va(0x3FFFFF00u, 4096u, &cached) == 0u);
+
+    /* 2. hw_is_est MUST check ONLY param+0x74 == 0xFFFFFFFF (param+0x58==1 also occurs on final!) */
+    uint8_t pbuf[0x80];
+    S5CduRawInfo raw;
+    build_mock_cdu_param(pbuf, 0u, 0x10000000u, 0x12000000u, 6000u, 4000u, 6016u, 6016u, 1u, 1u, 0x100000u);
+    s5_cdu_decode_raw(pbuf, &raw);
+    assert(raw.size_limit == 1u && raw.hw_is_est == 0u && raw.is_est == 0u);
+
+    build_mock_cdu_param(pbuf, 0u, 0x10000000u, 0x12000000u, 6000u, 4000u, 6016u, 6016u, 1u, 1u, 0xFFFFFFFFu);
+    s5_cdu_decode_raw(pbuf, &raw);
+    assert(raw.hw_is_est == 1u && raw.is_est == 1u);
+
+    /* 3. DC-S5 V2.9 MCU-8 up (0x0654B760) & down (0x06541D46) decimation matcher */
+    assert(s5_cdu_decimation_step(18048u, 18048u, 1336u, 6016u, 6016u, 4000u) == 3u);
+    assert(s5_cdu_decimation_step(18048u, 18048u, 1328u, 6016u, 6016u, 4000u) == 3u);
+    assert(s5_cdu_decimation_step(2048u,  2048u,  768u,  1024u, 1024u, 1536u) == 2u);
+    assert(s5_cdu_decimation_step(18048u, 18048u, 800u,  6016u, 6016u, 4000u) == 0u);
+    assert(s5_cdu_decimation_step(12032u, 6016u,  2000u, 6016u, 6016u, 4000u) == 0u);
+
+    /* 4. Tight-pack 6000x1540 k=3 MCU-8 up clamp (bake_h == 514) + exact-once + Bayer parity */
+    S5CduFrame fr;
+    const uint32_t w6 = 6000u, s6 = 6016u, fh6 = 1540u, est_h6 = 520u;
+    const uint32_t y6 = 0x10000000u, c6 = y6 + fh6 * s6;
+    build_mock_cdu_param(pbuf, 0u, y6, c6, w6, est_h6, s6 * 3u, s6 * 3u, 1u, 1u, 0xFFFFFFFFu);
+    s5_cdu_decode_raw(pbuf, &raw);
+    assert(raw.decimated == 1u && raw.est_k == 3u);
+    assert(s5_cdu_validate_and_map(&raw, 1024u, 512u, &fr) == S5_CDU_MAP_OK);
+    assert(fr.bake_h == 514u);
+    assert(fr.y_va + fr.y_bytes <= fr.c_va);
+
+    S5CduTracker tr;
+    s5_cdu_tracker_reset(&tr);
+    S5CduPlan plan1, plan2, plan_dup;
+    uint32_t fp = 0xCAFEBABEu;
+    s5_cdu_plan_pass(&tr, &fr, 1u, 1, mock_cdu_fp_cb, &fp, &plan1);
+    assert(plan1.action == S5_CDU_ACT_BAKE_EST && plan1.slice_count == 1u);
+    assert(plan1.slices[0].h == 514u && plan1.slices[0].dith_mul == 1u && plan1.slices[0].dith_add == 0u);
+    s5_cdu_commit_pass(&tr, &fr, &plan1, 1u, fp);
+
+    /* Interleave 160x120 EXIF thumbnail (ERR_GEOM) + 6 unrelated burst frames + multi-step k=2 collision */
+    uint8_t th_buf[0x80];
+    S5CduRawInfo th_raw;
+    S5CduFrame th_fr;
+    build_mock_cdu_param(th_buf, 0u, 0x15000000u, 0x15100000u, 160u, 120u, 256u, 256u, 1u, 0u, 0u);
+    s5_cdu_decode_raw(th_buf, &th_raw);
+    assert(s5_cdu_validate_and_map(&th_raw, 1024u, 512u, &th_fr) == S5_CDU_MAP_ERR_GEOM);
+
+    for (uint32_t bi = 0u; bi < 6u; ++bi) {
+        uint8_t bbuf[0x80];
+        S5CduRawInfo braw;
+        S5CduFrame bfr;
+        S5CduPlan bplan;
+        build_mock_cdu_param(bbuf, bi & 1u, 0x16000000u + bi * 0x800000u, 0x16300000u + bi * 0x800000u,
+                             1920u, 1280u, 1920u, 1920u, 1u, 0u, 0u);
+        s5_cdu_decode_raw(bbuf, &braw);
+        assert(s5_cdu_validate_and_map(&braw, 1024u, 512u, &bfr) == S5_CDU_MAP_OK);
+        s5_cdu_plan_pass(&tr, &bfr, 1u, 1, mock_cdu_fp_cb, &fp, &bplan);
+        assert(bplan.action == S5_CDU_ACT_BAKE_FULL);
+        s5_cdu_commit_pass(&tr, &bfr, &bplan, 1u, fp);
+    }
+
+    /* Multi-step decimated collision (k=2 over same y6,c6 while k=3 is pending) must SKIP_EST & keep k=3 */
+    uint8_t k2_buf[0x80];
+    S5CduRawInfo k2_raw;
+    S5CduFrame k2_fr;
+    S5CduPlan k2_plan;
+    build_mock_cdu_param(k2_buf, 0u, y6, c6, w6, 770u, s6 * 2u, s6 * 2u, 1u, 1u, 0xFFFFFFFFu);
+    s5_cdu_decode_raw(k2_buf, &k2_raw);
+    assert(s5_cdu_validate_and_map(&k2_raw, 1024u, 512u, &k2_fr) == S5_CDU_MAP_OK);
+    s5_cdu_plan_pass(&tr, &k2_fr, 1u, 1, mock_cdu_fp_cb, &fp, &k2_plan);
+    assert(k2_plan.action == S5_CDU_ACT_SKIP_EST);
+
+    static uint8_t hit[4096];
+    memset(hit, 0, sizeof(hit));
+    for (uint32_t r = 0u; r < plan1.slices[0].h; ++r) {
+        uint32_t rp = plan1.slices[0].phys_row0 + r * plan1.slices[0].phys_step;
+        assert(rp < fh6);
+        assert(((r * plan1.slices[0].dith_mul + plan1.slices[0].dith_add) & 1u) == (rp & 1u));
+        hit[rp]++;
+    }
+
+    build_mock_cdu_param(pbuf, 0u, y6, c6, w6, fh6, s6, s6, 1u, 1u, 0x100000u);
+    s5_cdu_decode_raw(pbuf, &raw);
+    assert(s5_cdu_validate_and_map(&raw, 1024u, 512u, &fr) == S5_CDU_MAP_OK);
+    s5_cdu_plan_pass(&tr, &fr, 1u, 1, mock_cdu_fp_cb, &fp, &plan2);
+    assert(plan2.action == S5_CDU_ACT_BAKE_REMAINDER && plan2.skip_step == 3u && plan2.slice_count == 2u);
+    for (uint32_t si = 0u; si < plan2.slice_count; ++si) {
+        const S5CduSlice *sl = &plan2.slices[si];
+        for (uint32_t r = 0u; r < sl->h; ++r) {
+            uint32_t rp = sl->phys_row0 + r * sl->phys_step;
+            assert(rp < fh6);
+            assert(((r * sl->dith_mul + sl->dith_add) & 1u) == (rp & 1u));
+            hit[rp]++;
+        }
+    }
+    for (uint32_t rp = 0u; rp < fh6; ++rp)
+        assert(hit[rp] == 1u);
+    s5_cdu_commit_pass(&tr, &fr, &plan2, 1u, fp);
+
+    /* Exact retry skipped; DRAM pool reuse via hw_is_est==1 triggers k=2 MCU-8 down tail + even Bayer */
+    s5_cdu_plan_pass(&tr, &fr, 1u, 1, mock_cdu_fp_cb, &fp, &plan_dup);
+    assert(plan_dup.action == S5_CDU_ACT_SKIP_DUP);
+
+    const uint32_t w2 = 1024u, fh2 = 1536u, est_h2_dn = 760u;
+    build_mock_cdu_param(pbuf, 0u, y6, c6, w2, est_h2_dn, w2 * 2u, w2 * 2u, 1u, 1u, 0xFFFFFFFFu);
+    s5_cdu_decode_raw(pbuf, &raw);
+    assert(s5_cdu_validate_and_map(&raw, 1024u, 512u, &fr) == S5_CDU_MAP_OK);
+    s5_cdu_plan_pass(&tr, &fr, 1u, 1, mock_cdu_fp_cb, &fp, &plan1);
+    assert(plan1.action == S5_CDU_ACT_BAKE_EST && plan1.slices[0].dith_mul == 0u && plan1.slices[0].dith_add == 0u);
+    s5_cdu_commit_pass(&tr, &fr, &plan1, 1u, fp);
+
+    memset(hit, 0, sizeof(hit));
+    for (uint32_t r = 0u; r < plan1.slices[0].h; ++r) {
+        uint32_t rp = plan1.slices[0].phys_row0 + r * plan1.slices[0].phys_step;
+        assert(((r * plan1.slices[0].dith_mul + plan1.slices[0].dith_add) & 1u) == (rp & 1u));
+        hit[rp]++;
+    }
+    build_mock_cdu_param(pbuf, 0u, y6, c6, w2, fh2, w2, w2, 1u, 0u, 0u);
+    s5_cdu_decode_raw(pbuf, &raw);
+    assert(s5_cdu_validate_and_map(&raw, 1024u, 512u, &fr) == S5_CDU_MAP_OK);
+    s5_cdu_plan_pass(&tr, &fr, 1u, 1, mock_cdu_fp_cb, &fp, &plan2);
+    assert(plan2.action == S5_CDU_ACT_BAKE_REMAINDER && plan2.slice_count == 2u);
+    for (uint32_t si = 0u; si < plan2.slice_count; ++si) {
+        const S5CduSlice *sl = &plan2.slices[si];
+        for (uint32_t r = 0u; r < sl->h; ++r) {
+            uint32_t rp = sl->phys_row0 + r * sl->phys_step;
+            assert(((r * sl->dith_mul + sl->dith_add) & 1u) == (rp & 1u));
+            hit[rp]++;
+        }
+    }
+    for (uint32_t rp = 0u; rp < fh2; ++rp)
+        assert(hit[rp] == 1u);
+
+    /* NV12 decimated view left untouched (SKIP_EST) */
+    build_mock_cdu_param(pbuf, 1u, 0x1A000000u, 0x1B000000u, 1024u, 256u, 2048u, 2048u, 0u, 1u, 0xFFFFFFFFu);
+    s5_cdu_decode_raw(pbuf, &raw);
+    assert(s5_cdu_validate_and_map(&raw, 1024u, 256u, &fr) == S5_CDU_MAP_OK);
+    s5_cdu_plan_pass(&tr, &fr, 1u, 1, mock_cdu_fp_cb, &fp, &plan1);
+    assert(plan1.action == S5_CDU_ACT_SKIP_EST);
+
+    /* 5. Still DAG Serialization: add Resizer->CDU edge on shared y_pa, preserve cycle-freedom */
+    uint32_t deps[5]  = { 0u, 0x01u, 0x01u, 0x08u, 0u };
+    uint8_t  kinds[5] = { 0u, 1u,    4u,    1u,    5u };
+    uint32_t ys[5]    = { 0u, 0x20000000u, 0x20000000u, 0x21000000u, 0x20000000u };
+    /* Add cycle guard case: stage 1 transitively depends on stage 2 via stage 3 -> cannot add 2<-1 */
+    deps[3] = 0x04u;
+    deps[1] = 0x08u; /* 1 depends on 3 depends on 2 */
+    uint32_t added = s5_still_dag_add_edges(deps, kinds, ys, 5u);
+    assert(added == 1u);          /* only stage 4 gets edge 4<-1; stage 2 skips 2<-1 to avoid cycle */
+    assert((deps[2] & (1u << 1)) == 0u);
+    assert((deps[4] & (1u << 1)) != 0u);
+    assert((deps[2] & (1u << 3)) == 0u); /* different y_pa untouched */
+
+    /* 5B. Real DC-S5 DAG A (0x0653F322) + 0x063FD3B8 single-pass forward-scan hang regression test!
+     * Stage 4 (CDU Est) initially sits BEFORE stages 5 & 6 (MPF/Postview Resizers). Adding 4<-5,6
+     * without topological reordering DEADLOCKS 0x063FD3B8 (<8 finish); s5_still_dag_topo_order()
+     * moves stages 5 & 6 before 4 and remaps dep_mask so all bits satisfy b < i and 8/8 finish! */
+    uint32_t d8_deps[8]  = { 0u, 0u, 0u, 0x03u, (1u << 3), (1u << 3), (1u << 5), (1u << 4) | (1u << 6) };
+    uint8_t  d8_kinds[8] = { 0x0Bu, 0x0Cu, 0x0Eu, 1u, 4u, 1u, 1u, 5u };
+    uint32_t d8_ys[8]    = { 0u, 0u, 0u, 0u, 0x20000000u, 0x20000000u, 0x20000000u, 0x20000000u };
+    uint32_t d8_fin[8];
+    uint32_t d8_added = s5_still_dag_add_edges(d8_deps, d8_kinds, d8_ys, 8u);
+    assert(d8_added == 3u); /* 4<-5, 4<-6, 7<-5 */
+    assert(sim_fw_dag_063fd3b8(d8_deps, 8u, d8_fin) < 8u); /* Unreordered forward-bit MUST deadlock! */
+
+    uint8_t new_to_old[S5_DAG_MAX_STAGES], old_to_new[S5_DAG_MAX_STAGES];
+    assert(s5_still_dag_topo_order(d8_deps, 8u, new_to_old, old_to_new) == 1);
+    assert(old_to_new[0] == 0u && old_to_new[1] == 1u && old_to_new[2] == 2u && old_to_new[3] == 3u);
+    assert(old_to_new[5] < old_to_new[4] && old_to_new[6] < old_to_new[4] && old_to_new[4] < old_to_new[7]);
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        uint32_t allowed = (i == 0u) ? 0u : ((1u << i) - 1u);
+        assert((d8_deps[i] & ~allowed) == 0u);
+    }
+    assert(sim_fw_dag_063fd3b8(d8_deps, 8u, d8_fin) == 8u);
+    assert(d8_fin[old_to_new[5]] < d8_fin[old_to_new[4]]);
+    assert(d8_fin[old_to_new[6]] < d8_fin[old_to_new[4]]);
+    assert(d8_fin[old_to_new[4]] < d8_fin[old_to_new[7]]);
+
+    /* 5C. Core Photo Pipeline Service (s5_photo.c): refcount, decimated filtering, owner cleanup */
+    s5_hook_init();
+    s5_photo_init();
+    uint32_t core_fp = 0x11223344u;
+    s5_photo_test_set_fp_cb(mock_cdu_fp_cb, &core_fp);
+
+    MockPhotoEffectCtx pctx;
+    memset(&pctx, 0, sizeof(pctx));
+    const S5PhotoEffectSpec spec_a = {
+        .plugin_fourcc = 0x4C555431u,
+        .flags         = S5_PHOTO_FLAG_DECIMATED_NV16 | S5_PHOTO_FLAG_NV12,
+        .min_w         = 1024u,
+        .min_h         = 512u,
+        .ctx           = &pctx,
+        .process       = mock_photo_effect_a,
+    };
+    const S5PhotoEffectSpec spec_b = {
+        .plugin_fourcc = 0x53544D50u,
+        .flags         = S5_PHOTO_FLAG_NV12, /* full-frame only (not decimated) */
+        .min_w         = 1024u,
+        .min_h         = 512u,
+        .ctx           = &pctx,
+        .process       = mock_photo_effect_b,
+    };
+
+    s5_photo_set_loading_owner(0);
+    S5PhotoHandle ha = s5_photo_register(&spec_a);
+    s5_photo_set_loading_owner(1);
+    S5PhotoHandle hb = s5_photo_register(&spec_b);
+    s5_photo_set_loading_owner(-1);
+    assert(ha >= 0 && hb >= 0 && ha != hb);
+
+    uint32_t dag_ref = 99u;
+    (void)s5_photo_get_dag_stats(&dag_ref);
+    assert(dag_ref == 2u);
+
+    /* Pass 1: decimated NV16 -> only Effect A runs; Pass 2: full NV16 -> both run; Pass 3 retry -> 0 run */
+    uint8_t ph_buf[0x80];
+    build_mock_cdu_param(ph_buf, 0u, 0x18000000u, 0x19000000u, 6000u, 520u, 6016u * 3u, 6016u * 3u, 1u, 1u, 0xFFFFFFFFu);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pctx.calls_a == 1u && pctx.calls_b == 0u && pctx.last_dec_a == 1u);
+
+    build_mock_cdu_param(ph_buf, 0u, 0x18000000u, 0x19000000u, 6000u, 1540u, 6016u, 6016u, 1u, 1u, 0x100000u);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pctx.calls_a == 2u && pctx.calls_b == 1u);
+    assert(pctx.last_action_a == S5_PHOTO_ACT_BAKE_REMAINDER && pctx.last_step_a == 3u && pctx.last_slices_a == 2u);
+    assert(pctx.last_dec_b == 0u);
+
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pctx.calls_a == 2u && pctx.calls_b == 1u); /* Exact retry skipped! */
+
+    /* Active refcount -> 0 triggers 0-overhead bypass */
+    assert(s5_photo_set_active(ha, 0) == 0);
+    (void)s5_photo_get_dag_stats(&dag_ref);
+    assert(dag_ref == 1u);
+    assert(s5_photo_set_active(hb, 0) == 0);
+    (void)s5_photo_get_dag_stats(&dag_ref);
+    assert(dag_ref == 0u);
+
+    build_mock_cdu_param(ph_buf, 0u, 0x18800000u, 0x19800000u, 1920u, 1280u, 1920u, 1920u, 1u, 0u, 0u);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pctx.calls_a == 2u && pctx.calls_b == 1u);
+
+    /* Re-activate both, then release owner 0 -> drops Effect A, preserves Effect B */
+    assert(s5_photo_set_active(ha, 1) == 0 && s5_photo_set_active(hb, 1) == 0);
+    s5_photo_release_owner(0);
+    (void)s5_photo_get_dag_stats(&dag_ref);
+    assert(dag_ref == 1u);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pctx.calls_a == 2u && pctx.calls_b == 2u);
+
+    /* 6. EXIF Software (0x0131) callback annotation, sanitization, multi-plugin join & lifecycle cleanup */
+    uint32_t exif_len = 0u;
+    assert(s5_photo_test_get_exif_sw(&exif_len) == 0 && exif_len == 0u); /* No note -> stock fallback */
+    assert(s5_photo_set_active(hb, 1) == 0);
+    pctx.exif_b = "LUT: Kodak 2383";
+    build_mock_cdu_param(ph_buf, 0u, 0x1A000000u, 0x1A800000u, 1920u, 1280u, 1920u, 1920u, 1u, 0u, 0u);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    const char *sw = s5_photo_test_get_exif_sw(&exif_len);
+    assert(sw != 0 && strcmp(sw, "Ver.#.# | LUT: Kodak 2383") == 0 && exif_len == 26u);
+
+    /* Control-char / non-ASCII sanitization + slot-order join (hc reused freed slot 0 ahead of hb slot 1) + length cap */
+    S5PhotoHandle hc = s5_photo_register(&spec_a);
+    assert(hc >= 0 && hc != hb);
+    assert(s5_photo_set_exif(hc, " \x01" "FilmGrain\x7F\n  ") == 0);
+    sw = s5_photo_test_get_exif_sw(&exif_len);
+    assert(sw != 0 && strcmp(sw, "Ver.#.# | FilmGrain / LUT: Kodak 2383") == 0 && exif_len == 38u);
+
+    /* Overlong multi-plugin note cleanly truncates at <= S5_PHOTO_EXIF_SW_MAX - 1 chars + NUL */
+    assert(s5_photo_set_exif(hc, "VeryLongPluginEffectAnnotationNameForCapTest") == 0);
+    sw = s5_photo_test_get_exif_sw(&exif_len);
+    assert(sw != 0 && exif_len == S5_PHOTO_EXIF_SW_MAX && strlen(sw) == S5_PHOTO_EXIF_SW_MAX - 1u);
+
+    /* Deactivating or unregistering drops only that slot's EXIF note and restores stock when empty */
+    assert(s5_photo_set_active(hc, 0) == 0);
+    sw = s5_photo_test_get_exif_sw(&exif_len);
+    assert(sw != 0 && strcmp(sw, "Ver.#.# | LUT: Kodak 2383") == 0);
+    assert(s5_photo_unregister(hb) == 0);
+    assert(s5_photo_test_get_exif_sw(&exif_len) == 0 && exif_len == 0u);
+
+    s5_photo_shutdown();
+    s5_hook_remove_all();
+
+    /* 7. EXIF-only zero-CDU/DAG bypass modes (process == NULL & live on_exif callback) */
+    s5_photo_init();
+    assert(s5_hook_active_count() == 0u);
+
+    /* 7A. Static/event-driven EXIF-only plugin (process = NULL, on_exif = NULL) */
+    const S5PhotoEffectSpec spec_exif_static = {
+        .plugin_fourcc = 0x4C454E53u, /* LENS */
+        .flags         = 0u,
+        .ctx           = 0,
+        .process       = 0,
+        .on_exif       = 0,
+    };
+    s5_photo_set_loading_owner(3);
+    S5PhotoHandle he = s5_photo_register(&spec_exif_static);
+    s5_photo_set_loading_owner(-1);
+    assert(he >= 0);
+    assert(s5_hook_active_count() == 0u); /* No CDU or Still-DAG hooks installed! */
+    (void)s5_photo_get_dag_stats(&dag_ref);
+    assert(dag_ref == 0u);
+    s5_photo_test_cdu_dispatch('B', ph_buf); /* Zero-overhead CDU bypass */
+    assert(s5_photo_set_exif(he, "Lens 50mm f/1.8") == 0);
+    sw = s5_photo_test_get_exif_sw(&exif_len);
+    assert(sw != 0 && strcmp(sw, "Ver.#.# | Lens 50mm f/1.8") == 0);
+    assert(s5_photo_set_active(he, 0) == 0);
+    assert(s5_photo_test_get_exif_sw(&exif_len) == 0 && exif_len == 0u);
+    assert(s5_photo_unregister(he) == 0);
+
+    /* 7B. Dynamic per-shot EXIF-only plugin (process = NULL, on_exif = cb) */
+    MockDynExifCtx dctx;
+    memset(&dctx, 0, sizeof(dctx));
+    const S5PhotoEffectSpec spec_exif_dyn = {
+        .plugin_fourcc = 0x44594E45u, /* DYNE */
+        .flags         = 0u,
+        .ctx           = &dctx,
+        .process       = 0,
+        .on_exif       = mock_photo_exif_dyn_cb,
+    };
+    s5_photo_set_loading_owner(2);
+    S5PhotoHandle hd = s5_photo_register(&spec_exif_dyn);
+    s5_photo_set_loading_owner(-1);
+    assert(hd >= 0);
+    assert(s5_hook_active_count() == 0u);
+    (void)s5_photo_get_dag_stats(&dag_ref);
+    assert(dag_ref == 0u);
+
+    dctx.text = "Shot #1";
+    sw = s5_photo_test_get_exif_sw(&exif_len);
+    assert(sw != 0 && strcmp(sw, "Ver.#.# | Shot #1") == 0 && dctx.calls == 1u);
+
+    dctx.text = " \x07" "Shot #2\n";
+    sw = s5_photo_test_get_exif_sw(&exif_len);
+    assert(sw != 0 && strcmp(sw, "Ver.#.# | Shot #2") == 0 && dctx.calls == 2u);
+
+    dctx.omit = 1;
+    assert(s5_photo_test_get_exif_sw(&exif_len) == 0 && exif_len == 0u && dctx.calls == 3u);
+    assert(s5_photo_unregister(hd) == 0);
+
+    /* 7C. Mixed Pixel plugin (slot 0) + Dynamic EXIF-only plugin (slot 1) + owner unload */
+    MockPhotoEffectCtx pctx2;
+    memset(&pctx2, 0, sizeof(pctx2));
+    pctx2.exif_a = "Cinema";
+    S5PhotoEffectSpec spec_mix_px = spec_a;
+    spec_mix_px.ctx = &pctx2;
+    s5_photo_set_loading_owner(1);
+    S5PhotoHandle hpx = s5_photo_register(&spec_mix_px);
+    s5_photo_set_loading_owner(2);
+    S5PhotoHandle hdy = s5_photo_register(&spec_exif_dyn);
+    s5_photo_set_loading_owner(-1);
+    assert(hpx == 0 && hdy == 1);
+
+    build_mock_cdu_param(ph_buf, 0u, 0x1B000000u, 0x1B800000u, 1920u, 1280u, 1920u, 1920u, 1u, 0u, 0u);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    dctx.omit = 0;
+    dctx.text = "Dyn #3";
+    sw = s5_photo_test_get_exif_sw(&exif_len);
+    assert(sw != 0 && strcmp(sw, "Ver.#.# | Cinema / Dyn #3") == 0);
+
+    s5_photo_release_owner(2);
+    sw = s5_photo_test_get_exif_sw(&exif_len);
+    assert(sw != 0 && strcmp(sw, "Ver.#.# | Cinema") == 0);
+
+    s5_photo_shutdown();
+    s5_hook_remove_all();
+
+    /* 6. Live View 9^3 LUT + Suppression + Playback AVIO suppression state machine */
+    S5LvMockHw hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.slot_ptrs[1]    = 0x06E30000u;
+    hw.photo_style     = 0x01u;
+    hw.direct_apply_fn = mock_lv_apply_fn;
+    uint16_t beef[S5_LV_BEEF9_WORDS];
+    memset(beef, 0, sizeof(beef));
+    beef[0] = 0xBEEFu; beef[1] = 1u;
+    S5LvLutState lv;
+    s5_lv_lut_init(&lv, 0, beef);
+    lv.beef_addr = 0x070EC480u;
+    lv.mock_hw   = &hw;
+
+    g_mock_lv_calls = 0u;
+    assert(s5_lv_lut_on_hlg_gate(&lv, 0x0Cu, 1, mock_lv_hlg_fn) == 0);
+    assert(s5_lv_lut_on_style_gate(&lv, 0x01u, 1, mock_lv_style_fn) == 1);
+    s5_lv_lut_on_apply(&lv, 0u, 0u, 0u, 1, 1, mock_lv_apply_fn);
+    assert(g_mock_lv_calls == 1u && g_mock_lv_last_slot == 1u && g_mock_lv_last_lcd == 1u && g_mock_lv_last_hdmi == 1u);
+    assert(hw.slot_ptrs[1] == 0x070EC480u && lv.applied == 1u && lv.boot_sync == 0u);
+
+    /* Suppression=1 defers disable without sticking force_dirty, then clears cleanly on suppress=0 */
+    hw.force_dirty[0] = 0u;
+    hw.force_dirty[1] = 0u;
+    hw.suppress = 1u;
+    s5_lv_lut_sync(&lv, 0);
+    assert(lv.pending_disable == 1u && hw.force_dirty[0] == 0u && hw.slot_ptrs[1] == 0x06E30000u);
+    hw.suppress = 0u;
+    assert(s5_lv_lut_on_style_gate(&lv, 0x01u, 0, mock_lv_style_fn) == 0);
+    assert(lv.pending_disable == 0u && hw.force_dirty[0] == 1u);
+
+    /* Playback mode (disp_mode=2) restores stock Slot 1 and suppresses V-Log View Assist */
+    hw.disp_mode = 2u;
+    s5_lv_lut_on_apply(&lv, 1u, 1u, 1u, 1, 1, mock_lv_apply_fn);
+    assert(hw.slot_ptrs[1] == 0x06E30000u && g_mock_lv_last_slot == 0u &&
+           g_mock_lv_last_lcd == 0u && g_mock_lv_last_hdmi == 0u);
+
+    /* 7. SMP Pool host synchronous chunk runner */
+    S5SmpPool smp;
+    uint32_t dummy_stk[2][256];
+    s5_smp_pool_init(&smp, dummy_stk, (uint32_t)sizeof(dummy_stk[0]), 4u);
+    MockSmpCtx mc;
+    memset(&mc, 0, sizeof(mc));
+    S5SmpRunStats stats;
+    s5_smp_pool_run(&smp, 1, 50u, 16u, 64u, mock_smp_cb, &mc, &stats);
+    assert(mc.calls == 4u && stats.units_done[0] == 50u);
+    for (uint32_t u = 0u; u < 50u; ++u)
+        assert(mc.hit[u] == 1u);
+    for (uint32_t u = 50u; u < 64u; ++u)
+        assert(mc.hit[u] == 0u);
+
+    /* 8. Core streaming File I/O + Panasonic whence (1=SET, 2=CUR, 4=END) Seek */
+    vsd_reset();
+    uint32_t sfd = 0u;
+    const char *stream_payload = "0123456789ABCDEF";
+    assert(s5_file_open("A:\\LUT\\CACHE\\STRMTEST.BIN", S5_FOPEN_WRITE | S5_FOPEN_MKDIR, &sfd) == S5_OK && sfd != 0u);
+    assert(s5_file_stream_write(sfd, stream_payload, 16u) == S5_OK);
+    s5_file_stream_close(sfd);
+    assert(strstr(v_last_mkdir, "CACHE") != 0);
+
+    sfd = 0u;
+    assert(s5_file_open("A:\\LUT\\CACHE\\STRMTEST.BIN", S5_FOPEN_READ, &sfd) == S5_OK && sfd != 0u);
+    char sbuf[16];
+    memset(sbuf, 0, sizeof(sbuf));
+    assert(s5_file_stream_seek(sfd, 6, S5_SEEK_SET) == S5_OK);
+    assert(s5_file_stream_read(sfd, sbuf, 4u) == 4u && memcmp(sbuf, "6789", 4u) == 0);
+    assert(s5_file_stream_seek(sfd, -6, S5_SEEK_CUR) == S5_OK);
+    assert(s5_file_stream_read(sfd, sbuf, 4u) == 4u && memcmp(sbuf, "4567", 4u) == 0);
+    assert(s5_file_stream_seek(sfd, -4, S5_SEEK_END) == S5_OK);
+    assert(s5_file_stream_read(sfd, sbuf, 4u) == 4u && memcmp(sbuf, "CDEF", 4u) == 0);
+    assert(s5_file_stream_read(sfd, sbuf, 1u) == 0u); /* exact EOF */
+    assert(s5_file_stream_seek(sfd, 32, S5_SEEK_SET) == S5_ERR_IO);  /* past EOF */
+    assert(s5_file_stream_seek(sfd, -1, S5_SEEK_SET) == S5_ERR_INVAL);
+    assert(s5_file_stream_seek(sfd, 1, S5_SEEK_END) == S5_ERR_INVAL);
+    s5_file_stream_close(sfd);
+}
+
+typedef struct {
+    int      stop_after;
+    int      count;
+    int      dir_count;
+    int      saw_mods;
+    int      saw_lut17;
+    uint64_t lut17_size;
+} HostDirTestCtx;
+
+static int host_dir_test_cb(const S5DirEntry *e, void *ctx) {
+    HostDirTestCtx *c = (HostDirTestCtx *)ctx;
+    c->count++;
+    if (e->attr & S5_DIR_ATTR_DIR) c->dir_count++;
+    if (strcmp(e->name, "MODS") == 0 && (e->attr & S5_DIR_ATTR_DIR)) c->saw_mods = 1;
+    if (strcmp(e->name, "LUT17.S5P") == 0) { c->saw_lut17 = 1; c->lut17_size = e->size; }
+    assert(e->year == 2026u && e->month == 12u && e->day == 1u);
+    if (c->stop_after > 0 && c->count >= c->stop_after) return 0;
+    return 1;
+}
+
+static void test_dir_list(void) {
+    vsd_reset();
+    v_find_close_calls = 0u;
+    assert(s5_file_write_all("A:\\S5_DK.BIN", "CORE", 4u) == S5_OK);
+    assert(s5_file_write_all("A:\\TEST.TXT", "HELLO_WORLD", 11u) == S5_OK);
+    assert(s5_file_write_all("A:\\MODS\\LIST.TXT", "lut17.s5p\n", 10u) == S5_OK);
+    assert(s5_file_write_all("A:\\MODS\\LUT17.S5P", "1234567890123456", 16u) == S5_OK);
+    assert(s5_file_write_all("B:\\CARD2.TXT", "B2", 2u) == S5_OK);
+
+    /* 1. Root A:\ -> S5_DK.BIN, TEST.TXT, MODS/ */
+    HostDirTestCtx c = { 0 };
+    assert(s5_dir_list("A:\\", host_dir_test_cb, &c) == 3);
+    assert(c.count == 3 && c.dir_count == 1 && c.saw_mods == 1);
+
+    /* 2. Subdir A:\MODS (without and with trailing backslash) */
+    memset(&c, 0, sizeof(c));
+    assert(s5_dir_list("A:\\MODS", host_dir_test_cb, &c) == 2);
+    assert(c.count == 2 && c.dir_count == 0 && c.saw_lut17 == 1 && c.lut17_size == 16u);
+    memset(&c, 0, sizeof(c));
+    assert(s5_dir_list("A:\\MODS\\", host_dir_test_cb, &c) == 2);
+    assert(c.saw_lut17 == 1);
+
+    /* 3. Early stop callback (return 0 stops after 1st entry) */
+    memset(&c, 0, sizeof(c));
+    c.stop_after = 1;
+    assert(s5_dir_list("A:\\", host_dir_test_cb, &c) == 1);
+    assert(c.count == 1);
+
+    /* 4. Empty dir -> 0 entries (0xA508 treated as OK) */
+    memset(&c, 0, sizeof(c));
+    assert(s5_dir_list("A:\\EMPTY", host_dir_test_cb, &c) == 0);
+    assert(c.count == 0);
+
+    /* 5. Card B:\ isolation */
+    memset(&c, 0, sizeof(c));
+    assert(s5_dir_list("B:\\", host_dir_test_cb, &c) == 1);
+    assert(v_find_close_calls == 6u);
+
+    /* 6. Strict FAT32 8.3 & bounds rejection */
+    assert(s5_dir_list(NULL, host_dir_test_cb, &c) == S5_ERR_INVAL);
+    assert(s5_dir_list("A:\\", NULL, &c) == S5_ERR_INVAL);
+    assert(s5_dir_list("C:\\", host_dir_test_cb, &c) == S5_ERR_INVAL);
+    assert(s5_dir_list("A:/MODS", host_dir_test_cb, &c) == S5_ERR_INVAL);
+    assert(s5_dir_list("A:\\BAD.DIR", host_dir_test_cb, &c) == S5_ERR_INVAL);
+    assert(s5_dir_list("A:\\TOOLONGDIR", host_dir_test_cb, &c) == S5_ERR_INVAL);
+    assert(s5_dir_list("A:\\\\MODS", host_dir_test_cb, &c) == S5_ERR_INVAL);
 }
 
 int main(void) {
@@ -834,6 +2075,10 @@ int main(void) {
     test_ui_framework();
     test_kv_service();
     test_net_and_stream_fs();
-    printf("[PASS] Tier 1 Host Tests: Hook Engine + UI Framework + KV A/B Store + s5_net (0-overhead) & Stream 8.3 FS\n");
+    test_devlink_and_ownership();
+    test_heap_service();
+    test_photo_pipeline_sdk();
+    test_dir_list();
+    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + s5_net/s5_bt/ZC + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK + s5_dir_list\n");
     return 0;
 }

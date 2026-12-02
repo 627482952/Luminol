@@ -150,7 +150,8 @@ static void bt_open_dev(volatile uint8_t *shm, uint8_t flags) {
     bt_send_cmd(0x0C03u, 0, 0u);             /* HCI_Reset */
     sys_sleep_ms(40u);
     bt_send_cmd(0x0C01u, EVT_MASK, 8u);      /* HCI_Set_Event_Mask */
-    bt_send_cmd(0x2001u, LE_EVT_MASK, 8u);   /* HCI_LE_Set_Event_Mask (enables LE Adv Reports) */
+    bt_send_cmd(0x2001u, LE_EVT_MASK, 8u);   /* HCI_LE_Set_Event_Mask (enables LE Conn/Adv Events) */
+    bt_send_cmd(0x2002u, 0, 0u);             /* HCI_LE_Read_Buffer_Size (ACL MTU & credit count) */
     bt_send_cmd(0x1009u, 0, 0u);             /* HCI_Read_BD_ADDR */
 
     s_bt.st.ready    = 1u;
@@ -260,6 +261,50 @@ static void bt_handle_adv_cfg(volatile uint8_t *shm, const S5BtAdvCfg *cfg) {
     }
     ad[0] = (uint8_t)(pos - 1u);
     bt_send_cmd(0x2008u, ad, 32u); /* HCI_LE_Set_Advertising_Data */
+
+    uint8_t en = 0x01u;
+    bt_send_cmd(0x200Au, &en, 1u); /* HCI_LE_Set_Advertising_Enable(1) */
+    s_bt.st.advertising = 1u;
+    bt_push_status(shm);
+}
+
+static void bt_handle_adv_raw(volatile uint8_t *shm, const S5BtAdvRawCfg *cfg) {
+    if (s_bt.fd < 0 || !s_bt.st.ready) {
+        bt_push_status(shm);
+        return;
+    }
+    uint8_t dis = 0x00u;
+    bt_send_cmd(0x200Au, &dis, 1u); /* Disable before updating */
+    if (!cfg->enable) {
+        s_bt.st.advertising = 0u;
+        bt_push_status(shm);
+        return;
+    }
+
+    uint16_t iv = bt_ms_to_units625(cfg->interval_ms ? cfg->interval_ms : 150u, 0x0020u, 0x4000u);
+    uint8_t ap[15];
+    k_memset(ap, 0, sizeof(ap));
+    ap[0]  = (uint8_t)(iv & 0xFFu);
+    ap[1]  = (uint8_t)(iv >> 8);
+    ap[2]  = (uint8_t)(iv & 0xFFu);
+    ap[3]  = (uint8_t)(iv >> 8);
+    ap[4]  = cfg->connectable ? 0x00u : 0x03u; /* ADV_IND or ADV_NONCONN_IND */
+    ap[13] = 0x07u;                            /* Channels 37, 38, 39 */
+    bt_send_cmd(0x2006u, ap, 15u);             /* HCI_LE_Set_Advertising_Parameters */
+
+    uint8_t ad[32];
+    k_memset(ad, 0, sizeof(ad));
+    uint8_t alen = (cfg->adv_len > 31u) ? 31u : cfg->adv_len;
+    ad[0] = alen;
+    if (alen > 0u) k_memcpy(ad + 1, cfg->adv_data, alen);
+    bt_send_cmd(0x2008u, ad, 32u); /* HCI_LE_Set_Advertising_Data */
+
+    uint8_t sr[32];
+    k_memset(sr, 0, sizeof(sr));
+    uint8_t slen = (cfg->scan_rsp_len > 31u) ? 31u : cfg->scan_rsp_len;
+    sr[0] = slen;
+    if (slen > 0u) k_memcpy(sr + 1, cfg->scan_rsp_data, slen);
+    bt_send_cmd(0x2009u, sr, 32u); /* HCI_LE_Set_Scan_Response_Data */
 
     uint8_t en = 0x01u;
     bt_send_cmd(0x200Au, &en, 1u); /* HCI_LE_Set_Advertising_Enable(1) */
@@ -445,6 +490,12 @@ static int bt_handle_rtos_frame(volatile uint8_t *shm, const S5NetFrameHdr *fh, 
         S5BtAdvCfg cfg;
         k_memcpy(&cfg, payload, sizeof(cfg));
         bt_handle_adv_cfg(shm, &cfg);
+        return 1;
+    }
+    if (fh->type == S5_NET_MSG_BT_ADV_RAW && fh->len >= sizeof(S5BtAdvRawCfg)) {
+        S5BtAdvRawCfg cfg;
+        k_memcpy(&cfg, payload, sizeof(cfg));
+        bt_handle_adv_raw(shm, &cfg);
         return 1;
     }
     return 0;

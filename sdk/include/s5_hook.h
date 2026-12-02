@@ -21,8 +21,8 @@
  *   4. 16-Region Hardware Redline Firewall + Thumb-2 PC-relative safety check.
  * ============================================================================ */
 
-#define S5_HOOK_MAX_SITES              32u  /* Max distinct hooked firmware sites */
-#define S5_HOOK_MAX_NODES              64u  /* Max total hook nodes across all chains */
+#define S5_HOOK_MAX_SITES              128u /* Max distinct hooked firmware sites */
+#define S5_HOOK_MAX_NODES              256u /* Max total hook nodes across all chains */
 #define S5_HOOK_INVALID_ID             (-1)
 
 #define S5_HOOK_OK                     (0)
@@ -64,6 +64,10 @@ int s5_hook_remove(S5HookId id);
 
 /* Remove all active hook nodes across all chains and restore 100% stock firmware bytes. */
 void s5_hook_remove_all(void);
+
+/* Track owning plugin slot (-1 = core/system, 0..15 = plugin slot) for hot-unload cleanup. */
+void     s5_hook_set_loading_owner(int32_t owner_slot);
+uint32_t s5_hook_remove_owner(int32_t owner_slot);
 
 uint32_t s5_hook_active_count(void);
 uint32_t s5_hook_site_count(void);

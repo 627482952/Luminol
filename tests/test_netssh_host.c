@@ -6,8 +6,27 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+typedef SOCKET s5_sock_t;
+#define S5_INVALID_SOCK INVALID_SOCKET
+#define s5_close_sock closesocket
+#define s5_strcasecmp _stricmp
+#else
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <strings.h>
+typedef int s5_sock_t;
+#define S5_INVALID_SOCK (-1)
+#define s5_close_sock close
+#define s5_strcasecmp strcasecmp
+#endif
 
 #include "s5_ssh_proto.h"
 
@@ -24,7 +43,7 @@ typedef struct {
 
 static VfsSlot   g_vfs[VFS_MAX];
 static SshServer g_srv;
-static SOCKET    g_cli = INVALID_SOCKET;
+static s5_sock_t g_cli = S5_INVALID_SOCK;
 static int       g_reboot_called = 0;
 
 static int validate_83(const char *path) {
@@ -52,11 +71,11 @@ static int validate_83(const char *path) {
 
 static int be_tcp_send(void *ctx, int32_t cid, const void *d, uint32_t len) {
     (void)ctx; (void)cid;
-    if (g_cli == INVALID_SOCKET) return -1;
+    if (g_cli == S5_INVALID_SOCK) return -1;
     const char *p = (const char *)d;
     uint32_t off = 0;
     while (off < len) {
-        int n = send(g_cli, p + off, (int)(len - off), 0);
+        int n = (int)send(g_cli, p + off, (size_t)(len - off), 0);
         if (n <= 0) return -1;
         off += (uint32_t)n;
     }
@@ -65,14 +84,14 @@ static int be_tcp_send(void *ctx, int32_t cid, const void *d, uint32_t len) {
 
 static void be_tcp_close(void *ctx, int32_t cid) {
     (void)ctx; (void)cid;
-    if (g_cli != INVALID_SOCKET) { closesocket(g_cli); g_cli = INVALID_SOCKET; }
+    if (g_cli != S5_INVALID_SOCK) { s5_close_sock(g_cli); g_cli = S5_INVALID_SOCK; }
 }
 
 static int be_file_open(void *ctx, const char *path, uint32_t wr, uint32_t *out_fd) {
     (void)ctx;
     if (validate_83(path) != 0) return -1;
     for (int i = 0; i < VFS_MAX; ++i) {
-        if (g_vfs[i].used && _stricmp(g_vfs[i].path, path) == 0) {
+        if (g_vfs[i].used && s5_strcasecmp(g_vfs[i].path, path) == 0) {
             if (wr) g_vfs[i].len = 0;
             g_vfs[i].pos = 0;
             *out_fd = (uint32_t)(i + 1);
@@ -131,10 +150,12 @@ int main(int argc, char **argv) {
         g_vfs[0].data[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
     g_vfs[0].len = 12345;
 
+#ifdef _WIN32
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
 
-    SOCKET ls = socket(AF_INET, SOCK_STREAM, 0);
+    s5_sock_t ls = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
     struct sockaddr_in sa;
@@ -159,43 +180,54 @@ int main(int argc, char **argv) {
 
     for (int sc = 0; sc < max_sessions; ++sc) {
         g_cli = accept(ls, NULL, NULL);
-        if (g_cli == INVALID_SOCKET) break;
+        if (g_cli == S5_INVALID_SOCK) break;
+#ifdef _WIN32
         u_long nb = 1;
         ioctlsocket(g_cli, FIONBIO, &nb);
+#else
+        int fl = fcntl(g_cli, F_GETFL, 0);
+        if (fl >= 0) fcntl(g_cli, F_SETFL, fl | O_NONBLOCK);
+#endif
         ssh_server_on_accept(&g_srv, 1);
 
-        while (g_cli != INVALID_SOCKET && g_srv.sess.active) {
+        while (g_cli != S5_INVALID_SOCK && g_srv.sess.active) {
             fd_set rfds;
             FD_ZERO(&rfds);
             FD_SET(g_cli, &rfds);
             struct timeval tv = { 0, 10000 };
+#ifdef _WIN32
             int r = select(0, &rfds, NULL, NULL, &tv);
+#else
+            int r = select(g_cli + 1, &rfds, NULL, NULL, &tv);
+#endif
             if (r > 0 && FD_ISSET(g_cli, &rfds)) {
                 uint8_t buf[2048];
-                int n = recv(g_cli, (char *)buf, sizeof(buf), 0);
+                int n = (int)recv(g_cli, (char *)buf, sizeof(buf), 0);
                 if (n > 0) {
                     ssh_server_on_data(&g_srv, 1, buf, (uint32_t)n);
                 } else {
                     ssh_server_on_close(&g_srv, 1);
-                    if (g_cli != INVALID_SOCKET) { closesocket(g_cli); g_cli = INVALID_SOCKET; }
+                    if (g_cli != S5_INVALID_SOCK) { s5_close_sock(g_cli); g_cli = S5_INVALID_SOCK; }
                     break;
                 }
             }
             ssh_server_tick(&g_srv);
         }
-        if (g_cli != INVALID_SOCKET) { closesocket(g_cli); g_cli = INVALID_SOCKET; }
+        if (g_cli != S5_INVALID_SOCK) { s5_close_sock(g_cli); g_cli = S5_INVALID_SOCK; }
     }
 
     /* Dump uploaded file CRC if present */
     for (int i = 0; i < VFS_MAX; ++i) {
-        if (g_vfs[i].used && _stricmp(g_vfs[i].path, "A:\\UPLOAD.BIN") == 0) {
+        if (g_vfs[i].used && s5_strcasecmp(g_vfs[i].path, "A:\\UPLOAD.BIN") == 0) {
             uint32_t c = ssh_crc32_update(0u, g_vfs[i].data, g_vfs[i].len);
             printf("UPLOADED:%u:0x%08X\n", g_vfs[i].len, c);
         }
     }
     printf("DONE:sessions=%u cmds=%u reboot=%d\n", g_srv.total_sessions, g_srv.cmd_count, g_reboot_called);
     fflush(stdout);
-    closesocket(ls);
+    s5_close_sock(ls);
+#ifdef _WIN32
     WSACleanup();
+#endif
     return 0;
 }

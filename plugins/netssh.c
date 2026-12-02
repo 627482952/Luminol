@@ -126,22 +126,28 @@ static void be_tcp_close(void *ctx, int32_t cid) {
 
 static int be_file_open(void *ctx, const char *path, uint32_t wr, uint32_t *out_fd) {
     (void)ctx;
-    return s_api->file_open(path, wr, out_fd);
+    if (s_api->file_validate_83(path) != 0) return -1;
+    return s_api->file_open(path, wr ? S5_FOPEN_WRITE : S5_FOPEN_READ, out_fd);
 }
 
 static int be_file_read(void *ctx, uint32_t fd, void *dst, uint32_t len, uint32_t *out_r) {
     (void)ctx;
-    return s_api->file_read(fd, dst, len, out_r);
+    uint32_t got = s_api->file_read(fd, dst, len);
+    if (out_r) *out_r = got;
+    return 0;
 }
 
 static int be_file_write(void *ctx, uint32_t fd, const void *src, uint32_t len, uint32_t *out_w) {
     (void)ctx;
-    return s_api->file_write(fd, src, len, out_w);
+    int rc = s_api->file_write(fd, src, len);
+    if (out_w) *out_w = (rc == 0) ? len : 0u;
+    return rc;
 }
 
 static int be_file_close(void *ctx, uint32_t fd) {
     (void)ctx;
-    return s_api->file_close(fd);
+    s_api->file_close(fd);
+    return 0;
 }
 
 static void be_on_reboot(void *ctx) {
@@ -320,6 +326,13 @@ static void ui_action_reboot(void *ctx) {
  * Plugin Entry Point
  * ============================================================================ */
 
+static void netssh_deinit(void) {
+    if (!s_api) return;
+    s5_ssh_debug_cleanup(s_api);
+    netssh_stop_listener();
+    s5_ssh_bt_deinit(s_api);
+}
+
 __attribute__((section(".text.s5_plugin_init")))
 int s5_plugin_init(const S5CoreApi *api) {
     if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR || api->struct_size < sizeof(S5CoreApi))
@@ -329,6 +342,7 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_net_enable  = 0;
     s_ssh_enable  = 1;
     s_ssh_port    = SSH_DEFAULT_PORT;
+    if (api->register_deinit) (void)api->register_deinit(netssh_deinit);
 
     /* Load persisted settings from KV (zero crypto/hostkey overhead) */
     s_kv = api->kv_open_self();

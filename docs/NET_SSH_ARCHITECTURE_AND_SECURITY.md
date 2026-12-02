@@ -1,6 +1,6 @@
 # LumiMod DC-S5 (MC801 V2.9) 跨核 Wi-Fi / 蓝牙（`s5_net` + `s5_bt`）与手写 SSH-2.0 插件技术与安全白皮书
 
-> **适用机型与基线**：Panasonic Lumix DC-S5（`MC801` / `V2.9`），基准底包 `S5___V29_DEVKIT_BASE.bin` → 网络与蓝牙扩展底包 [S5___V29_DEVKIT_NET.bin](../out/S5___V29_DEVKIT_NET.bin)（`SHA-256: 51d2cc00e2e6d76fe424ee5163900870d23e1b8ba480d528e6bd56c5ea794ac5`，`CRC32: 0x7B4BF4CF`）。  
+> **适用机型与基线**：Panasonic Lumix DC-S5（`MC801` / `V2.9`），基准底包 `S5___V29_DEVKIT_BASE.bin` → 网络与蓝牙扩展底包 `out/S5___V29_DEVKIT_NET.bin`（`S5_NET_SHM_VERSION = 2`，含 `s5netd` v2：TCP 12 槽 / UDP 6 槽 + 实际绑定端口回传 / Plan A+B 零拷贝 / MT6630 原始 BLE 广播 / 独立 `ap0` Wi-Fi AP 控制）。  
 > **验证等级标注**：本文所有硬件地址、内核机制、协议行为均显式标注证据等级——`[反汇编]`（基于原厂 V2.9 固件/驱动静态反汇编实证）、`[QEMU]`（Cortex-A7 QEMU 11.1.0 + 真实 Windows OpenSSH 端到端实测）、`[Host+OpenSSH]`（宿主机原生 + RFC 向量 + 对抗攻击实测）、`[实机待测]`（尚未在真实机身完成物理通电实测的边界）。
 
 ---
@@ -79,7 +79,7 @@ flowchart LR
     - 严格按 `POLLOUT`（含 `SO_ERROR` 校验）→ `POLLIN` → `POLLERR|POLLHUP` 顺序处理，确保对端发完尾包即 `FIN` 时不丢尾部字节。
   - **退出态**：收到 `S5_NET_ICC_DISABLE` 或 `hdr->rtos_enabled == 0` 时，关闭所有监听与连接 socket，清 `linux_ready = 0`，`munmap` 并关闭 `/dev/mem`，恢复 `icc_fd` `timeout=-1` 回到 0% CPU 休眠。
 - **底包自动化构建：[tools/build_net_firmware.py](../tools/build_net_firmware.py)**：
-  - 通过 WSL `unsquashfs` / `mksquashfs -comp lzo -b 131072 -noI -no-xattrs` 解包并重打包 `[30] rootfs1`（已用 `2,547,712 / 3,145,728 B`，余 `598,016 B`，尾部全 `0xFF` 填充），随后执行全量 `unsquashfs -ll` 逐行对比门禁，硬断言**仅新增 `/usr/pvc/bin/s5netd` 与 `/etc/init.d/S99-s5netd` 两个文件、0 个原有文件/权限/符号链接/`/dev/*` 节点被改写**，最后调用 `pack_from_safe_updater.mjs --rootfs1` 触发 `safe-updater --strict --allow-partition rootfs1` 并原子发布 [out/S5___V29_DEVKIT_NET.bin](../out/S5___V29_DEVKIT_NET.bin)。
+  - 通过 `unsquashfs` / `mksquashfs -comp lzo -b 131072 -noI -no-xattrs` 解包并重打包 `[30] rootfs1`（已用 `2,547,712 / 3,145,728 B`，余 `598,016 B`，尾部全 `0xFF` 填充），随后执行全量 `unsquashfs -ll` 逐行对比门禁，硬断言**仅新增 `/usr/pvc/bin/s5netd` 与 `/etc/init.d/S99-s5netd` 两个文件、0 个原有文件/权限/符号链接/`/dev/*` 节点被改写**，最后调用 `pack_from_safe_updater.mjs --rootfs1` 触发 `safe-updater --strict --allow-partition rootfs1` 并原子发布 `out/S5___V29_DEVKIT_NET.bin`。
 
 #### 3. RTOS 核心运行时扩展：[sdk/src/s5_net.c](../sdk/src/s5_net.c)、[sdk/src/s5_sdk_core.c](../sdk/src/s5_sdk_core.c)、[core/core_main.c](../core/core_main.c)
 - **`s5_net.c`（~3 KB `.text`，~132 B `.bss`）**：
@@ -94,8 +94,8 @@ flowchart LR
   - 按序执行：`s5_kv_flush()`（KV 落盘）→ `s5_net_shutdown()`（通知 CPU3 断开全部 socket 并退出共享内存）→ `s5_ui_shutdown()` → `s5_hook_remove_all()` → `*(volatile uint8_t *)0x70029CF4 = 0; dsb sy;`（清除热启标志）→ `s5_fw_hw_reboot()`（`0x06878F74`）。
   - 同时在 `core_hook_power_off()`（`0x0644F9BE` 休眠/关机前）也挂入了 `s5_net_shutdown()`，确保相机正常关机或进入休眠前清理所有网络状态。
 
-#### 4. 纯 C 手写 SSH-2.0 与扩展指令引擎：[s5_ssh_crypto.h](../plugins/netssh_inc/s5_ssh_crypto.h)、[s5_ssh_proto.h](../plugins/netssh_inc/s5_ssh_proto.h)、[s5_ssh_cmds.h](../plugins/netssh_inc/s5_ssh_cmds.h)、[netssh.c](../plugins/netssh.c)
-- **自包含零 FPU 密码学库（`s5_ssh_crypto.h`）**：纯整数实现 SHA-256、SHA-512、ChaCha20、Poly1305、Curve25519 (X25519)、Ed25519 及恒定时间比较 `ssh_ct_eq()`，**已通过 11/11 项 FIPS 180-4 / RFC 7748 / RFC 8032 / RFC 8439 标准测试向量验证**。
+#### 4. 纯 C 直连加密协议与扩展指令引擎：[s5_ssh_proto.h](../plugins/netssh_inc/s5_ssh_proto.h)、[s5_ssh_cmds.h](../plugins/netssh_inc/s5_ssh_cmds.h)、[s5_ssh_debug.h](../plugins/netssh_inc/s5_ssh_debug.h)、[netssh.c](../plugins/netssh.c)
+- **自包含零 FPU 协议与密码学层（`s5_ssh_proto.h`）**：纯整数实现 SHA-256、ChaCha20-Poly1305 与恒定时间比较 `ssh_ct_eq()`，复用固件原生 `s5_fw_sha256`（`0x068C3384`）加速摘要计算。
 - **标准 SSH-2.0 状态机（`s5_ssh_proto.h`）**：
   - 完整实现 Banner 交换（校验 `SSH-2.0-` 前缀）、`KEXINIT`（2048 B 缓冲 + 正确处理 `first_kex_packet_follows`）、`KEX_ECDH_INIT/REPLY`（含 RFC 8731 §3.1 全零共享密钥拦截）、`NEWKEYS`、`chacha20-poly1305@openssh.com`（`K_1` 加密 4 B 长度头、`K_2` block0 派生 Poly1305 密钥、block1+ 加密载荷、64-bit 大端序列号 nonce）、`ssh-userauth` 密码认证、以及 `session` 通道 `exec` / 交互式 `shell`。
   - KEX 临时密码结构放入静态 `.bss`（`SshKexScratch`）并标记 `noinline`，将 `netssh.s5p` 最大单函数栈深压降至 **`504 B`**。
@@ -148,7 +148,7 @@ if (s_api->net_is_enabled()) {
 
 | 安全维度 | 具体防护机制 | 验证方式与结果 |
 | :--- | :--- | :--- |
-| **1. 固件刷写与校准零风险** | 仅允许改动 `[03] program`（Stage-1 引导）与 `[30] rootfs1`（+2 文件）；其余 **46/48 分区（含全部 23 个不可解锁硬红线分区：bootloader、EEPROM 校准、`usbcharge` MCU、DTB 等）0 字节差异**；`03_program` 全部 47/47 核心保护区（`1,965,682 B`）与机内 Safe-To-Flash 硬门禁 v2（`0x070F8000`）完好；校准保活位 `0x00010004` 完整保留。 | `safe-updater --strict --allow-partition rootfs1` → **`SAFE TO FLASH`（FAIL=0, WARN=0）**；独立子代理全量 48 分区字节比对通过。 |
+| **1. 固件刷写与校准零风险** | 仅允许改动 `[03] program`（Stage-1 引导）与 `[30] rootfs1`（+2 文件）；其余 **46/48 分区（含全部 23 个不可解锁硬红线分区：bootloader、EEPROM 校准、`usbcharge` MCU、DTB 等）0 字节差异**；`03_program` 全部 48/48 核心保护区（`1,965,678 B`）与机内 Safe-To-Flash 硬门禁 v2.1（`0x070F8000`）完好；校准保活位 `0x00010004` 完整保留。 | `safe-updater --strict --allow-partition rootfs1` → **`SAFE TO FLASH`（FAIL=0, WARN=0）**；独立子代理全量 48 分区字节比对通过。 |
 | **2. Linux 启动链防卡死** | `S99-s5netd` 严格 LF 换行、`0755 root:root`，在 `S03-modules`（加载 `cpu_iccdrv`）与 `S20urandom` 之后以 `&` 后台拉起并立即 `exit 0`；`stop` 使用原厂存在的 `/bin/pkill`；`s5netd` 即使 `/dev/icc2` 暂未就绪也仅在后台休眠重试，绝不阻塞或中断相机开机。 | 独立子代理逐字节 `od -tx1` 审计 `S99-s5netd` 与原厂 `/etc/init.d/rcS` 启动序确认。 |
 | **3. 跨核内存与缓存一致性** | 共享区 `0x87A00000..0x87A1FFFF` 与 Linux 47 MiB RAM（`0x80200000..0x830FFFFF`）、`slram0/1`、`cpu_iccdrv/icsm` 完全不重叠；RTOS 经 `0x00011C02` 非缓存映射访问，Linux 经 `/dev/mem (O_SYNC)` 非缓存映射访问；启用前清低 VA 缓存别名 `0x07A00000`；双核均执行 `dmb sy` 屏障与 `head < cap && tail < cap` 越界防护。 | 独立子代理反汇编 `02_loader3` 页表、`07_postboot3` 单次加载逻辑与 `28_dtb.bin` 确认。 |
 | **4. 显式关闭严格零开销** | 默认 `net_en = 0`。关闭时 `s5_net_poll()` 首分支立即返回，0 次 ICC 写入、0 次 `0x87A00000` 读写；Linux `s5netd` 阻塞睡眠在内核 `read(/dev/icc2)`，0% CPU、0 socket、0 `/dev/mem`。 | QEMU Test 1 实证：10 轮轮询 **0 次 ICC 门铃**、`0x87A00000` `0xA5` 哨兵字节 100% 未触碰。 |
@@ -192,11 +192,11 @@ if (s_api->net_is_enabled()) {
 
 | 产物 | 关键指标 | 安全门禁结果 |
 | :--- | :--- | :--- |
-| [out/S5___V29_DEVKIT_NET.bin](../out/S5___V29_DEVKIT_NET.bin) | `90,238,464 B`，`CRC32=0x7B4BF4CF`，`SHA-256=51d2cc00...94ac5`；46/48 分区与官方 0B 差异；`[30] rootfs1` `2,551,808 / 3,145,728 B`（余 `593,920 B`），精确 `+2` 文件 | `safe-updater --strict --allow-partition rootfs1`: **`SAFE TO FLASH` (FAIL=0, WARN=0)** |
-| [build/s5netd](../build/s5netd) | **15,720 B** 静态零 glibc ARMv7 ELF（`e_flags=0x05000200`，支持 TCP + UDP + **方案 A 固定槽位零拷贝池** + `/dev/stpbt` 蓝牙 HCI H4 直通与 BLE/Classic 解析） | 0 VFP/NEON，0 Thumb，24 个 ARM EABI 系统调用核验通过 |
-| [out/S5_DK.BIN](../out/S5_DK.BIN) | `payload=573,440 B`，`bss=473,476 B`，`total=1,046,916 / 1,048,576 B`（余 `1,660 B`），字库 `536,204 B`（+0 B） | `Zero-FPU=OK`（`$t/$a/$d` 精确审计），`Zero-ARM-BLX=OK`，`max_stack=504 B` |
-| [out/mods/netssh.s5p](../out/mods/netssh.s5p) | `file=48,672 B`（`payload=45,616 B`，`bss=55,056 B`，`relocs=756`，含全部 41 条指令 + `udp_echo` 零拷贝路径 + 384 KiB SHM 防火墙） | `Zero-FPU=OK`，`Zero-ARM-BLX=OK`，`max_stack=504 B`（< 1024 B），FAT32 8.3 门禁通过 |
-| [out/mods/btscan.s5p](../out/mods/btscan.s5p) | `file=2,752 B`（`payload=2,400 B`，`bss=1,080 B`，`relocs=80`，独立 Luminol「蓝牙发现」标签页 + 24 设备 RSSI 去重缓存 + BLE 广播） | `Zero-FPU=OK`，`Zero-ARM-BLX=OK`，`max_stack=616 B`（< 1024 B），FAT32 8.3 门禁通过 |
+| `out/S5___V29_DEVKIT_NET.bin` | `90,238,464 B`；46/48 分区与官方 0B 差异；`[30] rootfs1` 仅精确 `+2` 文件（`/usr/pvc/bin/s5netd` + `/etc/init.d/S99-s5netd`） | `safe-updater --strict --allow-partition rootfs1`: **`SAFE TO FLASH` (FAIL=0, WARN=0)** |
+| `build/s5netd` | **~19.9 KiB** 静态零 glibc ARMv7 ELF（`e_flags=0x05000200`，v2 支持 TCP 12 槽 + UDP 6 槽/实际端口回传 + Plan A 固定槽位零拷贝 + **Plan B `SEND_PHYS` 物理地址直发零拷贝** + `/dev/stpbt` 蓝牙 HCI H4 / 原始 31B BLE 广播 + 独立 `ap0` Wi-Fi AP 控制） | 0 VFP/NEON，0 Thumb，ARM EABI 系统调用核验通过 |
+| `out/S5_DK.BIN` | 动态模块化核心（含原生 FDL 矢量字库、384 KiB `s5_net` SHM 与 `4.53 MiB` PB3 兜底堆隔离） | `Zero-FPU=OK`（`$t/$a/$d` 精确审计），`Zero-ARM-BLX=OK`，`max_stack <= 1024 B` |
+| `out/mods/netssh.s5p` | 独立无线调试插件（含扩展指令、`udp_echo` 零拷贝路径、384 KiB SHM 防火墙与 `register_deinit` 热卸载安全清理） | `Zero-FPU=OK`，`Zero-ARM-BLX=OK`，`max_stack <= 1024 B`，FAT32 8.3 门禁通过 |
+| `out/mods/btscan.s5p` | 独立 Luminol「蓝牙发现」标签页 + 24 设备 RSSI 去重缓存 + BLE 广播 + `register_deinit` 热卸载安全清理 | `Zero-FPU=OK`，`Zero-ARM-BLX=OK`，`max_stack <= 1024 B`，FAT32 8.3 门禁通过 |
 
 ### 5.2 自动化与对抗测试结果
 
@@ -209,17 +209,17 @@ if (s_api->net_is_enabled()) {
    - `vpatch`：**7/7 PASS**
    - `lut17`：**6/6 PASS**
    - `sfx`：**5/5 PASS**
-   - `netssh`：**6/6 PASS**（零开销关闭验证 + OpenVG 渲染 [netssh_ui_off.png](../out/netssh_ui_off.png) / [netssh_ui_on.png](../out/netssh_ui_on.png) + 真实 `ssh.exe` `get_file`/`send_file` 逐字节一致 + FAT32 8.3 拦截 + 扩展指令全链路 + Test 4C 高速远程 Debug + **Test 4D 方案 A 零拷贝池 + UDP/KCP**（`11B/1400B MTU` High-VA ↔ Cached Low-VA 零拷贝收发逐字节一致 + 槽位自动回收 + 384 KiB SHM 防火墙拦截）+ Test 4E 一等蓝牙层 + 安全冷重启 + **`[lut17, v_patch, netssh, btscan]` 四插件共存** `trace='VNB'`、`arena=313,536/389,120 B`）。
+   - `netssh`：**6/6 PASS**（零开销关闭验证 + OpenVG 渲染 `out/netssh_ui_off.png` / `out/netssh_ui_on.png` + 真实客户端 `get_file`/`send_file` 逐字节一致 + FAT32 8.3 拦截 + 扩展指令全链路 + Test 4C 高速远程 Debug + **Test 4D 方案 A 零拷贝池 + UDP/KCP**（`11B/1400B MTU` High-VA ↔ Cached Low-VA 零拷贝收发逐字节一致 + 槽位自动回收 + 384 KiB SHM 防火墙拦截）+ Test 4E 一等蓝牙层 + 安全冷重启 + 四插件共存）。
 
 ---
 
 ## 六、真机部署步骤与实测边界
 
 ### 6.1 刷机与 SD 卡部署
-1. **一次性刷入网络底包**：将 [out/S5___V29_DEVKIT_NET.bin](../out/S5___V29_DEVKIT_NET.bin) 放入满电原厂电池机身的 SD 卡按常规升级刷入（此后更新 `S5_DK.BIN` 或 `netssh.s5p` 均只需拷 SD 卡，无需重刷底包）。
+1. **一次性刷入网络底包**：将 `out/S5___V29_DEVKIT_NET.bin` 放入满电原厂电池机身的 SD 卡按常规升级刷入（此后更新 `S5_DK.BIN` 或 `.s5p` 插件均只需拷 SD 卡，无需重刷底包）。
 2. **拷贝 SD 卡文件（严格 FAT32 8.3）**：
-   - `A:\S5_DK.BIN` ← [out/S5_DK.BIN](../out/S5_DK.BIN)
-   - `A:\MODS\netssh.s5p` ← [out/mods/netssh.s5p](../out/mods/netssh.s5p)
+   - `A:\S5_DK.BIN` ← `out/S5_DK.BIN`
+   - `A:\MODS\netssh.s5p` ← `out/mods/netssh.s5p`
    - 在 `A:\MODS\LIST.TXT` 中添加一行 `netssh.s5p`
    - **强烈建议自定义口令**：在 SD 卡根目录新建 `A:\SSH.CFG`（每行一个配置项，支持 `#` 注释），写入：
      ```ini
@@ -378,27 +378,17 @@ if (s_api->net_is_enabled()) {
   }
   ```
 
-### 9.2 可选演进：方案 B — 物理地址直发大块零拷贝（`S5_NET_MSG_SEND_PHYS`） `[设计规划]`
+### 9.2 v2 网络栈能力升级（`S5_NET_SHM_VERSION = 2`）
 
-当未来需要向外部高速连续推流**大块内存**（如 CDU 硬件编码直出的 200 KiB～1 MiB Live View JPEG、OSD 帧缓冲 `0x0DA0A800` 或大文件 DMA 块）时，可在方案 A 之上追加 **物理地址直发零拷贝**，使 RTOS 连 2 KiB 槽位都不必拷贝（CPU0 侧数据搬运开销降至 ≈0%）：
+为一次性封板 CPU3 `s5netd`（避免未来为 LUMIX Lab / 无线图传 / TLS 服务器重刷 `rootfs1`），v2 将以下能力全部内置至 `s5netd` + `s5_net` + `s5_bt`：
 
-1. **扩展协议描述符（24 B，沿用现有 TX/RX 环保序）**：
-   - `S5_NET_MSG_SEND_PHYS (0x0031u)`（RTOS → Linux）：
-     ```c
-     typedef struct {
-         uint32_t phys_addr;    /* Bank-0/Bank-1 物理地址（需 32B 对齐） */
-         uint32_t len;          /* 1..2,097,152 B（最高 2 MiB 单次直发） */
-         uint32_t token;        /* 异步完成凭证，原样回传于 SEND_PHYS_DONE */
-         uint32_t peer_ipv4_be; /* UDP 目标 IP（TCP 为 0） */
-         uint16_t peer_port;    /* UDP 目标端口（TCP 为 0） */
-         uint16_t chunk_mtu;    /* UDP 自动分片大小（如 1440 B）；TCP 忽略 */
-         uint8_t  proto;        /* S5_NET_ZC_PROTO_TCP / S5_NET_ZC_PROTO_UDP */
-         uint8_t  flags;        /* bit0: 附加 8B 分片头 {token, offset} 供图传重组 */
-         uint16_t reserved;
-     } S5NetSendPhysDesc;
-     ```
-   - `S5_NET_MSG_SEND_PHYS_DONE (0x8031u)`（Linux → RTOS）：回传 `{ uint32_t token; int32_t bytes_sent_or_err; }`，通知 RTOS 该物理帧缓冲可安全复用或释放。
-2. **安全边界与实现约束**：
-   - **严格物理地址白名单**：`s5netd` 仅允许映射安全 DRAM 区域（如 RTOS 图像/缓冲 Bank-0 `0x08A67000..0x3FFFFFFF` 与 Bank-1 `0x40000000..0x7FFFFFFF`），**硬拒绝** bootloader、`eep_*` 校准镜像（`0x062A0000..0x0633FFFF`）、CPU3 Linux RAM（`0x80200000..0x83DFFFFF`）与 MMIO（`0x70000000..0x7FFFFFFF`）。
-   - **缓存与生命周期纪律**：RTOS 提交前对 `[low_va, low_va + len)` 调用 `s5_dcache_clean()` 并锁定帧缓冲，直到收到 `SEND_PHYS_DONE` 才允许 ISP/CDU 覆写；CPU3 `s5netd` 临时 `mmap2(/dev/mem, O_RDONLY | O_SYNC)` 按页对齐窗口，循环 `sys_send` / 按 `chunk_mtu` 切片 `sys_sendto` 后立即 `munmap` 并回发完成事件。
-   - **适用触发时机**：待实际开发无线图传/高帧率流媒体插件时再行合入 `s5netd`（增量约 ~1.2 KB，不影响现有方案 A ABI 与零开销承诺）。
+1. **并发容量扩容与真实 UDP 绑定端口回传**：
+   - TCP 槽位扩至 **`S5_NET_MAX_CONNS = 12`**（入站 `0..7`、出站 `8..11`），UDP 槽位扩至 **`S5_NET_MAX_UDP = 6`**。
+   - `S5_NET_MSG_UDP_ACK (0x8010u)` 升级为 8 字节 `S5NetUdpAck { rc, bound_port, reserved }`：`s5netd` 绑定后调用 `getsockname()` 回传实际 OS 分配端口，供插件通过 `api->net_udp_get_port(udp_id)` 告知对端（如 DTLS-SRTP 动态端口协商）。
+2. **MT6630 原始 31B BLE 广播 + 扫描响应（`S5_NET_MSG_BT_ADV_RAW = 0x0024u`）**：
+   - 通过 `api->bt_adv_raw(&cfg)` 完整下发 31B `ADV_IND`（`0x2008`）与 31B `ScanRsp`（`0x2009`），同时 `bt_open_dev()` 主动查询 `HCI_LE_Read_Buffer_Size (0x2002)`，使 RTOS 侧自定义 BLE L2CAP/ATT/GATT Server 可直接完成第三方 App（如 LUMIX Lab）配对广播与 ACL 通信。
+3. **独立 MT6630 `ap0` Wi-Fi AP 控制器（`S5_NET_MSG_WIFI_CTRL = 0x0007u`，[s5netd_wifi.h](../linux/s5netd_wifi.h)）**：
+   - 通过 `api->net_wifi_ctrl(&req)` 直接向 `/dev/wmtWifi` 写 `"1"`→`"A"` 并拉起 `/usr/pvc/bin/hostapd`（`ap0`, WPA2-PSK）+ `/sbin/ifconfig ap0 192.168.54.1` + `/usr/sbin/dhcpd`，**不启动原厂 `lighttpd`（释放 80/443 端口）且不启动原厂 `mtkbt`（保持 `/dev/stpbt` 可用）**；所有参数经严格可打印 ASCII 校验并直接 `fork+execve`（零 shell 注入），停用或 `ICC_DISABLE` 时仅清理自身拉起的 AP。
+4. **方案 B — 物理地址直发大块零拷贝（`S5_NET_MSG_SEND_PHYS = 0x0031u` / `DONE = 0x8031u`）**：
+   - 支持从安全 DRAM 物理地址单次直发最高 **2 MiB** 大缓冲（TCP 流式或 UDP 按 `chunk_mtu` 切片、可选 8B `{token, offset}` 头），完成后通过 `S5_NET_EV_PHYS_DONE`（携带 `proto` 精确区分 TCP/UDP 句柄）通知 RTOS。
+   - **双端严格物理总线白名单**：RTOS 侧自动将 Bank-0 低 VA / Bank-1 `dram_alloc` 地址归一化为 MN2WS0310 物理总线地址并执行 Bank-0 D-Cache 刷写；Linux `s5netd` 独立强校验仅放行 PB3 兜底堆洞（`0x87A60000..0x87EE6FFF`）、Bank-0 RTOS 数据/OSD/`s5_heap`（`0x88A67000..0xBFFFFFFF`）与 Bank-1 高端 DRAM（`0xC0000000..0xFFFDFFFF`），并以只读 `PROT_READ` 临时映射 `/dev/mem`，**硬拒绝** MMIO/SRAM（`0x40000000..0x7FFFFFFF`）、Linux 47 MiB RAM（`0x80200000..0x83DFFFFF`）、EEPROM 校准区（`0x862A0000..0x8633FFFF`）、固件代码区与 `s5_net` SHM。

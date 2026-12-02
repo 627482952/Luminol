@@ -39,7 +39,7 @@ import time
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 TOOLS_DIR = Path(__file__).resolve().parent
 DEVKIT_ROOT = TOOLS_DIR.parent
@@ -357,6 +357,7 @@ class OpenVGCanvas:
             0x1104: 0x2000,  # VG_BLEND_MODE
             0x1105: 0x1F01,  # VG_IMAGE_MODE
             0x1110: 3.5,     # VG_STROKE_LINE_WIDTH (non-default sentinel!)
+            0x1112: 0x1800,  # VG_STROKE_JOIN_STYLE (non-default sentinel!)
             0x1130: 1,       # VG_MASKING (enabled sentinel!)
             0x1131: 1,       # VG_SCISSORING (enabled sentinel!)
             0x1170: 1,       # VG_COLOR_TRANSFORM (OpenVG 1.1 enabled sentinel!)
@@ -371,10 +372,14 @@ class OpenVGCanvas:
         self.bound_paints: dict[int, int] = {1: 0x77770001, 2: 0x77770002}
         self.paints: dict[int, dict] = {}
         self.images: dict[int, tuple[int, int, int]] = {}  # handle -> (dram_ptr, w, h) ZERO-COPY!
+        self.fdl_paths: dict[int, tuple[int, str]] = {}    # handle -> (size_px, utf8) official FDL vector paths
         self.next_paint = 0x100
         self.next_img = 0x200
+        self.next_fdl_path = 0x300
         self.path_draws = 0
         self.subimg_draws = 0
+        self.fdl_draws = 0
+        self._pil_fonts: dict[int, ImageFont.ImageFont] = {}
         self.egl_api = 0x30A1        # EGL_OPENVG_API
         self.egl_ctx = 0xCAFE0001    # Active EGLContext handle
         self.egl_draw_surf = 2       # Active EGL draw surface
@@ -388,9 +393,11 @@ class OpenVGCanvas:
         """Simulate camera sleep / eglTerminate wiping ALL OpenVG objects and resetting handle tables."""
         self.paints.clear()
         self.images.clear()
+        self.fdl_paths.clear()
         self.bound_paints = {1: 0x77770001, 2: 0x77770002}
         self.next_paint = 0x100
         self.next_img = 0x200
+        self.next_fdl_path = 0x300
         self.fb[:, :, :] = (0.0, 0.0, 0.0, 1.0)
         if new_ctx is not None:
             self.egl_ctx = new_ctx
@@ -483,10 +490,17 @@ class OpenVGCanvas:
         # Flip bottom-up rows to top-down for framebuffer compositing
         sub_full = np.concatenate(rows, axis=0)[::-1, :, :].astype(np.float32) / 255.0
         m = self.matrices[0x1401]
+        sc_x, sc_y = float(m[0]), float(m[4])
+        dw = max(1, int(round(sw * sc_x)))
+        dh = max(1, int(round(sh * sc_y)))
+        if dw != sw or dh != sh:
+            ys = np.clip((np.arange(dh) * sh) // dh, 0, sh - 1)
+            xs = np.clip((np.arange(dw) * sw) // dw, 0, sw - 1)
+            sub_full = sub_full[ys[:, None], xs[None, :]]
         dx = int(round(m[6]))
-        dy = self.h - int(round(m[7])) - sh
+        dy = self.h - int(round(m[7])) - dh
         cx0, cy0 = max(0, dx), max(0, dy)
-        cx1, cy1 = min(self.w, dx + sw), min(self.h, dy + sh)
+        cx1, cy1 = min(self.w, dx + dw), min(self.h, dy + dh)
         if cx0 >= cx1 or cy0 >= cy1:
             return
         sub = sub_full[cy0 - dy:cy1 - dy, cx0 - dx:cx1 - dx]
@@ -495,6 +509,56 @@ class OpenVGCanvas:
         dst[..., :3] = np.clip(sub[..., :3] + dst[..., :3] * (1.0 - a), 0.0, 1.0)
         dst[..., 3:4] = np.clip(a + dst[..., 3:4] * (1.0 - a), 0.0, 1.0)
         self.subimg_draws += 1
+
+    def _get_pil_font(self, size_px: int):
+        if size_px not in self._pil_fonts:
+            loaded = None
+            for cand, idx in (
+                ("/tmp/NotoSansSC-VF.ttf", 0),
+                ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
+                ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+            ):
+                if os.path.exists(cand):
+                    try:
+                        loaded = ImageFont.truetype(cand, size=max(8, size_px), index=idx)
+                        if hasattr(loaded, "set_variation_by_axes"):
+                            try:
+                                loaded.set_variation_by_axes([450])
+                            except Exception:
+                                pass
+                        break
+                    except Exception:
+                        pass
+            self._pil_fonts[size_px] = loaded if loaded is not None else ImageFont.load_default()
+        return self._pil_fonts[size_px]
+
+    def draw_fdl_path(self, handle: int, rgba_u32: int):
+        assert self.state[0x1130] == 0, "VG_MASKING (0x1130) was NOT disabled before FDL text draw!"
+        assert self.state[0x1131] == 0, "VG_SCISSORING (0x1131) was NOT disabled before FDL text draw!"
+        assert self.state[0x1170] == 0, "VG_COLOR_TRANSFORM (0x1170) was NOT disabled before FDL text draw!"
+        assert handle in self.fdl_paths, f"STALE/RELEASED FDL VGPath handle 0x{handle:X}!"
+        size_px, text = self.fdl_paths[handle]
+        m = self.matrices[0x1400]
+        # Top-left screen coords from vgTranslate(x, surf_h - y_top) + vgScale(1, -1)
+        x = int(round(m[6]))
+        y_top = int(round(self.h - m[7]))
+        r = ((rgba_u32 >> 24) & 0xFF) / 255.0
+        g = ((rgba_u32 >> 16) & 0xFF) / 255.0
+        b = ((rgba_u32 >>  8) & 0xFF) / 255.0
+        a = ( rgba_u32        & 0xFF) / 255.0
+        # Emulate real 0x072A09F0 side-effects: mutates blend/fill/join & binds/destroys temp fill paint
+        self.state[0x1104] = 0x2001
+        self.state[0x1101] = 0x1901
+        self.state[0x1112] = 0x1801
+        self.bound_paints[2] = 0xDEAD0001  # forces caller to rebind its persistent fill paint!
+        img_a = Image.new("L", (self.w, self.h), 0)
+        dr = ImageDraw.Draw(img_a)
+        dr.text((x, y_top), text, fill=255, font=self._get_pil_font(size_px))
+        mask = np.asarray(img_a, dtype=np.float32) / 255.0
+        if np.any(mask > 0.0):
+            rgba = np.array([r, g, b, a], dtype=np.float32)
+            self._composite_straight(mask, rgba, 0, 0, self.w, self.h)
+        self.fdl_draws += 1
 
     def save_png(self, path: Path, crop: tuple[int, int] | None = None):
         fb = self.fb[:crop[1], :crop[0], :] if crop is not None else self.fb
@@ -547,6 +611,8 @@ def enable_normal_mmu(g: GDB, l1_addr: int = 0x0A004000, stub_addr: int = 0x0A00
     g.wreg(15, stub_addr)
     g.cont()
     assert (g.rreg(15) & ~1) == (trap & ~1)
+    # Seed real Panasonic postboot1 global FDL font engine context pointer @ 0x0B14BF4C
+    g.wmem(0x0B14BF4C, struct.pack("<I", 0x0AC0ECAC))
 
 
 def run_thumb(g: GDB, pc: int, sp: int, stop_addrs: set[int], handlers: dict[int, callable],
@@ -575,13 +641,15 @@ def run_thumb(g: GDB, pc: int, sp: int, stop_addrs: set[int], handlers: dict[int
 
 def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
     open_fds: dict[int, list] = {}
+    open_finds: set[int] = set()
     next_fd = [100]
     counts = {
         "orig_key": 0, "orig_phys": 0, "vg_clears": 0, "pb3_get_desc": 0,
         "pb3_get_desc_low": 0, "pb3_get_desc_high": 0,
         "commit_ui": 0, "orig_online_manual": 0, "orig_phys_disp": 0,
-        "dly_tsk": 0, "dly_ms": 0, "fs_seek": 0, "lv_lut_apply": 0, "audio_play": 0,
-        "power_off_dram_sleep": 0,
+        "dly_tsk": 0, "dly_ms": 0, "fs_seek": 0, "fs_mkdir": 0, "fs_find": 0, "fs_find_close": 0,
+        "lv_lut_apply": 0, "audio_play": 0,
+        "power_off_dram_sleep": 0, "orig_ui_heartbeat": 0,
     }
     canvas = vg if vg is not None else OpenVGCanvas(960, 640)
 
@@ -620,13 +688,30 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         g.wreg(0, 0)
 
     def fs_seek(g: GDB):
-        fd, off, whence = g.rreg(0), g.rreg(1), g.rreg(2)
+        fd, raw_off, whence = g.rreg(0), g.rreg(1), g.rreg(2)
         assert fd in open_fds, f"FS_SEEK on invalid fd {fd}"
         counts["fs_seek"] += 1
-        if whence == 0:
-            open_fds[fd][2] = off
-        elif whence == 1:
-            open_fds[fd][3] = True
+        ent = open_fds[fd]
+        soff = struct.unpack("<i", struct.pack("<I", raw_off))[0]
+        fsize = len(virtual_sd.get(ent[0], b""))
+        if whence == 1:  # Panasonic SEEK_SET
+            if soff < 0 or soff > fsize:
+                g.wreg(0, 0xA401); return
+            ent[2] = soff
+            if soff == 0:
+                ent[3] = True  # FS_SEEK(fd, 0, 1) before FS_WRITE!
+        elif whence == 2:  # Panasonic SEEK_CUR
+            np = ent[2] + soff
+            if np < 0 or np > fsize:
+                g.wreg(0, 0xA401); return
+            ent[2] = np
+        elif whence == 4:  # Panasonic SEEK_END
+            np = fsize + soff
+            if soff > 0 or np < 0:
+                g.wreg(0, 0xA401); return
+            ent[2] = np
+        else:
+            g.wreg(0, 0xA401); return
         g.wreg(0, 0)
 
     def fs_read(g: GDB):
@@ -649,12 +734,105 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         assert open_fds[fd][3], f"Panasonic FS iron rule violated: FS_WRITE on {open_fds[fd][0]} without FS_SEEK(fd,0,1)!"
         stat_p = struct.unpack("<I", g.rmem(g.rreg(13) + 4, 4))[0]
         blob = g.rmem(buf_p, length)
-        virtual_sd[open_fds[fd][0]] = virtual_sd.get(open_fds[fd][0], b"") + blob
+        ent = open_fds[fd]
+        prev = bytearray(virtual_sd.get(ent[0], b""))
+        cur = ent[2]
+        if cur > len(prev):
+            prev.extend(b"\x00" * (cur - len(prev)))
+        prev[cur:cur + len(blob)] = blob
+        virtual_sd[ent[0]] = bytes(prev)
+        ent[2] = cur + len(blob)
         g.wmem(stat_p, struct.pack("<II", 0, len(blob)))
         g.wreg(0, 0)
 
     def fs_close(g: GDB):
         open_fds.pop(g.rreg(0), None); g.wreg(0, 0)
+
+    def fs_find_first(g: GDB):
+        counts["fs_find"] += 1
+        drv, spec_p, out_hnd_p, out_entries_p = g.rreg(0), g.rreg(1), g.rreg(2), g.rreg(3)
+        sp = g.rreg(13)
+        out_cnt_p, _resv, out_extra_p = struct.unpack("<III", g.rmem(sp, 12))
+        pat_p, _flags, max_cnt, spec_resv, cb_ptr, cb_ctx = struct.unpack("<IHHIII", g.rmem(spec_p, 20))
+        assert spec_resv == 0, f"s5_fw_fs_find_first spec.reserved != 0 ({spec_resv})"
+        pat = rcstr(g, pat_p)
+        if len(pat) >= 2 and pat[1] == ":":
+            full_pat = pat
+        else:
+            full_pat = ("A:" if drv == 1 else "B:") + pat
+        assert len(full_pat) <= 63 and full_pat.endswith("*"), f"Invalid find pattern: {full_pat!r}"
+        prefix = full_pat[:-1]
+        pfx_u = prefix.upper()
+
+        dirs: dict[str, str] = {}
+        files: list[tuple[str, str, int, int]] = []
+        for k, blob in virtual_sd.items():
+            if not k.upper().startswith(pfx_u):
+                continue
+            rest = k[len(prefix):]
+            if not rest:
+                continue
+            if "\\" in rest:
+                dname = rest.split("\\", 1)[0]
+                du = dname.upper()
+                if du not in dirs:
+                    dirs[du] = dname
+            else:
+                files.append((rest, k, len(blob), 0x20))
+        entries: list[tuple[str, str, int, int]] = [
+            (dname, prefix + dname, 0, 0x10) for _, dname in sorted(dirs.items())
+        ] + sorted(files, key=lambda x: x[0].upper())
+
+        hnd = next_fd[0]; next_fd[0] += 1
+        open_finds.add(hnd)
+        g.wmem(out_hnd_p, struct.pack("<I", hnd))
+        g.wmem(out_extra_p, struct.pack("<I", 0))
+
+        emitted = 0
+        if cb_ptr != 0 and entries:
+            saved = {r: g.rreg(r) for r in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 25)}
+            cb_trap = 0x065D3D8A
+            raw_addr = (saved[13] - 192) & ~7
+            info_addr = raw_addr + 128
+            cb_sp = raw_addr - 16
+            g.bp(cb_trap)
+            try:
+                for name, full_p, sz, attr in entries:
+                    raw = bytearray(128)
+                    nb = name.encode("ascii", errors="ignore")[:12]
+                    fb = full_p.encode("ascii", errors="ignore")[:63]
+                    raw[0:len(nb)] = nb
+                    raw[0x0D:0x0D + len(fb)] = fb
+                    struct.pack_into("<QI6H", raw, 0x50, sz, attr, 2026, 12, 1, 2, 0, 0)
+                    g.wmem(raw_addr, bytes(raw))
+                    g.wmem(info_addr, struct.pack("<II", 0, cb_ctx))
+                    _, cb_rc = run_thumb(g, cb_ptr, cb_sp, {cb_trap}, handlers, r0=raw_addr, r1=info_addr, lr=cb_trap)
+                    emitted += 1
+                    if cb_rc == 0 or (max_cnt and emitted >= max_cnt):
+                        break
+            finally:
+                g.unbp(cb_trap)
+                for r, v in saved.items():
+                    g.wreg(r, v)
+        elif cb_ptr == 0 and out_entries_p != 0 and entries:
+            limit = max_cnt if max_cnt else len(entries)
+            for name, full_p, sz, attr in entries[:limit]:
+                raw = bytearray(128)
+                nb = name.encode("ascii", errors="ignore")[:12]
+                fb = full_p.encode("ascii", errors="ignore")[:63]
+                raw[0:len(nb)] = nb
+                raw[0x0D:0x0D + len(fb)] = fb
+                struct.pack_into("<QI6H", raw, 0x50, sz, attr, 2026, 12, 1, 2, 0, 0)
+                g.wmem(out_entries_p + emitted * 128, bytes(raw))
+                emitted += 1
+
+        g.wmem(out_cnt_p, struct.pack("<I", emitted))
+        g.wreg(0, 0 if emitted > 0 else 0xA508)
+
+    def fs_find_close(g: GDB):
+        counts["fs_find_close"] += 1
+        open_finds.discard(g.rreg(0))
+        g.wreg(0, 0)
 
     def egl_get_error(g: GDB):
         g.wreg(0, canvas.egl_err)
@@ -702,6 +880,33 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         m = canvas.matrices[int(canvas.state[0x1100])]
         m[6] += u32_to_f32(g.rreg(0))
         m[7] += u32_to_f32(g.rreg(1))
+
+    def vg_scale(g: GDB):
+        m = canvas.matrices[int(canvas.state[0x1100])]
+        sx, sy = u32_to_f32(g.rreg(0)), u32_to_f32(g.rreg(1))
+        m[0] *= sx; m[1] *= sx
+        m[3] *= sy; m[4] *= sy
+
+    def text_create_path(g: GDB):
+        desc_p, utf8_p = g.rreg(0), g.rreg(1)
+        desc = g.rmem(desc_p, 12)
+        size_px = desc[0] if desc[0] else 24
+        raw = g.rmem(utf8_p, 128).split(b"\x00", 1)[0]
+        text = raw.decode("utf-8", errors="replace")
+        ph = canvas.next_fdl_path; canvas.next_fdl_path += 1
+        canvas.fdl_paths[ph] = (size_px, text)
+        g.wreg(0, ph)
+
+    def text_release_path(g: GDB):
+        ph = g.rreg(0)
+        if canvas.strict_handles:
+            assert ph in canvas.fdl_paths, f"STALE/DOUBLE-RELEASE FDL VGPath 0x{ph:X}!"
+        canvas.fdl_paths.pop(ph, None)
+
+    def text_draw_path(g: GDB):
+        _desc_p, ph, rgba = g.rreg(0), g.rreg(1), g.rreg(2)
+        canvas.draw_fdl_path(ph, rgba)
+        g.wreg(0, 0)
 
     def vg_setf(g: GDB):
         canvas.state[g.rreg(0)] = u32_to_f32(g.rreg(1))
@@ -845,6 +1050,9 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         0x06432F00: fs_read,
         0x067302D4: fs_write,
         0x067DA160: fs_close,
+        0x065D3C72: fs_find_first,
+        0x065D3D62: fs_find_close,
+        0x065C6CFC: inc("fs_mkdir", 0),
         0x066C23E8: rtos_dly_tsk,
         0x066AE6BC: lv_lut_apply,
         0x06479B38: inc("audio_play", 0),
@@ -860,6 +1068,7 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         0x065D9306: vg_load_mat,
         0x065D931E: vg_get_mat,
         0x065D934E: vg_translate,
+        0x065D936A: vg_scale,
         0x065D93BA: vg_setf,
         0x065D93D6: vg_seti,
         0x065D93F2: vg_setfv,
@@ -877,7 +1086,11 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         0x065DA76E: vg_draw_subimg,
         0x065DA884: vg_draw_path_dmp,
         0x065DA992: vg_create_std_img,
+        0x072A09B6: text_create_path,
+        0x072A09BE: text_release_path,
+        0x072A09F0: text_draw_path,
         0x0683291C: inc("commit_ui", None),
+        0x06832C1C: inc("orig_ui_heartbeat", None),
         0x068A35A6: inc("orig_online_manual", None),
         0x066C1B4C: lambda g: None,     # OSD cache addr passthrough (returns r0 unchanged)
         0x06643680: inc("orig_key", None),
@@ -894,13 +1107,20 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
 
 
 def read_ledger(g: GDB, ledger_addr: int) -> dict:
-    raw = g.rmem(ledger_addr, 80 + 4 * 56)
+    raw = g.rmem(ledger_addr, 80 + 16 * 56)
     magic, list_found, list_drive, listed, loaded, failed, trace_len, _, _, arena_used, trace_raw = struct.unpack_from("<I8BI64s", raw, 0)
     trace = trace_raw[:trace_len].decode("ascii", errors="replace")
     recs = []
-    for i in range(min(listed, 4)):
+    for i in range(min(listed, 16)):
         r_name, load_base, pl_sz, bss_sz, crc, init_rc, status, _, _, _ = struct.unpack_from("<32s4Ii4B", raw, 80 + i * 56)
-        recs.append({"name": r_name.split(b"\x00", 1)[0].decode("ascii", errors="replace"), "status": status})
+        recs.append({
+            "name": r_name.split(b"\x00", 1)[0].decode("ascii", errors="replace"),
+            "load_base": load_base,
+            "payload_size": pl_sz,
+            "bss_size": bss_sz,
+            "init_rc": init_rc,
+            "status": status,
+        })
     return {
         "magic": magic, "list_found": list_found, "list_drive": list_drive,
         "listed_count": listed, "loaded_count": loaded, "failed_count": failed,
@@ -1053,7 +1273,7 @@ def main() -> None:
         stock_pb3_bytes    = pb3_raw[0x877537A2 - 0x87707000:0x877537A2 - 0x87707000 + 4]
         stock_lut17_sites  = {
             va: prog_raw[va - 0x06280000:va - 0x06280000 + 4]
-            for va in (0x066AE7C4, 0x0677A6E6, 0x06890D38)
+            for va in (0x065406A4, 0x065406CA, 0x066AE702, 0x066AE7C4, 0x066AE7DC, 0x0677A6E6, 0x06890D38)
         }
         stock_vpatch_sites = {
             va: prog_raw[va - 0x06280000:va - 0x06280000 + 4]
@@ -1169,10 +1389,12 @@ def main() -> None:
             assert all(r["name"] != "neontst.s5p" for r in led["records"])
             print("[PASS] QEMU Test 5B (Explicit LIST.TXT + Unlisted Isolation): loaded=[lut17.s5p, v_patch.s5p], neontst.s5p untouched!")
 
-            # Verify all 3 lut17 hooks + 7 v_patch hooks are actively patched live!
-            for va, exp_b in {**stock_lut17_sites, **stock_vpatch_sites}.items():
-                assert g.rmem(va, 4) != exp_b, f"Expected live hook @ 0x{va:08X}!"
-            # Verify v_patch rec_time_limit hook returns 0 (unlimited)
+            # Verify all 3 lut17 hooks are live, while headless v_patch installs 0 video function hooks!
+            for va, exp_b in stock_lut17_sites.items():
+                assert g.rmem(va, 4) != exp_b, f"Expected live lut17 hook @ 0x{va:08X}!"
+            for va, exp_b in stock_vpatch_sites.items():
+                assert g.rmem(va, 4) == exp_b, f"Unexpected dynamic video hook @ 0x{va:08X}!"
+            # Verify headless v_patch runtime hot-patch @ 0x068261B6 makes 0x06826102 return 0 (unlimited)
             _, rtl_rv = run_thumb(g, 0x06826102, 0x0A002FF0, {RET_TRAP}, h, r0=0, lr=RET_TRAP)
             assert rtl_rv == 0, f"v_patch rec_time_limit expected 0, got {rtl_rv}"
 
@@ -1187,7 +1409,7 @@ def main() -> None:
             assert g.rmem(0x073636AC, 4) == stock_osdchr_bytes
             for va, exp_b in {**stock_lut17_sites, **stock_vpatch_sites}.items():
                 assert g.rmem(va, 4) == exp_b, f"core_shutdown failed to restore 0x{va:08X}!"
-            print("[PASS] QEMU Test 6 (Forward Load [lut17, v_patch] + 10 Live Hooks + Atomic Restore across program/pb1): 100% PASS!")
+            print("[PASS] QEMU Test 6 (Forward Load [lut17, v_patch] + 3 lut17 Hooks / 0 Video Hooks + Atomic Restore): 100% PASS!")
 
         # Test 7: Reversed LIST.TXT Order [v_patch.s5p, lut17.s5p]
         sd_7 = {
@@ -1309,7 +1531,7 @@ def main() -> None:
             assert ust["visible"] == 1 and ust["open_count"] == 1 and c["orig_online_manual"] == 0
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg_def_pre
-            assert len(canvas.paints) == 2 and len(canvas.images) == 1
+            assert len(canvas.paints) == 2 and len(canvas.images) == 0 and len(canvas.fdl_paths) == 0 and canvas.fdl_draws > 0
             assert_inside_lcd_960x640("default_lut17")
             canvas.save_png(out_png_dir / "lut17_ui.png", crop=(960, 640))
 
@@ -1321,17 +1543,17 @@ def main() -> None:
 
             # Phantom SET guard check + release tick
             def_gate(0x10); def_gate(0x00)
-            # Navigate L1: LEFT(LIST->L1) -> DOWN("LUT" -> "视频解锁") -> RIGHT(L1->L2) -> RIGHT(L2->LIST)
-            def_gate(0x01); def_gate(0x08); def_gate(0x02); def_gate(0x02)
+            # L1 tabs: ["LUT", "视频解锁", "全局设置"] -> render v_patch UI tab first!
+            def_gate(0x01); def_gate(0x08); def_gate(0x02)
             paints_f1, imgs_f1 = len(canvas.paints), len(canvas.images)
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg_def_pre
-            assert len(canvas.paints) == paints_f1 and len(canvas.images) == imgs_f1, "GPU handle leak!"
+            assert len(canvas.paints) == paints_f1 and len(canvas.images) == imgs_f1 and len(canvas.fdl_paths) == 0, "GPU handle leak!"
             assert_inside_lcd_960x640("default_vpatch")
             canvas.save_png(out_png_dir / "vpatch_ui.png", crop=(960, 640))
 
             # Navigate L1 -> "全局设置" -> L2 "插件列表" -> SET on row 0 (lut17.s5p) opens Plugin Detail Modal Dialog!
-            def_gate(0x01); def_gate(0x01); def_gate(0x08); def_gate(0x02); def_gate(0x02)
+            def_gate(0x01); def_gate(0x08); def_gate(0x02); def_gate(0x02)
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg_def_pre
             assert_inside_lcd_960x640("default_global")
@@ -1369,7 +1591,7 @@ def main() -> None:
                 g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
                 run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
 
-        # 11A: Fresh Boot #1 -> toggle lut17 row 0 & v_patch row 0 -> close (Slot A, gen=1), then re-open & toggle -> Slot B (gen=2)
+        # 11A: Fresh Boot #1 -> toggle lut17 row 0 -> close (Slot A, gen=1), then re-open & toggle -> Slot B (gen=2)
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t11a") as qb:
             g, h, _, _ = init_box(qb, sd_11)
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
@@ -1377,12 +1599,12 @@ def main() -> None:
             led11 = read_ledger(g, ledger_addr)
             assert led11["loaded_count"] == 2
 
-            # Open UI, release guard, toggle lut17 row 0 (启用直出LUT), go L1->"视频解锁"->L2->LIST, toggle v_patch row 0, Q -> flush Slot A (gen=1)
+            # Open UI, release guard, toggle lut17 row 0 (启用直出LUT), Q -> flush Slot A (gen=1)
             run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
-            press_phys(g, h, (0x00, 0x10, 0x01, 0x08, 0x02, 0x02, 0x10, 0x2000))
+            press_phys(g, h, (0x00, 0x10, 0x2000))
             kv11_a = read_kv_state(g, kv_state_addr)
             assert kv11_a["magic"] == 0x5453564B and kv11_a["generation"] == 1 and kv11_a["active_slot"] == 1
-            assert "A:\\S5_UD_A.BIN" in sd_11 and b"lut17" in sd_11["A:\\S5_UD_A.BIN"] and b"v_patch" in sd_11["A:\\S5_UD_A.BIN"]
+            assert "A:\\S5_UD_A.BIN" in sd_11 and b"lut17" in sd_11["A:\\S5_UD_A.BIN"]
 
             # Re-open UI, toggle again, Q -> flush Slot B (gen=2)
             run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
@@ -1398,7 +1620,7 @@ def main() -> None:
             kv11b = read_kv_state(g, kv_state_addr)
             ust11b = read_ui_state(g, ui_state_addr)
             assert kv11b["load_ok_slots"] == 3 and kv11b["generation"] == 2 and kv11b["active_slot"] == 2
-            assert ust11b["cfg_status"] == 1 and ust11b["cfg_loaded_records"] >= 2
+            assert ust11b["cfg_status"] == 1 and ust11b["cfg_loaded_records"] >= 1
 
         # 11C: Power-Loss Recovery -> corrupt newer Slot B (gen=2) by 1 bit -> MUST fall back to Slot A (gen=1)!
         bad_slot_b = bytearray(sd_11["A:\\S5_UD_B.BIN"])
@@ -1411,28 +1633,27 @@ def main() -> None:
             kv11c = read_kv_state(g, kv_state_addr)
             assert kv11c["load_ok_slots"] == 1 and kv11c["generation"] == 1 and kv11c["active_slot"] == 1
 
-        # 11D: Strategy A Prune -> remove v_patch.s5p from LIST.TXT -> ENTIRE v_patch namespace purged from RAM & BOTH A/B slots!
-        sd_11["A:\\MODS\\LIST.TXT"] = b"lut17.s5p\n"
+        # 11D: Strategy A Listed-But-Corrupt Retention -> corrupt lut17.s5p 1 bit while still listed -> data RETAINED!
+        sd_11["A:\\MODS\\lut17.s5p"] = bytes(bad_lut17)
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t11d") as qb:
             g, h, _, _ = init_box(qb, sd_11)
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            led11d = read_ledger(g, ledger_addr)
             kv11d = read_kv_state(g, kv_state_addr)
-            assert kv11d["pruned_mods"] == 1 and kv11d["pruned_entries"] >= 1, f"11D prune failed: {kv11d}"
-            assert b"v_patch" not in sd_11["A:\\S5_UD_A.BIN"], "11D stale v_patch leaked in Slot A!"
-            assert b"v_patch" not in sd_11["A:\\S5_UD_B.BIN"], "11D stale v_patch leaked in Slot B!"
-            assert b"lut17" in sd_11["A:\\S5_UD_A.BIN"] and b"lut17" in sd_11["A:\\S5_UD_B.BIN"]
+            assert led11d["failed_count"] == 1 and kv11d["pruned_mods"] == 0
+            assert b"lut17" in sd_11["A:\\S5_UD_A.BIN"]
 
-        # 11E: Strategy A Listed-But-Corrupt Retention -> corrupt lut17.s5p 1 bit while still listed -> data RETAINED!
-        sd_11["A:\\MODS\\lut17.s5p"] = bytes(bad_lut17)
+        # 11E: Strategy A Prune -> remove lut17.s5p from LIST.TXT -> ENTIRE lut17 namespace purged from RAM & BOTH A/B slots!
+        sd_11["A:\\MODS\\LIST.TXT"] = b"v_patch.s5p\n"
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t11e") as qb:
             g, h, _, _ = init_box(qb, sd_11)
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
-            led11e = read_ledger(g, ledger_addr)
             kv11e = read_kv_state(g, kv_state_addr)
-            assert led11e["failed_count"] == 1 and kv11e["pruned_mods"] == 0
-            assert b"lut17" in sd_11["A:\\S5_UD_A.BIN"]
+            assert kv11e["pruned_mods"] == 1 and kv11e["pruned_entries"] >= 1, f"11E prune failed: {kv11e}"
+            assert b"lut17" not in sd_11["A:\\S5_UD_A.BIN"], "11E stale lut17 leaked in Slot A!"
+            assert b"lut17" not in sd_11["A:\\S5_UD_B.BIN"], "11E stale lut17 leaked in Slot B!"
 
         print(
             "[PASS] QEMU Test 11 (KV User Data Service + lut17/v_patch): "
@@ -1587,18 +1808,31 @@ def main() -> None:
             g, h, c, _ = init_box(qb, sd_14)
 
             # Boot #1: Stage-1 loads S5_DK.BIN + [lut17, v_patch] via phys key poll (0x06642F5C)
+            assert struct.unpack("<H", g.rmem(0x068261B6, 2))[0] == 0x4628
+            assert struct.unpack("<HH", g.rmem(0x06F15E94, 4)) == (0x00D2, 0x80D2)
+            assert struct.unpack("<H", g.rmem(0x07089624, 2))[0] == 0x00D2
+            assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FA
             run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
             assert g.rmem(0x070FC000 + 12, 1) == b"\x01", "Boot #1 failed to set env->loaded=1"
             assert g.rmem(0x0644F9BE, 4) != stock_power_off_bytes, "0x0644F9BE power-off hook not installed!"
+            assert struct.unpack("<H", g.rmem(0x068261B6, 2))[0] == 0x2000
+            assert struct.unpack("<HH", g.rmem(0x06F15E94, 4)) == (0x00ED, 0x80ED)
+            assert struct.unpack("<H", g.rmem(0x07089624, 2))[0] == 0x00ED
+            assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FC
+            assert b"VPAT_OG anc=11/13 wr=39/79 g=110011" in sd_14.get("A:\\VPAT.LOG", b"")
             log1 = sd_14.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
             assert "bt=00000001 po=1" in log1, f"Boot #1 S5_DK.LOG missing bt/po: {log1!r}"
             led14a = read_ledger(g, ledger_addr)
             assert led14a["records"][0]["name"] == "lut17.s5p" and led14a["records"][1]["name"] == "v_patch.s5p"
 
-            # Power Switch OFF -> camera invokes 0x0644F9BE (s5_fw_power_off_dram_sleep)
+            # Power Switch OFF -> camera invokes 0x0644F9BE (v_patch restores OpenGate+ALL-I writes, then core restores hooks!)
             run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert c["power_off_dram_sleep"] == 1, "Stock 0x0644F9BE body did not run after teardown!"
             assert g.rmem(0x070FC000 + 12, 1) == b"\x00", "env->loaded was NOT cleared on power-off!"
+            assert struct.unpack("<H", g.rmem(0x068261B6, 2))[0] == 0x4628
+            assert struct.unpack("<HH", g.rmem(0x06F15E94, 4)) == (0x00D2, 0x80D2)
+            assert struct.unpack("<H", g.rmem(0x07089624, 2))[0] == 0x00D2
+            assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FA
             assert g.rmem(0x0644F9BE, 4) == stock_power_off_bytes
             assert g.rmem(0x06642F5C, 4) == stock_phys_gate_bl
             assert g.rmem(0x064C111C, 4) == stock_egl_term_bytes

@@ -19,7 +19,9 @@
 #define __NR_write        4
 #define __NR_open         5
 #define __NR_close        6
+#define __NR_unlink       10
 #define __NR_execve       11
+#define __NR_kill         37
 #define __NR_ioctl        54
 #define __NR_munmap       91
 #define __NR_wait4        114
@@ -32,6 +34,7 @@
 #define __NR_connect      283
 #define __NR_listen       284
 #define __NR_accept       285
+#define __NR_getsockname  286
 #define __NR_send         289
 #define __NR_sendto       290
 #define __NR_recvfrom     292
@@ -42,9 +45,12 @@
 #define O_RDONLY          0
 #define O_WRONLY          1
 #define O_RDWR            2
+#define O_CREAT           0x40
 #define O_NOCTTY          0x100
+#define O_TRUNC           0x200
 #define O_NONBLOCK        0x800
 #define O_SYNC            0x101000
+#define SIGTERM           15
 
 #define F_GETFL           3
 #define F_SETFL           4
@@ -173,6 +179,8 @@ static inline int32_t sys_wait4(int32_t pid, int32_t *status, int32_t opts, void
 }
 static inline int32_t sys_open(const char *path, int flags, int mode) { return sys3(__NR_open, (int32_t)(uintptr_t)path, flags, mode); }
 static inline int32_t sys_close(int fd) { return sys1(__NR_close, fd); }
+static inline int32_t sys_unlink(const char *path) { return sys1(__NR_unlink, (int32_t)(uintptr_t)path); }
+static inline int32_t sys_kill(int32_t pid, int sig) { return sys2(__NR_kill, pid, sig); }
 static inline int32_t sys_read(int fd, void *buf, uint32_t n) { return sys3(__NR_read, fd, (int32_t)(uintptr_t)buf, (int32_t)n); }
 static inline int32_t sys_write(int fd, const void *buf, uint32_t n) { return sys3(__NR_write, fd, (int32_t)(uintptr_t)buf, (int32_t)n); }
 static inline int32_t sys_ioctl(int fd, uint32_t req, void *arg) { return sys3(__NR_ioctl, fd, (int32_t)req, (int32_t)(uintptr_t)arg); }
@@ -188,6 +196,7 @@ static inline int32_t sys_socket(int dom, int type, int proto) { return sys3(__N
 static inline int32_t sys_bind(int fd, const void *addr, uint32_t len) { return sys3(__NR_bind, fd, (int32_t)(uintptr_t)addr, (int32_t)len); }
 static inline int32_t sys_listen(int fd, int backlog) { return sys2(__NR_listen, fd, backlog); }
 static inline int32_t sys_accept(int fd, void *addr, uint32_t *len) { return sys3(__NR_accept, fd, (int32_t)(uintptr_t)addr, (int32_t)(uintptr_t)len); }
+static inline int32_t sys_getsockname(int fd, void *addr, uint32_t *len) { return sys3(__NR_getsockname, fd, (int32_t)(uintptr_t)addr, (int32_t)(uintptr_t)len); }
 static inline int32_t sys_connect(int fd, const void *addr, uint32_t len) { return sys3(__NR_connect, fd, (int32_t)(uintptr_t)addr, (int32_t)len); }
 static inline int32_t sys_setsockopt(int fd, int lvl, int opt, const void *val, uint32_t len) {
     return sys5(__NR_setsockopt, fd, lvl, opt, (int32_t)(uintptr_t)val, (int32_t)len);
