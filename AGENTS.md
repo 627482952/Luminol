@@ -91,5 +91,6 @@ python3 tools/check_docs.py
 | Flashing a new DC-S5, hot-syncing SD card, or Ch4 emergency rescue | [`docs/NEW_CAMERA_DEPLOY_GUIDE.md`](docs/NEW_CAMERA_DEPLOY_GUIDE.md) |
 | Adding/debugging QEMU tests (L0–L3), `pvc03v` snapshots, or forensics | [`docs/TESTING_AND_QEMU_GUIDE.md`](docs/TESTING_AND_QEMU_GUIDE.md) |
 | Reverse-engineering S5 SoC, MMU, MMIO, UPD v2 48-partition layout, or firmware symbols | [`docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md`](docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md) |
+| Auditing or fixing S5 SD driver speed, UHS-I 200 mA current-limit bug, UHS-II fallback, or playback card stalls | [`docs/SD_DRIVER_SPEED_ANALYSIS.md`](docs/SD_DRIVER_SPEED_ANALYSIS.md) |
 | Auditing or modifying the in-camera Safe-Updater v2.1 gate | [`safe-updater/docs/SPEC.md`](safe-updater/docs/SPEC.md) |
 | Building or interacting with the custom QEMU `pvc03v` machine | [`qemu/README.md`](qemu/README.md) |
