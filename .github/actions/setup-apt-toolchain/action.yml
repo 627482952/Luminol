@@ -22,10 +22,10 @@ runs:
       uses: actions/cache@v4
       with:
         path: /tmp/apt-cache
-        key: apt-ci-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.pkgs_hash }}-${{ steps.meta.outputs.image }}-v1
+        key: apt-ci-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.pkgs_hash }}-${{ steps.meta.outputs.image }}
         restore-keys: |
-          apt-ci-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.pkgs_hash }}-
-          apt-ci-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.version }}-
+          apt-ci-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.pkgs_hash }}-
+          apt-ci-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.version }}-
 
     - name: Install ARMv7 bare-metal toolchain, host GCC, QEMU & zip
       shell: bash
@@ -75,11 +75,34 @@ runs:
         if [ "$INSTALLED" != "true" ]; then
           chmod 1777 "$APT_CACHE" "$APT_CACHE/partial"
           sudo DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" update
+          # Fix any half-configured packages left by offline dpkg first (must pass no package args)
           sudo DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" \
             -o Dir::Cache::Archives="$APT_CACHE" \
             -o APT::Keep-Downloaded-Packages=true \
-            install -f -y --no-install-recommends "${PKGS[@]}"
-          sudo apt-get -o Dir::Cache::Archives="$APT_CACHE" autoclean
+            install -f -y --no-install-recommends
+          sudo DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" \
+            -o Dir::Cache::Archives="$APT_CACHE" \
+            -o APT::Keep-Downloaded-Packages=true \
+            install -y --no-install-recommends "${PKGS[@]}"
+
+          # Prune stale/corrupt .deb files by comparing against installed dpkg versions
+          # instead of `apt-get autoclean` (which can drop needed amd64/amd64v3 deps on Ubuntu 26.04)
+          for deb in "$APT_CACHE"/*.deb; do
+            [ -e "$deb" ] || continue
+            pkg="$(dpkg-deb -f "$deb" Package 2>/dev/null || true)"
+            ver="$(dpkg-deb -f "$deb" Version 2>/dev/null || true)"
+            arch="$(dpkg-deb -f "$deb" Architecture 2>/dev/null || true)"
+            if [ -z "$pkg" ] || [ -z "$ver" ]; then
+              sudo rm -f "$deb"
+              continue
+            fi
+            inst_ver="$(dpkg-query -W -f='${Version}' "${pkg}:${arch}" 2>/dev/null || dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null || true)"
+            if [ -z "$inst_ver" ] || [ "$ver" != "$inst_ver" ]; then
+              sudo rm -f "$deb"
+            fi
+          done
+
+          has_all_tools "${REQUIRED_TOOLS[@]}"
         fi
 
         sudo rm -rf "$APT_CACHE/partial" "$APT_CACHE/lock"
