@@ -22,8 +22,6 @@
 #include "common/s5_smp_pool.h"
 #include <arm_neon.h>
 
-#define ADDR_LIVE_CLOCK        0x08AA047Au /* Verified 0x06795EBE: u16 yr, u8 mon,day,hr,min,sec */
-
 #define FOURCC_LUT17           0x3731544Cu /* "LT17" */
 
 /* S5L1 binary container layout (17^3 = 22,660 B, 33^3 = 146,756 B, 32B-aligned blocks) */
@@ -105,7 +103,7 @@ typedef struct {
     uint32_t y_va;
     uint8_t  packed;
     uint8_t  fmt_44;
-    uint8_t  grid;      /* 0=stamp-only, 17=17^3, 33=33^3 */
+    uint8_t  grid;      /* 17=17^3, 33=33^3 */
     uint8_t  cached;
     uint32_t y_sample;  /* first 4 bytes of Y plane */
     uint32_t c_sample;  /* first 4 bytes of C plane */
@@ -117,8 +115,7 @@ enum {
     PROF_PH_PIX  = 1u,
     PROF_PH_CLN  = 2u,
     PROF_PH_WAIT = 3u,
-    PROF_PH_STMP = 4u,
-    PROF_PH_CNT  = 5u,
+    PROF_PH_CNT  = 4u,
 };
 
 typedef struct {
@@ -187,8 +184,6 @@ static int32_t          s_strength    = 100; /* 0..100% */
 static int32_t          s_dither      = 1;   /* 2x2 Bayer ordered dithering */
 static int32_t          s_all_styles  = 1;   /* 1=all photo styles, 0=V-Log & Custom 1..10 only */
 static int32_t          s_lv_sync     = 0;   /* Optional Live View ISP 0xBEEF sync (default OFF) */
-static int32_t          s_stamp_fmt   = 0;   /* 0=OFF, 1..6 = Retro Quartz Red Date Stamp format */
-static int32_t          s_stamp_size  = 1;   /* 0=Small, 1=Medium(default), 2=Large */
 static int32_t          s_smp_en      = 1;   /* 3-Core SMP multi-threading (toggleable for A/B) */
 static int32_t          s_picker_key  = PICKER_KEY_AF_MODE; /* Live View LUT picker hotkey */
 
@@ -1798,54 +1793,46 @@ static int __attribute__((noinline)) load_catalog_s5l(uint32_t idx_0based) {
 /* Formats an elegant, pure printable-ASCII EXIF note for Core's Software (0x0131) writer.
  * Result fits inside S5_PHOTO_EXIF_NOTE_MAX (48 B) so "Ver.2.9 | <note>" is <= 63 chars:
  *   - 100% LUT:              "Cinema TealOrange"
- *   - <100% LUT:             "Cinema TealOrange (50%)"
- *   - LUT + Time Stamp:      "Cinema TealOrange (50%) | TimeStamp"
- *   - Stamp only:            "TimeStamp" */
-static __attribute__((noinline)) void lut17_format_exif_note(int do_lut, int do_stamp,
+ *   - <100% LUT:             "Cinema TealOrange (50%)" */
+static __attribute__((noinline)) void lut17_format_exif_note(int do_lut,
                                                              char *out, uint32_t cap) {
     if (!out || cap == 0u)
         return;
     out[0] = '\0';
-    if (!do_lut && !do_stamp)
+    if (!do_lut)
         return;
 
     uint32_t pos = 0u;
-    if (do_lut) {
-        char name[24];
-        uint32_t npos = 0u;
-        int started = 0;
-        for (uint32_t i = 0u; i < sizeof(s_active_title) && s_active_title[i] != '\0' && npos + 1u < sizeof(name); ++i) {
-            uint8_t c = (uint8_t)s_active_title[i];
-            if (c < 0x20u || c > 0x7Eu || c == '"' || c == '|' || c == '/')
-                continue;
-            if (!started && c == ' ')
-                continue;
-            started = 1;
-            name[npos++] = (char)c;
-        }
-        while (npos > 0u && name[npos - 1u] == ' ')
-            npos--;
+    char name[24];
+    uint32_t npos = 0u;
+    int started = 0;
+    for (uint32_t i = 0u; i < sizeof(s_active_title) && s_active_title[i] != '\0' && npos + 1u < sizeof(name); ++i) {
+        uint8_t c = (uint8_t)s_active_title[i];
+        if (c < 0x20u || c > 0x7Eu || c == '"' || c == '|' || c == '/')
+            continue;
+        if (!started && c == ' ')
+            continue;
+        started = 1;
+        name[npos++] = (char)c;
+    }
+    while (npos > 0u && name[npos - 1u] == ' ')
+        npos--;
+    name[npos] = '\0';
+
+    if (npos == 0u && s_catalog && s_mode > 0 && (uint32_t)(s_mode - 1) < s_catalog_cnt) {
+        const char *fn = s_catalog[s_mode - 1].fname;
+        for (uint32_t i = 0u; fn[i] != '\0' && fn[i] != '.' && npos + 1u < sizeof(name); ++i)
+            name[npos++] = fn[i];
         name[npos] = '\0';
+    }
+    if (npos == 0u)
+        str_copy(name, "Custom", sizeof(name));
 
-        if (npos == 0u && s_catalog && s_mode > 0 && (uint32_t)(s_mode - 1) < s_catalog_cnt) {
-            const char *fn = s_catalog[s_mode - 1].fname;
-            for (uint32_t i = 0u; fn[i] != '\0' && fn[i] != '.' && npos + 1u < sizeof(name); ++i)
-                name[npos++] = fn[i];
-            name[npos] = '\0';
-        }
-        if (npos == 0u)
-            str_copy(name, "Custom", sizeof(name));
-
-        str_append(out, &pos, cap, name);
-        if (s_strength > 0 && s_strength < 100) {
-            str_append(out, &pos, cap, " (");
-            str_append_u32(out, &pos, cap, (uint32_t)s_strength);
-            str_append(out, &pos, cap, "%)");
-        }
-        if (do_stamp)
-            str_append(out, &pos, cap, " | TimeStamp");
-    } else {
-        str_append(out, &pos, cap, "TimeStamp");
+    str_append(out, &pos, cap, name);
+    if (s_strength > 0 && s_strength < 100) {
+        str_append(out, &pos, cap, " (");
+        str_append_u32(out, &pos, cap, (uint32_t)s_strength);
+        str_append(out, &pos, cap, "%)");
     }
 }
 
@@ -1853,8 +1840,7 @@ static void lut17_on_exif(void *ctx, char *out_note, uint32_t cap) {
     (void)ctx;
     int do_lut = (s_enabled && s_lut_ready && s_lut_buf != 0 && s_strength > 0 &&
                   s5_photo_style_matches_lut(s5_photo_style_read(), s_all_styles)) ? 1 : 0;
-    int do_stamp = (s_stamp_fmt > 0) ? 1 : 0;
-    lut17_format_exif_note(do_lut, do_stamp, out_note, cap);
+    lut17_format_exif_note(do_lut, out_note, cap);
 }
 
 /* Drain any in-flight CDU pass (and its s_smp usage) under Core lock before mutating s_lut_buf or s_smp */
@@ -1869,17 +1855,15 @@ static void lut17_drain_cdu_for_reconfig(void) {
 static void lut17_sync_photo_state(void) {
     if (!s_api || s_photo_h == S5_PHOTO_INVALID_HANDLE)
         return;
-    int do_lut   = (s_enabled && s_lut_ready && s_lut_buf != 0 && s_strength > 0);
-    int do_stamp = (s_stamp_fmt > 0);
-    int active   = (do_lut || do_stamp) ? 1 : 0;
-    (void)s_api->photo_set_active(s_photo_h, active);
+    int do_lut = (s_enabled && s_lut_ready && s_lut_buf != 0 && s_strength > 0) ? 1 : 0;
+    (void)s_api->photo_set_active(s_photo_h, do_lut);
     s_api->photo_notify_cfg_changed(s_photo_h);
     if (s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, photo_set_exif) + sizeof(s_api->photo_set_exif)) &&
         s_api->photo_set_exif) {
         int style_lut = (do_lut && s5_photo_style_matches_lut(s5_photo_style_read(), s_all_styles)) ? 1 : 0;
-        if (style_lut || do_stamp) {
+        if (style_lut) {
             char note[S5_PHOTO_EXIF_NOTE_MAX];
-            lut17_format_exif_note(style_lut, do_stamp, note, sizeof(note));
+            lut17_format_exif_note(style_lut, note, sizeof(note));
             (void)s_api->photo_set_exif(s_photo_h, note);
         } else {
             (void)s_api->photo_set_exif(s_photo_h, 0);
@@ -3167,617 +3151,7 @@ static void apply_lut17_pass_slices(const S5PhotoPass *pass, int use_dith,
     }
 }
 
-/* ============================================================================
- * Retro 35mm Film Camera Quartz Red Date/Time Stamp (Pure Integer SDF + Glow)
- * ============================================================================ */
-
-typedef struct {
-    uint16_t year;
-    uint8_t  month;
-    uint8_t  day;
-    uint8_t  hour;
-    uint8_t  min;
-    uint8_t  sec;
-} S5ClockTime;
-
-/* Read verified DC-S5 V2.9 live camera clock RAM struct (0x08AA047A, 2B-aligned).
- * Uses byte-wise double-read consistency loop (alignment-safe under -mno-unaligned-access). */
-static void read_camera_clock(S5ClockTime *out) {
-    const volatile uint8_t *p = (const volatile uint8_t *)(uintptr_t)ADDR_LIVE_CLOCK;
-    uint8_t a[7], b[7];
-    for (uint32_t tries = 0u; tries < 4u; ++tries) {
-        for (uint32_t i = 0u; i < 7u; ++i) a[i] = p[i];
-        __asm__ volatile("dmb sy" ::: "memory");
-        for (uint32_t i = 0u; i < 7u; ++i) b[i] = p[i];
-        int same = 1;
-        for (uint32_t i = 0u; i < 7u; ++i) {
-            if (a[i] != b[i]) { same = 0; break; }
-        }
-        if (same) break;
-    }
-    uint16_t yr = (uint16_t)((uint16_t)a[0] | ((uint16_t)a[1] << 8));
-    if (yr >= 2000u && yr <= 2099u &&
-        a[2] >= 1u && a[2] <= 12u &&
-        a[3] >= 1u && a[3] <= 31u &&
-        a[4] <= 23u && a[5] <= 59u && a[6] <= 59u) {
-        out->year  = yr;
-        out->month = a[2];
-        out->day   = a[3];
-        out->hour  = a[4];
-        out->min   = a[5];
-        out->sec   = a[6];
-    } else {
-        out->year  = 2026u;
-        out->month = 1u;
-        out->day   = 19u;
-        out->hour  = 21u;
-        out->min   = 34u;
-        out->sec   = 0u;
-    }
-}
-
-static void stamp_put_ch(char *out, uint32_t *pos, uint32_t cap, char c) {
-    if (*pos + 1u < cap) {
-        out[*pos] = c;
-        (*pos)++;
-        out[*pos] = '\0';
-    }
-}
-
-static void stamp_put2(char *out, uint32_t *pos, uint32_t cap, uint32_t v, char pad) {
-    uint32_t tens = (v / 10u) % 10u;
-    uint32_t ones = v % 10u;
-    if (tens == 0u && pad != '0') {
-        if (pad != '\0')
-            stamp_put_ch(out, pos, cap, pad);
-    } else {
-        stamp_put_ch(out, pos, cap, (char)('0' + tens));
-    }
-    stamp_put_ch(out, pos, cap, (char)('0' + ones));
-}
-
-static uint32_t format_stamp_text(int32_t fmt, const S5ClockTime *t, char *out, uint32_t cap) {
-    uint32_t pos = 0u;
-    if (cap == 0u) return 0u;
-    out[0] = '\0';
-    uint32_t yy = (uint32_t)(t->year % 100u);
-    switch (fmt) {
-    case 1: /* '26  1 19  (Classic 35mm Contax/Ricoh quartz date back) */
-        stamp_put_ch(out, &pos, cap, '\'');
-        stamp_put2(out, &pos, cap, yy, '0');
-        stamp_put_ch(out, &pos, cap, ' ');
-        stamp_put2(out, &pos, cap, t->month, ' ');
-        stamp_put_ch(out, &pos, cap, ' ');
-        stamp_put2(out, &pos, cap, t->day, ' ');
-        break;
-    case 2: /* 1 19 '26  (US M D 'YY) */
-        stamp_put2(out, &pos, cap, t->month, '\0');
-        stamp_put_ch(out, &pos, cap, ' ');
-        stamp_put2(out, &pos, cap, t->day, ' ');
-        stamp_put_ch(out, &pos, cap, ' ');
-        stamp_put_ch(out, &pos, cap, '\'');
-        stamp_put2(out, &pos, cap, yy, '0');
-        break;
-    case 3: /* 19 21:34  (Day + 24h Time) */
-        stamp_put2(out, &pos, cap, t->day, ' ');
-        stamp_put_ch(out, &pos, cap, ' ');
-        stamp_put2(out, &pos, cap, t->hour, '0');
-        stamp_put_ch(out, &pos, cap, ':');
-        stamp_put2(out, &pos, cap, t->min, '0');
-        break;
-    case 4: /* '26 01 19  (Zero-padded 'YY MM DD) */
-        stamp_put_ch(out, &pos, cap, '\'');
-        stamp_put2(out, &pos, cap, yy, '0');
-        stamp_put_ch(out, &pos, cap, ' ');
-        stamp_put2(out, &pos, cap, t->month, '0');
-        stamp_put_ch(out, &pos, cap, ' ');
-        stamp_put2(out, &pos, cap, t->day, '0');
-        break;
-    case 5: /* 2026.01.19 */
-        stamp_put2(out, &pos, cap, (uint32_t)(t->year / 100u), '0');
-        stamp_put2(out, &pos, cap, yy, '0');
-        stamp_put_ch(out, &pos, cap, '.');
-        stamp_put2(out, &pos, cap, t->month, '0');
-        stamp_put_ch(out, &pos, cap, '.');
-        stamp_put2(out, &pos, cap, t->day, '0');
-        break;
-    case 6: /* '26 1 19 21:34 */
-        stamp_put_ch(out, &pos, cap, '\'');
-        stamp_put2(out, &pos, cap, yy, '0');
-        stamp_put_ch(out, &pos, cap, ' ');
-        stamp_put2(out, &pos, cap, t->month, '\0');
-        stamp_put_ch(out, &pos, cap, ' ');
-        stamp_put2(out, &pos, cap, t->day, '\0');
-        stamp_put_ch(out, &pos, cap, ' ');
-        stamp_put2(out, &pos, cap, t->hour, '0');
-        stamp_put_ch(out, &pos, cap, ':');
-        stamp_put2(out, &pos, cap, t->min, '0');
-        break;
-    default:
-        break;
-    }
-    return pos;
-}
-
-/* Classic 7-segment LED bitmasks: bit0=a(top), 1=b(tr), 2=c(br), 3=d(bot), 4=e(bl), 5=f(tl), 6=g(mid) */
-static const uint8_t SEG7_MASK[10] = {
-    0x3Fu, /* 0 */
-    0x06u, /* 1 (b+c right-aligned, authentic quartz LCD/LED spacing) */
-    0x5Bu, /* 2 */
-    0x4Fu, /* 3 */
-    0x66u, /* 4 */
-    0x6Du, /* 5 */
-    0x7Du, /* 6 */
-    0x07u, /* 7 */
-    0x7Fu, /* 8 */
-    0x6Fu  /* 9 */
-};
-
-static uint32_t glyph_advance_256(char ch) {
-    if (ch >= '0' && ch <= '9') return 188u;
-    if (ch == '\'')             return 96u;
-    if (ch == ':')              return 104u;
-    if (ch == '.')              return 96u;
-    if (ch == ' ')              return 196u;
-    return 120u;
-}
-
-typedef struct {
-    int16_t gx0;
-    int16_t gx1;
-    int16_t gy0;
-    int16_t gy1;
-} S5StampSeg;
-
-#define STAMP_TILE_W       256u
-#define STAMP_R_HALO       64u
-
-/* Static .bss stroke & 16B-aligned L1-resident tile exposure accumulators (2,816 B, zero stack!) */
-static S5StampSeg s_stamp_segs[96];
-static uint16_t   s_stamp_ec[2][STAMP_TILE_W] __attribute__((aligned(16)));
-static uint16_t   s_stamp_eh[2][STAMP_TILE_W] __attribute__((aligned(16)));
-
-static uint32_t build_stamp_segs(const char *text, uint32_t len, uint32_t *out_adv256) {
-    uint32_t n = 0u;
-    int32_t off = 0;
-    for (uint32_t i = 0u; i < len; ++i) {
-        char ch = text[i];
-        if (ch >= '0' && ch <= '9') {
-            uint8_t m = SEG7_MASK[ch - '0'];
-            #define EMIT_SEG(x0, x1, y0, y1) do { \
-                if (n < 96u) { \
-                    s_stamp_segs[n].gx0 = (int16_t)(off + (x0)); \
-                    s_stamp_segs[n].gx1 = (int16_t)(off + (x1)); \
-                    s_stamp_segs[n].gy0 = (int16_t)(y0); \
-                    s_stamp_segs[n].gy1 = (int16_t)(y1); \
-                    ++n; \
-                } \
-            } while (0)
-            /* Sculpted 35mm quartz 7-segment LED mask: full-span outer horizontal bars (x=38..114)
-             * yield smooth rounded outer corners without boxy step-notches at 24MP, while vertical
-             * gaps (50..104 / 152..206) produce the authentic crimson mid-waist pinch on 1/0/8. */
-            if (m & 0x01u) EMIT_SEG( 38, 114,  24,  24); /* a (top) */
-            if (m & 0x02u) EMIT_SEG(130, 130,  50, 104); /* b (tr)  */
-            if (m & 0x04u) EMIT_SEG(130, 130, 152, 206); /* c (br)  */
-            if (m & 0x08u) EMIT_SEG( 38, 114, 232, 232); /* d (bot) */
-            if (m & 0x10u) EMIT_SEG( 22,  22, 152, 206); /* e (bl)  */
-            if (m & 0x20u) EMIT_SEG( 22,  22,  50, 104); /* f (tl)  */
-            if (m & 0x40u) EMIT_SEG( 42, 110, 128, 128); /* g (mid) */
-            #undef EMIT_SEG
-        } else if (ch == '\'') {
-            if (n < 96u) {
-                s_stamp_segs[n].gx0 = (int16_t)(off + 34);
-                s_stamp_segs[n].gx1 = (int16_t)(off + 34);
-                s_stamp_segs[n].gy0 = 0;
-                s_stamp_segs[n].gy1 = 26;
-                ++n;
-            }
-        } else if (ch == ':') {
-            if (n + 1u < 96u) {
-                s_stamp_segs[n].gx0 = (int16_t)(off + 50);
-                s_stamp_segs[n].gx1 = (int16_t)(off + 50);
-                s_stamp_segs[n].gy0 = 84;
-                s_stamp_segs[n].gy1 = 84;
-                ++n;
-                s_stamp_segs[n].gx0 = (int16_t)(off + 50);
-                s_stamp_segs[n].gx1 = (int16_t)(off + 50);
-                s_stamp_segs[n].gy0 = 172;
-                s_stamp_segs[n].gy1 = 172;
-                ++n;
-            }
-        } else if (ch == '.') {
-            if (n < 96u) {
-                s_stamp_segs[n].gx0 = (int16_t)(off + 50);
-                s_stamp_segs[n].gx1 = (int16_t)(off + 50);
-                s_stamp_segs[n].gy0 = 224;
-                s_stamp_segs[n].gy1 = 224;
-                ++n;
-            }
-        }
-        off += (int32_t)glyph_advance_256(ch);
-    }
-    *out_adv256 = (uint32_t)off;
-    return n;
-}
-
-static inline void stamp_zero_tile_neon(uint16_t *ec_buf, uint16_t *eh_buf, uint32_t tw) {
-    uint16x8_t vz = vdupq_n_u16(0u);
-    for (uint32_t i = 0u; i < tw; i += 8u) {
-        vst1q_u16(ec_buf + i, vz);
-        vst1q_u16(eh_buf + i, vz);
-    }
-}
-
-/* 100% ARMv7-A NEON 8-pixel optical PSF exposure accumulator (ZERO LUTs, ZERO scalar tail):
- *   Core PSF: ((clamp(1023 - d2, 0..1023) >> 2)^3) >> 16  (matches exp(-(d/16.5)^2.25) within ~1%)
- *   Halo PSF: ((clamp(4095 - d2, 0..4095) >> 4)^3) >> 16  (matches exp(-d2/(2*24.5^2)) within ~2%)
- * Lazily zeroes the 16B-aligned L1 tile buffers on first overlapping segment; returns 1 if hit. */
-__attribute__((optimize("O3", "no-tree-loop-distribute-patterns")))
-static int stamp_accum_tile_row_neon(uint32_t n_segs, int32_t gy, int32_t shear_q16,
-                                     uint32_t ox, uint32_t dh, uint32_t step_x_q16,
-                                     uint32_t tx0, uint32_t tx1,
-                                     uint16_t *ec_buf, uint16_t *eh_buf) {
-    uint32_t tw = tx1 - tx0;
-    int32_t shear = shear_q16 >> 16;
-    int dirty = 0;
-
-    const int16x8_t vzero_s16 = vdupq_n_s16(0);
-    const int16x8_t v64_s16   = vdupq_n_s16(64);
-    const int16x8_t v1023_s16 = vdupq_n_s16(1023);
-    const int16x8_t v4095_s16 = vdupq_n_s16(4095);
-    const int32_t   st        = (int32_t)step_x_q16;
-    const int32x4_t vstep8    = vdupq_n_s32(st * 8);
-
-    for (uint32_t si = 0u; si < n_segs; ++si) {
-        const S5StampSeg *s = &s_stamp_segs[si];
-        int32_t dy = (gy < s->gy0) ? (s->gy0 - gy) : ((gy > s->gy1) ? (gy - s->gy1) : 0);
-        if ((uint32_t)dy >= STAMP_R_HALO) continue;
-
-        int32_t sx0 = (int32_t)s->gx0 + shear - (int32_t)STAMP_R_HALO;
-        int32_t sx1 = (int32_t)s->gx1 + shear + (int32_t)STAMP_R_HALO;
-        int32_t px0 = (int32_t)ox + ((sx0 * (int32_t)dh) >> 8) - 2;
-        int32_t px1 = (int32_t)ox + (((sx1 * (int32_t)dh) + 255) >> 8) + 2;
-        if (px0 < (int32_t)tx0) px0 = (int32_t)tx0;
-        if (px1 > (int32_t)tx1) px1 = (int32_t)tx1;
-        if (px0 >= px1) continue;
-
-        if (!dirty) {
-            stamp_zero_tile_neon(ec_buf, eh_buf, tw);
-            dirty = 1;
-        }
-
-        uint32_t lx0 = ((uint32_t)px0 - tx0) & ~7u;
-        uint32_t lx1 = (((uint32_t)px1 - tx0) + 7u) & ~7u;
-        if (lx1 > tw) lx1 = tw;
-
-        const int16x8_t vdy2  = vdupq_n_s16((int16_t)(dy * dy));
-        const int16x8_t vsgx0 = vdupq_n_s16(s->gx0);
-        const int16x8_t vsgx1 = vdupq_n_s16(s->gx1);
-
-        int32_t g0 = ((int32_t)(tx0 + lx0) - (int32_t)ox) * st + (int32_t)(step_x_q16 >> 1) - shear_q16;
-        int32x4_t vg_lo = vdupq_n_s32(g0);
-        vg_lo = vsetq_lane_s32(g0 + st,     vg_lo, 1);
-        vg_lo = vsetq_lane_s32(g0 + st * 2, vg_lo, 2);
-        vg_lo = vsetq_lane_s32(g0 + st * 3, vg_lo, 3);
-        int32x4_t vg_hi = vaddq_s32(vg_lo, vdupq_n_s32(st * 4));
-
-        for (uint32_t lx = lx0; lx < lx1; lx += 8u) {
-            int16x8_t vg = vcombine_s16(vshrn_n_s32(vg_lo, 16), vshrn_n_s32(vg_hi, 16));
-            vg_lo = vaddq_s32(vg_lo, vstep8);
-            vg_hi = vaddq_s32(vg_hi, vstep8);
-
-            int16x8_t vdx = vmaxq_s16(vmaxq_s16(vsubq_s16(vsgx0, vg), vsubq_s16(vg, vsgx1)), vzero_s16);
-            vdx = vminq_s16(vdx, v64_s16);
-            int16x8_t vd2 = vmlaq_s16(vdy2, vdx, vdx);
-
-            uint16x8_t vuc  = vshrq_n_u16(vreinterpretq_u16_s16(vmaxq_s16(vsubq_s16(v1023_s16, vd2), vzero_s16)), 2);
-            uint16x8_t vuc2 = vshrq_n_u16(vmulq_u16(vuc, vuc), 8);
-            uint16x8_t vuc3 = vshrq_n_u16(vmulq_u16(vuc2, vuc), 8);
-
-            uint16x8_t vuh  = vshrq_n_u16(vreinterpretq_u16_s16(vmaxq_s16(vsubq_s16(v4095_s16, vd2), vzero_s16)), 4);
-            uint16x8_t vuh2 = vshrq_n_u16(vmulq_u16(vuh, vuh), 8);
-            uint16x8_t vuh3 = vshrq_n_u16(vmulq_u16(vuh2, vuh), 8);
-
-            vst1q_u16(ec_buf + lx, vaddq_u16(vld1q_u16(ec_buf + lx), vuc3));
-            vst1q_u16(eh_buf + lx, vaddq_u16(vld1q_u16(eh_buf + lx), vuh3));
-        }
-    }
-    return dirty;
-}
-
-/* 100% ARMv7-A NEON 8-pixel photographic film H-D shoulder + BT.601 YCbCr<->RGB + Screen/DIR blend:
- *   - Evaluates 8 pixels simultaneously with ZERO LUT lookups and ZERO scalar branches.
- *   - Packs BT.601 coefficients into 3 D-registers (v*_lane_*) + vshl #6 for *64 to avoid spills.
- *   - Bit-exact pass-through on untouched lanes (ec|eh == 0) via hardware VBSL mask.
- *   - Returns 8 output Y bytes + 4 pairwise-summed Cb/Cr int16x4 lanes for 4:2:2 or 4:2:0 writeback. */
-static inline void quartz_blend_8px_neon(uint8x8_t vy_orig, int8x8_t vcb_orig8, int8x8_t vcr_orig8,
-                                         uint16x8_t vec, uint16x8_t veh,
-                                         uint8x8_t *vy_out, int16x4_t *vcb_pair, int16x4_t *vcr_pair) {
-    const uint16x8_t v255_u16 = vdupq_n_u16(255u);
-    const uint16x8_t v256_u16 = vdupq_n_u16(256u);
-    const int16x8_t  vzero_s  = vdupq_n_s16(0);
-    const int16x8_t  v255_s   = vdupq_n_s16(255);
-
-    static const int16_t  COEF_YUV[4] = { 180, 44, 92, 227 };
-    static const int16_t  COEF_C[4]   = { -22, -42, -54, -10 };
-    static const uint16_t COEF_Y[4]   = { 77u, 150u, 29u, 56u };
-    const int16x4_t  vcyuv = vld1_s16(COEF_YUV);
-    const int16x4_t  vcc   = vld1_s16(COEF_C);
-    const uint16x4_t vcy   = vld1_u16(COEF_Y);
-
-    /* 1. Film H-D shoulder emission curves (R saturates first; G/B steeper toe -> deep red halo!) */
-    uint16x8_t ver  = vminq_u16(vaddq_u16(vec, vshrq_n_u16(veh, 2)), vdupq_n_u16(474u));
-    uint16x8_t vxr  = vshrq_n_u16(vmulq_n_u16(ver, 138u), 8);
-    uint16x8_t vtr  = vsubq_u16(v255_u16, vxr);
-    uint16x8_t vtr2 = vshrq_n_u16(vmulq_u16(vtr, vtr), 8);
-    uint16x8_t vtr4 = vshrq_n_u16(vmulq_u16(vtr2, vtr2), 8);
-    uint16x8_t vemr = vshrq_n_u16(vmulq_n_u16(vsubq_u16(v255_u16, vtr4), 243u), 8);
-
-    uint16x8_t veg  = vminq_u16(vaddq_u16(vec, vshrq_n_u16(veh, 4)), vdupq_n_u16(296u));
-    uint16x8_t vsg  = vshrq_n_u16(vmulq_n_u16(veg, 220u), 8);
-    uint16x8_t vsg2 = vshrq_n_u16(vmulq_u16(vsg, vsg), 8);
-    uint16x8_t vig  = vsubq_u16(v255_u16, vsg2);
-    uint16x8_t vemg = vshrq_n_u16(vmulq_n_u16(vsubq_u16(v255_u16, vshrq_n_u16(vmulq_u16(vig, vig), 8)), 49u), 8);
-
-    uint16x8_t veb  = vminq_u16(vec, vdupq_n_u16(314u));
-    uint16x8_t vsb  = vshrq_n_u16(vmulq_n_u16(veb, 208u), 8);
-    uint16x8_t vsb2 = vshrq_n_u16(vmulq_u16(vsb, vsb), 8);
-    uint16x8_t vsb3 = vshrq_n_u16(vmulq_u16(vsb2, vsb), 8);
-    uint16x8_t vib  = vsubq_u16(v255_u16, vsb3);
-    uint16x8_t vemb = vshrq_n_u16(vmulq_n_u16(vsubq_u16(v255_u16, vshrq_n_u16(vmulq_u16(vib, vib), 8)), 26u), 8);
-
-    /* 2. Fast Q7 BT.601 YCbCr -> RGB (100% int16x8_t, zero 32-bit widening!) */
-    int16x8_t vy_s  = vreinterpretq_s16_u16(vmovl_u8(vy_orig));
-    int16x8_t vcb_s = vmovl_s8(vcb_orig8);
-    int16x8_t vcr_s = vmovl_s8(vcr_orig8);
-
-    int16x8_t vr_s = vaddq_s16(vy_s, vrshrq_n_s16(vmulq_lane_s16(vcr_s, vcyuv, 0), 7));
-    int16x8_t vg_s = vsubq_s16(vy_s, vrshrq_n_s16(vmlaq_lane_s16(vmulq_lane_s16(vcb_s, vcyuv, 1), vcr_s, vcyuv, 2), 7));
-    int16x8_t vb_s = vaddq_s16(vy_s, vrshrq_n_s16(vmulq_lane_s16(vcb_s, vcyuv, 3), 7));
-
-    uint16x8_t vr = vreinterpretq_u16_s16(vminq_s16(vmaxq_s16(vr_s, vzero_s), v255_s));
-    uint16x8_t vg = vreinterpretq_u16_s16(vminq_s16(vmaxq_s16(vg_s, vzero_s), v255_s));
-    uint16x8_t vb = vreinterpretq_u16_s16(vminq_s16(vmaxq_s16(vb_s, vzero_s), v255_s));
-
-    /* 3. Photographic Screen blend + gentle DIR red-layer dye suppression on G/B (56/256) */
-    uint16x8_t vatt = vsubq_u16(v256_u16, vshrq_n_u16(vmulq_lane_u16(vemr, vcy, 3), 8));
-    uint16x8_t vga  = vshrq_n_u16(vmulq_u16(vg, vatt), 8);
-    uint16x8_t vba  = vshrq_n_u16(vmulq_u16(vb, vatt), 8);
-
-    uint16x8_t vnr = vaddq_u16(vr,  vshrq_n_u16(vmulq_u16(vsubq_u16(v255_u16, vr),  vemr), 8));
-    uint16x8_t vng = vaddq_u16(vga, vshrq_n_u16(vmulq_u16(vsubq_u16(v255_u16, vga), vemg), 8));
-    uint16x8_t vnb = vaddq_u16(vba, vshrq_n_u16(vmulq_u16(vsubq_u16(v255_u16, vba), vemb), 8));
-
-    /* 4. Fast Q7/Q8 BT.601 RGB -> YCbCr (exact neutral gray Cb=Cr=0, *64 via shift!) */
-    uint16x8_t vy_sum = vmlaq_lane_u16(vmlaq_lane_u16(vmulq_lane_u16(vnr, vcy, 0), vng, vcy, 1), vnb, vcy, 2);
-    uint8x8_t  vy_new = vqrshrn_n_u16(vy_sum, 8);
-
-    int16x8_t nr_s = vreinterpretq_s16_u16(vnr);
-    int16x8_t ng_s = vreinterpretq_s16_u16(vng);
-    int16x8_t nb_s = vreinterpretq_s16_u16(vnb);
-    int16x8_t vcb_sum = vmlaq_lane_s16(vmlaq_lane_s16(vshlq_n_s16(nb_s, 6), nr_s, vcc, 0), ng_s, vcc, 1);
-    int16x8_t vcr_sum = vmlaq_lane_s16(vmlaq_lane_s16(vshlq_n_s16(nr_s, 6), ng_s, vcc, 2), nb_s, vcc, 3);
-    int8x8_t  vcb_new = vqrshrn_n_s16(vcb_sum, 7);
-    int8x8_t  vcr_new = vqrshrn_n_s16(vcr_sum, 7);
-
-    /* 5. Bit-exact pass-through on untouched pixels & hardware pairwise chroma sum */
-    uint16x8_t vor   = vorrq_u16(vec, veh);
-    uint8x8_t  vmask = vmovn_u16(vtstq_u16(vor, vor));
-    *vy_out   = vbsl_u8(vmask, vy_new, vy_orig);
-    *vcb_pair = vpaddl_s8(vbsl_s8(vmask, vcb_new, vcb_orig8));
-    *vcr_pair = vpaddl_s8(vbsl_s8(vmask, vcr_new, vcr_orig8));
-}
-
-__attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), noinline))
-static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
-                                    uint32_t w, uint32_t h,
-                                    uint32_t ys, uint32_t cs,
-                                    uint32_t fmt_48, int y_cached, int c_cached,
-                                    int need_inv) {
-    S5ClockTime clk;
-    read_camera_clock(&clk);
-    char text[20];
-    uint32_t len = format_stamp_text(s_stamp_fmt, &clk, text, (uint32_t)sizeof(text));
-    if (len == 0u || len > 18u)
-        return;
-
-    uint32_t total_adv256 = 0u;
-    uint32_t n_segs = build_stamp_segs(text, len, &total_adv256);
-    if (n_segs == 0u)
-        return;
-
-    /* Reference-calibrated 35mm quartz digit height: Small=2.5%, Medium=3.2% (exact match), Large=4.2% of H */
-    static const uint32_t SIZE_PM[3] = { 25u, 32u, 42u };
-    uint32_t sz_idx = (s_stamp_size >= 0 && s_stamp_size <= 2) ? (uint32_t)s_stamp_size : 1u;
-    uint32_t dh = (h * SIZE_PM[sz_idx]) / 1000u;
-    if (dh < 20u)  dh = 20u;
-    if (dh > 320u) dh = 320u;
-
-    /* Trim trailing inter-digit kerning on the rightmost character */
-    if (total_adv256 > 40u) total_adv256 -= 40u;
-
-    uint32_t text_w   = (total_adv256 * dh + 128u) >> 8;
-    uint32_t pad_px   = ((STAMP_R_HALO * dh) >> 8) + 4u;
-    /* Authentic 35mm film-gate margins expressed relative to frame height H:
-     * On 3:2 (6000x4000 / 1024x682): margin_r = 32.2%*H = 21.5%*W, margin_b = 8.7%*H!
-     * Automatically stays proportional on 16:9 / 4:3 and clamps gracefully on narrow/portrait frames. */
-    uint32_t margin_r = (h * 322u) / 1000u;
-    uint32_t margin_b = (h * 87u)  / 1000u;
-    if (text_w + pad_px * 2u + 16u >= w) return;
-    if (dh + margin_b + pad_px * 2u + 8u >= h) return;
-    uint32_t max_mr = w - text_w - pad_px * 2u - 16u;
-    if (margin_r > max_mr) {
-        uint32_t fallback_mr = w / 12u;
-        margin_r = (fallback_mr < max_mr) ? fallback_mr : max_mr;
-    }
-
-    uint32_t ox = w - margin_r - text_w;
-    uint32_t oy = h - margin_b - dh;
-
-    uint32_t bx0 = (ox > pad_px) ? (ox - pad_px) : 0u;
-    uint32_t bx1 = ox + text_w + pad_px + 2u;
-    uint32_t by0 = (oy > pad_px) ? (oy - pad_px) : 0u;
-    uint32_t by1 = oy + dh + pad_px + 2u;
-    /* Align horizontal bounds to 8px NEON vectors (zero scalar tail loops!) */
-    bx0 &= ~7u;
-    bx1 = (bx1 + 7u) & ~7u;
-    if (bx1 > w) bx1 = w & ~7u;
-    by0 &= ~1u;
-    by1 = (by1 + 1u) & ~1u;
-    if (by1 > h) by1 = h & ~1u;
-    if (bx0 >= bx1 || by0 >= by1) return;
-
-    /* Fixed-point X reciprocal (Q16): eliminates ALL inner-loop integer divisions! */
-    uint32_t step_x_q16 = (256u << 16) / dh;
-
-    /* 64B Cortex-A7 cache-line aligned horizontal span (DCCIMVAC preserves upstream chains) */
-    uint32_t ca_off  = bx0 & ~63u;
-    uint32_t ca_end  = (bx1 + 63u) & ~63u;
-    uint32_t ca_span = ca_end - ca_off;
-
-    if (fmt_48 != 0u) {
-        /* NV16 4:2:2: 100% 8-pixel NEON PSF accumulation + 8-pixel NEON film Screen composite */
-        for (uint32_t y = by0; y < by1; ++y) {
-            int32_t gy        = (((int32_t)y - (int32_t)oy) * 2 + 1) * 128 / (int32_t)dh;
-            int32_t shear_q16 = ((256 - gy) * 14) << 8;
-            uint32_t y_row_va = y_va + y * ys;
-            uint32_t c_row_va = c_va + y * cs;
-            uint8_t *y_row    = (uint8_t *)(uintptr_t)y_row_va;
-            int8_t  *c_row    = (int8_t  *)(uintptr_t)c_row_va;
-            int row_dirty     = 0;
-
-            for (uint32_t tx0 = bx0; tx0 < bx1; tx0 += STAMP_TILE_W) {
-                uint32_t tx1 = tx0 + STAMP_TILE_W;
-                if (tx1 > bx1) tx1 = bx1;
-                if (!stamp_accum_tile_row_neon(n_segs, gy, shear_q16, ox, dh, step_x_q16,
-                                               tx0, tx1, s_stamp_ec[0], s_stamp_eh[0]))
-                    continue;
-
-                if (!row_dirty) {
-                    if (need_inv) {
-                        if (y_cached) lut17_dcache_row_clean_inv_nodsb(y_row_va + ca_off, ca_span);
-                        if (c_cached) lut17_dcache_row_clean_inv_nodsb(c_row_va + ca_off, ca_span);
-                        if (y_cached || c_cached) __asm__ volatile("dsb sy" ::: "memory");
-                    }
-                    row_dirty = 1;
-                }
-
-                uint32_t tw = tx1 - tx0;
-                for (uint32_t lx = 0u; lx < tw; lx += 8u) {
-                    uint16x8_t vec = vld1q_u16(s_stamp_ec[0] + lx);
-                    uint16x8_t veh = vld1q_u16(s_stamp_eh[0] + lx);
-                    uint16x8_t vor = vorrq_u16(vec, veh);
-                    uint32x2_t v32 = vorr_u32(vreinterpret_u32_u16(vget_low_u16(vor)),
-                                              vreinterpret_u32_u16(vget_high_u16(vor)));
-                    if ((vget_lane_u32(v32, 0) | vget_lane_u32(v32, 1)) == 0u) continue;
-
-                    uint32_t x = tx0 + lx;
-                    int8x8_t vc8 = vld1_s8(c_row + x);
-                    int8x8x2_t vuzp = vuzp_s8(vc8, vc8);
-                    int8x8_t vcb8 = vzip_s8(vuzp.val[0], vuzp.val[0]).val[0];
-                    int8x8_t vcr8 = vzip_s8(vuzp.val[1], vuzp.val[1]).val[0];
-
-                    uint8x8_t vy_out;
-                    int16x4_t vcb_p, vcr_p;
-                    quartz_blend_8px_neon(vld1_u8(y_row + x), vcb8, vcr8, vec, veh,
-                                          &vy_out, &vcb_p, &vcr_p);
-                    vst1_u8(y_row + x, vy_out);
-
-                    int16x4_t vcb_h = vshr_n_s16(vcb_p, 1);
-                    int16x4_t vcr_h = vshr_n_s16(vcr_p, 1);
-                    int8x8_t  vcb4  = vmovn_s16(vcombine_s16(vcb_h, vcb_h));
-                    int8x8_t  vcr4  = vmovn_s16(vcombine_s16(vcr_h, vcr_h));
-                    vst1_s8(c_row + x, vzip_s8(vcb4, vcr4).val[0]);
-                }
-            }
-            if (row_dirty) {
-                if (y_cached) lut17_dcache_row_clean_nodsb(y_row_va + ca_off, ca_span);
-                if (c_cached) lut17_dcache_row_clean_nodsb(c_row_va + ca_off, ca_span);
-            }
-        }
-    } else {
-        /* NV12 4:2:0: 100% 8x2-pixel NEON PSF accumulation + 8x2-pixel NEON film composite */
-        for (uint32_t y = by0; y < by1; y += 2u) {
-            int32_t gy0        = (((int32_t)y - (int32_t)oy) * 2 + 1) * 128 / (int32_t)dh;
-            int32_t gy1        = (((int32_t)(y + 1u) - (int32_t)oy) * 2 + 1) * 128 / (int32_t)dh;
-            int32_t shear0_q16 = ((256 - gy0) * 14) << 8;
-            int32_t shear1_q16 = ((256 - gy1) * 14) << 8;
-            uint32_t y0_va     = y_va + y * ys;
-            uint32_t y1_va     = y0_va + ys;
-            uint32_t cr_va     = c_va + (y >> 1) * cs;
-            uint8_t *y0_row    = (uint8_t *)(uintptr_t)y0_va;
-            uint8_t *y1_row    = (uint8_t *)(uintptr_t)y1_va;
-            int8_t  *c_row     = (int8_t  *)(uintptr_t)cr_va;
-            int row_dirty      = 0;
-
-            for (uint32_t tx0 = bx0; tx0 < bx1; tx0 += STAMP_TILE_W) {
-                uint32_t tx1 = tx0 + STAMP_TILE_W;
-                if (tx1 > bx1) tx1 = bx1;
-                uint32_t tw = tx1 - tx0;
-                int d0 = stamp_accum_tile_row_neon(n_segs, gy0, shear0_q16, ox, dh, step_x_q16,
-                                                   tx0, tx1, s_stamp_ec[0], s_stamp_eh[0]);
-                int d1 = stamp_accum_tile_row_neon(n_segs, gy1, shear1_q16, ox, dh, step_x_q16,
-                                                   tx0, tx1, s_stamp_ec[1], s_stamp_eh[1]);
-                if (!d0 && !d1) continue;
-                if (!d0) stamp_zero_tile_neon(s_stamp_ec[0], s_stamp_eh[0], tw);
-                if (!d1) stamp_zero_tile_neon(s_stamp_ec[1], s_stamp_eh[1], tw);
-
-                if (!row_dirty) {
-                    if (need_inv) {
-                        if (y_cached) {
-                            lut17_dcache_row_clean_inv_nodsb(y0_va + ca_off, ca_span);
-                            lut17_dcache_row_clean_inv_nodsb(y1_va + ca_off, ca_span);
-                        }
-                        if (c_cached) lut17_dcache_row_clean_inv_nodsb(cr_va + ca_off, ca_span);
-                        if (y_cached || c_cached) __asm__ volatile("dsb sy" ::: "memory");
-                    }
-                    row_dirty = 1;
-                }
-
-                for (uint32_t lx = 0u; lx < tw; lx += 8u) {
-                    uint16x8_t vec0 = vld1q_u16(s_stamp_ec[0] + lx);
-                    uint16x8_t veh0 = vld1q_u16(s_stamp_eh[0] + lx);
-                    uint16x8_t vec1 = vld1q_u16(s_stamp_ec[1] + lx);
-                    uint16x8_t veh1 = vld1q_u16(s_stamp_eh[1] + lx);
-                    uint16x8_t vor  = vorrq_u16(vorrq_u16(vec0, veh0), vorrq_u16(vec1, veh1));
-                    uint32x2_t v32  = vorr_u32(vreinterpret_u32_u16(vget_low_u16(vor)),
-                                               vreinterpret_u32_u16(vget_high_u16(vor)));
-                    if ((vget_lane_u32(v32, 0) | vget_lane_u32(v32, 1)) == 0u) continue;
-
-                    uint32_t x = tx0 + lx;
-                    int8x8_t vc8 = vld1_s8(c_row + x);
-                    int8x8x2_t vuzp = vuzp_s8(vc8, vc8);
-                    int8x8_t vcb8 = vzip_s8(vuzp.val[0], vuzp.val[0]).val[0];
-                    int8x8_t vcr8 = vzip_s8(vuzp.val[1], vuzp.val[1]).val[0];
-
-                    uint8x8_t vy0_out, vy1_out;
-                    int16x4_t vcb0_p, vcr0_p, vcb1_p, vcr1_p;
-                    quartz_blend_8px_neon(vld1_u8(y0_row + x), vcb8, vcr8, vec0, veh0,
-                                          &vy0_out, &vcb0_p, &vcr0_p);
-                    quartz_blend_8px_neon(vld1_u8(y1_row + x), vcb8, vcr8, vec1, veh1,
-                                          &vy1_out, &vcb1_p, &vcr1_p);
-                    vst1_u8(y0_row + x, vy0_out);
-                    vst1_u8(y1_row + x, vy1_out);
-
-                    int16x4_t vcb_q = vrshr_n_s16(vadd_s16(vcb0_p, vcb1_p), 2);
-                    int16x4_t vcr_q = vrshr_n_s16(vadd_s16(vcr0_p, vcr1_p), 2);
-                    int8x8_t  vcb4  = vmovn_s16(vcombine_s16(vcb_q, vcb_q));
-                    int8x8_t  vcr4  = vmovn_s16(vcombine_s16(vcr_q, vcr_q));
-                    vst1_s8(c_row + x, vzip_s8(vcb4, vcr4).val[0]);
-                }
-            }
-            if (row_dirty) {
-                if (y_cached) {
-                    lut17_dcache_row_clean_nodsb(y0_va + ca_off, ca_span);
-                    lut17_dcache_row_clean_nodsb(y1_va + ca_off, ca_span);
-                }
-                if (c_cached) lut17_dcache_row_clean_nodsb(cr_va + ca_off, ca_span);
-            }
-        }
-    }
-    if (y_cached || c_cached)
-        __asm__ volatile("dsb sy" ::: "memory");
-}
+/* Retro 35mm Quartz Red Date/Time Stamp migrated to pdeco.s5p */
 
 static void lut17_on_photo_pass(void *ctx, S5PhotoPass *pass) {
     (void)ctx;
@@ -3808,19 +3182,11 @@ static void lut17_on_photo_pass(void *ctx, S5PhotoPass *pass) {
     rec->c_sample = 0u;
     rec->dt_ms    = 0u;
 
-    int do_stamp = (s_stamp_fmt > 0);
-    int do_lut   = (s_enabled && s_lut_ready && s_lut_buf != 0 && s_strength > 0);
+    int do_lut = (s_enabled && s_lut_ready && s_lut_buf != 0 && s_strength > 0);
     if (!s5_photo_style_matches_lut(pass->photo_style, s_all_styles))
         do_lut = 0;
 
-    if (pass->decimated && !do_lut) {
-        rec->status = 7u;
-        s_last_skip = 7u;
-        s_diag_wr++;
-        return;
-    }
-
-    if (!do_lut && !do_stamp) {
+    if (!do_lut) {
         if (pass->set_exif)
             pass->set_exif(pass, 0);
         uint8_t st = (!s_enabled || !s_lut_ready || s_strength <= 0) ? 1u : 2u;
@@ -3841,27 +3207,15 @@ static void lut17_on_photo_pass(void *ctx, S5PhotoPass *pass) {
     rec->c_sample = *(const volatile uint32_t *)(uintptr_t)pass->c_va;
 
     /* Start s5_prof.h hardware profiling session (1ms RTOS tick @ 0x08AB6394 + PMCCNTR + MMU PAR) */
-    static const char *const PROF_NAMES[PROF_PH_CNT] = { "inv", "pix", "cln", "wait", "stmp" };
+    static const char *const PROF_NAMES[PROF_PH_CNT] = { "inv", "pix", "cln", "wait" };
     s5_prof_begin(&s_cur_prof, PROF_NAMES, (uint8_t)PROF_PH_CNT, pass->w, pass->h,
                   pass->y_va, s_lut_buf ? (uint32_t)(uintptr_t)s_lut_buf->ycbcr : 0u);
     s_cur_prof.unit_phase_idx = PROF_PH_PIX;
     s_cur_prof.flags          = rec->cached;
 
     /* Apply Interleaved NEON 17^3/33^3 LUT (unified single-barrier 3-core SMP for NV16 & NV12!) */
-    if (do_lut) {
-        rec->grid = s_lut_grid;
-        apply_lut17_pass_slices(pass, (s_dither != 0), &s_cur_prof);
-    }
-
-    /* Apply Retro 35mm Film Camera Quartz Red Date Stamp AFTER LUT (never on decimated est view) */
-    if (do_stamp && !pass->decimated) {
-        uint32_t ts0 = s5_prof_cyc();
-        apply_quartz_date_stamp(pass->y_va, pass->c_va, pass->w, pass->h,
-                                pass->y_stride, pass->c_stride,
-                                pass->is_nv16 ? 1u : 0u, pass->y_cached, pass->c_cached,
-                                (!do_lut || pass->skip_step > 1u));
-        s5_prof_add_cyc(&s_cur_prof, PROF_PH_STMP, s5_prof_cyc() - ts0);
-    }
+    rec->grid = s_lut_grid;
+    apply_lut17_pass_slices(pass, (s_dither != 0), &s_cur_prof);
 
     s5_prof_end(&s_cur_prof);
     rec->dt_ms = s_cur_prof.dt_ms;
@@ -3882,12 +3236,12 @@ static void lut17_on_photo_pass(void *ctx, S5PhotoPass *pass) {
 
     if (pass->set_exif) {
         char exif_note[S5_PHOTO_EXIF_NOTE_MAX];
-        lut17_format_exif_note(do_lut, do_stamp, exif_note, sizeof(exif_note));
+        lut17_format_exif_note(do_lut, exif_note, sizeof(exif_note));
         pass->set_exif(pass, exif_note);
     }
 
     pass->modified        = 1u;
-    pass->touched_partial = do_lut ? 0u : 1u;
+    pass->touched_partial = 0u;
 }
 
 /* Hot-unload & warm-reboot cleanup: signal unload -> detach Photo effect (drains CDU & drops DAG refcount) ->
@@ -4113,12 +3467,6 @@ static const char *const STYLE_LABELS[2] = {
     "全部照片格调",
 };
 
-static const char *const STAMP_SIZE_LABELS[3] = {
-    "小",
-    "中",
-    "大",
-};
-
 static const char *const PICKER_KEY_LABELS[5] = {
     "对焦点键",
     "Fn1(删除键)",
@@ -4235,33 +3583,6 @@ static void set_lv_sync(void *ctx, int32_t v) {
     (void)ctx;
     s_lv_sync = v ? 1 : 0;
     sync_liveview_isp();
-}
-
-static void set_stamp_fmt(void *ctx, int32_t v) {
-    (void)ctx;
-    if (v < 0) v = 0;
-    if (v > 6) v = 6;
-    s_stamp_fmt = v;
-    lut17_sync_photo_state();
-}
-
-static void format_stamp_fmt(void *ctx, char *buf, uint32_t max_len) {
-    (void)ctx;
-    if (s_stamp_fmt <= 0) {
-        str_copy(buf, "关闭", max_len);
-        return;
-    }
-    S5ClockTime clk;
-    read_camera_clock(&clk);
-    format_stamp_text(s_stamp_fmt, &clk, buf, max_len);
-}
-
-static void set_stamp_size(void *ctx, int32_t v) {
-    (void)ctx;
-    if (v < 0) v = 0;
-    if (v > 2) v = 2;
-    s_stamp_size = v;
-    lut17_sync_photo_state();
 }
 
 static void set_smp_en(void *ctx, int32_t v) {
@@ -4758,7 +4079,7 @@ static void format_status(void *ctx, char *buf, uint32_t max_len) {
     uint32_t tot = s_calls_a + s_calls_b;
     if (s_photo_h == S5_PHOTO_INVALID_HANDLE) {
         str_append(buf, &pos, max_len, "照片管线注册失败");
-    } else if ((!s_enabled || !s_lut_ready) && s_stamp_fmt == 0) {
+    } else if (!s_enabled || !s_lut_ready) {
         str_append(buf, &pos, max_len, "CDU待机");
     } else if (s_jpg_hits > 0u) {
         str_append(buf, &pos, max_len, "已烘:");
@@ -4886,22 +4207,6 @@ int s5_plugin_init(const S5CoreApi *api) {
         .label = "实时预览",
         .ctx = &s_lv_sync, .get_val = get_i32, .set_val = set_lv_sync,
     };
-    static const S5UiItemSpec it_stamp = {
-        .plugin_fourcc = FOURCC_LUT17, .item_id = 10u, .kind = S5_UI_INT,
-        .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
-        .refresh_ms = 1000u,
-        .label = "时间水印",
-        .int_min = 0, .int_max = 6, .int_step = 1, .int_fast_step = 1,
-        .ctx = &s_stamp_fmt, .get_val = get_i32, .set_val = set_stamp_fmt,
-        .format_val = format_stamp_fmt,
-    };
-    static const S5UiItemSpec it_stsz = {
-        .plugin_fourcc = FOURCC_LUT17, .item_id = 11u, .kind = S5_UI_ENUM,
-        .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "水印大小",
-        .enum_labels = STAMP_SIZE_LABELS, .enum_count = 3u,
-        .ctx = &s_stamp_size, .get_val = get_i32, .set_val = set_stamp_size,
-    };
     static const S5UiItemSpec it_stat = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 7u, .kind = S5_UI_INFO,
         .flags = S5_UI_FLAG_LIVE, .refresh_ms = 250u,
@@ -4929,16 +4234,14 @@ int s5_plugin_init(const S5CoreApi *api) {
         .format_val = format_picker_key,
     };
 
-    /* Page 1 (rows 0..5): daily shooting workflow controls */
+    /* Page 1 (rows 0..5): daily shooting workflow controls (Date Stamp migrated to pdeco.s5p) */
     if (api->ui_register_item(l1, &it_en)     < 0) return -10;
     if (api->ui_register_item(l1, &it_mode)   < 0) return -11;
     if (api->ui_register_item(l1, &it_str)    < 0) return -12;
     if (api->ui_register_item(l1, &it_lv)     < 0) return -15;
-    if (api->ui_register_item(l1, &it_stamp)  < 0) return -19;
-    if (api->ui_register_item(l1, &it_stsz)   < 0) return -20;
-    /* Page 2 (rows 6..11): advanced rendering, performance, diagnostics & Live Picker hotkey */
     if (api->ui_register_item(l1, &it_sty)    < 0) return -14;
     if (api->ui_register_item(l1, &it_dith)   < 0) return -13;
+    /* Page 2 (rows 6..9): performance, diagnostics & Live Picker hotkey */
     if (api->ui_register_item(l1, &it_smp)    < 0) return -18;
     if (api->ui_register_item(l1, &it_stat)   < 0) return -16;
     if (api->ui_register_item(l1, &it_log)    < 0) return -17;

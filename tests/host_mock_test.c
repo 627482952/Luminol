@@ -1250,6 +1250,37 @@ static void mock_photo_exif_dyn_cb(void *ctx, char *out_note, uint32_t cap) {
     snprintf(out_note, cap, "%s", dc->text);
 }
 
+typedef struct {
+    uint32_t seq;
+    uint32_t color_order;
+    uint32_t post_order;
+    uint32_t post_calls;
+    uint8_t  post_saw_dec;
+    uint16_t post_saw_fnum;
+    uint32_t post_saw_iso;
+    char     post_saw_color[S5_PHOTO_EXIF_SW_MAX];
+} MockPostComposeCtx;
+
+static void mock_photo_color_stage(void *ctx, S5PhotoPass *pass) {
+    MockPostComposeCtx *mc = (MockPostComposeCtx *)ctx;
+    mc->color_order = ++mc->seq;
+    if (pass->set_exif)
+        pass->set_exif(pass, "PORTRA 400");
+    pass->modified = 1u;
+}
+
+static void mock_photo_post_stage(void *ctx, S5PhotoPass *pass) {
+    MockPostComposeCtx *mc = (MockPostComposeCtx *)ctx;
+    mc->post_order    = ++mc->seq;
+    mc->post_calls++;
+    mc->post_saw_dec  = pass->decimated;
+    mc->post_saw_fnum = pass->exposure.fnum_x10;
+    mc->post_saw_iso  = pass->exposure.iso;
+    snprintf(mc->post_saw_color, sizeof(mc->post_saw_color), "%s",
+             pass->color_note ? pass->color_note : "");
+    pass->modified = 1u;
+}
+
 static void test_photo_pipeline_sdk(void) {
     /* 1. MC801 MMU Bank-0/Bank-1 address translation & safety bounds */
     int cached = -1;
@@ -1621,6 +1652,79 @@ static void test_photo_pipeline_sdk(void) {
     s5_photo_release_owner(2);
     sw = s5_photo_test_get_exif_sw(&exif_len);
     assert(sw != 0 && strcmp(sw, "Ver.#.# | Cinema") == 0);
+
+    s5_photo_shutdown();
+    s5_hook_remove_all();
+
+    /* 7D. POST_COMPOSE stage ordering (registered BEFORE Color still runs AFTER Color),
+     *     Pass-1 decimated skip, exposure context propagation, and APEX Q8 decoding */
+    S5PhotoExposure exp_dec;
+    memset(&exp_dec, 0, sizeof(exp_dec));
+    /* F1.8 (Av=434), 1/250s (Tv=2048), ISO 400 (Sv=512) */
+    s5_photo_decode_apex(434, 2048, 512, &exp_dec);
+    assert((exp_dec.valid_mask & (S5_PHOTO_EXP_VALID_AV | S5_PHOTO_EXP_VALID_TV | S5_PHOTO_EXP_VALID_ISO)) ==
+           (S5_PHOTO_EXP_VALID_AV | S5_PHOTO_EXP_VALID_TV | S5_PHOTO_EXP_VALID_ISO));
+    assert(exp_dec.fnum_x10 == 18u);
+    assert(exp_dec.shutter_num == 1u && exp_dec.shutter_den == 250u);
+    assert(exp_dec.iso == 400u);
+
+    /* Manual lens (Av=0x7FFF -> omitted), slow shutter 2.0s (Tv=-256), ISO 100 (Sv=0) */
+    memset(&exp_dec, 0, sizeof(exp_dec));
+    s5_photo_decode_apex(0x7FFF, -256, 0, &exp_dec);
+    assert((exp_dec.valid_mask & S5_PHOTO_EXP_VALID_AV) == 0u && exp_dec.fnum_x10 == 0u);
+    assert(exp_dec.shutter_num == 20u && exp_dec.shutter_den == 10u);
+    assert(exp_dec.iso == 100u);
+
+    s5_photo_init();
+    core_fp = 0x55667788u;
+    s5_photo_test_set_fp_cb(mock_cdu_fp_cb, &core_fp);
+    S5PhotoExposure exp_in;
+    memset(&exp_in, 0, sizeof(exp_in));
+    exp_in.valid_mask  = S5_PHOTO_EXP_VALID_AV | S5_PHOTO_EXP_VALID_TV | S5_PHOTO_EXP_VALID_ISO | S5_PHOTO_EXP_VALID_CLOCK;
+    exp_in.fnum_x10    = 28u;
+    exp_in.shutter_num = 1u;
+    exp_in.shutter_den = 500u;
+    exp_in.iso         = 800u;
+    exp_in.year        = 2026u; exp_in.month = 12u; exp_in.day = 2u;
+    exp_in.hour        = 23u;   exp_in.min   = 59u;
+    s5_photo_test_set_exposure(&exp_in);
+
+    MockPostComposeCtx pc;
+    memset(&pc, 0, sizeof(pc));
+    const S5PhotoEffectSpec spec_post = {
+        .plugin_fourcc = 0x43454450u, /* PDEC */
+        .flags         = S5_PHOTO_FLAG_POST_COMPOSE | S5_PHOTO_FLAG_NV12,
+        .ctx           = &pc,
+        .process       = mock_photo_post_stage,
+    };
+    const S5PhotoEffectSpec spec_color = {
+        .plugin_fourcc = 0x3731544Cu, /* LT17 */
+        .flags         = S5_PHOTO_FLAG_DECIMATED_NV16 | S5_PHOTO_FLAG_NV12,
+        .ctx           = &pc,
+        .process       = mock_photo_color_stage,
+    };
+    /* Intentionally register POST_COMPOSE at slot 0 BEFORE Color at slot 1! */
+    assert(s5_photo_register(&spec_post)  == 0);
+    assert(s5_photo_register(&spec_color) == 1);
+
+    /* Pass 1: Decimated 6000x1336 (k=3) -> ONLY Color runs; POST_COMPOSE skipped */
+    build_mock_cdu_param(ph_buf, 0u, 0x1C000000u, 0x1E000000u, 6000u, 1336u, 18048u, 18048u, 1u, 0xFFFFFFFFu, 0u);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pc.color_order == 1u && pc.post_calls == 0u);
+
+    /* Pass 2: Full 6000x4000 -> Color finishes remainder FIRST, then POST_COMPOSE runs ONCE
+     * with full exposure context & aggregated color_note = "PORTRA 400" */
+    build_mock_cdu_param(ph_buf, 0u, 0x1C000000u, 0x1E000000u, 6000u, 4000u, 6016u, 6016u, 1u, 0x00800000u, 0u);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pc.post_calls == 1u);
+    assert(pc.color_order < pc.post_order);
+    assert(pc.post_saw_dec == 0u);
+    assert(pc.post_saw_fnum == 28u && pc.post_saw_iso == 800u);
+    assert(strcmp(pc.post_saw_color, "PORTRA 400") == 0);
+
+    /* Pass 3: Duplicate retry -> skipped completely */
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pc.post_calls == 1u);
 
     s5_photo_shutdown();
     s5_hook_remove_all();

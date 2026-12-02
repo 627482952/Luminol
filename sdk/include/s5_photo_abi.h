@@ -29,6 +29,40 @@ typedef int32_t S5PhotoHandle;
 #define S5_PHOTO_FLAG_DECIMATED_NV16 (1u << 0) /* Supports Pass-1 decimated NV16 rows */
 #define S5_PHOTO_FLAG_NV12           (1u << 1) /* Also processes NV12 (4:2:0) full frames */
 #define S5_PHOTO_FLAG_NO_DAG_SERIAL  (1u << 2) /* Read-only observer; skip Still-DAG serialization */
+#define S5_PHOTO_FLAG_POST_COMPOSE   (1u << 3) /* Stage 1 post-compose (frames/borders/stamps): runs AFTER all color/LUT effects & ONLY on full (!decimated) frames */
+
+/* Exposure / camera metadata validity bitmask (S5PhotoExposure.valid_mask) */
+#define S5_PHOTO_EXP_VALID_AV        (1u << 0) /* fnum_x10 / av_q8 valid */
+#define S5_PHOTO_EXP_VALID_TV        (1u << 1) /* shutter_num/den / tv_q8 valid */
+#define S5_PHOTO_EXP_VALID_ISO       (1u << 2) /* iso / sv_q8 valid */
+#define S5_PHOTO_EXP_VALID_FOCAL     (1u << 3) /* focal_mm valid */
+#define S5_PHOTO_EXP_VALID_CLOCK     (1u << 4) /* year..sec valid */
+
+/* Core-provided live shooting metadata snapshot (firmware-verified MC801 V2.90 RAM):
+ *   - ACT_AE (0x08B44746): +0x00 int16 av_q8 (0=F1.0, 256=F1.4), +0x04 tv_q8 (0=1s, 256=1/2s),
+ *                          +0x06 sv_q8 (0=ISO 100, 256=ISO 200; matches 0x06A218D4 table)
+ *   - LIVE_CLOCK (0x08AA047A): u16 year, u8 mon, day, hour, min, sec
+ *   - PHOTO_STYLE (0x08CC1864): live camera Photo Style enum
+ */
+typedef struct {
+    uint32_t valid_mask;      /* S5_PHOTO_EXP_VALID_* */
+    int16_t  av_q8;           /* Raw APEX Q8 Av */
+    int16_t  tv_q8;           /* Raw APEX Q8 Tv */
+    int16_t  sv_q8;           /* Raw APEX Q8 Sv (relative to ISO 100) */
+    uint16_t fnum_x10;        /* Canonical F-number * 10 (e.g. 18=F1.8, 28=F2.8; 0=manual/NA) */
+    uint32_t iso;             /* Canonical ISO (e.g. 100, 400, 3200; 0=NA) */
+    uint32_t shutter_num;     /* Exposure time numerator (e.g. 1 for 1/250s, 25 for 2.5s) */
+    uint32_t shutter_den;     /* Exposure time denominator (e.g. 250 for 1/250s, 10 for 2.5s; 0=NA) */
+    uint16_t focal_mm;        /* Focal length in mm (0 if unavailable) */
+    uint16_t year;            /* RTC year (2000..2099) */
+    uint8_t  month;           /* 1..12 */
+    uint8_t  day;             /* 1..31 */
+    uint8_t  hour;            /* 0..23 */
+    uint8_t  min;             /* 0..59 */
+    uint8_t  sec;             /* 0..59 */
+    uint8_t  photo_style;     /* Live camera Photo Style enum (0x08CC1864) */
+    uint8_t  pad[2];
+} S5PhotoExposure;
 
 /* Action codes mirrored into S5PhotoPass.action */
 enum {
@@ -90,6 +124,12 @@ struct S5PhotoPass {
      * Pass NULL or "" to clear and fall back to stock "Ver.2.9  ". */
     s5_photo_set_exif_fn set_exif;
     int32_t              _slot;  /* Core-internal active effect slot index */
+
+    /* Appended Core v2.1 photo context (preserves all prior field offsets!):
+     *   - exposure   : Live camera Av/Tv/ISO/Focal/RTC/PhotoStyle snapshot for this shot
+     *   - color_note : Aggregated active Stage-0 (LUT/FilmSim) filter note ("" if none) */
+    S5PhotoExposure      exposure;
+    const char          *color_note;
 };
 
 typedef void (*s5_photo_process_fn)(void *ctx, S5PhotoPass *pass);
@@ -123,10 +163,13 @@ int           s5_photo_set_active(S5PhotoHandle h, int active);
 void          s5_photo_notify_cfg_changed(S5PhotoHandle h);
 uint32_t      s5_photo_get_dag_stats(uint32_t *out_refcount);
 int           s5_photo_set_exif(S5PhotoHandle h, const char *note);
+int           s5_photo_get_exposure(S5PhotoExposure *out);
+void          s5_photo_decode_apex(int16_t av_q8, int16_t tv_q8, int16_t sv_q8, S5PhotoExposure *out);
 
 #ifdef S5_HOST_TEST
 typedef uint32_t (*s5_photo_host_fp_fn)(void *ctx, int do_inv);
 void        s5_photo_test_set_fp_cb(s5_photo_host_fp_fn cb, void *ctx);
+void        s5_photo_test_set_exposure(const S5PhotoExposure *exp);
 void        s5_photo_test_cdu_dispatch(uint8_t site, void *param);
 uint32_t    s5_photo_test_dag_dispatch(void *ctx, uint32_t *out_count);
 const char *s5_photo_test_get_exif_sw(uint32_t *out_len);

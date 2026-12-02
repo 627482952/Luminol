@@ -18,6 +18,9 @@
 
 #define S5_VA_PB3_EXIF_SW_CALL  0x078B25EAu /* BL 0x078B043E in 07_postboot3 IFD0 0x0131 writer */
 #define S5_PB3_EXIF_SW_STOCK    0xFF28F7FDu /* Little-endian bytes fd f7 28 ff */
+#define S5_VA_ACT_AE_BASE       0x08B44746u /* Verified 03_program: +0 act_av, +4 act_tv, +6 act_sv (Q8 APEX) */
+#define S5_VA_APPLIED_ISO_U16   0x08B4436Cu /* Verified 03_program: live applied ISO u16 */
+#define S5_VA_LIVE_CLOCK        0x08AA047Au /* Verified 0x06795EBE: u16 year, u8 mon,day,hr,min,sec */
 
 typedef const char *(*s5_exif_sw_fn)(uint32_t id, uint32_t *out_len);
 
@@ -56,6 +59,7 @@ static char              s_exif_sw_buf[2][S5_PHOTO_EXIF_SW_MAX];
 static volatile uint32_t s_exif_sw_pub         = 0u;
 static char              s_exif_dyn_raw[S5_PHOTO_EXIF_NOTE_MAX];
 static char              s_exif_dyn_clean[S5_PHOTO_EXIF_NOTE_MAX];
+static char              s_color_note_buf[S5_PHOTO_EXIF_SW_MAX];
 
 /* Large planner/pass scratchpad kept in Core .bss under s_cdu_lock to protect
  * firmware CDU task stacks (zero stack bloat across all photo plugins). */
@@ -73,14 +77,175 @@ static const S5CoreApi  s_photo_mini_api = {
 };
 
 #ifdef S5_HOST_TEST
-static s5_photo_host_fp_fn s_host_fp_cb  = 0;
-static void               *s_host_fp_ctx = 0;
+static s5_photo_host_fp_fn s_host_fp_cb    = 0;
+static void               *s_host_fp_ctx   = 0;
+static S5PhotoExposure     s_host_exp;
+static uint8_t             s_host_exp_set  = 0u;
 
 void s5_photo_test_set_fp_cb(s5_photo_host_fp_fn cb, void *ctx) {
     s_host_fp_cb  = cb;
     s_host_fp_ctx = ctx;
 }
+
+void s5_photo_test_set_exposure(const S5PhotoExposure *exp) {
+    if (exp) {
+        s_host_exp     = *exp;
+        s_host_exp_set = 1u;
+    } else {
+        __builtin_memset(&s_host_exp, 0, sizeof(s_host_exp));
+        s_host_exp_set = 0u;
+    }
+}
 #endif
+
+/* Zero-FPU Panasonic APEX Q8 -> canonical F-number*10 / Shutter / ISO decoder.
+ * Verified directly against 03_program.bin 0x0670FA5A (Av table @ 0x06A22258,
+ * Av=0 -> F1.0, 256=1 EV) and 0x0670FB1A (Sv table @ 0x06A218D4, Sv=0 -> ISO 100). */
+void s5_photo_decode_apex(int16_t av_q8, int16_t tv_q8, int16_t sv_q8, S5PhotoExposure *out) {
+    if (!out)
+        return;
+
+    /* 1/3-EV canonical F-number * 10 starting at step -1 (F0.9) .. step 33 (F45) */
+    static const uint16_t FNUM_X10_TBL[35] = {
+          9u,  10u,  11u,  12u,  14u,  16u,  18u,  20u,  22u,  25u,
+         28u,  32u,  35u,  40u,  45u,  50u,  56u,  63u,  71u,  80u,
+         90u, 100u, 110u, 130u, 140u, 160u, 180u, 200u, 220u, 250u,
+        290u, 320u, 360u, 400u, 450u
+    };
+    /* Exact Panasonic 03_program.bin @ 0x06A218D4 44-entry ISO table (idx 10 = ISO 100) */
+    static const uint32_t ISO_TBL[44] = {
+           10u,    12u,    16u,    20u,    25u,    32u,    40u,    50u,    64u,    80u,
+          100u,   125u,   160u,   200u,   250u,   320u,   400u,   500u,   640u,   800u,
+         1000u,  1250u,  1600u,  2000u,  2500u,  3200u,  4000u,  5000u,  6400u,  8000u,
+        10000u, 12800u, 16000u, 20000u, 25600u, 32000u, 40000u, 51200u, 64000u, 80000u,
+        102400u, 128000u, 160000u, 204800u
+    };
+    /* Standard 1/3-EV fast shutter denominators for step 3 (1/2s) .. step 42 (1/16000s) */
+    static const uint16_t TV_FAST_DEN[40] = {
+           2u,    2u,    3u,    4u,    5u,    6u,    8u,   10u,   13u,   15u,
+          20u,   25u,   30u,   40u,   50u,   60u,   80u,  100u,  125u,  160u,
+         200u,  250u,  320u,  400u,  500u,  640u,  800u, 1000u, 1250u, 1600u,
+        2000u, 2500u, 3200u, 4000u, 5000u, 6400u, 8000u, 10000u, 12800u, 16000u
+    };
+    /* Standard 1/3-EV slow shutter tenths-of-second for step +2 (0.6s) down to -18 (60.0s) */
+    static const uint16_t TV_SLOW_TENTHS[21] = {
+          6u,   8u,  10u,  13u,  16u,  20u,  25u,  32u,  40u,  50u,
+         60u,  80u, 100u, 130u, 150u, 200u, 250u, 300u, 400u, 500u, 600u
+    };
+
+    out->av_q8 = av_q8;
+    out->tv_q8 = tv_q8;
+    out->sv_q8 = sv_q8;
+
+    /* Aperture (manual lenses report 0x7FFF or negative sentinel <= -128) */
+    if (av_q8 > -128 && av_q8 < 0x3800) {
+        int32_t s = ((int32_t)av_q8 * 3 + ((av_q8 >= 0) ? 128 : -128)) / 256;
+        int32_t idx = s + 1;
+        if (idx < 0)  idx = 0;
+        if (idx > 34) idx = 34;
+        out->fnum_x10 = FNUM_X10_TBL[idx];
+        out->valid_mask |= S5_PHOTO_EXP_VALID_AV;
+    } else {
+        out->fnum_x10 = 0u;
+    }
+
+    /* Shutter speed (60s .. 1/16000s) */
+    if (tv_q8 >= -1792 && tv_q8 <= 4096) {
+        int32_t s = ((int32_t)tv_q8 * 3 + ((tv_q8 >= 0) ? 128 : -128)) / 256;
+        if (s >= 3) {
+            if (s == 4) {
+                /* 1/2.5s = 0.4s */
+                out->shutter_num = 4u;
+                out->shutter_den = 10u;
+            } else {
+                int32_t idx = s - 3;
+                if (idx > 39) idx = 39;
+                out->shutter_num = 1u;
+                out->shutter_den = TV_FAST_DEN[idx];
+            }
+        } else {
+            int32_t idx = 2 - s;
+            if (idx < 0)  idx = 0;
+            if (idx > 20) idx = 20;
+            out->shutter_num = TV_SLOW_TENTHS[idx];
+            out->shutter_den = 10u;
+        }
+        out->valid_mask |= S5_PHOTO_EXP_VALID_TV;
+    } else {
+        out->shutter_num = 0u;
+        out->shutter_den = 0u;
+    }
+
+    /* ISO sensitivity (Sv=0 -> ISO 100) */
+    if (sv_q8 >= -1024 && sv_q8 <= 3072) {
+        int32_t s = ((int32_t)sv_q8 * 3 + ((sv_q8 >= 0) ? 128 : -128)) / 256;
+        int32_t idx = s + 10;
+        if (idx < 0)  idx = 0;
+        if (idx > 43) idx = 43;
+        out->iso = ISO_TBL[idx];
+        out->valid_mask |= S5_PHOTO_EXP_VALID_ISO;
+    } else {
+        out->iso = 0u;
+    }
+}
+
+int s5_photo_get_exposure(S5PhotoExposure *out) {
+    if (!out)
+        return -1;
+    __builtin_memset(out, 0, sizeof(*out));
+#ifdef S5_HOST_TEST
+    if (s_host_exp_set) {
+        *out = s_host_exp;
+        return 0;
+    }
+    out->photo_style = s5_photo_style_read();
+    return 0;
+#else
+    /* 1. Read live camera clock (0x08AA047A) with byte-wise lock-free consistency check */
+    const volatile uint8_t *cp = (const volatile uint8_t *)(uintptr_t)S5_VA_LIVE_CLOCK;
+    uint8_t ca[7], cb[7];
+    for (uint32_t tries = 0u; tries < 4u; ++tries) {
+        for (uint32_t i = 0u; i < 7u; ++i) ca[i] = cp[i];
+        s5_dmb_sy();
+        for (uint32_t i = 0u; i < 7u; ++i) cb[i] = cp[i];
+        int same = 1;
+        for (uint32_t i = 0u; i < 7u; ++i) {
+            if (ca[i] != cb[i]) { same = 0; break; }
+        }
+        if (same) break;
+    }
+    uint16_t yr = (uint16_t)((uint16_t)ca[0] | ((uint16_t)ca[1] << 8));
+    if (yr >= 2000u && yr <= 2099u &&
+        ca[2] >= 1u && ca[2] <= 12u &&
+        ca[3] >= 1u && ca[3] <= 31u &&
+        ca[4] <= 23u && ca[5] <= 59u && ca[6] <= 59u) {
+        out->year  = yr;
+        out->month = ca[2];
+        out->day   = ca[3];
+        out->hour  = ca[4];
+        out->min   = ca[5];
+        out->sec   = ca[6];
+        out->valid_mask |= S5_PHOTO_EXP_VALID_CLOCK;
+    }
+
+    /* 2. Read live Photo Style (0x08CC1864) */
+    out->photo_style = s5_photo_style_read();
+
+    /* 3. Read verified ACT_AE (0x08B44746: +0 av, +4 tv, +6 sv) byte-safely */
+    const volatile uint8_t *ap = (const volatile uint8_t *)(uintptr_t)S5_VA_ACT_AE_BASE;
+    int16_t av_q8 = (int16_t)((uint16_t)ap[0] | ((uint16_t)ap[1] << 8));
+    int16_t tv_q8 = (int16_t)((uint16_t)ap[4] | ((uint16_t)ap[5] << 8));
+    int16_t sv_q8 = (int16_t)((uint16_t)ap[6] | ((uint16_t)ap[7] << 8));
+    const volatile uint8_t *ip = (const volatile uint8_t *)(uintptr_t)S5_VA_APPLIED_ISO_U16;
+    uint16_t app_iso = (uint16_t)((uint16_t)ip[0] | ((uint16_t)ip[1] << 8));
+
+    /* Guard against zeroed/unseeded QEMU DRAM (all zeros simultaneously is impossible when live) */
+    if (av_q8 != 0 || tv_q8 != 0 || sv_q8 != 0 || app_iso != 0u)
+        s5_photo_decode_apex(av_q8, tv_q8, sv_q8, out);
+
+    return 0;
+#endif
+}
 
 static uint32_t core_cdu_fp_cb(void *ctx, int do_inv) {
 #ifdef S5_HOST_TEST
@@ -336,12 +501,21 @@ static void photo_dispatch_cdu(uint8_t site, void *param) {
     for (uint32_t i = 0u; i < s_cdu_plan.slice_count && i < S5_PHOTO_MAX_SLICES; ++i)
         s_pass.slices[i] = s_cdu_plan.slices[i];
 
+    /* Populate live shooting metadata snapshot directly into S5PhotoPass context */
+    (void)s5_photo_get_exposure(&s_pass.exposure);
+    s_pass.exposure.photo_style = s_pass.photo_style;
+    s_color_note_buf[0]         = '\0';
+    s_pass.color_note           = s_color_note_buf;
+
     int any_modified = 0;
     int any_partial  = 0;
 
+    /* Stage 0: Color / LUT / Film Simulation plugins (supports Pass-1 decimated + Pass-2 remainder) */
     for (uint32_t i = 0u; i < S5_PHOTO_MAX_EFFECTS; ++i) {
         const S5PhotoSlot *sl = &s_slots[i];
         if (!sl->used || !sl->active || !sl->spec.process)
+            continue;
+        if ((sl->spec.flags & S5_PHOTO_FLAG_POST_COMPOSE) != 0u)
             continue;
         uint32_t mw = sl->spec.min_w ? (uint32_t)sl->spec.min_w : 1024u;
         uint32_t mh = sl->spec.min_h ? (uint32_t)sl->spec.min_h : 512u;
@@ -361,6 +535,66 @@ static void photo_dispatch_cdu(uint8_t site, void *param) {
             any_modified = 1;
             if (s_pass.touched_partial)
                 any_partial = 1;
+        }
+    }
+
+    /* Stage 1: Post-Compose plugins (borders, frames, watermarks) — ONLY on full (!decimated) frames
+     * AFTER all Stage-0 color/LUT plugins have 100% finished baking every row! */
+    if (!s_cdu_fr.raw.decimated) {
+        /* Aggregate active Stage-0 filter/LUT EXIF notes for post-compose overlays */
+        uint32_t cpos = 0u;
+        const uint32_t cmax = (uint32_t)(sizeof(s_color_note_buf) - 1u);
+        for (uint32_t i = 0u; i < S5_PHOTO_MAX_EFFECTS; ++i) {
+            const S5PhotoSlot *sl = &s_slots[i];
+            if (!sl->used || !sl->active)
+                continue;
+            if ((sl->spec.flags & S5_PHOTO_FLAG_POST_COMPOSE) != 0u)
+                continue;
+            const char *note = sl->exif_note;
+            if (note[0] == '\0' && sl->spec.on_exif) {
+                s_exif_dyn_raw[0] = '\0';
+                sl->spec.on_exif(sl->spec.ctx, s_exif_dyn_raw, S5_PHOTO_EXIF_NOTE_MAX);
+                s_exif_dyn_raw[S5_PHOTO_EXIF_NOTE_MAX - 1u] = '\0';
+                photo_sanitize_exif_note(s_exif_dyn_raw, s_exif_dyn_clean, S5_PHOTO_EXIF_NOTE_MAX);
+                note = s_exif_dyn_clean;
+            }
+            if (note[0] == '\0')
+                continue;
+            if (cpos > 0u) {
+                if (cpos + 3u >= cmax) break;
+                s_color_note_buf[cpos++] = ' ';
+                s_color_note_buf[cpos++] = '/';
+                s_color_note_buf[cpos++] = ' ';
+            }
+            for (uint32_t j = 0u; note[j] != '\0' && cpos < cmax; ++j)
+                s_color_note_buf[cpos++] = note[j];
+        }
+        s_color_note_buf[cpos] = '\0';
+        s_pass.color_note      = s_color_note_buf;
+
+        for (uint32_t i = 0u; i < S5_PHOTO_MAX_EFFECTS; ++i) {
+            const S5PhotoSlot *sl = &s_slots[i];
+            if (!sl->used || !sl->active || !sl->spec.process)
+                continue;
+            if ((sl->spec.flags & S5_PHOTO_FLAG_POST_COMPOSE) == 0u)
+                continue;
+            uint32_t mw = sl->spec.min_w ? (uint32_t)sl->spec.min_w : 1024u;
+            uint32_t mh = sl->spec.min_h ? (uint32_t)sl->spec.min_h : 512u;
+            if (s_cdu_fr.raw.w < mw || s_cdu_fr.raw.h < mh)
+                continue;
+            if (!s_cdu_fr.raw.is_nv16 && (sl->spec.flags & S5_PHOTO_FLAG_NV12) == 0u)
+                continue;
+
+            s_pass.modified        = 0u;
+            s_pass.touched_partial = 0u;
+            s_pass.set_exif        = core_pass_set_exif;
+            s_pass._slot           = (int32_t)i;
+            sl->spec.process(sl->spec.ctx, &s_pass);
+            if (s_pass.modified) {
+                any_modified = 1;
+                if (s_pass.touched_partial)
+                    any_partial = 1;
+            }
         }
     }
     s_pass._slot = -1;
@@ -460,6 +694,7 @@ void s5_photo_init(void) {
     s_exif_sw_pub         = 0u;
     s_exif_dyn_raw[0]     = '\0';
     s_exif_dyn_clean[0]   = '\0';
+    s_color_note_buf[0]   = '\0';
     s_pass._slot          = -1;
     s_photo_loading_owner = -1;
     s_hooks_installed     = 0u;
@@ -476,6 +711,8 @@ void s5_photo_init(void) {
 #ifdef S5_HOST_TEST
     s_host_fp_cb          = 0;
     s_host_fp_ctx         = 0;
+    s_host_exp_set        = 0u;
+    __builtin_memset(&s_host_exp, 0, sizeof(s_host_exp));
 #endif
     photo_poll_heal_internal(0);
 }

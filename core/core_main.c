@@ -115,6 +115,7 @@ static const S5CoreApi g_core_api = {
     .key_learn_start          = s5_key_learn_start,
     .key_learn_cancel         = s5_key_learn_cancel,
     .key_get_last_capture     = s5_key_get_last_capture,
+    .photo_get_exposure       = s5_photo_get_exposure,
 };
 
 static volatile S5BootstrapEnv *s_boot_env       = 0;

@@ -180,6 +180,8 @@ typedef struct {
     int              (*key_learn_start)(s5_key_learn_cb_fn cb, void *ctx);
     void             (*key_learn_cancel)(void);
     int              (*key_get_last_capture)(S5KeyCaptureInfo *out_cap);
+    /* Core Photo Exposure & Camera Metadata Snapshot (Av/Tv/ISO/Focal/RTC/PhotoStyle) */
+    int              (*photo_get_exposure)(S5PhotoExposure *out);
 } S5CoreApi;
 
 typedef int  (*s5_plugin_init_fn)(const S5CoreApi *api); /* return 0=ok */

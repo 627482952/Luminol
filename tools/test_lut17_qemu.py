@@ -515,9 +515,9 @@ def main() -> None:
         qb, g, h, c, canvas, key = boot_lut17()
         try:
             vg_pre = canvas.snapshot_vg_state()
-            # Default mode is already 1 (SD: 001.S5L Identity)! Release guard, DOWN x7 -> row 7 (Bayer防断层): toggle OFF
+            # Default mode is already 1 (SD: 001.S5L Identity)! Release guard, DOWN x5 -> row 5 (Bayer防断层): toggle OFF
             key(b0=0)
-            for _ in range(7): key(b0=K_DOWN)
+            for _ in range(5): key(b0=K_DOWN)
             key(b0=K_SET)
             # Render UI screenshot -> out/lut17_ui.png
             vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
@@ -606,8 +606,8 @@ def main() -> None:
             # Verify eglSwapBuffers/format_status does ZERO SD I/O (no auto-flush during GPU render!)
             vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert "A:\\LUT17.LOG" not in sd, "LUT17.LOG must NOT be written inside eglSwapBuffers!"
-            # Navigate DOWN x9 (from row 1 -> row 10: 导出诊断日志) and press SET -> writes A:\LUT17.LOG cleanly!
-            for _ in range(9): key(b0=K_DOWN)
+            # Navigate DOWN x7 (from row 1 -> row 8: 导出诊断日志) and press SET -> writes A:\LUT17.LOG cleanly!
+            for _ in range(7): key(b0=K_DOWN)
             key(b0=K_SET)
             assert "A:\\LUT17.LOG" in sd, f"Manual export LUT17.LOG failed! files={list(sd.keys())}"
             log_txt = sd["A:\\LUT17.LOG"].decode("utf-8", errors="replace")
@@ -630,111 +630,20 @@ def main() -> None:
         finally:
             qb.__exit__(None, None, None)
 
-        # --- Scenario 5: Retro Quartz Red Date Stamp (Tri-X B&W + Red Stamp & Standalone LUT OFF Stamp) ---
-        stamp_crops = []
+        # --- Scenario 5: Render Clean LUT17 UI Snapshot (Quartz Date Stamp migrated to pdeco.s5p!) ---
         qb, g, h, c, canvas, key = boot_lut17()
         try:
             key(b0=0)
             key(b0=K_DOWN)                    # row 1 (当前LUT)
             for _ in range(4): key(b1=0x02)   # mode 1 -> 5 (B:\LUT\005.S5L Tri-X B&W)
-            for _ in range(3): key(b0=K_DOWN) # row 4 (时间水印, default 0=关闭)
-            key(b1=0x02)                      # fmt 0 -> 1 ('26  1 19)
-            key(b0=K_DOWN)                    # row 5 (水印大小, default 1=中)
-            key(b1=0x02)                      # size 1 -> 2 (大, crisp detail at 1664x720)
-            # Re-render UI showing live "'26  1 19" preview under renamed "LUT" tab!
             vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             canvas.save_png(DEVKIT_ROOT / "out" / "lut17_ui.png")
-
             st_y, st_c = run_shot(qb, g, h, site=VA_CDU_B)
-            # Verify top-left remains B&W (|Cb|,|Cr| <= 1) while bottom-right has vivid glowing red LED!
-            max_tl_c = 0
-            for x in range(0, 400, 2):
-                cb = st_c[620 * W + x]; cb = cb - 256 if cb >= 128 else cb
-                cr = st_c[620 * W + x + 1]; cr = cr - 256 if cr >= 128 else cr
-                max_tl_c = max(max_tl_c, abs(cb), abs(cr))
-            max_br_cr, min_br_cb, red_px, min_stamp_y = -128, 127, 0, 255
-            for row in range(H - 120, H):
-                off = row * W
-                for x in range(W - 480, W, 2):
-                    cb = st_c[off + x]; cb = cb - 256 if cb >= 128 else cb
-                    cr = st_c[off + x + 1]; cr = cr - 256 if cr >= 128 else cr
-                    if cr > max_br_cr: max_br_cr = cr
-                    if cb < min_br_cb: min_br_cb = cb
-                    if cr >= 40 and cb <= -15:
-                        red_px += 1
-                        y_px = st_y[off + x]
-                        if y_px < min_stamp_y: min_stamp_y = y_px
-            assert max_tl_c <= 1, f"Tri-X B&W outside stamp not neutral: {max_tl_c}"
-            # Note: with reference-calibrated 35mm film-gate margins, stamp lands over light-gray
-            # Tri-X band (~Y=170..180); Screen+DIR glow stays luminous (min_stamp_y >= 150, never darkened!)
-            assert max_br_cr >= 48 and min_br_cb <= -20 and red_px >= 180 and min_stamp_y >= 150, (
-                f"Red quartz stamp missing or darkened! max_cr={max_br_cr}, min_cb={min_br_cb}, "
-                f"red_px={red_px}, min_y={min_stamp_y}"
-            )
-            im_st1 = nv16_to_pil(st_y, st_c, W, H, scale=1).crop((W - 480, H - 120, W, H))
-            stamp_crops.append(im_st1)
-
-            # Now test Standalone Mode (LUT OFF!) on pure-black film frame with Formats 1, 2, 3
-            dark_y_p = td_path / "dark_y.bin"
-            dark_c_p = td_path / "dark_c.bin"
-            dark_y_p.write_bytes(bytes(W * H))
-            dark_c_p.write_bytes(bytes(W * H))
-            for _ in range(5): key(b0=0x04)   # UP x5 -> row 0 (启用直出LUT)
-            key(b0=K_SET)                     # toggle LUT OFF!
-            for _ in range(4): key(b0=K_DOWN) # row 4 (时间水印, currently 1)
-
-            for fmt_idx in (1, 2, 3):
-                g.wmem(Y_ADDR + (H - 130) * W, bytes(130 * W))
-                g.wmem(C_ADDR + (H - 130) * W, bytes(130 * W))
-                dy, dc = run_shot(qb, g, h, site=VA_CDU_B)
-                # Pass-2 retry in standalone stamp-only mode (!do_lut && do_stamp) must NOT double-stamp!
-                dy2, dc2 = run_shot(qb, g, h, site=VA_CDU_B)
-                assert dy2 == dy and dc2 == dc, f"Standalone stamp-only fmt={fmt_idx} double-stamped on Pass-2 retry!"
-                # Verify standalone stamp ran even with LUT OFF, with both glowing core & soft halation!
-                d_red, d_halo = 0, 0
-                for row in range(H - 120, H):
-                    off = row * W
-                    for x in range(W - 480, W, 2):
-                        cr = dc[off + x + 1]; cr = cr - 256 if cr >= 128 else cr
-                        if cr >= 40: d_red += 1
-                        elif cr >= 10: d_halo += 1
-                assert d_red >= 180 and d_halo >= 120, (
-                    f"Standalone LUT-OFF stamp fmt={fmt_idx} failed: red_px={d_red}, halo_px={d_halo}"
-                )
-                stamp_crops.append(nv16_to_pil(dy, dc, W, H, scale=1).crop((W - 480, H - 120, W, H)))
-                if fmt_idx < 3:
-                    key(b1=0x02)  # advance format 1->2->3
-
-            # Also verify NV12 4:2:0 (fmt_48=0) 2x2 tiled glow path end-to-end on Cortex-A7!
-            # Fresh ISP frame in reused DRAM pool: update row 0 so LRU row0_fp distinguishes it from fmt=3.
-            g.wmem(Y_ADDR, b"\x08" * 64)
-            g.wmem(Y_ADDR + (H - 130) * W, bytes(130 * W))
-            g.wmem(C_ADDR + ((H // 2) - 66) * W, bytes(66 * W))
-            _, dc_nv12 = run_shot(qb, g, h, site=VA_CDU_B, fmt_48=0)
-            nv12_red, nv12_halo = 0, 0
-            for row in range((H // 2) - 60, H // 2):
-                off = row * W
-                for x in range(W - 480, W, 2):
-                    cr = dc_nv12[off + x + 1]; cr = cr - 256 if cr >= 128 else cr
-                    if cr >= 40: nv12_red += 1
-                    elif cr >= 10: nv12_halo += 1
-            assert nv12_red >= 90 and nv12_halo >= 60, (
-                f"NV12 4:2:0 quartz stamp failed: red_px={nv12_red}, halo_px={nv12_halo}"
-            )
-
-            print(
-                f"[PASS] QEMU Test 5 (Retro Quartz Red Date Stamp: Tri-X B&W+Red Cr={max_br_cr}, Cb={min_br_cb}, "
-                f"red_px={red_px} + Standalone NV16 Fmt 1/2/3 & NV12 4:2:0 red={nv12_red}, halo={nv12_halo}): 100% PASS!"
-            )
+            # Tri-X B&W across the entire frame is strictly neutral (date stamp now lives in pdeco.s5p)
+            assert max(st_c) == 0 and min(st_c) == 0, "Tri-X B&W chroma not exact 0!"
+            print("[PASS] QEMU Test 5 (LUT17 Clean UI + Pure Tri-X B&W Zero-Chroma after stamp migration): 100% PASS!")
         finally:
             qb.__exit__(None, None, None)
-
-        # Save zoomed visual proof of all 4 quartz stamp renders -> out/lut17_stamp_preview.png
-        st_sheet = Image.new("RGB", (480 * 2 + 12, 120 * 2 + 12), (24, 24, 24))
-        for idx, crop in enumerate(stamp_crops):
-            st_sheet.paste(crop, ((idx % 2) * 492, (idx // 2) * 132))
-        st_sheet_path = DEVKIT_ROOT / "out" / "lut17_stamp_preview.png"
-        st_sheet.resize((st_sheet.width * 2, st_sheet.height * 2), Image.Resampling.NEAREST).save(st_sheet_path)
 
         # --- Scenario 6: True 33^3 Direct-YCbCr Identity (Bit-Exact!) + 33^3 TealOrange Accuracy vs 17^3 ---
         qb, g, h, c, _, key = boot_lut17()
@@ -742,7 +651,7 @@ def main() -> None:
             key(b0=0)
             key(b0=K_DOWN)                    # row 1 (当前LUT, currently 1)
             for _ in range(5): key(b1=0x02)   # mode 1 -> 6 (A:\LUT\006.S5L: 33^3 Identity!)
-            for _ in range(6): key(b0=K_DOWN) # row 7 (Bayer防断层) -> toggle OFF for bit-exact identity
+            for _ in range(4): key(b0=K_DOWN) # row 5 (Bayer防断层) -> toggle OFF for bit-exact identity
             key(b0=K_SET)
             id33_y, id33_c = run_shot(qb, g, h, site=VA_CDU_B)
             max_y33, max_c33 = 0, 0
@@ -756,7 +665,7 @@ def main() -> None:
 
             # Re-enable Bayer, switch to mode 7 (A:\LUT\007.S5L: 33^3 TealOrange)
             key(b0=K_SET)
-            for _ in range(6): key(b0=0x04)   # UP x6 -> row 1 (当前LUT)
+            for _ in range(4): key(b0=0x04)   # UP x4 -> row 1 (当前LUT)
             key(b1=0x02)                      # 6 -> 7 (007.S5L)
             run_shot(qb, g, h, w=640, hgt=480, site=VA_CDU_B)  # reset Pass-2 dedup
             to33_y, to33_c = run_shot(qb, g, h, site=VA_CDU_B)
@@ -1331,38 +1240,25 @@ def main() -> None:
             assert sw_100 == "Ver.2.9 | Cinema TealOrange\x00", f"Unexpected EXIF 100%: {sw_100!r}"
             assert cur_100 == 0x200 + ((cnt_100 + 1) & ~1), f"Bad EXIF cursor align: {cur_100:#x}"
 
-            # 10B. Strength 50% + TimeStamp ON -> "Ver.2.9 | Cinema TealOrange (50%) | TimeStamp\0"
+            # 10B. Strength 50% -> "Ver.2.9 | Cinema TealOrange (50%)\0"
             key(b0=K_DOWN)
             key(b0=K_DOWN)  # row 2 (LUT强度)
             for _ in range(10):
                 key(b1=0x01)  # 100% -> 50%
-            for _ in range(2):
-                key(b0=K_DOWN)  # row 4 (时间水印)
-            key(b1=0x02)  # stamp fmt 0 -> 1
             g.wmem(Y_ADDR, orig_y[:W * 16])
             g.wmem(C_ADDR, orig_c[:W * 16])
             run_shot(qb, g, h, w=W, hgt=H, site=VA_CDU_B, ch=0, is_est=False, read_back=False)
-            sw_50_dt, cnt_50_dt, cur_50_dt = invoke_pb3_exif_sw()
-            assert sw_50_dt == "Ver.2.9 | Cinema TealOrange (50%) | TimeStamp\x00", f"Unexpected EXIF 50%+TimeStamp: {sw_50_dt!r}"
-            assert cur_50_dt == 0x200 + ((cnt_50_dt + 1) & ~1)
+            sw_50, cnt_50, cur_50 = invoke_pb3_exif_sw()
+            assert sw_50 == "Ver.2.9 | Cinema TealOrange (50%)\x00", f"Unexpected EXIF 50%: {sw_50!r}"
+            assert cur_50 == 0x200 + ((cnt_50 + 1) & ~1)
 
-            # 10C. LUT OFF + TimeStamp ON -> "Ver.2.9 | TimeStamp\0"
-            for _ in range(4):
+            # 10C. LUT OFF -> exact stock "Ver.2.9  \0" (len=10)
+            for _ in range(2):
                 key(b0=0x04)  # K_UP -> row 0 (启用直出LUT)
             key(b0=K_SET)     # OFF
-            g.wmem(Y_ADDR, orig_y[:W * 16])
-            g.wmem(C_ADDR, orig_c[:W * 16])
-            run_shot(qb, g, h, w=W, hgt=H, site=VA_CDU_B, ch=0, is_est=False, read_back=False)
-            sw_stmp, _, _ = invoke_pb3_exif_sw()
-            assert sw_stmp == "Ver.2.9 | TimeStamp\x00", f"Unexpected EXIF TimeStamp-only: {sw_stmp!r}"
-
-            # 10D. LUT OFF + DateStamp OFF -> exact stock "Ver.2.9  \0" (len=10)
-            for _ in range(4):
-                key(b0=K_DOWN)  # row 4 (时间水印)
-            key(b1=0x01)  # stamp fmt 1 -> 0
             sw_stock, cnt_stock, _ = invoke_pb3_exif_sw()
             assert sw_stock == "Ver.2.9  \x00" and cnt_stock == 10, f"Unexpected EXIF stock fallback: {sw_stock!r}"
-            print(f"[PASS] QEMU Test 10 (Real pb3 0x078B25D8 EXIF Software 0x0131): 100%='{sw_100[:-1]}', 50%+Date='{sw_50_dt[:-1]}', Stamp='{sw_stmp[:-1]}', Stock='{sw_stock[:-1]}'!")
+            print(f"[PASS] QEMU Test 10 (Real pb3 0x078B25D8 EXIF Software 0x0131): 100%='{sw_100[:-1]}', 50%='{sw_50[:-1]}', Stock='{sw_stock[:-1]}'!")
         finally:
             qb.__exit__(None, None, None)
 
@@ -1530,8 +1426,8 @@ def main() -> None:
                 _, _, cnt_ex, _ = struct.unpack("<HHII", g.rmem(EXIF_APP1 + 0x20, 12))
                 return g.rmem(EXIF_APP1 + 0x200, cnt_ex).decode("ascii")
 
-            for _ in range(5):
-                key(b0=K_DOWN)  # row 1 -> row 6 (生效格调)
+            for _ in range(3):
+                key(b0=K_DOWN)  # row 1 -> row 4 (生效格调)
             key(b1=0x01)        # 1 (全部照片格调) -> 0 (仅V-Log/自定)
             g.wmem(0x08CC1864, b"\x0A")  # V-Log (0x0A)
             assert read_exif_sw_live() == "Ver.2.9 | Domain Input\x00"
@@ -1663,12 +1559,12 @@ def main() -> None:
 
         qb, g, h, c, _, key = boot_lut17(sd_nv12)
         try:
-            # Turn Bayer dither OFF (Page 2 row 7) so Y=127 interpolates deterministically
+            # Turn Bayer dither OFF (Page 1 row 5) so Y=127 interpolates deterministically
             key(b0=0)
-            for _ in range(7):
+            for _ in range(5):
                 key(b0=K_DOWN)
             key(b0=K_SET)  # Bayer dither OFF
-            for _ in range(6):
+            for _ in range(4):
                 key(b0=0x04)  # UP -> row 1 (当前LUT, currently 1 = 001.S5L 17^3)
 
             for label, mode_step in (("17^3", False), ("33^3", True)):
@@ -1703,8 +1599,8 @@ def main() -> None:
             g.wmem(C_ADDR, orig_c[:W * (H // 2)])
             _, bw33_nv12_c = run_shot(qb, g, h, site=VA_CDU_B, fmt_48=0)
             assert max(bw33_nv12_c[:W * (H // 2)]) == 0, "33^3 NV12 mono chroma not exact 0!"
-            for _ in range(9):
-                key(b0=K_DOWN)  # row 1 -> row 10 (导出诊断日志)
+            for _ in range(7):
+                key(b0=K_DOWN)  # row 1 -> row 8 (导出诊断日志)
             key(b0=K_SET)
             log13 = sd_nv12.get("A:\\LUT17.LOG", b"").decode("utf-8", errors="replace")
             assert "grid=33" in log13 and "mono=1" in log13 and "pri=222" in log13, f"Bad 33^3 mono log:\n{log13}"
@@ -1929,7 +1825,7 @@ def main() -> None:
         cmp.paste(im_50, (im_orig.width * 2 + 16, 0))
         cmp_path = DEVKIT_ROOT / "out" / "lut17_qemu_compare.png"
         cmp.save(cmp_path)
-        print(f"[DONE] All 14/14 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
+        print(f"[DONE] All 14/14 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path}")
 
 
 if __name__ == "__main__":

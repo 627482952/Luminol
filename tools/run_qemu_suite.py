@@ -7,7 +7,8 @@ Suites:
     - fdl_cjk  : tools/test_fdl_cjk_qemu.py      (12 FDL CJK auto-loader, CAS & sleep/wake tests)
     - neon     : tools/test_neon_qemu.py         (15 NEON/VFPv4-D32 tests)
     - vpatch   : tools/test_vpatch_qemu.py       (12 fused v_patch.s5p 6-guard/91MiB/rec-lock/SVPT tests)
-    - lut17    : tools/test_lut17_qemu.py        (13 pixel-exact 17^3/33^3 LUT + DAG + DCCIMVAC tests)
+    - lut17    : tools/test_lut17_qemu.py        (14 pixel-exact 17^3/33^3 LUT + DAG + DCCIMVAC tests)
+    - pdeco   : tools/test_pdeco_qemu.py       (6 photo frame LUMIX/Polaroid/35mm + Quartz stamp + HUD tests)
     - sfx      : tools/test_sfx_qemu.py          (6 28-slot WAV SFX + streaming tests)
     - flash    : tools/test_flash_qemu.py        (4 4-in-1 flash optimizer tests)
     - menubg   : tools/test_menubg_qemu.py       (5 OpenVG menu wallpaper tests)
@@ -59,7 +60,8 @@ SUITE_META = (
     ("fdl_cjk","L2", "~18s", "12 real-stock 05_postboot1 FDL CJK auto-loader, CAS restore, owner=-1 & sleep/wake tests"),
     ("neon",   "L2", " ~3s", "15 NEON/VFPv4-D32 tests (UI + postboot3 + single-step)"),
     ("vpatch", "L2", " ~4s", "12 fused v_patch.s5p (default 200M, 6 stock guards, 91MiB redline, rec-lock, SVPT & rollback) tests"),
-    ("lut17",  "L2", "~45s", "13 pixel-exact 17^3/33^3 LUT (NV16/NV12/Mono) + DAG + EXIF + DCCIMVAC + .VLT/.CUB tests"),
+    ("lut17",  "L2", "~45s", "14 pixel-exact 17^3/33^3 LUT (NV16/NV12/Mono) + DAG + EXIF + DCCIMVAC + .VLT/.CUB tests"),
+    ("pdeco", "L2", " ~8s", "6 photo frame (Modern LUMIX / Polaroid / 35mm + dust) + Center-Align + Quartz stamp + HUD tests"),
     ("sfx",    "L2", " ~5s", "6 28-slot custom WAV SFX + 3.50 MiB PB3 cave + 48kHz streaming + warm-reboot tests"),
     ("flash",  "L2", " ~4s", "4 4-in-1 flash optimizer (TTL + FLASH120 + MBURST + Fn2) UI + hot-unload + warm-reboot tests"),
     ("menubg", "L2", " ~4s", "5 1.42 MiB PB3 cave zero-copy OpenVG menu wallpaper + make_bg.py + hot-unload tests"),
@@ -73,7 +75,7 @@ SUITE_META = (
 ALL_SUITES = tuple(s[0] for s in SUITE_META)
 TIER_MAP = {
     "all": ALL_SUITES,
-    "l2": ("core", "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "menubg", "wfm", "custom", "lidareye", "devlink"),
+    "l2": ("core", "fdl_cjk", "neon", "vpatch", "lut17", "pdeco", "sfx", "flash", "menubg", "wfm", "custom", "lidareye", "devlink"),
     "l3": ("pvc03v", "deploy"),
 }
 
@@ -165,6 +167,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_vpatch_qemu.py"), *common]
     if suite == "lut17":
         return [sys.executable, str(TOOLS_DIR / "test_lut17_qemu.py"), *common]
+    if suite == "pdeco":
+        return [sys.executable, str(TOOLS_DIR / "test_pdeco_qemu.py"), *common]
     if suite == "sfx":
         return [sys.executable, str(TOOLS_DIR / "test_sfx_qemu.py"), *common]
     if suite == "flash":
