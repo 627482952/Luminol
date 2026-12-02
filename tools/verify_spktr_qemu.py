@@ -122,10 +122,11 @@ def main() -> None:
             stock_sites = {
                 va: g.rmem(va, 4)
                 for va in (
+                    0x065406CA, 0x065406A4,
                     0x066AE702, 0x066AE7C4, 0x066AE7DC,
                     0x0677A6E6, 0x06890D38,
                     0x072E90C6, 0x072E838E,
-                    0x078B061E, 0x078D3DC8,
+                    0x078B061E, 0x078B25EA, 0x078D3DC8,
                 )
             }
             # Initialize 07_postboot3 .data section (ROM 0x079EC6C4..0x079F78E8 -> RAM 0x0B3C9000)
@@ -158,8 +159,8 @@ def main() -> None:
             for va, exp_b in stock_sites.items():
                 assert g.rmem(va, 4) != exp_b, f"Hook not live @ 0x{va:08X}!"
             arena_used = led.get("arena_used", led.get("arena_used_bytes", 0))
-            assert arena_used < 128 * 1024, (
-                f"Expected spktr.s5p + v_patch.s5p RWX arena footprint < 128 KiB (v2 CAM16-UCS+HF+NV12+HUD), got {arena_used} B!"
+            assert arena_used < 160 * 1024, (
+                f"Expected spktr.s5p + v_patch.s5p RWX arena footprint < 160 KiB (v2 NEON + V2 SMP + fused v_patch), got {arena_used} B!"
             )
             print(
                 f"[PASS] 1. Arena Load & ARMv7 Spectral Bake: spktr.s5p + v_patch.s5p loaded "
@@ -167,11 +168,33 @@ def main() -> None:
                 f"lv_lut_apply={c['lv_lut_apply']}, QEMU wall={t_bake_ms:.0f} ms"
             )
 
-            # 2. Live CDU Site B (0x06890D38) NV16 640x64: Halation + NEON 17^3 LUT + Grain + USM!
-            w, hh, ys, cs = 640, 64, 640, 640
-            y_va, c_va, p_va = 0x0E100000, 0x0E120000, 0x0E140000
+            # 2. Live CoreApi Photo Pipeline CDU Site B (0x06890D38) NV16 1024x512 + 640x480 Thumbnail Bypass!
+            w, hh, ys, cs = 1024, 512, 1024, 1024
+            y_va, c_va, p_va = 0x10000000, 0x10100000, 0x0E140000
+
+            # 2-pre: Verify 640x480 thumbnail is bypassed 100% untouched (min_w=1024, min_h=512!)
+            th_y = np.full((480, 640), 128, dtype=np.uint8)
+            th_c = np.zeros((480, 640), dtype=np.uint8)
+            g.wmem(y_va, th_y.tobytes())
+            g.wmem(c_va, th_c.tobytes())
+            cdu_th = bytearray(0x80)
+            struct.pack_into("<I", cdu_th, 0x04, y_va)
+            struct.pack_into("<I", cdu_th, 0x08, c_va)
+            struct.pack_into("<I", cdu_th, 0x20, 640)
+            struct.pack_into("<I", cdu_th, 0x24, 480)
+            struct.pack_into("<I", cdu_th, 0x28, 640)
+            struct.pack_into("<I", cdu_th, 0x2C, 640)
+            struct.pack_into("<I", cdu_th, 0x48, 1)
+            g.wmem(p_va, bytes(cdu_th))
+            g.bp(0x06890D3C)
+            run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
+            assert np.array_equal(np.frombuffer(g.rmem(y_va, 480 * 640), dtype=np.uint8).reshape(480, 640), th_y), \
+                "640x480 thumbnail was modified despite min_w=1024/min_h=512!"
+
+            # Full 1024x512 NV16 render (specular highlight bar centered at y=224..288, x=492..532)
+            cdu_calls[0] = 0
             y_img = np.full((hh, ys), 128, dtype=np.uint8)
-            y_img[24:40, 300:340] = 250  # specular highlight core
+            y_img[224:288, 492:532] = 250  # specular highlight core
             c_img = np.zeros((hh, cs), dtype=np.uint8)
             g.wmem(y_va, y_img.tobytes())
             g.wmem(c_va, c_img.tobytes())
@@ -186,27 +209,79 @@ def main() -> None:
             struct.pack_into("<I", cdu_p, 0x48, 1)  # NV16 4:2:2
             g.wmem(p_va, bytes(cdu_p))
 
-            g.bp(0x06890D3C)
             run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
             assert cdu_calls[0] == 1
             y_out1 = np.frombuffer(g.rmem(y_va, hh * ys), dtype=np.uint8).reshape(hh, ys)
             c_out1 = np.frombuffer(g.rmem(c_va, hh * cs), dtype=np.int8).reshape(hh, cs)
-            bg_y_mean = float(np.mean(y_out1[4:16, 16:128]))
-            bg_y_std = float(np.std(y_out1[4:16, 16:128]))
-            # Portra 400 physical sigma=65 um (~1.2 px on 640px wide, 3-bounce ~1.2..2.1 px):
-            # sample 1..5 px outside highlight edge (x=295..299) vs far neutral field (x=17..65).
-            cr_near = float(np.mean(c_out1[28:36, 295:300:2]))
-            cr_far = float(np.mean(c_out1[28:36, 17:65:2]))
-            cr_core = float(np.mean(c_out1[28:36, 309:331:2]))
+            bg_y_mean = float(np.mean(y_out1[16:64, 32:256]))
+            bg_y_std = float(np.std(y_out1[16:64, 32:256]))
+            # Portra 400 physical sigma=65 um (~1.9 px on 1024px wide, 3-bounce ~1.9..3.3 px):
+            # sample 1..7 px outside highlight edge (x=485..491) vs far neutral field (x=33..129).
+            cr_near = float(np.mean(c_out1[240:272, 485:492:2]))
+            cr_far = float(np.mean(c_out1[240:272, 33:129:2]))
+            cr_core = float(np.mean(c_out1[240:272, 501:523:2]))
             p400_dcr = cr_near - cr_far
             assert 155.0 <= bg_y_mean <= 185.0, f"Unexpected Portra 400 V-Log midgray Y={bg_y_mean:.2f}"
             assert bg_y_std > 0.5, f"Expected film grain variance > 0.5, got {bg_y_std:.3f}"
             assert p400_dcr > 0.25, f"Expected physical Portra 400 near-edge red halation: cr_near={cr_near:.2f} vs cr_far={cr_far:.2f}"
             assert abs(cr_core) < 5.0, f"Highlight core turned pink (non-physical chroma-only bug!): cr_core={cr_core:.2f}"
             print(
-                f"[PASS] 2. Live ARMv7 CDU 640x64 NV16 Render: Portra 400 midY={bg_y_mean:.1f} "
+                f"[PASS] 2. Live CoreApi CDU 1024x512 NV16 Render (640x480 thumb bypass=OK): Portra 400 midY={bg_y_mean:.1f} "
                 f"(grain std={bg_y_std:.2f}), phys hal dCr=+{p400_dcr:.2f}, white-core Cr={cr_core:+.2f}"
             )
+
+            # 2A. Core Photo Pipeline Still-DAG Kahn Topological Serialization (0x065406CA) & EXIF Software (0x0131)!
+            DAG_CTX    = 0x0E150000
+            DAG_CNT    = 0x0E150100
+            DAG_DESC   = 0x0E150140
+            DAG_CFG    = 0x0E150200
+            DAG_STAGES = 0x0E151000
+            g.wmem(DAG_CFG, b"\x00" * 0x240)
+            g.wmem(DAG_DESC, struct.pack("<III", 1, 0, 0x10000000))  # active src_desc with y_addr=0x10000000 @ +0x08
+            # Build 4-stage DAG where CDU Est (idx 1, kind=4, 0xA1) precedes MPF Resizer (idx 2, kind=1, 0xA2)
+            st_buf = bytearray(4 * 0xE0)
+            # Stage 0: RAW->YUV producer (kind=0)
+            struct.pack_into("<IIIIII", st_buf, 0 * 0xE0 + 0x0C, 0, 0, 0, 0, 0, 0xA0)
+            # Stage 1: CDU Est (kind=4, dep=bit0, desc_va @ +0xCC -> y_addr=0x10000000)
+            struct.pack_into("<IIIIII", st_buf, 1 * 0xE0 + 0x0C, 1 << 0, 4, 0, 0, 0, 0xA1)
+            struct.pack_into("<I", st_buf, 1 * 0xE0 + 0xCC, DAG_DESC)
+            # Stage 2: MPF Resizer (kind=1, dep=bit0, desc_va @ +0xCC -> y_addr=0x10000000)
+            struct.pack_into("<IIIIII", st_buf, 2 * 0xE0 + 0x0C, 1 << 0, 1, 0, 0, 0, 0xA2)
+            struct.pack_into("<I", st_buf, 2 * 0xE0 + 0xCC, DAG_DESC)
+            # Stage 3: CDU Final (kind=5, dep=bit1, desc_va @ +0xCC -> y_addr=0x10000000)
+            struct.pack_into("<IIIIII", st_buf, 3 * 0xE0 + 0x0C, 1 << 1, 5, 0, 0, 0, 0xA3)
+            struct.pack_into("<I", st_buf, 3 * 0xE0 + 0xCC, DAG_DESC)
+            g.wmem(DAG_STAGES, bytes(st_buf))
+            ctx_b = bytearray(0x40)
+            struct.pack_into("<I", ctx_b, 0x14, DAG_STAGES)
+            struct.pack_into("<I", ctx_b, 0x24, DAG_CFG)
+            g.wmem(DAG_CTX, bytes(ctx_b))
+            g.wmem(DAG_CNT, struct.pack("<I", 4))
+            def stub_dag_norm(gg: GDB):
+                gg.wreg(15, gg.rreg(14) & ~1)
+            h[0x0653F322] = stub_dag_norm
+            g.bp(0x0653F322)
+            g.bp(0x065406CA + 4)
+            run_thumb(g, 0x065406CA, 0x0A002FF0, {0x065406CA + 4}, h, r0=DAG_CTX, r1=DAG_CNT)
+            g.unbp(0x065406CA + 4); g.unbp(0x0653F322); del h[0x0653F322]
+            dag_marks = [struct.unpack("<I", g.rmem(DAG_STAGES + i * 0xE0 + 0x20, 4))[0] for i in range(4)]
+            dag_deps  = [struct.unpack("<I", g.rmem(DAG_STAGES + i * 0xE0 + 0x0C, 4))[0] for i in range(4)]
+            assert dag_marks == [0xA0, 0xA2, 0xA1, 0xA3], (
+                f"Still-DAG Kahn reorder did not move MPF Resizer ahead of CDU Est! marks={[hex(m) for m in dag_marks]}"
+            )
+            assert (dag_deps[2] & (1 << 1)) != 0 and all((dag_deps[i] & ~((1 << i) - 1)) == 0 for i in range(4)), (
+                f"Still-DAG Kahn reorder deps invalid: deps={[hex(d) for d in dag_deps]}"
+            )
+            # Also verify Core EXIF Software (0x0131 @ 0x078B25EA) returns "Ver.#.# | SPK:Portra 400"
+            sw_len_va = 0x0E150180
+            g.wmem(sw_len_va, struct.pack("<I", 0))
+            g.bp(0x078B25EA + 4)
+            _, sw_ptr = run_thumb(g, 0x078B25EA, 0x0A002FF0, {0x078B25EA + 4}, h, r0=0, r1=sw_len_va)
+            g.unbp(0x078B25EA + 4)
+            sw_len = struct.unpack("<I", g.rmem(sw_len_va, 4))[0]
+            sw_str = g.rmem(sw_ptr, sw_len).rstrip(b"\x00").decode("ascii")
+            assert sw_str.startswith("Ver.#.# | SPK:Portra 400"), f"Unexpected Core EXIF Software 0x0131: {sw_str!r}"
+            print(f"[PASS] 2A. CoreApi Still-DAG Kahn Reorder ([0xA0,0xA2,0xA1,0xA3]) & EXIF Software (0x0131): \"{sw_str}\"")
 
             # 3. Pass-2 Rate-Control Deduplication
             run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
@@ -216,9 +291,9 @@ def main() -> None:
             print("[PASS] 3. CDU Pass-2 Rate-Control Deduplication: 100% bit-exact skip")
 
             # 2B. Live CDU Site B NV12 (4:2:0) Row-Pair Optical Parity (zero odd/even scanline striping!)
-            y_nv12_va, c_nv12_va = 0x0E150000, 0x0E168000
+            y_nv12_va, c_nv12_va = 0x10200000, 0x10300000
             y_nv12_in = np.full((hh, ys), 128, dtype=np.uint8)
-            y_nv12_in[24:40, 300:340] = 250
+            y_nv12_in[224:288, 492:532] = 250
             c_nv12_in = np.zeros((hh // 2, cs), dtype=np.uint8)
             g.wmem(y_nv12_va, y_nv12_in.tobytes())
             g.wmem(c_nv12_va, c_nv12_in.tobytes())
@@ -235,10 +310,10 @@ def main() -> None:
             run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
             y_nv12_out = np.frombuffer(g.rmem(y_nv12_va, hh * ys), dtype=np.uint8).reshape(hh, ys)
             c_nv12_out = np.frombuffer(g.rmem(c_nv12_va, (hh // 2) * cs), dtype=np.int8).reshape(hh // 2, cs)
-            nv12_even_y = float(np.mean(y_nv12_out[26:38:2, 294:300]))
-            nv12_odd_y  = float(np.mean(y_nv12_out[27:39:2, 294:300]))
-            nv12_cr_near = float(np.mean(c_nv12_out[14:18, 295:300:2]))
-            nv12_cr_far  = float(np.mean(c_nv12_out[14:18, 17:65:2]))
+            nv12_even_y = float(np.mean(y_nv12_out[240:272:2, 484:492]))
+            nv12_odd_y  = float(np.mean(y_nv12_out[241:273:2, 484:492]))
+            nv12_cr_near = float(np.mean(c_nv12_out[120:136, 485:492:2]))
+            nv12_cr_far  = float(np.mean(c_nv12_out[120:136, 33:129:2]))
             assert abs(nv12_even_y - nv12_odd_y) < 1.0, (
                 f"NV12 odd/even scanline striping detected! even={nv12_even_y:.2f} odd={nv12_odd_y:.2f}"
             )
@@ -246,14 +321,14 @@ def main() -> None:
                 f"NV12 halation missing: near={nv12_cr_near:.2f} vs far={nv12_cr_far:.2f}"
             )
             print(
-                f"[PASS] 2B. Live ARMv7 CDU 640x64 NV12 (4:2:0) Row-Pair Parity: "
+                f"[PASS] 2B. Live CoreApi CDU 1024x512 NV12 (4:2:0) Row-Pair Parity: "
                 f"even/odd edge dY={nv12_even_y - nv12_odd_y:+.2f}, hal dCr=+{nv12_cr_near - nv12_cr_far:.2f}"
             )
 
-            # 3B. Pure-JPEG Rate-Control Decimated Estimate Pass (Gray Bottom Edge Fix via s5_photo_cdu.h!):
-            #   (a) k=3 MCU-8 up estimate (640x24 @ stride=1920, hw_is_est=1) -> full (640x64 @ stride=640)
+            # 3B. Pure-JPEG Rate-Control Decimated Estimate Pass (Core Photo Pipeline 8-slot LRU!):
+            #   (a) k=3 MCU-8 up estimate (1024x520 @ stride=3072, hw_is_est=1) -> full (1024x1540 @ stride=1024)
             #       on tightly-packed Y|C + optical halation continuity + exact retry skip
-            #   (b) DRAM pool reuse on SAME (y_va, c_va) with k=2 estimate + full pass
+            #   (b) DRAM pool reuse on SAME (y_va, c_va) with k=2 estimate (1024x520) + full pass (1024x1030)
             #   (c) Dual-channel CH 0 / CH 1 burst interleave + 160x120 EXIF thumb in between
             def run_cdu_shot(yv, cv, ww, hgt, yst, cst, ch=0, is_est=False):
                 cp = bytearray(0x80)
@@ -272,67 +347,71 @@ def main() -> None:
                 g.wmem(p_va, bytes(cp))
                 run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
 
-            # (a) Tightly-packed k=3 MCU-8 up: full h=64 -> ((64//3)+7)&~7 = 24 (row 22*3=66 would enter C -> clamped to 22!)
-            y_rc_va = 0x0E100000
-            c_rc_va = y_rc_va + hh * ys  # tightly packed right after Y!
-            g.wmem(y_rc_va, y_img.tobytes())
-            g.wmem(c_rc_va, c_img.tobytes())
-            run_cdu_shot(y_rc_va, c_rc_va, w, 24, ys * 3, cs * 3, ch=0, is_est=True)
-            y_est1 = np.frombuffer(g.rmem(y_rc_va, hh * ys), dtype=np.uint8).reshape(hh, ys)
-            c_est1 = np.frombuffer(g.rmem(c_rc_va, hh * cs), dtype=np.int8).reshape(hh, cs)
-            # Phase-0 rows (0,3,6..63) MUST be graded in Pass 1; phases 1 & 2 MUST still be pristine raw 128!
-            assert float(np.mean(y_est1[0:18:3, 16:128])) > 155.0, "Pass 1 k=3 did not grade phase-0 rows!"
-            assert np.all(y_est1[1:18:3, 16:128] == 128) and np.all(y_est1[2:18:3, 16:128] == 128), \
+            # (a) Tightly-packed k=3 MCU-8 up: full h=1540 -> ((1540//3)+7)&~7 = 520 (clamped to 514 before C!)
+            h3 = 1540
+            est_h3 = ((h3 // 3) + 7) & ~7  # 520 >= 512!
+            y_rc_img = np.full((h3, ys), 128, dtype=np.uint8)
+            y_rc_img[700:840, 492:532] = 250
+            c_rc_img = np.zeros((h3, cs), dtype=np.uint8)
+            y_rc_va = 0x10400000
+            c_rc_va = y_rc_va + h3 * ys  # tightly packed right after Y!
+            g.wmem(y_rc_va, y_rc_img.tobytes())
+            g.wmem(c_rc_va, c_rc_img.tobytes())
+            run_cdu_shot(y_rc_va, c_rc_va, w, est_h3, ys * 3, cs * 3, ch=0, is_est=True)
+            y_est1 = np.frombuffer(g.rmem(y_rc_va, 36 * ys), dtype=np.uint8).reshape(36, ys)
+            c_est1_r0 = np.frombuffer(g.rmem(c_rc_va, ys), dtype=np.int8)
+            assert float(np.mean(y_est1[0:30:3, 32:256])) > 155.0, "Pass 1 k=3 did not grade phase-0 rows!"
+            assert np.all(y_est1[1:30:3, 32:256] == 128) and np.all(y_est1[2:30:3, 32:256] == 128), \
                 "Pass 1 k=3 touched non-phase-0 rows!"
-            # Tight-pack clamp check: C row 0 must be valid graded chroma (NOT clobbered by Y overflow!)
-            assert float(np.mean(np.abs(c_est1[0, 16:128]))) < 15.0, "Tight-pack MCU-8 clamp failed into C plane!"
+            assert float(np.mean(np.abs(c_est1_r0[32:256]))) < 15.0, "Tight-pack MCU-8 clamp failed into C plane!"
 
-            # Pass 2: full 640x64 frame -> MUST bake ONLY remaining phases 1 & 2 (ZERO 3-row banding!)
-            run_cdu_shot(y_rc_va, c_rc_va, w, hh, ys, cs, ch=0, is_est=False)
-            y_rc_full = np.frombuffer(g.rmem(y_rc_va, hh * ys), dtype=np.uint8).reshape(hh, ys)
-            c_rc_full = np.frombuffer(g.rmem(c_rc_va, hh * cs), dtype=np.int8).reshape(hh, cs)
-            ph_means = [float(np.mean(y_rc_full[ph:24:3, 16:128])) for ph in range(3)]
+            # Pass 2: full 1024x1540 frame -> MUST bake ONLY remaining phases 1 & 2 (ZERO 3-row banding!)
+            run_cdu_shot(y_rc_va, c_rc_va, w, h3, ys, cs, ch=0, is_est=False)
+            y_rc_top = np.frombuffer(g.rmem(y_rc_va, 36 * ys), dtype=np.uint8).reshape(36, ys)
+            c_rc_mid = np.frombuffer(g.rmem(c_rc_va + 740 * cs, 48 * cs), dtype=np.int8).reshape(48, cs)
+            ph_means = [float(np.mean(y_rc_top[ph:36:3, 32:256])) for ph in range(3)]
             band_spread = max(ph_means) - min(ph_means)
             assert band_spread < 1.0, f"3-row banding detected after est+full! phase means={ph_means}"
-            # Verify optical halation is seamless across ALL 3 phases near highlight (x=295..299)
-            rc_cr_near = float(np.mean(c_rc_full[28:36, 295:300:2]))
-            rc_cr_far  = float(np.mean(c_rc_full[28:36, 17:65:2]))
+            rc_cr_near = float(np.mean(c_rc_mid[:, 485:492:2]))
+            rc_cr_far  = float(np.mean(c_rc_mid[:, 33:129:2]))
             assert rc_cr_near > rc_cr_far + 0.25, f"Halation lost across est+full: near={rc_cr_near:.2f} vs far={rc_cr_far:.2f}"
 
             # Replay Pass 2 AND Pass 1 -> 100% bit-exact skip!
-            run_cdu_shot(y_rc_va, c_rc_va, w, hh, ys, cs, ch=0, is_est=False)
-            run_cdu_shot(y_rc_va, c_rc_va, w, 24, ys * 3, cs * 3, ch=0, is_est=False)
-            assert np.array_equal(np.frombuffer(g.rmem(y_rc_va, hh * ys), dtype=np.uint8).reshape(hh, ys), y_rc_full), \
+            run_cdu_shot(y_rc_va, c_rc_va, w, h3, ys, cs, ch=0, is_est=False)
+            run_cdu_shot(y_rc_va, c_rc_va, w, est_h3, ys * 3, cs * 3, ch=0, is_est=False)
+            assert np.array_equal(np.frombuffer(g.rmem(y_rc_va, 36 * ys), dtype=np.uint8).reshape(36, ys), y_rc_top), \
                 "Replay after est+full modified pixels!"
 
-            # (b) DRAM pool reuse on SAME (y_rc_va, c_rc_va) with k=2 estimate + full pass
-            g.wmem(y_rc_va, y_img.tobytes())
-            g.wmem(c_rc_va, c_img.tobytes())
-            run_cdu_shot(y_rc_va, c_rc_va, w, 32, ys * 2, cs * 2, ch=0, is_est=True)
-            run_cdu_shot(y_rc_va, c_rc_va, w, hh, ys, cs, ch=0, is_est=False)
-            y_k2 = np.frombuffer(g.rmem(y_rc_va, hh * ys), dtype=np.uint8).reshape(hh, ys)
-            k2_spread = abs(float(np.mean(y_k2[0:24:2, 16:128])) - float(np.mean(y_k2[1:24:2, 16:128])))
-            assert 155.0 <= float(np.mean(y_k2[0:24, 16:128])) <= 185.0 and k2_spread < 1.0, \
+            # (b) DRAM pool reuse on SAME (y_rc_va, c_rc_va) with k=2 estimate (1024x520) + full pass (1024x1030)
+            h2 = 1030
+            est_h2 = ((h2 // 2) + 7) & ~7  # 520 >= 512!
+            g.wmem(y_rc_va, np.full((h2, ys), 128, dtype=np.uint8).tobytes())
+            g.wmem(c_rc_va, np.zeros((h2, cs), dtype=np.uint8).tobytes())
+            run_cdu_shot(y_rc_va, c_rc_va, w, est_h2, ys * 2, cs * 2, ch=0, is_est=True)
+            run_cdu_shot(y_rc_va, c_rc_va, w, h2, ys, cs, ch=0, is_est=False)
+            y_k2 = np.frombuffer(g.rmem(y_rc_va, 36 * ys), dtype=np.uint8).reshape(36, ys)
+            k2_spread = abs(float(np.mean(y_k2[0:36:2, 32:256])) - float(np.mean(y_k2[1:36:2, 32:256])))
+            assert 155.0 <= float(np.mean(y_k2[:, 32:256])) <= 185.0 and k2_spread < 1.0, \
                 f"DRAM pool reuse k=2 failed! spread={k2_spread:.2f}"
 
             # (c) Dual-channel CH 0 / CH 1 burst interleave + 160x120 EXIF thumb between CH 1 Pass 1 and Pass 2!
-            ya_va, ca_va = 0x0E100000, 0x0E118000
-            yb_va, cb_va = 0x0E130000, 0x0E148000
-            yt_va, ct_va = 0x0E158000, 0x0E15E000
-            g.wmem(ya_va, y_img.tobytes()); g.wmem(ca_va, c_img.tobytes())
-            g.wmem(yb_va, y_img.tobytes()); g.wmem(cb_va, c_img.tobytes())
+            ya_va, ca_va = 0x10800000, 0x10A00000
+            yb_va, cb_va = 0x10C00000, 0x10E00000
+            yt_va, ct_va = 0x11000000, 0x11010000
+            g.wmem(ya_va, y_rc_img.tobytes()); g.wmem(ca_va, c_rc_img.tobytes())
+            g.wmem(yb_va, y_rc_img.tobytes()); g.wmem(cb_va, c_rc_img.tobytes())
             g.wmem(yt_va, np.full((120, 256), 128, dtype=np.uint8).tobytes())
             g.wmem(ct_va, np.zeros((120, 256), dtype=np.uint8).tobytes())
-            run_cdu_shot(ya_va, ca_va, w, 24, ys * 3, cs * 3, ch=0, is_est=True)
-            run_cdu_shot(yb_va, cb_va, w, 24, ys * 3, cs * 3, ch=1, is_est=True)
-            run_cdu_shot(ya_va, ca_va, w, hh, ys, cs, ch=0, is_est=False)
+            run_cdu_shot(ya_va, ca_va, w, est_h3, ys * 3, cs * 3, ch=0, is_est=True)
+            run_cdu_shot(yb_va, cb_va, w, est_h3, ys * 3, cs * 3, ch=1, is_est=True)
+            run_cdu_shot(ya_va, ca_va, w, h3, ys, cs, ch=0, is_est=False)
             run_cdu_shot(yt_va, ct_va, 160, 120, 256, 256, ch=0, is_est=False)  # EXIF thumb on CH 0!
-            run_cdu_shot(yb_va, cb_va, w, hh, ys, cs, ch=1, is_est=False)      # CH 1 Pass 2 (cache evicted -> raw slice fallback!)
-            y_ch1 = np.frombuffer(g.rmem(yb_va, hh * ys), dtype=np.uint8).reshape(hh, ys)
-            ch1_ph = [float(np.mean(y_ch1[ph:24:3, 16:128])) for ph in range(3)]
+            run_cdu_shot(yb_va, cb_va, w, h3, ys, cs, ch=1, is_est=False)      # CH 1 Pass 2 (cache evicted -> raw slice fallback!)
+            y_ch1 = np.frombuffer(g.rmem(yb_va, 36 * ys), dtype=np.uint8).reshape(36, ys)
+            ch1_ph = [float(np.mean(y_ch1[ph:36:3, 32:256])) for ph in range(3)]
             assert (max(ch1_ph) - min(ch1_ph)) < 1.0, f"Dual-CH burst CH 1 double-baked/banded! {ch1_ph}"
             print(
-                f"[PASS] 3B. Pure-JPEG Rate-Control Estimate Pass (Gray-Border Fix): "
+                f"[PASS] 3B. Pure-JPEG Rate-Control Estimate Pass (Core 8-Slot LRU): "
                 f"k=3 tight-pack spread={band_spread:.2f}, hal dCr=+{rc_cr_near - rc_cr_far:.2f}, "
                 f"pool-reuse k=2 spread={k2_spread:.2f}, CH0/CH1+thumb burst spread={max(ch1_ph)-min(ch1_ph):.2f}"
             )
@@ -340,7 +419,7 @@ def main() -> None:
             # 4. Live Photo Style Auto-Switch (0x08CC1864: V-Log 0x0A -> Standard/Like709 0x01!)
             calls_before_t4 = cdu_calls[0]
             g.wmem(0x08CC1864, b"\x01")
-            y_va2, c_va2 = 0x0E160000, 0x0E180000
+            y_va2, c_va2 = 0x11100000, 0x11200000
             y_sdr = np.full((hh, ys), 128, dtype=np.uint8)
             g.wmem(y_va2, y_sdr.tobytes())
             g.wmem(c_va2, c_img.tobytes())
@@ -351,7 +430,7 @@ def main() -> None:
             g.unbp(0x06890D3C)
             assert cdu_calls[0] == calls_before_t4 + 1
             y_sdr_out = np.frombuffer(g.rmem(y_va2, hh * ys), dtype=np.uint8).reshape(hh, ys)
-            sdr_mid = float(np.mean(y_sdr_out[4:16, 16:128]))
+            sdr_mid = float(np.mean(y_sdr_out[16:64, 32:256]))
             assert 115.0 <= sdr_mid <= 150.0, f"Auto sRGB/709 switch failed! midY={sdr_mid:.2f} (expected 115..150, not V-Log ~170)"
             print(f"[PASS] 4. Live Photo Style Auto-Switch (V-Log -> Standard/Like709): auto-rebaked sRGB/709 midY={sdr_mid:.1f} (vs V-Log {bg_y_mean:.1f})")
 
@@ -529,7 +608,7 @@ def main() -> None:
             )
 
             # Verify Automatic HEVC (.HSP 10-bit) -> JPG (CDU 8-bit) switchback with ZERO manual toggle!
-            y_va3, c_va3 = 0x0E1A0000, 0x0E1C0000
+            y_va3, c_va3 = 0x11300000, 0x11400000
             g.wmem(y_va3, np.full((hh, ys), 128, dtype=np.uint8).tobytes())
             g.wmem(c_va3, c_img.tobytes())
             struct.pack_into("<I", cdu_p, 0x04, y_va3)
@@ -539,7 +618,7 @@ def main() -> None:
             run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
             g.unbp(0x06890D3C)
             y_jpg_back = np.frombuffer(g.rmem(y_va3, hh * ys), dtype=np.uint8).reshape(hh, ys)
-            jpg_back_mid = float(np.mean(y_jpg_back[4:16, 16:128]))
+            jpg_back_mid = float(np.mean(y_jpg_back[16:64, 32:256]))
             assert 115.0 <= jpg_back_mid <= 150.0, f"Auto HEVC->JPG switchback failed! midY={jpg_back_mid:.1f}"
             g.unbp(0x078D3DD4)
             del h[0x078D3DD4]
@@ -640,7 +719,7 @@ def main() -> None:
 
             # Case D: Companion JPG Photo Style 0x11 (Standard-HLG) -> auto-detect CS:HLG in CDU & EXIF!
             g.wmem(0x08CC1864, b"\x11")  # Standard-HLG (0x11..0x1B)
-            y_va4, c_va4 = 0x0E1D0000, 0x0E1E8000
+            y_va4, c_va4 = 0x11500000, 0x11600000
             g.wmem(y_va4, np.full((hh, ys), 128, dtype=np.uint8).tobytes())
             g.wmem(c_va4, c_img.tobytes())
             struct.pack_into("<I", cdu_p, 0x04, y_va4)
@@ -779,9 +858,9 @@ def main() -> None:
             # 6B. Live ARMv7 Optical Diffusion (Black Pro-Mist 1/2) + Gold 200 Physical Halation Physics Test!
             # Active recipe is "Sunny Gold" (Gold 200 + Halation 100% + Black Pro-Mist 1/2 + Warmth +0.15, sRGB/709).
             # (a) Specular white bar on dark background: verify wide optical bloom + warm chromatic halo + stronger Gold 200 halation!
-            y_opt_va, c_opt_va = 0x0E100000, 0x0E120000
+            y_opt_va, c_opt_va = 0x11700000, 0x11800000
             y_dark = np.full((hh, ys), 32, dtype=np.uint8)
-            y_dark[24:40, 300:340] = 248  # bright specular highlight
+            y_dark[224:288, 492:532] = 248  # bright specular highlight
             g.wmem(y_opt_va, y_dark.tobytes())
             g.wmem(c_opt_va, np.zeros((hh, cs), dtype=np.uint8).tobytes())
             struct.pack_into("<I", cdu_p, 0x04, y_opt_va)
@@ -791,13 +870,13 @@ def main() -> None:
             run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
             y_bpm = np.frombuffer(g.rmem(y_opt_va, hh * ys), dtype=np.uint8).reshape(hh, ys)
             c_bpm = np.frombuffer(g.rmem(c_opt_va, hh * cs), dtype=np.int8).reshape(hh, cs)
-            y_bpm_far   = float(np.mean(y_bpm[28:36, 16:80]))
-            y_bpm_wide  = float(np.mean(y_bpm[28:36, 280:296]))
-            y_bpm_near  = float(np.mean(y_bpm[28:36, 294:300]))
-            y_bpm_core  = float(np.mean(y_bpm[28:36, 310:330]))
-            cr_bpm_far  = float(np.mean(c_bpm[28:36, 17:80:2]))
-            cr_bpm_halo = float(np.mean(c_bpm[28:36, 293:300:2]))
-            cr_bpm_near = float(np.mean(c_bpm[28:36, 295:300:2]))
+            y_bpm_far   = float(np.mean(y_bpm[240:272, 32:128]))
+            y_bpm_wide  = float(np.mean(y_bpm[240:272, 460:484]))
+            y_bpm_near  = float(np.mean(y_bpm[240:272, 484:492]))
+            y_bpm_core  = float(np.mean(y_bpm[240:272, 502:522]))
+            cr_bpm_far  = float(np.mean(c_bpm[240:272, 33:129:2]))
+            cr_bpm_halo = float(np.mean(c_bpm[240:272, 483:492:2]))
+            cr_bpm_near = float(np.mean(c_bpm[240:272, 485:492:2]))
             assert y_bpm_wide > y_bpm_far + 0.9, (
                 f"Expected Black Pro-Mist wide optical bloom tail: wideY={y_bpm_wide:.2f} vs farY={y_bpm_far:.2f}"
             )
@@ -810,7 +889,7 @@ def main() -> None:
             assert y_bpm_core > 200.0, f"Highlight core collapsed under BPM: coreY={y_bpm_core:.1f}"
 
             # (b) Uniform flat gray wall under BPM 1/2 + Halation 100%: verify energy conservation (no shift vs Diffusion OFF)!
-            y_uni_va, c_uni_va = 0x0E160000, 0x0E180000
+            y_uni_va, c_uni_va = 0x11900000, 0x11A00000
             g.wmem(y_uni_va, np.full((hh, ys), 128, dtype=np.uint8).tobytes())
             g.wmem(c_uni_va, np.zeros((hh, cs), dtype=np.uint8).tobytes())
             struct.pack_into("<I", cdu_p, 0x04, y_uni_va)
@@ -819,8 +898,8 @@ def main() -> None:
             run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
             y_uni_on = np.frombuffer(g.rmem(y_uni_va, hh * ys), dtype=np.uint8).reshape(hh, ys)
             c_uni_on = np.frombuffer(g.rmem(c_uni_va, hh * cs), dtype=np.int8).reshape(hh, cs)
-            uni_on_y = float(np.mean(y_uni_on[16:48, 64:576]))
-            uni_on_cr = float(np.mean(c_uni_on[16:48, 65:576:2]))
+            uni_on_y = float(np.mean(y_uni_on[128:384, 128:896]))
+            uni_on_cr = float(np.mean(c_uni_on[128:384, 129:896:2]))
 
             # Navigate UI to L2[5] "Diffusion" -> toggle Filter to Off (from Black Pro-Mist=2 -> 1 -> 0) & compare uniform wall!
             press_key(0x01)      # LEFT: pop "Recipe SD" back to Recipes list
@@ -835,7 +914,7 @@ def main() -> None:
             exif_off = capture_exif_desc()
             assert "Glim" not in exif_off and "BPM" not in exif_off, f"Expected Diffusion Off in EXIF, got: {exif_off!r}"
 
-            y_uni2_va, c_uni2_va = 0x0E1A0000, 0x0E1C0000
+            y_uni2_va, c_uni2_va = 0x11B00000, 0x11C00000
             g.wmem(y_uni2_va, np.full((hh, ys), 128, dtype=np.uint8).tobytes())
             g.wmem(c_uni2_va, np.zeros((hh, cs), dtype=np.uint8).tobytes())
             struct.pack_into("<I", cdu_p, 0x04, y_uni2_va)
@@ -844,18 +923,18 @@ def main() -> None:
             run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
             y_uni_off = np.frombuffer(g.rmem(y_uni2_va, hh * ys), dtype=np.uint8).reshape(hh, ys)
             c_uni_off = np.frombuffer(g.rmem(c_uni2_va, hh * cs), dtype=np.int8).reshape(hh, cs)
-            uni_off_y = float(np.mean(y_uni_off[16:48, 64:576]))
-            uni_off_cr = float(np.mean(c_uni_off[16:48, 65:576:2]))
+            uni_off_y = float(np.mean(y_uni_off[128:384, 128:896]))
+            uni_off_cr = float(np.mean(c_uni_off[128:384, 129:896:2]))
             assert abs(uni_on_y - uni_off_y) < 0.8 and abs(uni_on_cr - uni_off_cr) < 0.8, (
                 f"Uniform wall energy conservation failed! ON=({uni_on_y:.2f},{uni_on_cr:.2f}) vs OFF=({uni_off_y:.2f},{uni_off_cr:.2f})"
             )
 
             # (a2) Apples-to-apples V-Log specular comparison (Diffusion OFF, same Y=128 bg / Y=250 bar as Test 2 Portra 400!):
-            # Verify Gold 200 (hal_rgb=[0.08,0.02,0]) produces > 2.5x stronger near-edge red halation than Portra 400 ([0.015,0.005,0])!
+            # Verify Gold 200 (hal_rgb=[0.08,0.02,0]) produces > 2.0x stronger near-edge red halation than Portra 400 ([0.015,0.005,0])!
             g.wmem(0x08CC1864, b"\x0A")  # Photo Style = V-Log
-            y_vg_va, c_vg_va = 0x0E1D0000, 0x0E1E8000
+            y_vg_va, c_vg_va = 0x11D00000, 0x11E00000
             y_vlog_bar = np.full((hh, ys), 128, dtype=np.uint8)
-            y_vlog_bar[24:40, 300:340] = 250
+            y_vlog_bar[224:288, 492:532] = 250
             g.wmem(y_vg_va, y_vlog_bar.tobytes())
             g.wmem(c_vg_va, np.zeros((hh, cs), dtype=np.uint8).tobytes())
             struct.pack_into("<I", cdu_p, 0x04, y_vg_va)
@@ -864,7 +943,7 @@ def main() -> None:
             run_thumb(g, 0x06890D38, 0x0A002FF0, {0x06890D3C}, h, r0=p_va)
             g.unbp(0x06890D3C)
             c_vg_out = np.frombuffer(g.rmem(c_vg_va, hh * cs), dtype=np.int8).reshape(hh, cs)
-            gold_vlog_dcr = float(np.mean(c_vg_out[28:36, 295:300:2])) - float(np.mean(c_vg_out[28:36, 17:65:2]))
+            gold_vlog_dcr = float(np.mean(c_vg_out[240:272, 485:492:2])) - float(np.mean(c_vg_out[240:272, 33:129:2]))
             assert gold_vlog_dcr > p400_dcr * 2.0, (
                 f"Expected V-Log Gold 200 halation > 2.0x Portra 400: gold={gold_vlog_dcr:.2f} vs p400={p400_dcr:.2f}"
             )
@@ -956,13 +1035,14 @@ def main() -> None:
             assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (1, 1, 1)
             g.wmem(0x08CC1864, b"\x00")
 
-            # 8C. Playback mode (0x08AA0CA7 == 2) MUST pass stock (0,0,0) through untouched (zero double-LUT!)
+            # 8C. Playback mode (0x08AA0CA7 == 2) MUST suppress stock V-Log View Assist (1,1,1)->(0,0,0) & restore slot1!
             g.wmem(0x08AA0CA7, b"\x02")
             g.bp(VA_LV_APPLY_CALL + 4)
-            run_thumb(g, VA_LV_APPLY_CALL, 0x0A002FF0, {VA_LV_APPLY_CALL + 4}, h, r0=0, r1=0, r2=0)
+            run_thumb(g, VA_LV_APPLY_CALL, 0x0A002FF0, {VA_LV_APPLY_CALL + 4}, h, r0=1, r1=1, r2=1)
             g.unbp(VA_LV_APPLY_CALL + 4)
             assert len(lv_calls) == 4
             assert (lv_calls[-1]["slot"], lv_calls[-1]["lcd"], lv_calls[-1]["hdmi"]) == (0, 0, 0), f"8C Playback leaked: {lv_calls[-1]}"
+            assert lv_calls[-1]["slot1_ptr"] == STOCK_SLOT1_PTR, "8C Playback did not restore stock slot1_ptr!"
             g.wmem(0x08AA0CA7, b"\x01")
             run_thumb(g, VA_LV_UPDATE_ALL, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert len(lv_calls) == 5
@@ -1135,13 +1215,13 @@ def main() -> None:
                 "Standard=AmberBadge, HLG=InfoBadge, V-Log=Hidden, Playback=Hidden"
             )
 
-            # Clean final shutdown (also exercises spktr_on_deinit -> slot1 restore + all 9 hooks restored!)
+            # Clean final shutdown (also exercises spktr_on_deinit -> slot1 restore + all 12 hooks restored!)
             run_thumb(g, shutdown_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert struct.unpack("<I", g.rmem(0x08A9D47C + 4, 4))[0] == STOCK_SLOT1_PTR, "deinit did not restore slot1_ptr!"
             for va, exp_b in stock_sites.items():
                 assert g.rmem(va, 4) == exp_b, f"Final hook restore failed @ 0x{va:08X}!"
             print(
-                f"[PASS] 7+9. Warm Reboot KV Persistence (\"{exif_reboot}\") + spktr_on_deinit + all 9 hooks cleanly restored!"
+                f"[PASS] 7+9. Warm Reboot KV Persistence (\"{exif_reboot}\") + spktr_on_deinit + all 12 hooks cleanly restored!"
             )
 
     print(f"\n[PASS] ALL SPEKTRAFILM QEMU CORTEX-A7 LIVE TESTS PASSED in {time.perf_counter() - t0:.2f}s!")

@@ -320,6 +320,8 @@ def build_list_txt(
         if low not in emitted:
             if low == "lidareye.s5p":
                 lines.append("# Unstable test build (not yet real-hardware verified):")
+            elif low == "spktr.s5p":
+                lines.append("# Beta plugin (mutually exclusive with lut17.s5p; requires A:\\SPK\\):")
             lines.append(f"# {p}")
             emitted.add(low)
 

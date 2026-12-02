@@ -2,6 +2,9 @@
 #define SPKTR_MATH_H
 
 #include <stdint.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 /* ============================================================================
  * Zero-Dependency Freestanding Float32 Math for ARMv7 Cortex-A7 VFPv4 + Host
@@ -221,5 +224,113 @@ static inline float spk_atan2f(float y, float x) {
     if (y < 0.0f) a = -a;
     return a;
 }
+
+#ifdef __ARM_NEON
+/* ============================================================================
+ * 4-Lane ARMv7 NEONv2 / VFPv4 Float32 Math Primitives
+ * Exact polynomial parity with scalar spk_exp2f / spk_log2f / spk_sqrtf (< 3e-7 err)
+ * ============================================================================ */
+
+static inline float32x4_t spk_exp2q_f32(float32x4_t x) {
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const float32x4_t lo   = vdupq_n_f32(-126.0f);
+    const float32x4_t hi   = vdupq_n_f32(126.0f);
+    uint32x4_t gt_lo = vcgtq_f32(x, lo);
+    float32x4_t xc   = vmaxq_f32(vminq_f32(x, hi), lo);
+    float32x4_t half = vbslq_f32(vcgeq_f32(xc, zero), vdupq_n_f32(0.5f), vdupq_n_f32(-0.5f));
+    int32x4_t   k    = vcvtq_s32_f32(vaddq_f32(xc, half));
+    float32x4_t f    = vsubq_f32(xc, vcvtq_f32_s32(k));
+    float32x4_t p    = vdupq_n_f32(0.00133335581f);
+    p = vmlaq_f32(vdupq_n_f32(0.00961812911f), p, f);
+    p = vmlaq_f32(vdupq_n_f32(0.05550410866f), p, f);
+    p = vmlaq_f32(vdupq_n_f32(0.24022650696f), p, f);
+    p = vmlaq_f32(vdupq_n_f32(0.69314718056f), p, f);
+    p = vmlaq_f32(vdupq_n_f32(1.0f),           p, f);
+    float32x4_t scale = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(k, vdupq_n_s32(127)), 23));
+    return vbslq_f32(gt_lo, vmulq_f32(p, scale), zero);
+}
+
+static inline float32x4_t spk_expq_f32(float32x4_t x) {
+    return spk_exp2q_f32(vmulq_n_f32(x, 1.4426950409f));
+}
+
+static inline float32x4_t spk_log2q_f32(float32x4_t x) {
+    const float32x4_t eps = vdupq_n_f32(1e-30f);
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    uint32x4_t  gt  = vcgtq_f32(x, eps);
+    float32x4_t xc  = vmaxq_f32(x, eps);
+    uint32x4_t  u   = vreinterpretq_u32_f32(xc);
+    int32x4_t   e   = vsubq_s32(vreinterpretq_s32_u32(vshrq_n_u32(u, 23)), vdupq_n_s32(127));
+    float32x4_t m   = vreinterpretq_f32_u32(vorrq_u32(vandq_u32(u, vdupq_n_u32(0x007FFFFFu)),
+                                                      vdupq_n_u32(0x3F800000u)));
+    uint32x4_t  hi  = vcgtq_f32(m, vdupq_n_f32(1.41421356f));
+    m = vbslq_f32(hi, vmulq_n_f32(m, 0.5f), m);
+    e = vsubq_s32(e, vreinterpretq_s32_u32(hi));
+
+    /* Division-free degree-7 minimax polynomial for log2(1 + f) on [sqrt(0.5)-1, sqrt(2)-1] (<1.3e-6 err) */
+    float32x4_t f = vsubq_f32(m, one);
+    float32x4_t p = vdupq_n_f32(0.170016040f);
+    p = vmlaq_f32(vdupq_n_f32(-0.266265088f), p, f);
+    p = vmlaq_f32(vdupq_n_f32( 0.295109911f), p, f);
+    p = vmlaq_f32(vdupq_n_f32(-0.359656432f), p, f);
+    p = vmlaq_f32(vdupq_n_f32( 0.480676136f), p, f);
+    p = vmlaq_f32(vdupq_n_f32(-0.721358136f), p, f);
+    p = vmlaq_f32(vdupq_n_f32( 1.442696047f), p, f);
+    float32x4_t res = vmlaq_f32(vcvtq_f32_s32(e), f, p);
+    return vbslq_f32(gt, res, vdupq_n_f32(-100.0f));
+}
+
+static inline float32x4_t spk_sqrtq_f32(float32x4_t x) {
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    uint32x4_t  nz = vcgtq_f32(x, vdupq_n_f32(1e-30f));
+    float32x4_t xc = vmaxq_f32(x, vdupq_n_f32(1e-30f));
+    float32x4_t r  = vrsqrteq_f32(xc);
+    r = vmulq_f32(r, vrsqrtsq_f32(vmulq_f32(xc, r), r));
+    r = vmulq_f32(r, vrsqrtsq_f32(vmulq_f32(xc, r), r));
+    return vbslq_f32(nz, vmulq_f32(xc, r), zero);
+}
+
+/* 4-lane V-Log OETF -> [0..255] float32 (exact match to spk_encode_vlog(lin) * 255.0f) */
+static inline float32x4_t spk_encode_vlog_q_u8f(float32x4_t lin) {
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const float32x4_t one  = vdupq_n_f32(1.0f);
+    const float32x4_t c125 = vdupq_n_f32(0.125f);
+    float32x4_t lin_pos = vmaxq_f32(lin, zero);
+    float32x4_t v_toe   = vmlaq_n_f32(c125, lin_pos, 5.6f);
+    /* 0.241514 * log10(2) = 0.0727029584f */
+    float32x4_t v_log   = vmlaq_n_f32(vdupq_n_f32(0.598206f),
+                                      spk_log2q_f32(vaddq_f32(lin_pos, vdupq_n_f32(0.00873f))),
+                                      0.0727029584f);
+    v_log = vminq_f32(vmaxq_f32(v_log, zero), one);
+    uint32x4_t is_toe = vcltq_f32(lin_pos, vdupq_n_f32(0.01f));
+    return vmulq_n_f32(vbslq_f32(is_toe, v_toe, v_log), 255.0f);
+}
+
+/* 4-lane BT.2100 HLG OETF -> [0..scale] float32 (scale = 255.0f or 1023.0f)
+ * Fast-skips sqrt or log2 when all 4 lanes fall on the same side of e = 1/12! */
+static inline float32x4_t spk_encode_hlg_q_f32(float32x4_t lin_sdr, float scale) {
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const float32x4_t one  = vdupq_n_f32(1.0f);
+    float32x4_t e = vminq_f32(vmaxq_f32(vmulq_n_f32(lin_sdr, 1.0f / 3.775f), zero), one);
+    uint32x4_t is_lo = vcleq_f32(e, vdupq_n_f32(1.0f / 12.0f));
+    uint64_t any_lo = vget_lane_u64(vreinterpret_u64_u32(vorr_u32(vget_low_u32(is_lo), vget_high_u32(is_lo))), 0);
+    if (__builtin_expect(any_lo == 0ULL, 1)) {
+        /* All 4 pixels in log segment (midtones/highlights ~80% of frame) */
+        float32x4_t arg = vsubq_f32(vmulq_n_f32(e, 12.0f), vdupq_n_f32(0.28466892f));
+        float32x4_t v_hi = vmlaq_n_f32(vdupq_n_f32(0.55991073f), spk_log2q_f32(arg), 0.1239574208f);
+        return vmulq_n_f32(v_hi, scale);
+    }
+    uint64_t all_lo = vget_lane_u64(vreinterpret_u64_u32(vand_u32(vget_low_u32(is_lo), vget_high_u32(is_lo))), 0);
+    if (all_lo == 0xFFFFFFFFFFFFFFFFULL) {
+        /* All 4 pixels in sqrt shadow segment */
+        return vmulq_n_f32(spk_sqrtq_f32(vmulq_n_f32(e, 3.0f)), scale);
+    }
+    float32x4_t v_lo = spk_sqrtq_f32(vmulq_n_f32(e, 3.0f));
+    float32x4_t arg  = vmaxq_f32(vsubq_f32(vmulq_n_f32(e, 12.0f), vdupq_n_f32(0.28466892f)),
+                                 vdupq_n_f32(1e-6f));
+    float32x4_t v_hi = vmlaq_n_f32(vdupq_n_f32(0.55991073f), spk_log2q_f32(arg), 0.1239574208f);
+    return vmulq_n_f32(vbslq_f32(is_lo, v_lo, v_hi), scale);
+}
+#endif /* __ARM_NEON */
 
 #endif /* SPKTR_MATH_H */

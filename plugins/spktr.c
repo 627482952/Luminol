@@ -1,8 +1,9 @@
 /* S5_ALLOW_NEON */
 /* SpektraFilm In-Camera Real-Time 81-Wavelength Spectral Film Engine (spktr.s5p)
  *
+ * [BETA BUILD — Beta 测试版]
  * Independent relocatable DC-S5 DevKit plugin (FAT32 8.3: spktr.s5p, mutually exclusive
- * with lut17.s5p in A:\MODS\LIST.TXT).
+ * with lut17.s5p in A:\MODS\LIST.TXT; requires v2 SD asset pack in A:\SPK\).
  *
  * Features:
  *   1. True in-camera 81-wavelength physical film + enlarger + print + scanner simulation
@@ -23,6 +24,9 @@
 #include "s5_plugin_abi.h"
 #include "s5_prof.h"
 #include "common/s5_photo_cdu.h"
+#include "common/s5_lv_lut.h"
+#include "common/s5_smp_pool.h"
+#include <stddef.h>
 #include <arm_neon.h>
 
 #include "spktr_inc/spktr_fmt.h"
@@ -32,15 +36,8 @@
 #include "spktr_inc/spktr_hsp10.h"
 #include "spktr_inc/spktr_recipe.h"
 
-/* Verified Panasonic DC-S5 (MC801 V2.9) Hook & Hardware Register Addresses */
-#define VA_CDU_ENC_CALL_A      0x0677A6E6u /* BL 0x068243C0 */
-#define VA_CDU_ENC_CALL_B      0x06890D38u /* BL 0x068243C0 */
-#define VA_LV_HLG_GATE_CALL    0x066AE702u /* BL 0x066A2034 (Live View HLG gate inside 0x066AE6EC) */
-#define VA_LV_STYLE_GATE_CALL  0x066AE7C4u /* BL 0x066A07F4 (Live View V-Log style gate inside 0x066AE6EC) */
-#define VA_LV_LUT_APPLY_CALL   0x066AE7DCu /* BL 0x066AE6BC (Sole lv_lut_apply callsite inside 0x066AE6EC) */
-#define FN_LV_LUT_APPLY        0x066AE6BDu /* Thumb |1 */
-
-/* Verified 07_postboot3.bin (Cached Low-VA 0x07707000) EXIF IFD0 Writer Hook */
+/* Verified 07_postboot3.bin (Cached Low-VA 0x07707000) EXIF ImageDescription (0x010E) Hook
+ * (CDU A/B, Still-DAG Kahn serialization, 8-slot LRU, and EXIF Software 0x0131 are owned by Core!) */
 #define VA_EXIF_IFD_WRITE      0x078B061Eu /* push {r3-r7,lr}; mov r4,r0; ldr r0,[r0,#4]; mov r5,r1 */
 #define EXIF_IFD_WRITE_SIG0    0x4604B5F8u /* f8 b5 04 46 */
 #define EXIF_IFD_WRITE_SIG1    0x460D6840u /* 40 68 0d 46 */
@@ -48,36 +45,14 @@
 #define EXIF_JPEG_IFD0_CNT     19u
 #define EXIF_TAG_IMAGE_DESC    0x010Eu     /* Standard TIFF/EXIF ImageDescription (ASCII) */
 
-#define ADDR_PHOTO_STYLE       0x08CC1864u
-#define ADDR_LUT_SLOT_PTRS     0x08A9D47Cu
-#define ADDR_LUT_FORCE_DIRTY   0x08A9D471u
-#define ADDR_LV_DISP_MODE      0x08AA0CA7u /* 0x08AA0C90 + 0x17: 2 = Playback, !=2 = Live View/Rec */
-#define ADDR_LCD_LUT_DIRTY     0x08AA0CB6u /* 0x08AA0C90 + 0x26: LCD VA dirty flag */
-#define ADDR_HDMI_LUT_DIRTY    0x08AA0CB9u /* 0x08AA0C90 + 0x29: HDMI VA dirty flag */
-#define ADDR_LV_SUPPRESS       0x08AA45B5u /* 0x08AA45A4 + 0x11: read by 0x066B40B6; !=0 skips AVIO_ViewAssistSet */
-
-/* Verified 3-Core SMP uITRON RTOS primitives (03_program.bin) */
-#define ADDR_RTOS_MAX_TID      0x08AA7FD4u
-#define ADDR_RTOS_TCB_TBL      0x08E15798u
-#define FN_CRE_TSK             0x063BF4ADu
-#define FN_SET_TSK_AFFINITY    0x06479F67u
-#define FN_STA_TSK             0x0647ED1Du
-#define FN_WUP_TSK             0x0674E755u
-#define FN_TSLP_TSK            0x066F2485u
-#define FN_GET_PRI             0x0675B789u
-#define FN_TER_TSK             0x0658E419u /* int32_t ter_tsk(int32_t tid) — fallback shutdown */
-
 #define FOURCC_SPKR            0x524B5053u /* "SPKR" */
-#define SPK_BEEF9_WORDS        1472u       /* 2,944 B (32B aligned) */
+#define SPK_BEEF9_WORDS        S5_LV_BEEF9_WORDS
 #define SPK_YCBCR17_NODES      (17u * 17u * 17u)
 #define SPK_YCBCR33_NODES      (33u * 33u * 33u)
 
-typedef uint32_t (*cdu_enc_fn)(void *param);
-typedef int      (*hsp_enc_fn)(void *this_obj, void *param);
-typedef int      (*hsp_conv_fn)(void *conv_cfg, void *buf_desc, void *out_desc);
-typedef int      (*hsp_send_fn)(void *param, void *res, void *cb);
-typedef int      (*lv_style_fn)(uint32_t style);
-typedef void     (*lv_lut_apply_fn)(uint32_t slot, uint32_t lcd_en, uint32_t hdmi_en);
+typedef int (*hsp_enc_fn)(void *this_obj, void *param);
+typedef int (*hsp_conv_fn)(void *conv_cfg, void *buf_desc, void *out_desc);
+typedef int (*hsp_send_fn)(void *param, void *res, void *cb);
 
 /* 07_postboot3.bin TIFF / EXIF IFD writer ABI (verified @ 0x078B061E & 0x078B0588) */
 typedef struct {
@@ -119,23 +94,6 @@ typedef struct {
 } S5IfdWriterState;
 
 typedef void (*exif_ifd_write_fn)(S5IfdWriterState *state, uint32_t *out_end_off);
-
-typedef struct {
-    uint32_t tskatr;
-    uint32_t exinf;
-    void    *task;
-    uint32_t itskpri;
-    uint32_t stksz;
-    void    *stk;
-} S5Ctsk;
-
-typedef int32_t (*rtos_cre_tsk_fn)(int32_t tid, const S5Ctsk *pk_ctsk);
-typedef int32_t (*rtos_set_aff_fn)(int32_t tid, uint32_t cpu_mask);
-typedef int32_t (*rtos_sta_tsk_fn)(int32_t tid, uint32_t stacd);
-typedef int32_t (*rtos_wup_tsk_fn)(int32_t tid);
-typedef int32_t (*rtos_tslp_tsk_fn)(int32_t tmout_ms);
-typedef int32_t (*rtos_get_pri_fn)(int32_t tid, uint32_t *p_pri);
-typedef int32_t (*rtos_ter_tsk_fn)(int32_t tid);
 
 /* Persistent user configuration (stored in A/B KV blob "cfg", clean v2 SPK6 schema) */
 #define SPK_CFG_MAGIC    0x364B5053u /* "SPK6" (Full upstream spektrafilm physical parity) */
@@ -194,11 +152,6 @@ enum {
 };
 
 typedef struct {
-    volatile uint32_t running;
-    volatile uint32_t shutdown;
-    volatile uint32_t alive_mask;
-    volatile uint32_t active_mask;
-    volatile uint32_t next_idx;
     uint32_t          kind;
     /* Bake job fields */
     uint32_t          bake_grid;
@@ -241,20 +194,19 @@ typedef struct {
 
 static const S5CoreApi *s_api           = 0;
 static S5KvHandle       s_kv            = S5_KV_INVALID_HANDLE;
+static S5PhotoHandle    s_photo_h       = S5_PHOTO_INVALID_HANDLE;
 static S5UiHandle       s_vlog_hud      = S5_UI_INVALID_HANDLE;
-static cdu_enc_fn       s_orig_cdu_a    = 0;
-static cdu_enc_fn       s_orig_cdu_b    = 0;
-static lv_style_fn      s_orig_lv_hlg   = 0;
-static lv_style_fn      s_orig_lv_gate  = 0;
-static lv_lut_apply_fn  s_orig_lv_apply = 0;
+static s5_lv_style_fn   s_orig_lv_hlg   = 0;
+static s5_lv_style_fn   s_orig_lv_gate  = 0;
+static s5_lv_apply_fn   s_orig_lv_apply = 0;
 static exif_ifd_write_fn s_orig_ifd_wr  = 0;
 static S5HookId         s_exif_hook_id  = -1;
 static volatile uint32_t s_exif_lock    = 0u;
-static volatile uint32_t s_cdu_busy     = 0u;
 static volatile uint32_t s_hsp_busy     = 0u;
 static uint32_t         s_exif_hits     = 0u;
 static S5ExifTagDesc    s_ifd0_tbl[EXIF_JPEG_IFD0_CNT + 1u];
 static char             s_exif_desc[224];
+static char             s_exif_sw_tmp[S5_PHOTO_EXIF_NOTE_MAX];
 
 /* 05_postboot1 + 07_postboot3 10-bit HLG Photo (.HSP / HEVC Main10) hooks & probe state */
 static hsp_enc_fn         s_orig_hsp_enc     = 0;
@@ -297,20 +249,24 @@ typedef struct __attribute__((aligned(64))) {
     SpkFilmFile  film        __attribute__((aligned(64)));
     SpkPrintFile print       __attribute__((aligned(64)));
     SpkBakeCtx   ctx         __attribute__((aligned(64)));
-    /* Active baked Direct-YCbCr LUT tables (~148.7 KB) */
+    /* Active baked Direct-YCbCr LUT tables (~179.6 KB; lut_y holds 17^3 or 33^3 compact Y!) */
     uint32_t     lut_ycbcr[SPK_YCBCR33_NODES] __attribute__((aligned(64)));
-    uint8_t      lut17_y[SPK_YCBCR17_NODES]   __attribute__((aligned(64)));
+    uint8_t      lut_y[SPK_YCBCR33_NODES]     __attribute__((aligned(64)));
     /* Fast 1D Linear Transfer-Function LUTs (~7.1 KB) */
     float        opt_dec_u8[256]                  __attribute__((aligned(64)));
     float        opt_enc_srgb[513]                __attribute__((aligned(64)));
     float        opt_dec_u10[1024]                __attribute__((aligned(64)));
     uint8_t      opt_tf_cs;                       /* Cached CS for opt_dec_u8 (0xFF=uninit) */
     uint8_t      opt_tf_pad[63];
-    /* 3-Core Lock-Free Linear Irradiance Optical Planes (420x280x3 x3 = ~4.04 MiB) */
-    float        opt_line[3][SPK_OPT_MAX_DIM]     __attribute__((aligned(64)));
+    /* 3-Core Lock-Free Linear Irradiance Optical Planes (420x280x3 x3 = ~4.05 MiB) */
+    float        opt_line[3][SPK_OPT_MAX_DIM * 4u] __attribute__((aligned(64)));
     float        opt_src[3][SPK_OPT_MAX_PIX]      __attribute__((aligned(64)));
     float        opt_acc[3][SPK_OPT_MAX_PIX]      __attribute__((aligned(64)));
     float        opt_tmp[3][SPK_OPT_MAX_PIX]      __attribute__((aligned(64)));
+    /* 3-Core Lock-Free 3-Row Grain Hash Ring Buffers (~109 KB total) */
+    SpkGrainRing  grain_ring[3]                   __attribute__((aligned(64)));
+    /* 3-Core Lock-Free NEON Optics & HSP10 Scratchpads (~2.2 KB total; protects 2 KiB CDU stack!) */
+    SpkOptScratch opt_scratch[3]                  __attribute__((aligned(64)));
 } SpkHeapBuf;
 
 static SpkHeapBuf *s_hb = 0;
@@ -320,7 +276,7 @@ static SpkHeapBuf *s_hb = 0;
 #define s_print        (s_hb->print)
 #define s_ctx          (s_hb->ctx)
 #define s_lut_ycbcr    (s_hb->lut_ycbcr)
-#define s_lut17_y      (s_hb->lut17_y)
+#define s_lut_y        (s_hb->lut_y)
 #define s_opt_dec_u8   (s_hb->opt_dec_u8)
 #define s_opt_enc_srgb (s_hb->opt_enc_srgb)
 #define s_opt_dec_u10  (s_hb->opt_dec_u10)
@@ -328,40 +284,36 @@ static SpkHeapBuf *s_hb = 0;
 #define s_opt_src      (s_hb->opt_src)
 #define s_opt_acc      (s_hb->opt_acc)
 #define s_opt_tmp      (s_hb->opt_tmp)
+#define s_grain_ring   (s_hb->grain_ring)
+#define s_opt_scratch  (s_hb->opt_scratch)
 
 /* Live View 9^3 0xBEEF hardware LUT stays in static RWX Arena (2.9 KB, 32B aligned) */
 static uint16_t         s_beef9[SPK_BEEF9_WORDS]      __attribute__((aligned(32)));
+static S5LvLutState     s_lv;
 
-/* 3-Core SMP worker stacks (4 KB) & job control */
-static uint8_t          s_w_stk[2][2048] __attribute__((aligned(8)));
-static SpkSmpJob        s_job            __attribute__((aligned(32)));
+/* 3-Core SMP worker pool (common/s5_smp_pool.h V2 pri=222 clean-exit, 4 KiB stacks per worker) */
+static uint32_t         s_w_stk[2][1024] __attribute__((aligned(64)));
+static S5SmpPool        s_smp           __attribute__((aligned(64)));
+static SpkSmpJob        s_job           __attribute__((aligned(32)));
 
 /* Runtime & UI state */
 static SpkUserCfg       s_cfg;
 static uint8_t          s_core_ok            = 0u;
 static uint8_t          s_ready              = 0u;
 static uint8_t          s_beef_ready         = 0u;
-static uint8_t          s_lv_applied         = 0u;
-static uint8_t          s_lv_pending_dirty   = 0u;
-static uint8_t          s_lv_pending_disable = 0u;
-static uint8_t          s_lv_boot_sync       = 1u;
-static uint8_t          s_active_grid        = 17u;
+static uint8_t          s_active_grid        = 33u;
 static uint8_t          s_baked_cs           = 0xFFu; /* Effective engine CS (0=V-Log, 1=sRGB/709, 2=HLG) */
 static uint8_t          s_lut_fmt            = 0u;    /* 0=8-bit sRGB/JPG, 1=10-bit HLG-SDR, 2=10-bit HLG-HDR */
 static uint8_t          s_last_pipe          = 0u;    /* 0=None, 1=JPG(CDU), 2=HSP10(HEVC) */
 static uint8_t          s_loaded_drv         = 0u;
 static int32_t          s_loaded_film        = -1;
 static int32_t          s_loaded_prnt        = -1;
-static uint32_t         s_saved_slot1        = 0u;
-static uint32_t         s_lv_apply_hits      = 0u;
-static uint32_t         s_lv_defer_hits      = 0u;
 static uint32_t         s_last_bake_ms       = 0u;
-static uint32_t         s_last_cdu_ms       = 0u;
-static uint32_t         s_cdu_hits          = 0u;
-static uint32_t         s_cfg_gen           = 1u;
-static S5CduLock        s_cdu_lock;
-static S5CduTracker     s_cdu_tracker;
-static S5CduPlan        s_cdu_plan;
+static uint32_t         s_last_cdu_ms        = 0u;
+static uint32_t         s_cdu_hits           = 0u;
+static uint32_t         s_cfg_gen            = 1u;
+/* Serializes shared s_hb/s_smp between Core Photo Pipeline (CDU) and 10-bit .HSP encoder */
+static S5CduLock        s_render_lock;
 /* Pass-1 -> Pass-2 optical field cache (avoids mixing graded/ungraded rows on Pass 2!) */
 static uint32_t         s_opt_cache_y_va    = 0u;
 static uint32_t         s_opt_cache_c_va    = 0u;
@@ -370,10 +322,6 @@ static uint32_t         s_opt_cache_cfg_gen = 0u;
 static uint32_t         s_opt_cache_seed    = 0u;
 static SpkOptPlan       s_opt_cache_plan;
 static uint8_t          s_opt_cache_valid   = 0u;
-
-static uint8_t          s_smp_state   = 0u; /* 0=uninit, 1=ready, 2=single-core */
-static uint8_t          s_smp_workers = 0u;
-static int32_t          s_w_tid[2]    = { 0, 0 };
 
 /* ============================================================================
  * Small Zero-Dependency Helpers
@@ -557,183 +505,40 @@ static const uint16_t BEEF9_SLOT_OFF[729] = {
 };
 
 /* ============================================================================
- * Live View ISP 3D-LUT Hardware Sync (Hardened on DC-S5 V2.9 0x066AE6EC)
- *
- * Verified DC-S5 V2.9 (03_program.bin) Live View LUT Pipeline:
- *   1. Changing ANY camera parameter (ISO, shutter, aperture, WB, photo style, mode dial)
- *      invokes 0x0645CED6 -> 0x0645A9B2 (master settings rebuilder), resetting runtime RAM
- *      0x08CC576A/B/C to 0 from NVRAM, then calls 0x064526BA -> 0x066AE6EC (lv_lut_update_all).
- *   2. 0x066AE6EC handles 100% of Live View / Playback LUT updates:
- *        - [0x08AA0CA7] == 2 -> Playback path (left untouched so baked JPEGs aren't double-LUTed!)
- *        - BL 0x066AE702 (is_hlg_style)  -> hooked so HLG styles do not bypass SpektraFilm preview
- *        - BL 0x066AE7C4 (is_vlog_style) -> hooked so all Photo Styles reach lv_lut_apply
- *        - BL 0x066AE7DC (lv_lut_apply)  -> hooked so Live View ALWAYS passes (1, 1, 1) when enabled,
- *          surviving ISO/parameter resyncs without polluting NVRAM/0x08CC576A/B/C!
- *   3. Inside lv_lut_apply -> 0x066AE540/0x066AE4FE, if [0x08AA45B5] != 0 (e.g. menu open),
- *      AVIO_ViewAssistSet is silently skipped. We defer both enable (s_lv_pending_dirty) AND
- *      disable (s_lv_pending_disable) cleanly without leaving ADDR_LUT_FORCE_DIRTY stuck at 1!
- *   4. On disable, we NEVER pre-zero ADDR_LCD_VA_TYPE / ADDR_HDMI_VA_TYPE before calling
- *      lv_lut_apply(0, 0, 0), otherwise avio_plane_log_change (0x067BE050) early-returns
- *      without disabling the hardware 3D-LUT!
+ * Live View ISP 3D-LUT Hardware Sync & Playback AVIO Guard (common/s5_lv_lut.h)
  * ============================================================================ */
 
 static int lv_lut_should_enable(void) {
     return s_cfg.enabled && s_cfg.lv_sync && s_ready && s_beef_ready &&
-           s_beef9[0] == 0xBEEFu && s_beef9[1] == 1u;
-}
-
-static void lv_bind_slot1_beef(void) {
-    volatile uint32_t *slot_ptrs = (volatile uint32_t *)(uintptr_t)ADDR_LUT_SLOT_PTRS;
-    uint32_t beef_addr = (uint32_t)(uintptr_t)&s_beef9[0];
-    if (s_api && s_api->dcache_clean)
-        s_api->dcache_clean(beef_addr, SPK_BEEF9_WORDS * 2u);
-    if (slot_ptrs[1] != beef_addr && slot_ptrs[1] != 0u)
-        s_saved_slot1 = slot_ptrs[1];
-    slot_ptrs[1] = beef_addr;
-}
-
-static void lv_restore_slot1(void) {
-    volatile uint32_t *slot_ptrs = (volatile uint32_t *)(uintptr_t)ADDR_LUT_SLOT_PTRS;
-    uint32_t beef_addr = (uint32_t)(uintptr_t)&s_beef9[0];
-    if (slot_ptrs[1] == beef_addr && s_saved_slot1 != 0u)
-        slot_ptrs[1] = s_saved_slot1;
-}
-
-static void lv_mark_hw_force_dirty(void) {
-    volatile uint8_t *dirty = (volatile uint8_t *)(uintptr_t)ADDR_LUT_FORCE_DIRTY;
-    dirty[0] = 1u;
-    dirty[1] = 1u;
-    *(volatile uint8_t *)(uintptr_t)ADDR_LCD_LUT_DIRTY  = 1u;
-    *(volatile uint8_t *)(uintptr_t)ADDR_HDMI_LUT_DIRTY = 1u;
+           s5_lv_lut_beef_valid(&s_lv);
 }
 
 static void sync_liveview_isp(void) {
-    volatile uint32_t *slot_ptrs = (volatile uint32_t *)(uintptr_t)ADDR_LUT_SLOT_PTRS;
-    uint32_t beef_addr  = (uint32_t)(uintptr_t)&s_beef9[0];
-    uint8_t  disp_mode  = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_DISP_MODE;
-    uint8_t  suppressed = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_SUPPRESS;
-
-    if (!lv_lut_should_enable()) {
-        int was_active = (s_lv_applied != 0u) || (slot_ptrs[1] == beef_addr);
-        lv_restore_slot1();
-        s_lv_applied = 0u;
-        s_lv_pending_dirty = 0u;
-        if (was_active) {
-            if (disp_mode != 2u && suppressed == 0u) {
-                s_lv_pending_disable = 0u;
-                lv_mark_hw_force_dirty();
-                ((lv_lut_apply_fn)(uintptr_t)FN_LV_LUT_APPLY)(0u, 0u, 0u);
-            } else {
-                s_lv_pending_disable = 1u;
-                *(volatile uint8_t *)(uintptr_t)ADDR_LCD_LUT_DIRTY  = 1u;
-                *(volatile uint8_t *)(uintptr_t)ADDR_HDMI_LUT_DIRTY = 1u;
-                s_lv_defer_hits++;
-            }
-        }
-        return;
-    }
-
-    lv_bind_slot1_beef();
-    s_lv_applied = 1u;
-    s_lv_pending_disable = 0u;
-
-    if (disp_mode != 2u && suppressed == 0u) {
-        lv_mark_hw_force_dirty();
-        s_lv_pending_dirty = 0u;
-        ((lv_lut_apply_fn)(uintptr_t)FN_LV_LUT_APPLY)(1u, 1u, 1u);
-    } else {
-        /* Deferred until suppression clears or Playback returns to Live View (0x066AE6EC) */
-        s_lv_pending_dirty = 1u;
-        *(volatile uint8_t *)(uintptr_t)ADDR_LCD_LUT_DIRTY  = 1u;
-        *(volatile uint8_t *)(uintptr_t)ADDR_HDMI_LUT_DIRTY = 1u;
-        s_lv_defer_hits++;
-    }
+    s5_lv_lut_sync(&s_lv, lv_lut_should_enable());
 }
 
-/* Live View HLG gate hook @ 0x066AE702 (BL 0x066A2034 inside 0x066AE6EC):
- * Prevents HLG/Like2100/HLG-Photo styles from diverting into HLG View Assist (0x066AE580)
- * when SpektraFilm Live View preview is active. */
 static int hook_lv_hlg_gate(uint32_t style) {
-    if (lv_lut_should_enable())
-        return 0;
-    if (s_lv_pending_disable) {
-        uint8_t disp_mode  = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_DISP_MODE;
-        uint8_t suppressed = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_SUPPRESS;
-        if (disp_mode != 2u && suppressed == 0u) {
-            lv_mark_hw_force_dirty();
-            s_lv_pending_disable = 0u;
-        }
-    }
-    return s_orig_lv_hlg ? s_orig_lv_hlg(style) : 0;
+    return s5_lv_lut_on_hlg_gate(&s_lv, style, lv_lut_should_enable(), s_orig_lv_hlg);
 }
 
-/* Live View V-Log style gate hook @ 0x066AE7C4 (BL 0x066A07F4 inside 0x066AE6EC):
- * Allows non-V-Log photo styles to reach the 3D-LUT apply callsite 0x066AE7DC.
- * When a suppressed disable is pending and suppression has cleared, marks hardware
- * force-dirty BEFORE returning 0 so the non-V-Log 0x066AE79A -> 0x066AE540/0x066AE4FE(0,0)
- * path (which bypasses 0x066AE7DC!) reliably disables the hardware 3D-LUT too! */
 static int hook_lv_style_gate(uint32_t style) {
-    /* Fast 2-cycle self-healing check in case 07_postboot3 loaded late or reloaded on mode switch */
+    /* Fast 2-cycle self-healing check in case 07_postboot3/05_postboot1 reloaded on mode switch */
     maybe_ensure_exif_hook();
     maybe_ensure_hsp_hook();
-    if (lv_lut_should_enable())
-        return 1;
-    if (s_lv_pending_disable) {
-        uint8_t disp_mode  = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_DISP_MODE;
-        uint8_t suppressed = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_SUPPRESS;
-        if (disp_mode != 2u && suppressed == 0u) {
-            lv_restore_slot1();
-            lv_mark_hw_force_dirty();
-            s_lv_pending_disable = 0u;
-            s_lv_applied = 0u;
-        }
-    }
-    return s_orig_lv_gate ? s_orig_lv_gate(style) : 0;
+    return s5_lv_lut_on_style_gate(&s_lv, style, lv_lut_should_enable(), s_orig_lv_gate);
 }
 
-/* Sole Live View / Playback lv_lut_apply callsite hook @ 0x066AE7DC (BL 0x066AE6BC):
- * Survives 0x0645CED6 -> 0x0645A9B2 (ISO/aperture/shutter/WB/mode changes) resetting
- * 0x08CC576A/B/C back to 0 from NVRAM without polluting NVRAM, while leaving Playback
- * mode ([0x08AA0CA7] == 2) 100% untouched! */
 static void hook_lv_lut_apply(uint32_t slot, uint32_t lcd_en, uint32_t hdmi_en) {
-    uint8_t disp_mode = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_DISP_MODE;
-    if (disp_mode != 2u) {
-        uint8_t suppressed = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_SUPPRESS;
-        if (lv_lut_should_enable()) {
-            lv_bind_slot1_beef();
-            if (suppressed == 0u) {
-                if (s_lv_pending_dirty || s_lv_boot_sync) {
-                    lv_mark_hw_force_dirty();
-                    s_lv_pending_dirty = 0u;
-                    s_lv_boot_sync = 0u;
-                }
-            } else {
-                s_lv_pending_dirty = 1u;
-                s_lv_defer_hits++;
-            }
-            s_lv_applied = 1u;
-            s_lv_pending_disable = 0u;
-            s_lv_apply_hits++;
-            if (s_orig_lv_apply)
-                s_orig_lv_apply(1u, 1u, 1u);
-            return;
-        }
-        lv_restore_slot1();
-        if (s_lv_pending_disable && suppressed == 0u) {
-            lv_mark_hw_force_dirty();
-            s_lv_pending_disable = 0u;
-        }
-        s_lv_applied = 0u;
-    }
-    if (s_orig_lv_apply)
-        s_orig_lv_apply(slot, lcd_en, hdmi_en);
+    int suppress_pb = (s_cfg.enabled && s_ready) ? 1 : 0;
+    s5_lv_lut_on_apply(&s_lv, slot, lcd_en, hdmi_en,
+                       lv_lut_should_enable(), suppress_pb, s_orig_lv_apply);
 }
 
 /* ============================================================================
  * On-Camera 81-Wavelength Spectral Baking (9^3 0xBEEF + 17^3 / 33^3 Direct-YCbCr)
  * ============================================================================ */
 
-static void bake_ycbcr_slice(uint32_t cr_i, uint32_t grid, const SpkBakeParams *bp) {
+static SPK_NOINLINE void bake_ycbcr_slice(uint32_t cr_i, uint32_t grid, const SpkBakeParams *bp) {
     uint32_t step = (grid == 33u) ? 8u : 16u;
     uint32_t cr_u = cr_i * step;
     if (cr_u > 255u) cr_u = 255u;
@@ -774,15 +579,14 @@ static void bake_ycbcr_slice(uint32_t cr_i, uint32_t grid, const SpkBakeParams *
 
             uint32_t idx = base_cb + y_i;
             s_lut_ycbcr[idx] = yu | (cbu << 8) | (cru << 16);
-            if (grid == 17u)
-                s_lut17_y[idx] = (uint8_t)yu;
+            s_lut_y[idx]     = (uint8_t)yu;
         }
     }
 }
 
 /* Bake one Cr slice (0..32) of the 33^3 Packed 10:10:10 BT.2020 HLG LUT into s_lut_ycbcr.
  * Zero extra BSS RAM: reuses s_lut_ycbcr[33^3] (uint32_t: y10 | cb10<<10 | cr10<<20)! */
-static void bake_ycbcr10_slice(uint32_t cr_i, const SpkBakeParams *bp) {
+static SPK_NOINLINE void bake_ycbcr10_slice(uint32_t cr_i, const SpkBakeParams *bp) {
     uint32_t cr_u = cr_i * 32u;
     if (cr_u > 1023u) cr_u = 1023u;
     float cr = ((float)((int32_t)cr_u - 512)) * (1.0f / 1023.0f);
@@ -853,7 +657,7 @@ static void bake_beef9_all(const SpkBakeParams *bp) {
     __asm__ volatile("dmb sy" ::: "memory");
     if (s_api && s_api->dcache_clean)
         s_api->dcache_clean((uint32_t)(uintptr_t)&s_beef9[0], SPK_BEEF9_WORDS * 2u);
-    s_lv_pending_dirty = 1u;
+    s_lv.pending_dirty = 1u;
     s_beef_ready = 1u;
 }
 
@@ -1007,7 +811,7 @@ static inline uint8x16_t neon_even4_33(const uint32_t *lut4, const uint16_t *idx
 __attribute__((optimize("O3"), noinline))
 static void render_row_lut17_neon(uint8_t *y_row, int8_t *c_row, uint32_t w, uint32_t odd, int do_chroma) {
     const uint32_t *const lut4 = s_lut_ycbcr;
-    const uint8_t  *const luty = s_lut17_y;
+    const uint8_t  *const luty = s_lut_y;
     static const uint8_t BCAST_01[8] = { 0, 0, 0, 0, 1, 1, 1, 1 };
     static const uint8_t BCAST_23[8] = { 2, 2, 2, 2, 3, 3, 3, 3 };
     const uint8x8_t tbl_01 = vld1_u8(BCAST_01);
@@ -1109,6 +913,7 @@ static void render_row_lut17_neon(uint8_t *y_row, int8_t *c_row, uint32_t w, uin
 __attribute__((optimize("O3"), noinline))
 static void render_row_lut33_neon(uint8_t *y_row, int8_t *c_row, uint32_t w, uint32_t odd, int do_chroma) {
     const uint32_t *const lut4 = s_lut_ycbcr;
+    const uint8_t  *const luty = s_lut_y;
     static const uint8_t BCAST_01[8] = { 0, 0, 0, 0, 1, 1, 1, 1 };
     static const uint8_t BCAST_23[8] = { 2, 2, 2, 2, 3, 3, 3, 3 };
     const uint8x8_t tbl_01 = vld1_u8(BCAST_01);
@@ -1171,12 +976,12 @@ static void render_row_lut33_neon(uint8_t *y_row, int8_t *c_row, uint32_t w, uin
             vst1_u8(cd1, cd1_v);
 
             uint8x8_t q0 = vdup_n_u8(0u), q1 = vdup_n_u8(0u), q2 = vdup_n_u8(0u), q3 = vdup_n_u8(0u);
-            const uint32_t *po; uint32_t off;
-            #define GO33(L) po = lut4 + idx1[L]; off = TET_OFF33[cd1[L]]; \
-                q0 = vld1_lane_u8((const uint8_t *)po, q0, L); \
-                q1 = vld1_lane_u8((const uint8_t *)(po + (off & 0xFFFFu)), q1, L); \
-                q2 = vld1_lane_u8((const uint8_t *)(po + (off >> 16)), q2, L); \
-                q3 = vld1_lane_u8((const uint8_t *)(po + 1123u), q3, L)
+            const uint8_t *po; uint32_t off;
+            #define GO33(L) po = luty + idx1[L]; off = TET_OFF33[cd1[L]]; \
+                q0 = vld1_lane_u8(po, q0, L); \
+                q1 = vld1_lane_u8(po + (off & 0xFFFFu), q1, L); \
+                q2 = vld1_lane_u8(po + (off >> 16), q2, L); \
+                q3 = vld1_lane_u8(po + 1123u, q3, L)
             GO33(0); GO33(1); GO33(2); GO33(3); GO33(4); GO33(5); GO33(6); GO33(7);
             #undef GO33
 
@@ -1212,13 +1017,29 @@ static void render_row_lut33_neon(uint8_t *y_row, int8_t *c_row, uint32_t w, uin
 }
 
 /* Process a 16-row strip on core slot `worker_slot` (0=main, 1/2=SMP workers) */
-static void process_render_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot, int is_33) {
-    (void)worker_slot;
+static SPK_NOINLINE void process_render_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot, int is_33) {
     uint32_t w = s_job.w;
     uint32_t span = (w + 31u) & ~31u;
     int can_post = (w <= SPK_MAX_ROW_W) && (s_job.grain_scale_pct > 0 || s_job.usm_q8 > 0);
+    uint32_t slot = (worker_slot < 3u) ? worker_slot : 0u;
+    SpkGrainRing  *ring = &s_grain_ring[slot];
+    SpkOptScratch *sc   = &s_opt_scratch[slot];
 
     if (!s_job.is_nv16) {
+        /* Batch strip-level cache clean+invalidate + single DSB (8x fewer barriers!) */
+        if (s_job.y_cached || s_job.c_cached) {
+            for (uint32_t row = r0; row + 1u < r1; row += 2u) {
+                uint32_t y0_va = s_job.y_va + row * s_job.ys;
+                if (s_job.y_cached) {
+                    dcache_clean_inv_span(y0_va, span);
+                    dcache_clean_inv_span(y0_va + s_job.ys, span);
+                }
+                if (s_job.c_cached)
+                    dcache_clean_inv_span(s_job.c_va + (row >> 1) * s_job.cs, span);
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+
         /* NV12 (4:2:0) Fused Row-Pair Path:
          * Both even & odd Y rows share one CbCr row. Applying optics to BOTH rows + shared C
          * BEFORE running the 3D LUT eliminates odd/even scanline chroma mismatch striping! */
@@ -1226,15 +1047,6 @@ static void process_render_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot,
             uint32_t y0_va = s_job.y_va + row * s_job.ys;
             uint32_t y1_va = y0_va + s_job.ys;
             uint32_t c_va  = s_job.c_va + (row >> 1) * s_job.cs;
-
-            if (s_job.y_cached) {
-                dcache_clean_inv_span(y0_va, span);
-                dcache_clean_inv_span(y1_va, span);
-            }
-            if (s_job.c_cached)
-                dcache_clean_inv_span(c_va, span);
-            if (s_job.y_cached || s_job.c_cached)
-                __asm__ volatile("dsb sy" ::: "memory");
 
             uint8_t *y0 = (uint8_t *)(uintptr_t)y0_va;
             uint8_t *y1 = (uint8_t *)(uintptr_t)y1_va;
@@ -1248,7 +1060,7 @@ static void process_render_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot,
                 spk_opt_apply_rowpair_nv12(y0, y1, cr, w, pr0, pr1, s_job.phys_h,
                                            &s_job.opt_plan,
                                            s_opt_acc[0], s_opt_acc[1], s_opt_acc[2],
-                                           s_opt_dec_u8, s_opt_enc_srgb);
+                                           s_opt_dec_u8, s_opt_enc_srgb, sc);
             }
 
             if (is_33) {
@@ -1262,10 +1074,10 @@ static void process_render_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot,
             if (can_post) {
                 spk_post_grain_usm_row(y0, cr, 0, w, pr0, s_job.seed_base,
                                        s_ctx.grain_y_sig, s_ctx.grain_cb_sig, s_ctx.grain_cr_sig,
-                                       s_job.grain_scale_pct, s_job.grain_3x3, s_job.usm_q8, 0, 0);
+                                       s_job.grain_scale_pct, s_job.grain_3x3, s_job.usm_q8, 0, 0, ring);
                 spk_post_grain_usm_row(y1, cr, 1, w, pr1, s_job.seed_base,
                                        s_ctx.grain_y_sig, s_ctx.grain_cb_sig, s_ctx.grain_cr_sig,
-                                       s_job.grain_scale_pct, s_job.grain_3x3, s_job.usm_q8, 0, 0);
+                                       s_job.grain_scale_pct, s_job.grain_3x3, s_job.usm_q8, 0, 0, ring);
             }
 
             if (s_job.y_cached) {
@@ -1278,15 +1090,18 @@ static void process_render_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot,
         return;
     }
 
-    /* NV16 (4:2:2) Row Path (each Y row owns its dedicated CbCr row) */
+    /* NV16 (4:2:2) Row Path: batch strip-level cache clean+invalidate + single DSB (16x fewer barriers!) */
+    if (s_job.y_cached || s_job.c_cached) {
+        for (uint32_t row = r0; row < r1; ++row) {
+            if (s_job.y_cached) dcache_clean_inv_span(s_job.y_va + row * s_job.ys, span);
+            if (s_job.c_cached) dcache_clean_inv_span(s_job.c_va + row * s_job.cs, span);
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+
     for (uint32_t row = r0; row < r1; ++row) {
         uint32_t y_row_va = s_job.y_va + row * s_job.ys;
         uint32_t c_row_va = s_job.c_va + row * s_job.cs;
-
-        if (s_job.y_cached) dcache_clean_inv_span(y_row_va, span);
-        if (s_job.c_cached) dcache_clean_inv_span(c_row_va, span);
-        if (s_job.y_cached || s_job.c_cached)
-            __asm__ volatile("dsb sy" ::: "memory");
 
         uint8_t *y_row = (uint8_t *)(uintptr_t)y_row_va;
         int8_t  *c_row = (int8_t  *)(uintptr_t)c_row_va;
@@ -1298,7 +1113,7 @@ static void process_render_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot,
             spk_opt_apply_row_u8(y_row, c_row, 1, w, phys_row, s_job.phys_h,
                                  &s_job.opt_plan,
                                  s_opt_acc[0], s_opt_acc[1], s_opt_acc[2],
-                                 s_opt_dec_u8, s_opt_enc_srgb);
+                                 s_opt_dec_u8, s_opt_enc_srgb, sc);
         }
 
         /* 2. Direct-YCbCr 17^3 or 33^3 NEON Tetrahedral LUT + 2x2 Bayer Dither */
@@ -1311,7 +1126,7 @@ static void process_render_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot,
         if (can_post) {
             spk_post_grain_usm_row(y_row, c_row, 1, w, phys_row, s_job.seed_base,
                                    s_ctx.grain_y_sig, s_ctx.grain_cb_sig, s_ctx.grain_cr_sig,
-                                   s_job.grain_scale_pct, s_job.grain_3x3, s_job.usm_q8, 0, 0);
+                                   s_job.grain_scale_pct, s_job.grain_3x3, s_job.usm_q8, 0, 0, ring);
         }
 
         if (s_job.y_cached) dcache_clean_span(y_row_va, span);
@@ -1320,11 +1135,26 @@ static void process_render_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot,
 }
 
 /* Process a 16-row strip (8 row-pairs) of 10-bit 8+2 Split-Plane 4:2:0 (.HSP) on worker_slot */
-static void process_hsp_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot) {
-    (void)worker_slot;
+static SPK_NOINLINE void process_hsp_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot) {
     uint32_t w = s_job.w;
     uint32_t span_m = (w + 31u) & ~31u;
     uint32_t span_l = ((w >> 2) + 31u) & ~31u;
+    uint32_t slot = (worker_slot < 3u) ? worker_slot : 0u;
+    SpkGrainRing  *ring = &s_grain_ring[slot];
+    SpkOptScratch *sc   = &s_opt_scratch[slot];
+
+    if (s_job.y_cached || s_job.c_cached || s_job.yl_cached || s_job.cl_cached) {
+        for (uint32_t row = r0; row + 1u < r1; row += 2u) {
+            uint32_t crow   = row >> 1;
+            uint32_t ym0_va = s_job.y_va  + row * s_job.ys;
+            uint32_t yl0_va = s_job.yl_va + row * s_job.lsb_s;
+            if (s_job.y_cached)  { dcache_clean_inv_span(ym0_va, span_m); dcache_clean_inv_span(ym0_va + s_job.ys, span_m); }
+            if (s_job.c_cached)  { dcache_clean_inv_span(s_job.c_va + crow * s_job.cs, span_m); }
+            if (s_job.yl_cached) { dcache_clean_inv_span(yl0_va, span_l); dcache_clean_inv_span(yl0_va + s_job.lsb_s, span_l); }
+            if (s_job.cl_cached) { dcache_clean_inv_span(s_job.cl_va + crow * s_job.lsb_s, span_l); }
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
 
     for (uint32_t row = r0; row + 1u < r1; row += 2u) {
         uint32_t crow = row >> 1;
@@ -1334,13 +1164,6 @@ static void process_hsp_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot) {
         uint32_t yl0_va = s_job.yl_va + row * s_job.lsb_s;
         uint32_t yl1_va = yl0_va + s_job.lsb_s;
         uint32_t cl_va  = s_job.cl_va + crow * s_job.lsb_s;
-
-        if (s_job.y_cached)  { dcache_clean_inv_span(ym0_va, span_m); dcache_clean_inv_span(ym1_va, span_m); }
-        if (s_job.c_cached)  { dcache_clean_inv_span(cm_va,  span_m); }
-        if (s_job.yl_cached) { dcache_clean_inv_span(yl0_va, span_l); dcache_clean_inv_span(yl1_va, span_l); }
-        if (s_job.cl_cached) { dcache_clean_inv_span(cl_va,  span_l); }
-        if (s_job.y_cached || s_job.c_cached || s_job.yl_cached || s_job.cl_cached)
-            __asm__ volatile("dsb sy" ::: "memory");
 
         spk_hsp_process_rowpair(
             (uint8_t *)(uintptr_t)ym0_va, (uint8_t *)(uintptr_t)ym1_va,
@@ -1352,7 +1175,7 @@ static void process_hsp_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot) {
             s_job.do_opt, &s_job.opt_plan,
             s_opt_acc[0], s_opt_acc[1], s_opt_acc[2], s_opt_dec_u10,
             s_ctx.grain_y_sig, s_ctx.grain_cb_sig, s_ctx.grain_cr_sig,
-            s_job.grain_scale_pct, s_job.grain_3x3, s_job.usm_q8, s_job.seed_base);
+            s_job.grain_scale_pct, s_job.grain_3x3, s_job.usm_q8, s_job.seed_base, ring, sc);
 
         if (s_job.y_cached)  { dcache_clean_span(ym0_va, span_m); dcache_clean_span(ym1_va, span_m); }
         if (s_job.c_cached)  { dcache_clean_span(cm_va,  span_m); }
@@ -1362,184 +1185,60 @@ static void process_hsp_strip(uint32_t r0, uint32_t r1, uint32_t worker_slot) {
 }
 
 /* ============================================================================
- * Unified 3-Core SMP Worker Pool (Auto-Bypasses Cleanly on Single-Core QEMU)
+ * Unified 3-Core SMP Dispatch via common/s5_smp_pool.h (pri+4 backoff, auto 1-core QEMU)
  * ============================================================================ */
 
-static void smp_run_work_loop(uint32_t worker_slot) {
+static void spk_smp_chunk_cb(void *user_ctx, uint32_t u0, uint32_t u1, uint32_t worker_slot) {
+    (void)user_ctx;
     uint32_t kind = s_job.kind;
     if (kind == SPK_JOB_BAKE_LUT) {
         uint32_t grid = s_job.bake_grid;
-        for (;;) {
-            uint32_t cr_i = s5_atomic_fetch_add_u32(&s_job.next_idx, 1u);
-            if (cr_i >= grid) break;
+        for (uint32_t cr_i = u0; cr_i < u1; ++cr_i)
             bake_ycbcr_slice(cr_i, grid, &s_job.bake_p);
-        }
     } else if (kind == SPK_JOB_BAKE_LUT10) {
-        for (;;) {
-            uint32_t cr_i = s5_atomic_fetch_add_u32(&s_job.next_idx, 1u);
-            if (cr_i >= 33u) break;
+        for (uint32_t cr_i = u0; cr_i < u1; ++cr_i)
             bake_ycbcr10_slice(cr_i, &s_job.bake_p);
-        }
     } else if (kind == SPK_JOB_OPT_EXTRACT) {
-        uint32_t oh = s_job.opt_plan.opt_h;
-        for (;;) {
-            uint32_t by0 = s5_atomic_fetch_add_u32(&s_job.next_idx, 8u);
-            if (by0 >= oh) break;
-            uint32_t by1 = by0 + 8u;
-            if (by1 > oh) by1 = oh;
-            spk_opt_extract_rows_u8(&s_job.opt_plan,
-                                    s_opt_src[0], s_opt_src[1], s_opt_src[2],
-                                    s_job.y_va, s_job.c_va,
-                                    s_job.w, s_job.h, s_job.ys, s_job.cs,
-                                    s_job.is_nv16, s_opt_dec_u8, by0, by1);
-        }
+        spk_opt_extract_rows_u8(&s_job.opt_plan,
+                                s_opt_src[0], s_opt_src[1], s_opt_src[2],
+                                s_job.y_va, s_job.c_va,
+                                s_job.w, s_job.h, s_job.ys, s_job.cs,
+                                s_job.is_nv16, s_job.y_cached, s_job.c_cached,
+                                s_opt_dec_u8, u0, u1);
     } else if (kind == SPK_JOB_OPT_EXTRACT_HSP) {
-        uint32_t oh = s_job.opt_plan.opt_h;
-        for (;;) {
-            uint32_t by0 = s5_atomic_fetch_add_u32(&s_job.next_idx, 8u);
-            if (by0 >= oh) break;
-            uint32_t by1 = by0 + 8u;
-            if (by1 > oh) by1 = oh;
-            spk_opt_extract_rows_hsp10(&s_job.opt_plan,
-                                       s_opt_src[0], s_opt_src[1], s_opt_src[2],
-                                       s_job.y_va, s_job.c_va,
-                                       s_job.w, s_job.h, s_job.ys,
-                                       s_job.hsp_c_signed, s_opt_dec_u8, by0, by1);
-        }
+        spk_opt_extract_rows_hsp10(&s_job.opt_plan,
+                                   s_opt_src[0], s_opt_src[1], s_opt_src[2],
+                                   s_job.y_va, s_job.c_va,
+                                   s_job.w, s_job.h, s_job.ys,
+                                   s_job.hsp_c_signed, s_job.y_cached, s_job.c_cached,
+                                   s_opt_dec_u8, u0, u1);
     } else if (kind == SPK_JOB_OPT_SOLVE) {
-        /* 3-Core Lock-Free Channel-Parallel Diffusion + 3-Bounce Halation (R / G / B) */
-        for (;;) {
-            uint32_t c = s5_atomic_fetch_add_u32(&s_job.next_idx, 1u);
-            if (c >= 3u) break;
+        for (uint32_t c = u0; c < u1; ++c)
             spk_opt_solve_channel(&s_job.opt_plan, c,
                                   s_opt_src[c], s_opt_tmp[c], s_opt_acc[c], s_opt_line[c]);
-        }
     } else if (kind == SPK_JOB_RENDER_17 || kind == SPK_JOB_RENDER_33) {
-        int is_33 = (kind == SPK_JOB_RENDER_33);
-        for (;;) {
-            uint32_t r0 = s5_atomic_fetch_add_u32(&s_job.next_idx, 16u);
-            if (r0 >= s_job.h) break;
-            uint32_t r1 = r0 + 16u;
-            if (r1 > s_job.h) r1 = s_job.h;
-            process_render_strip(r0, r1, worker_slot, is_33);
-        }
+        process_render_strip(u0, u1, worker_slot, (kind == SPK_JOB_RENDER_33));
     } else if (kind == SPK_JOB_RENDER_HSP10) {
-        for (;;) {
-            uint32_t r0 = s5_atomic_fetch_add_u32(&s_job.next_idx, 16u);
-            if (r0 >= s_job.h) break;
-            uint32_t r1 = r0 + 16u;
-            if (r1 > s_job.h) r1 = s_job.h;
-            process_hsp_strip(r0, r1, worker_slot);
-        }
+        process_hsp_strip(u0, u1, worker_slot);
     }
-}
-
-static void smp_worker_entry(uint32_t idx) {
-    rtos_tslp_tsk_fn fn_tslp = (rtos_tslp_tsk_fn)(uintptr_t)FN_TSLP_TSK;
-    if (idx > 1u) idx = 0u;
-    s5_atomic_or_u32(&s_job.alive_mask, 1u << idx);
-    for (;;) {
-        (void)fn_tslp(-1); /* TMO_FEVR: zero CPU when idle */
-        if (s_job.shutdown)
-            break;
-        s5_atomic_or_u32(&s_job.active_mask, 1u << idx);
-        __asm__ volatile("dmb sy" ::: "memory");
-        if (s_job.running && !s_job.shutdown) {
-            smp_run_work_loop(idx + 1u);
-            __asm__ volatile("dsb sy" ::: "memory");
-        }
-        __asm__ volatile("dmb sy" ::: "memory");
-        s5_atomic_and_not_u32(&s_job.active_mask, 1u << idx);
-        __asm__ volatile("dsb sy" ::: "memory");
-    }
-    s5_atomic_and_not_u32(&s_job.active_mask, 1u << idx);
-    s5_atomic_and_not_u32(&s_job.alive_mask, 1u << idx);
-    __asm__ volatile("dsb sy" ::: "memory");
-}
-
-static void smp_ensure_init(void) {
-    if (s_smp_state != 0u) return;
-    uint32_t max_tid = *(const volatile uint32_t *)(uintptr_t)ADDR_RTOS_MAX_TID;
-    if (max_tid < 16u || max_tid > 2048u) {
-        s_smp_state = 2u;
-        s_smp_workers = 0u;
-        return;
-    }
-
-    rtos_cre_tsk_fn fn_cre = (rtos_cre_tsk_fn)(uintptr_t)FN_CRE_TSK;
-    rtos_set_aff_fn fn_aff = (rtos_set_aff_fn)(uintptr_t)FN_SET_TSK_AFFINITY;
-    rtos_sta_tsk_fn fn_sta = (rtos_sta_tsk_fn)(uintptr_t)FN_STA_TSK;
-    rtos_get_pri_fn fn_pri = (rtos_get_pri_fn)(uintptr_t)FN_GET_PRI;
-
-    uint32_t pri = 64u;
-    if (fn_pri(0, &pri) != 0 || pri < 8u || pri > 240u) pri = 64u;
-
-    void *const volatile *tcb_tbl = (void *const volatile *)(uintptr_t)ADDR_RTOS_TCB_TBL;
-    int32_t found[2] = { 0, 0 };
-    uint32_t n_found = 0u;
-    for (int32_t tid = (int32_t)max_tid; tid >= 1 && n_found < 2u; --tid) {
-        if (tcb_tbl[tid - 1] == 0) found[n_found++] = tid;
-    }
-    if (n_found == 0u) {
-        s_smp_state = 2u;
-        s_smp_workers = 0u;
-        return;
-    }
-
-    uint32_t c0 = s5_prof_core_id();
-    if (c0 >= 3u) c0 = 0u;
-    uint32_t other_cores[2] = { (c0 + 1u) % 3u, (c0 + 2u) % 3u };
-    uint8_t active = 0u;
-    for (uint32_t i = 0u; i < n_found; ++i) {
-        S5Ctsk ctsk;
-        ctsk.tskatr  = 0u;
-        ctsk.exinf   = i;
-        ctsk.task    = (void *)(uintptr_t)smp_worker_entry;
-        ctsk.itskpri = pri;
-        ctsk.stksz   = (uint32_t)sizeof(s_w_stk[0]);
-        ctsk.stk     = (void *)s_w_stk[i];
-        int32_t tid = found[i];
-        if (fn_cre(tid, &ctsk) == 0 &&
-            fn_aff(tid, 1u << other_cores[i]) == 0 &&
-            fn_sta(tid, i) == 0) {
-            s_w_tid[active++] = tid;
-        }
-    }
-    s_smp_workers = active;
-    s_smp_state = (active > 0u) ? 1u : 2u;
 }
 
 static void smp_dispatch_job(uint32_t kind) {
-    smp_ensure_init();
-    s_job.kind     = kind;
-    s_job.next_idx = 0u;
-    if (s_smp_workers == 0u) {
-        smp_run_work_loop(0u);
-        return;
+    s_job.kind = kind;
+    uint32_t total = 0u, chunk = 1u, min_u = 1u;
+    if (kind == SPK_JOB_BAKE_LUT) {
+        total = s_job.bake_grid; chunk = 1u; min_u = 1u;
+    } else if (kind == SPK_JOB_BAKE_LUT10) {
+        total = 33u; chunk = 1u; min_u = 1u;
+    } else if (kind == SPK_JOB_OPT_EXTRACT || kind == SPK_JOB_OPT_EXTRACT_HSP) {
+        total = s_job.opt_plan.opt_h; chunk = 8u; min_u = 16u;
+    } else if (kind == SPK_JOB_OPT_SOLVE) {
+        total = 3u; chunk = 1u; min_u = 1u;
+    } else if (kind == SPK_JOB_RENDER_17 || kind == SPK_JOB_RENDER_33 ||
+               kind == SPK_JOB_RENDER_HSP10) {
+        total = s_job.h; chunk = 16u; min_u = 64u;
     }
-    __asm__ volatile("dmb sy" ::: "memory");
-    s_job.running = 1u;
-    __asm__ volatile("dmb sy" ::: "memory");
-
-    rtos_wup_tsk_fn  fn_wup  = (rtos_wup_tsk_fn)(uintptr_t)FN_WUP_TSK;
-    rtos_tslp_tsk_fn fn_tslp = (rtos_tslp_tsk_fn)(uintptr_t)FN_TSLP_TSK;
-    for (uint32_t i = 0u; i < s_smp_workers; ++i)
-        (void)fn_wup(s_w_tid[i]);
-
-    smp_run_work_loop(0u);
-
-    s_job.running = 0u;
-    __asm__ volatile("dmb sy" ::: "memory");
-    uint32_t spins = 0u;
-    while (s_job.active_mask != 0u) {
-        if (++spins < 4096u) {
-            __asm__ volatile("yield" ::: "memory");
-        } else {
-            (void)fn_tslp(1);
-            spins = 0u;
-        }
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
+    s5_smp_pool_run(&s_smp, 1, total, chunk, min_u, spk_smp_chunk_cb, 0, 0);
 }
 
 /* ============================================================================
@@ -1561,6 +1260,8 @@ static int spk_ensure_heap(void) {
     for (uint32_t i = 0u; i < n32; ++i)
         w[i] = 0u;
     p->opt_tf_cs = 0xFFu;
+    for (uint32_t i = 0u; i < 3u; ++i)
+        spk_grain_ring_reset(&p->grain_ring[i]);
     s_hb = p;
     return 1;
 }
@@ -1622,23 +1323,27 @@ static int ensure_stock_assets_loaded(void) {
 }
 
 static int is_camera_vlog_active(void) {
-    uint8_t ps = *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE;
+    uint8_t ps = *(const volatile uint8_t *)(uintptr_t)S5_VA_LV_PHOTO_STYLE;
     return (ps == 0x0Au || ps == 0x0Bu) ? 1 : 0;
 }
 
 static int is_camera_hlg_active(void) {
-    uint8_t ps = *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE;
+    uint8_t ps = *(const volatile uint8_t *)(uintptr_t)S5_VA_LV_PHOTO_STYLE;
     return (ps == 0x0Cu || (ps >= 0x11u && ps <= 0x1Bu)) ? 1 : 0;
 }
 
-/* Resolve active camera Photo Style (RAM 0x08CC1864) -> engine input_cs (0=V-Log, 1=sRGB/709, 2=HLG) */
-static uint8_t resolve_effective_input_cs(void) {
+/* Resolve active camera Photo Style -> engine input_cs (0=V-Log, 1=sRGB/709, 2=HLG) */
+static uint8_t resolve_input_cs_from_style(uint8_t ps) {
     if (s_cfg.input_cs == 1) return 0u; /* Manual V-Log */
     if (s_cfg.input_cs == 2) return 1u; /* Manual sRGB/709 */
     if (s_cfg.input_cs == 3) return 2u; /* Manual HLG */
-    if (is_camera_vlog_active()) return 0u;
-    if (is_camera_hlg_active())  return 2u;
+    if (ps == 0x0Au || ps == 0x0Bu) return 0u;
+    if (ps == 0x0Cu || (ps >= 0x11u && ps <= 0x1Bu)) return 2u;
     return 1u;                          /* Standard / Natural / Flat / Like709 / Cinelike */
+}
+
+static uint8_t resolve_effective_input_cs(void) {
+    return resolve_input_cs_from_style(*(const volatile uint8_t *)(uintptr_t)S5_VA_LV_PHOTO_STYLE);
 }
 
 static float active_film_format_mm(void) {
@@ -1671,28 +1376,26 @@ static void cfg_to_bake_params(SpkBakeParams *bp, uint8_t eff_cs) {
 
 /* Re-bake LUTs from already-loaded RAM assets ONLY (zero SD I/O -> safe in CDU/HSP hot paths!)
  * out_mode: SPK_OUT_SRGB (8-bit JPG + 9^3 LiveView), SPK_OUT_HLG_SDR / SPK_OUT_HLG_HDR (10-bit 33^3 HSP) */
-static void rebake_from_ram(uint8_t eff_cs, uint8_t out_mode) {
+static SPK_NOINLINE void rebake_from_ram(uint8_t eff_cs, uint8_t out_mode) {
     if (!s_hb) return;
     uint32_t t0 = s5_prof_tick_ms();
-    SpkBakeParams bp;
-    cfg_to_bake_params(&bp, eff_cs);
-    bp.out_mode = out_mode;
-    spk_prepare_ctx(&s_ctx, &s_core, &s_film, &s_print, &bp);
+    SpkBakeParams *bp = &s_job.bake_p;
+    cfg_to_bake_params(bp, eff_cs);
+    bp->out_mode = out_mode;
+    spk_prepare_ctx(&s_ctx, &s_core, &s_film, &s_print, bp);
 
     if (out_mode == SPK_OUT_SRGB) {
         /* 1. Bake 9^3 LiveView 0xBEEF hardware table */
-        bake_beef9_all(&bp);
+        bake_beef9_all(bp);
 
         /* 2. Bake 17^3 or 33^3 8-bit Direct-YCbCr table across 3 Cortex-A7 cores! */
         uint32_t grid = s_cfg.grid_mode ? 33u : 17u;
         s_job.bake_grid = grid;
-        byte_copy(&s_job.bake_p, &bp, (uint32_t)sizeof(bp));
         smp_dispatch_job(SPK_JOB_BAKE_LUT);
         s_active_grid = (uint8_t)grid;
     } else {
         /* 10-bit .HSP HEVC: bake full 33^3 Packed 10:10:10 BT.2020 HLG LUT across 3 cores! */
         s_job.bake_grid = 33u;
-        byte_copy(&s_job.bake_p, &bp, (uint32_t)sizeof(bp));
         smp_dispatch_job(SPK_JOB_BAKE_LUT10);
         s_active_grid = 33u;
     }
@@ -1705,62 +1408,108 @@ static void rebake_from_ram(uint8_t eff_cs, uint8_t out_mode) {
     s_last_bake_ms    = s5_prof_tick_ms() - t0;
 }
 
+static void format_exif_sw_note(char *buf, uint32_t cap) {
+    if (!buf || cap == 0u) return;
+    buf[0] = '\0';
+    if (!s_cfg.enabled || !s_ready) return;
+    uint32_t p = 0u;
+    str_append(buf, &p, cap, "SPK:");
+    if (s_cfg.active_recipe[0]) {
+        str_append(buf, &p, cap, "[");
+        str_append_n(buf, &p, cap, s_cfg.active_recipe, SPK_RCP_NAME_MAX);
+        str_append(buf, &p, cap, "] ");
+    }
+    if (s_hb && s_film.name[0])
+        str_append_n(buf, &p, cap, s_film.name, 20u);
+    else
+        str_append(buf, &p, cap, SPK_FILM_SHORT[spk_rcp_clamp(s_cfg.film_idx, 0, 19)]);
+}
+
+static void spktr_on_exif(void *ctx, char *out_note, uint32_t cap) {
+    (void)ctx;
+    format_exif_sw_note(out_note, cap);
+}
+
+static void spktr_drain_cdu_for_reconfig(void) {
+    if (s_photo_h != S5_PHOTO_INVALID_HANDLE && s_api &&
+        s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, photo_set_active) + sizeof(s_api->photo_set_active)) &&
+        s_api->photo_set_active) {
+        (void)s_api->photo_set_active(s_photo_h, 0);
+    }
+}
+
+static void spktr_sync_photo_state(void) {
+    if (!s_api || s_photo_h == S5_PHOTO_INVALID_HANDLE)
+        return;
+    int active = (s_cfg.enabled && s_ready && s_core_ok && s_hb) ? 1 : 0;
+    if (s_api->photo_set_active)
+        (void)s_api->photo_set_active(s_photo_h, active);
+    if (s_api->photo_notify_cfg_changed)
+        s_api->photo_notify_cfg_changed(s_photo_h);
+    if (s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, photo_set_exif) + sizeof(s_api->photo_set_exif)) &&
+        s_api->photo_set_exif) {
+        if (active) {
+            char note[S5_PHOTO_EXIF_NOTE_MAX];
+            format_exif_sw_note(note, (uint32_t)sizeof(note));
+            (void)s_api->photo_set_exif(s_photo_h, note);
+        } else {
+            (void)s_api->photo_set_exif(s_photo_h, 0);
+        }
+    }
+}
+
 static int rebuild_spectral_luts(void) {
+    spktr_drain_cdu_for_reconfig();
+    s5_cdu_lock_acquire(&s_render_lock, s_api);
     if (!ensure_stock_assets_loaded()) {
         s_ready = 0u;
         s_beef_ready = 0u;
+        s5_cdu_lock_release(&s_render_lock);
         sync_liveview_isp();
+        spktr_sync_photo_state();
         return 0;
     }
     rebake_from_ram(resolve_effective_input_cs(), SPK_OUT_SRGB);
+    s5_cdu_lock_release(&s_render_lock);
     sync_liveview_isp();
+    spktr_sync_photo_state();
     return 1;
 }
 
 /* ============================================================================
- * CDU Hardware JPEG Encoder Hook (0x06890D38 / 0x0677A6E6 -> 0x068243C0)
+ * Core Photo Processing Pipeline Callback (S5CoreApi::photo_register)
+ *
+ * Core (S5_DK.BIN) owns CDU A/B hooks, Kahn Still-DAG topological serialization,
+ * CH 0/1 ticket lock, MMU Bank 0/1 mapping, 8-slot cross-channel LRU exact-once
+ * planning, post_fp commit, and EXIF Software (0x0131) composition!
  * ============================================================================ */
 
-static uint32_t spktr_cdu_fp_cb(void *ctx, int do_inv) {
-    const S5CduFrame *fr = (const S5CduFrame *)ctx;
-    return s5_cdu_sample_row0_fp(s_api, fr->y_va, fr->c_va, fr->raw.w,
-                                 fr->y_cached, fr->c_cached, do_inv);
-}
-
-static void process_cdu_frame(void *param) {
+static void spktr_on_photo_pass(void *ctx, S5PhotoPass *pass) {
+    (void)ctx;
     maybe_ensure_exif_hook();
     maybe_ensure_hsp_hook();
-    if (!s_cfg.enabled || !s_ready || !s_hb || !param) return;
+    if (!pass || !s_cfg.enabled || !s_ready || !s_hb)
+        return;
 
-    S5CduRawInfo raw;
-    s5_cdu_decode_raw(param, &raw);
-
-    S5CduFrame fr;
-    if (s5_cdu_validate_and_map(&raw, 16u, 16u, &fr) != S5_CDU_MAP_OK) {
-        s5_cdu_tracker_clear_ch(&s_cdu_tracker, raw.ch);
+    s5_cdu_lock_acquire(&s_render_lock, s_api);
+    if (!s_cfg.enabled || !s_ready || !s_hb) {
+        s5_cdu_lock_release(&s_render_lock);
         return;
     }
 
     /* Auto-detect JPG pipeline & track camera Photo Style changes (zero SD I/O!) */
     s_last_pipe = 1u;
-    uint8_t eff_cs = resolve_effective_input_cs();
+    uint8_t eff_cs = resolve_input_cs_from_style(pass->photo_style);
     if (s_lut_fmt != SPK_OUT_SRGB || eff_cs != s_baked_cs) {
         rebake_from_ram(eff_cs, SPK_OUT_SRGB);
     }
 
-    /* Plan exact-once per-row processing across DC-S5 V2.9 pure-JPEG rate-control
-     * decimated estimate Pass 1 + full Pass 2 (prevents 3-row banding & gray bottom edge!). */
-    s5_cdu_plan_pass(&s_cdu_tracker, &fr, s_cfg_gen, 1, spktr_cdu_fp_cb, &fr, &s_cdu_plan);
-    if (s_cdu_plan.action == S5_CDU_ACT_SKIP_DUP || s_cdu_plan.action == S5_CDU_ACT_SKIP_EST ||
-        s_cdu_plan.slice_count == 0u)
-        return;
-
     uint32_t t0 = s5_prof_tick_ms();
-    int is_main_photo = (fr.raw.w >= 640u);
+    int is_main_photo = (pass->w >= 640u);
 
-    /* Optical Diffusion + Physical Halation:
+    /* Optical Diffusion + In-Emulsion Scatter + Physical Halation + Highlight Boost:
      *   - On Pass 1 (BAKE_EST) or BAKE_FULL: extract linear irradiance from raw ungraded rows
-     *     using full physical sensor height s_cdu_plan.phys_h, solve once into s_hb->opt_acc[3],
+     *     using full physical sensor height pass->phys_h, solve once into s_hb->opt_acc[3],
      *     and cache for Pass 2.
      *   - On Pass 2 (BAKE_REMAINDER): reuse cached s_hb->opt_acc[3] (ZERO graded/ungraded mixing,
      *     100% seamless optical continuity across row phases, 2x faster!). If a concurrent burst
@@ -1768,18 +1517,18 @@ static void process_cdu_frame(void *param) {
     s_job.do_opt = 0;
     if (is_main_photo &&
         (s_cfg.hal_pct > 0 || s_cfg.scatter_pct > 0 || s_cfg.diff_family > 0 || s_cfg.boost_ev_x10 > 0)) {
-        int cache_hit = (s_cdu_plan.action == S5_CDU_ACT_BAKE_REMAINDER &&
+        int cache_hit = (pass->action == S5_PHOTO_ACT_BAKE_REMAINDER &&
                          s_opt_cache_valid &&
-                         s_opt_cache_y_va == fr.y_va &&
-                         s_opt_cache_c_va == fr.c_va &&
-                         s_opt_cache_w == fr.raw.w &&
+                         s_opt_cache_y_va == pass->y_va &&
+                         s_opt_cache_c_va == pass->c_va &&
+                         s_opt_cache_w == pass->w &&
                          s_opt_cache_cfg_gen == s_cfg_gen);
         if (cache_hit) {
             byte_copy(&s_job.opt_plan, &s_opt_cache_plan, (uint32_t)sizeof(SpkOptPlan));
             s_job.do_opt = 1;
         } else {
             uint32_t cs_m = (eff_cs < SPK_NUM_INPUT_CS) ? eff_cs : 0u;
-            spk_opt_build_plan(&s_job.opt_plan, fr.raw.w, s_cdu_plan.phys_h, eff_cs,
+            spk_opt_build_plan(&s_job.opt_plan, pass->w, pass->phys_h, eff_cs,
                                active_film_format_mm(),
                                s_cfg.diff_family, s_cfg.diff_strength,
                                s_cfg.diff_scale, s_cfg.diff_warmth,
@@ -1798,19 +1547,17 @@ static void process_cdu_frame(void *param) {
                     s_hb->opt_tf_cs = eff_cs;
                 }
                 if (s_job.opt_plan.lr_active || s_job.opt_plan.boost_active) {
-                    const S5CduSlice *ex = &s_cdu_plan.slices[0];
+                    const S5PhotoSlice *ex = &pass->slices[0];
                     s_job.y_va     = ex->y_va;
                     s_job.c_va     = ex->c_va;
-                    s_job.w        = fr.raw.w;
+                    s_job.w        = pass->w;
                     s_job.h        = ex->h;
                     s_job.ys       = ex->ys;
                     s_job.cs       = ex->cs;
-                    s_job.y_cached = fr.y_cached;
-                    s_job.c_cached = fr.c_cached;
-                    s_job.is_nv16  = fr.raw.is_nv16;
-                    if (fr.y_cached) s_api->dcache_clean_inv(fr.y_va, fr.y_bytes);
-                    if (fr.c_cached) s_api->dcache_clean_inv(fr.c_va, fr.c_bytes);
-                    if (fr.y_cached || fr.c_cached) __asm__ volatile("dsb sy" ::: "memory");
+                    s_job.y_cached = (int)pass->y_cached;
+                    s_job.c_cached = (int)pass->c_cached;
+                    s_job.is_nv16  = (int)pass->is_nv16;
+                    /* Sampled-row dcache_clean_inv runs inside SPK_JOB_OPT_EXTRACT (50% less flush!) */
                     smp_dispatch_job(SPK_JOB_OPT_EXTRACT);
                     if (s_job.opt_plan.boost_active)
                         spk_opt_prepare_boost(&s_job.opt_plan, s_opt_src[0], s_opt_src[1], s_opt_src[2]);
@@ -1818,9 +1565,9 @@ static void process_cdu_frame(void *param) {
                         smp_dispatch_job(SPK_JOB_OPT_SOLVE);
                 }
 
-                s_opt_cache_y_va    = fr.y_va;
-                s_opt_cache_c_va    = fr.c_va;
-                s_opt_cache_w       = fr.raw.w;
+                s_opt_cache_y_va    = pass->y_va;
+                s_opt_cache_c_va    = pass->c_va;
+                s_opt_cache_w       = pass->w;
                 s_opt_cache_cfg_gen = s_cfg_gen;
                 byte_copy(&s_opt_cache_plan, &s_job.opt_plan, (uint32_t)sizeof(SpkOptPlan));
                 s_opt_cache_valid   = 1u;
@@ -1828,27 +1575,27 @@ static void process_cdu_frame(void *param) {
         }
     }
 
-    s_job.w               = fr.raw.w;
-    s_job.y_cached        = fr.y_cached;
-    s_job.c_cached        = fr.c_cached;
-    s_job.is_nv16         = fr.raw.is_nv16;
-    s_job.phys_h          = s_cdu_plan.phys_h;
+    s_job.w               = pass->w;
+    s_job.y_cached        = (int)pass->y_cached;
+    s_job.c_cached        = (int)pass->c_cached;
+    s_job.is_nv16         = (int)pass->is_nv16;
+    s_job.phys_h          = pass->phys_h;
     s_job.grain_scale_pct = (is_main_photo && s_cfg.grain_pct > 0) ? s_cfg.grain_pct : 0;
     s_job.grain_3x3       = s_cfg.grain_cloud ? 1 : 0;
     s_job.usm_q8          = (is_main_photo && s_cfg.usm_pct > 0) ? ((s_cfg.usm_pct * 256) / 100) : 0;
 
-    if (s_cdu_plan.action == S5_CDU_ACT_BAKE_REMAINDER &&
-        s_opt_cache_y_va == fr.y_va && s_opt_cache_c_va == fr.c_va) {
+    if (pass->action == S5_PHOTO_ACT_BAKE_REMAINDER &&
+        s_opt_cache_y_va == pass->y_va && s_opt_cache_c_va == pass->c_va) {
         s_job.seed_base = s_opt_cache_seed;
     } else {
-        s_job.seed_base  = 0x53504B52u ^ (s_cdu_hits * 1664525u) ^ fr.raw.y_addr;
+        s_job.seed_base  = 0x53504B52u ^ (s_cdu_hits * 1664525u) ^ pass->y_phys;
         s_opt_cache_seed = s_job.seed_base;
     }
 
-    /* Render every planned slice (1 slice for FULL/EST, or ph=1..k-1 + phase-0 tail for REMAINDER) */
+    /* Render every Core-planned slice (1 slice for FULL/EST, or ph=1..k-1 + phase-0 tail for REMAINDER) */
     uint32_t render_kind = (s_active_grid == 33u) ? SPK_JOB_RENDER_33 : SPK_JOB_RENDER_17;
-    for (uint32_t si = 0u; si < s_cdu_plan.slice_count; ++si) {
-        const S5CduSlice *sl = &s_cdu_plan.slices[si];
+    for (uint32_t si = 0u; si < pass->slice_count; ++si) {
+        const S5PhotoSlice *sl = &pass->slices[si];
         s_job.y_va      = sl->y_va;
         s_job.c_va      = sl->c_va;
         s_job.h         = sl->h;
@@ -1861,31 +1608,19 @@ static void process_cdu_frame(void *param) {
         smp_dispatch_job(render_kind);
     }
 
-    __asm__ volatile("dsb sy" ::: "memory");
-    uint32_t post_fp = s5_cdu_sample_row0_fp(s_api, fr.y_va, fr.c_va, fr.raw.w,
-                                             fr.y_cached, fr.c_cached, 0);
-    s5_cdu_commit_pass(&s_cdu_tracker, &fr, &s_cdu_plan, s_cfg_gen, post_fp);
-    if (!fr.raw.decimated)
+    if (!pass->decimated)
         s_cdu_hits++;
     s_last_cdu_ms = s5_prof_tick_ms() - t0;
-}
 
-static uint32_t hook_cdu_enc_a(void *param) {
-    s5_atomic_fetch_add_u32(&s_cdu_busy, 1u);
-    s5_cdu_lock_acquire(&s_cdu_lock, s_api);
-    process_cdu_frame(param);
-    s5_cdu_lock_release(&s_cdu_lock);
-    s5_atomic_fetch_add_u32(&s_cdu_busy, 0xFFFFFFFFu);
-    return s_orig_cdu_a ? s_orig_cdu_a(param) : 0u;
-}
+    if (pass->set_exif) {
+        format_exif_sw_note(s_exif_sw_tmp, (uint32_t)sizeof(s_exif_sw_tmp));
+        pass->set_exif(pass, s_exif_sw_tmp);
+    }
 
-static uint32_t hook_cdu_enc_b(void *param) {
-    s5_atomic_fetch_add_u32(&s_cdu_busy, 1u);
-    s5_cdu_lock_acquire(&s_cdu_lock, s_api);
-    process_cdu_frame(param);
-    s5_cdu_lock_release(&s_cdu_lock);
-    s5_atomic_fetch_add_u32(&s_cdu_busy, 0xFFFFFFFFu);
-    return s_orig_cdu_b ? s_orig_cdu_b(param) : 0u;
+    s5_cdu_lock_release(&s_render_lock);
+
+    pass->modified        = 1u;
+    pass->touched_partial = 0u;
 }
 
 /* ============================================================================
@@ -2228,7 +1963,14 @@ static void process_hsp_frame(void *param) {
     uint32_t mid_x  = (w >> 1) & ~3u;
     uint32_t mid_lx = mid_x >> 2;
     if (ym_c) { dcache_clean_inv_span(ym_va, 64u); dcache_clean_inv_span(ym_va + mid_y * msb_s + mid_x, 64u); }
-    if (cm_c) { dcache_clean_inv_span(cm_va, msb_s * c_h); }
+    if (cm_c) {
+        dcache_clean_inv_span(cm_va, 64u);
+        dcache_clean_inv_span(cm_va + mid_cy * msb_s + mid_x, 64u);
+        for (uint32_t iy = 1u; iy <= 8u; ++iy) {
+            uint32_t cy = (iy * c_h) / 9u;
+            dcache_clean_inv_span(cm_va + cy * msb_s, (w + 31u) & ~31u);
+        }
+    }
     if (yl_c) { dcache_clean_inv_span(yl_va, 64u); dcache_clean_inv_span(yl_va + mid_y * lsb_s + mid_lx, 64u); }
     if (cl_c) { dcache_clean_inv_span(cl_va, 64u); dcache_clean_inv_span(cl_va + mid_cy * lsb_s + mid_lx, 64u); }
     if (ym_c || cm_c || yl_c || cl_c)
@@ -2305,9 +2047,7 @@ static void process_hsp_frame(void *param) {
                 s_hb->opt_tf_cs = 2u;
             }
             if (s_job.opt_plan.lr_active || s_job.opt_plan.boost_active) {
-                if (ym_c) s_api->dcache_clean_inv(ym_va, msb_s * h);
-                if (cm_c) s_api->dcache_clean_inv(cm_va, msb_s * c_h);
-                if (ym_c || cm_c) __asm__ volatile("dsb sy" ::: "memory");
+                /* Sampled-row dcache_clean_inv runs inside SPK_JOB_OPT_EXTRACT_HSP (50% less flush!) */
                 smp_dispatch_job(SPK_JOB_OPT_EXTRACT_HSP);
                 if (s_job.opt_plan.boost_active)
                     spk_opt_prepare_boost(&s_job.opt_plan, s_opt_src[0], s_opt_src[1], s_opt_src[2]);
@@ -2421,9 +2161,9 @@ static int hook_hsp_send(void *param, void *res, void *cb) {
 
 static int hook_hsp_enc_start(void *this_obj, void *param) {
     s5_atomic_fetch_add_u32(&s_hsp_busy, 1u);
-    s5_cdu_lock_acquire(&s_cdu_lock, s_api);
+    s5_cdu_lock_acquire(&s_render_lock, s_api);
     process_hsp_frame(param);
-    s5_cdu_lock_release(&s_cdu_lock);
+    s5_cdu_lock_release(&s_render_lock);
     s5_atomic_fetch_add_u32(&s_hsp_busy, 0xFFFFFFFFu);
     return s_orig_hsp_enc ? s_orig_hsp_enc(this_obj, param) : 0;
 }
@@ -2565,6 +2305,7 @@ static void cfg_sanitize(void) {
 static void save_cfg(void) {
     s_cfg_gen++;
     s_opt_cache_valid = 0u;
+    spktr_sync_photo_state();
     if (!s_api || s_kv == S5_KV_INVALID_HANDLE) return;
     s_cfg.magic = SPK_CFG_MAGIC;
     (void)s_api->kv_set_blob(s_kv, "cfg", &s_cfg, (uint32_t)sizeof(s_cfg));
@@ -2595,14 +2336,14 @@ typedef struct {
 
 static int spk_sd_read_cb(void *ctx, void *dst, uint32_t len, uint32_t *out_read) {
     SpkSdIoCtx *io = (SpkSdIoCtx *)ctx;
-    return s_api->file_read(io->fd, dst, len, out_read);
+    uint32_t n = s_api->file_read(io->fd, dst, len);
+    if (out_read) *out_read = n;
+    return 0;
 }
 
 static int spk_sd_write_cb(void *ctx, const void *src, uint32_t len) {
     SpkSdIoCtx *io = (SpkSdIoCtx *)ctx;
-    uint32_t written = 0u;
-    if (s_api->file_write(io->fd, src, len, &written) != 0 || written != len) return -1;
-    return 0;
+    return (s_api->file_write(io->fd, src, len) == 0) ? 0 : -1;
 }
 
 static void rcp_from_cfg(SpkRecipe *r, const char *name) {
@@ -2749,11 +2490,11 @@ static void rcp_make_unique_name(const char *base, char *out, uint32_t cap) {
 static uint32_t rcp_parse_file(const char *path, SpkRecipe *dst, uint32_t max_out) {
     if (!s_api || !path) return 0u;
     uint32_t fd = 0u;
-    if (s_api->file_open(path, 0u, &fd) != 0) return 0u;
+    if (s_api->file_open(path, S5_FOPEN_READ, &fd) != 0) return 0u;
     SpkSdIoCtx io = { fd };
     uint32_t cnt = spk_json_parse_recipes(spk_sd_read_cb, &io, s_rcp_io_buf,
                                           (uint32_t)sizeof(s_rcp_io_buf), dst, max_out);
-    (void)s_api->file_close(fd);
+    s_api->file_close(fd);
     return cnt;
 }
 
@@ -2764,11 +2505,11 @@ static int rcp_save_library_sd(void) {
         char path[28];
         uint32_t fd = 0u;
         build_spk_path(path, drvs[i], "RECIPES.JSN");
-        if (s_api->file_open(path, 1u, &fd) == 0) {
+        if (s_api->file_open(path, S5_FOPEN_WRITE | S5_FOPEN_MKDIR, &fd) == 0) {
             SpkSdIoCtx io = { fd };
             int rc = spk_json_write_library(spk_sd_write_cb, &io, (char *)s_rcp_io_buf,
                                             (uint32_t)sizeof(s_rcp_io_buf), s_recipes, s_rcp_count);
-            (void)s_api->file_close(fd);
+            s_api->file_close(fd);
             if (rc == 0) return 0;
         }
     }
@@ -2863,7 +2604,7 @@ static void vlog_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
         return;
     if (s_api->ui_is_open && s_api->ui_is_open())
         return;
-    uint8_t disp_mode = *(const volatile uint8_t *)(uintptr_t)ADDR_LV_DISP_MODE;
+    uint8_t disp_mode = *(const volatile uint8_t *)(uintptr_t)S5_VA_LV_DISP_MODE;
     if (disp_mode == 2u) /* Never draw over Playback */
         return;
     if (is_camera_vlog_active())
@@ -3061,17 +2802,26 @@ static void fmt_vlog_check(void *ctx, char *buf, uint32_t cap) {
     }
 }
 
+static void fmt_version(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    uint32_t p = 0u;
+    if (!buf || cap < 8u) return;
+    buf[0] = '\0';
+    str_append(buf, &p, cap, "v2.0 Beta");
+}
+
 static void fmt_status(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     uint32_t p = 0u; buf[0] = '\0';
     if (!s_core_ok) {
-        str_append(buf, &p, cap, "NO A:\\SPK\\CORE.SPK (v2)");
+        str_append(buf, &p, cap, "BETA: NO A:\\SPK\\CORE.SPK");
         return;
     }
     if (!s_ready) {
-        str_append(buf, &p, cap, "ERR LOAD STOCK");
+        str_append(buf, &p, cap, "BETA: ERR LOAD STOCK");
         return;
     }
+    str_append(buf, &p, cap, "BETA ");
     if (!is_camera_vlog_active()) {
         str_append(buf, &p, cap, "!NO-VLOG ");
     }
@@ -3125,13 +2875,12 @@ static void cb_hsp_dump_probe(void *ctx) {
     }
     char path[28];
     build_spk_path(path, s_loaded_drv, "HSP_PRB.BIN");
-    uint32_t fd = 0u, wr = 0u;
+    uint32_t fd = 0u;
     int ok = 0;
-    if (s_api->file_open(path, 1u, &fd) == 0) {
-        if (s_api->file_write(fd, &s_hsp_snap, (uint32_t)sizeof(s_hsp_snap), &wr) == 0 &&
-            wr == (uint32_t)sizeof(s_hsp_snap))
+    if (s_api->file_open(path, S5_FOPEN_WRITE | S5_FOPEN_MKDIR, &fd) == 0) {
+        if (s_api->file_write(fd, &s_hsp_snap, (uint32_t)sizeof(s_hsp_snap)) == 0)
             ok = 1;
-        (void)s_api->file_close(fd);
+        s_api->file_close(fd);
     }
     s_api->ui_toast(ok ? "Saved SPK\\HSP_PRB.BIN" : "Probe dump failed", 1800u);
 }
@@ -3498,11 +3247,11 @@ static void cb_rcp_export_sd(void *ctx) {
 
     uint32_t fd = 0u;
     int rc = -1;
-    if (s_api->file_open(path, 1u, &fd) == 0) {
+    if (s_api->file_open(path, S5_FOPEN_WRITE | S5_FOPEN_MKDIR, &fd) == 0) {
         SpkSdIoCtx io = { fd };
         rc = spk_json_write_single(spk_sd_write_cb, &io, (char *)s_rcp_io_buf,
                                    (uint32_t)sizeof(s_rcp_io_buf), &s_recipes[idx]);
-        (void)s_api->file_close(fd);
+        s_api->file_close(fd);
     }
     char msg[48]; uint32_t p = 0u; msg[0] = '\0';
     if (rc == 0) {
@@ -3591,7 +3340,7 @@ static void cb_rcp_reset_defaults(void *ctx) {
 }
 
 static void register_ui(void) {
-    S5UiHandle l1 = s_api->ui_add_l1_tab("SpektraFilm", FOURCC_SPKR);
+    S5UiHandle l1 = s_api->ui_add_l1_tab("Spektra Beta", FOURCC_SPKR);
     if (l1 == S5_UI_INVALID_HANDLE) return;
 
     /* Subpage A: Scheme-1 Inline Rename (6 items) */
@@ -3918,6 +3667,11 @@ static void register_ui(void) {
         ui_init_item(&it, 75u, S5_UI_INFO, "Filter Info", 0);
         it.get_val = 0; it.format_val = fmt_diff_info;
         s_api->ui_register_item(p5, &it);
+
+        ui_init_item(&it, 76u, S5_UI_INFO, "Version", 0);
+        it.flags |= S5_UI_FLAG_DISABLED;
+        it.get_val = 0; it.format_val = fmt_version;
+        s_api->ui_register_item(p5, &it);
     }
 }
 
@@ -3926,72 +3680,45 @@ static void register_ui(void) {
  * ============================================================================ */
 
 static void spktr_on_deinit(void) {
-    s_cfg.enabled = 0;
-    s_cfg.lv_sync = 0;
+    s_cfg.enabled     = 0;
+    s_cfg.lv_sync     = 0;
     s_ready           = 0u;
     s_beef_ready      = 0u;
     s_core_ok         = 0u;
     s_opt_cache_valid = 0u;
-    s5_cdu_tracker_reset(&s_cdu_tracker);
-    __asm__ volatile("dmb sy" ::: "memory");
+    s5_dmb_sy();
 
-    /* 1. Drain any in-flight CDU JPEG or 10-bit HSP encode pass */
-    for (uint32_t wait_ms = 0u;
-         (s_cdu_busy != 0u || s_hsp_busy != 0u) && wait_ms < 500u;
-         wait_ms += 2u) {
+    /* 1. Detach from Core Photo Pipeline Service FIRST (drains in-flight CDU & drops DAG refcount!) */
+    if (s_photo_h != S5_PHOTO_INVALID_HANDLE && s_api &&
+        s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, photo_unregister) + sizeof(s_api->photo_unregister)) &&
+        s_api->photo_unregister) {
+        (void)s_api->photo_unregister(s_photo_h);
+        s_photo_h = S5_PHOTO_INVALID_HANDLE;
+    }
+
+    /* 2. Drain any in-flight 10-bit HSP encode pass */
+    for (uint32_t wait_ms = 0u; s_hsp_busy != 0u && wait_ms < 500u; wait_ms += 2u) {
         if (s_api && s_api->yield_ms)
             s_api->yield_ms(2u);
     }
 
-    /* 2. Shut down SMP worker tasks cleanly before plugin arena memory is reclaimed */
-    if (s_smp_workers > 0u) {
-        s_job.running  = 0u;
-        s_job.shutdown = 1u;
-        __asm__ volatile("dmb sy" ::: "memory");
+    /* 3. Shut down SMP worker pool cleanly before plugin arena memory is reclaimed */
+    s5_smp_pool_shutdown(&s_smp, s_api);
 
-        rtos_wup_tsk_fn fn_wup = (rtos_wup_tsk_fn)(uintptr_t)FN_WUP_TSK;
-        for (uint32_t i = 0u; i < s_smp_workers; ++i) {
-            if (s_w_tid[i] > 0)
-                (void)fn_wup(s_w_tid[i]);
-        }
-
-        for (uint32_t wait_ms = 0u;
-             (s_job.alive_mask != 0u || s_job.active_mask != 0u) && wait_ms < 200u;
-             wait_ms += 2u) {
-            if (s_api && s_api->yield_ms)
-                s_api->yield_ms(2u);
-        }
-
-        if (s_job.alive_mask != 0u || s_job.active_mask != 0u) {
-            rtos_ter_tsk_fn fn_ter = (rtos_ter_tsk_fn)(uintptr_t)FN_TER_TSK;
-            for (uint32_t i = 0u; i < s_smp_workers; ++i) {
-                if (s_w_tid[i] > 0)
-                    (void)fn_ter(s_w_tid[i]);
-            }
-        } else if (s_api && s_api->yield_ms) {
-            s_api->yield_ms(10u);
-        }
-
-        s_smp_workers = 0u;
-        s_smp_state   = 2u;
-        s_w_tid[0]    = 0;
-        s_w_tid[1]    = 0;
-    }
-
-    /* 3. Hide V-Log reminder HUD & restore stock Live View ISP 0xBEEF slot pointer */
+    /* 4. Hide V-Log reminder HUD & restore stock Live View ISP 0xBEEF slot pointer */
     if (s_vlog_hud != S5_UI_INVALID_HANDLE && s_api && s_api->ui_set_hud_visible) {
         (void)s_api->ui_set_hud_visible(s_vlog_hud, 0);
         s_vlog_hud = S5_UI_INVALID_HANDLE;
     }
     sync_liveview_isp();
 
-    /* 4. Release managed DRAM heap block (~318 KB) cleanly */
+    /* 5. Release managed DRAM heap block (~4.3 MiB) cleanly */
     if (s_hb && s_api && s_api->heap_free) {
         SpkHeapBuf *p = s_hb;
         s_hb = 0;
         s_loaded_film = -1;
         s_loaded_prnt = -1;
-        __asm__ volatile("dmb sy" ::: "memory");
+        s5_dmb_sy();
         s_api->heap_free(p);
     }
 }
@@ -4002,37 +3729,53 @@ static void spktr_on_deinit(void) {
 
 __attribute__((section(".text.s5_plugin_init")))
 int s5_plugin_init(const S5CoreApi *api) {
-    /* Require Managed DRAM Heap + streaming FS APIs from current S5_DK.BIN! */
+    /* Require Managed DRAM Heap, Core Photo Pipeline, and streaming FS APIs from current S5_DK.BIN! */
     if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR ||
-        api->struct_size < (uint32_t)sizeof(S5CoreApi) ||
+        api->struct_size < (uint32_t)(offsetof(S5CoreApi, file_close) + sizeof(api->file_close)) ||
         !api->heap_alloc || !api->heap_free ||
+        !api->photo_register || !api->photo_unregister || !api->photo_set_active ||
         !api->file_open || !api->file_read || !api->file_write || !api->file_close)
         return -1;
 
     s_api = api;
-    s_kv  = api->kv_open_self();
+    s5_lv_lut_init(&s_lv, api, s_beef9);
+    s5_smp_pool_init(&s_smp, s_w_stk, (uint32_t)sizeof(s_w_stk[0]), S5_SMP_BG_WORKER_PRI);
+    s_render_lock.next = 0u;
+    s_render_lock.now  = 0u;
+
+    s_kv = api->kv_open_self();
     load_cfg();
 
-    S5HookId id_a = 0, id_b = 0, id_hlg = 0, id_lv = 0, id_apply = 0;
-    if (api->hook_bl(VA_CDU_ENC_CALL_A, (void *)(uintptr_t)hook_cdu_enc_a, &id_a, (void **)&s_orig_cdu_a) != S5_HOOK_OK)
-        return -2;
-    if (api->hook_bl(VA_CDU_ENC_CALL_B, (void *)(uintptr_t)hook_cdu_enc_b, &id_b, (void **)&s_orig_cdu_b) != S5_HOOK_OK)
-        return -3;
-    /* Attach all 3 Live View LUT BL callsites inside 0x066AE6EC (zero global inline hooks!):
-     *   - 0x066AE702: BL 0x066A2034 (HLG style bypass)
-     *   - 0x066AE7C4: BL 0x066A07F4 (V-Log style gate for Live View ONLY)
-     *   - 0x066AE7DC: BL 0x066AE6BC (sole lv_lut_apply callsite: survives ISO/param resync!) */
-    if (api->hook_bl(VA_LV_HLG_GATE_CALL, (void *)(uintptr_t)hook_lv_hlg_gate, &id_hlg, (void **)&s_orig_lv_hlg) != S5_HOOK_OK)
+    /* Attach all 3 Live View LUT BL callsites inside 0x066AE6EC (via common/s5_lv_lut.h) */
+    S5HookId id_hlg = 0, id_lv = 0, id_apply = 0;
+    if (api->hook_bl(S5_VA_LV_HLG_GATE_CALL, (void *)(uintptr_t)hook_lv_hlg_gate,
+                     &id_hlg, (void **)&s_orig_lv_hlg) != S5_HOOK_OK)
         return -4;
-    if (api->hook_bl(VA_LV_STYLE_GATE_CALL, (void *)(uintptr_t)hook_lv_style_gate, &id_lv, (void **)&s_orig_lv_gate) != S5_HOOK_OK)
+    if (api->hook_bl(S5_VA_LV_STYLE_GATE_CALL, (void *)(uintptr_t)hook_lv_style_gate,
+                     &id_lv, (void **)&s_orig_lv_gate) != S5_HOOK_OK)
         return -5;
-    if (api->hook_bl(VA_LV_LUT_APPLY_CALL, (void *)(uintptr_t)hook_lv_lut_apply, &id_apply, (void **)&s_orig_lv_apply) != S5_HOOK_OK)
+    if (api->hook_bl(S5_VA_LV_LUT_APPLY_CALL, (void *)(uintptr_t)hook_lv_lut_apply,
+                     &id_apply, (void **)&s_orig_lv_apply) != S5_HOOK_OK)
         return -6;
+
+    /* Register with Core Photo Processing Pipeline Service (CDU A/B, Still-DAG Kahn, LRU, EXIF 0x0131) */
+    static const S5PhotoEffectSpec photo_spec = {
+        .plugin_fourcc = FOURCC_SPKR,
+        .flags         = S5_PHOTO_FLAG_DECIMATED_NV16 | S5_PHOTO_FLAG_NV12,
+        .min_w         = 1024u,
+        .min_h         = 512u,
+        .ctx           = 0,
+        .process       = spktr_on_photo_pass,
+        .on_exif       = spktr_on_exif,
+    };
+    s_photo_h = api->photo_register(&photo_spec);
+    if (s_photo_h == S5_PHOTO_INVALID_HANDLE)
+        return -2;
 
     if (api->register_deinit)
         (void)api->register_deinit(spktr_on_deinit);
 
-    /* Best-effort EXIF ImageDescription + 10-bit HLG (.HSP) hooks on 07_postboot3 (auto-heal on reload) */
+    /* Best-effort EXIF ImageDescription (0x010E) + 10-bit HLG (.HSP) hooks on 07_postboot3/05_postboot1 */
     maybe_ensure_exif_hook();
     maybe_ensure_hsp_hook();
 
@@ -4055,7 +3798,7 @@ int s5_plugin_init(const S5CoreApi *api) {
             (void)api->ui_set_hud_visible(s_vlog_hud, s_cfg.enabled ? 1 : 0);
     }
 
-    api->log_str("[spktr] SpektraFilm v2 engine init ok\n");
+    api->log_str("[spktr] SpektraFilm v2 [BETA] (CoreApi Photo Pipeline) init ok\n");
     api->trace_push('S');
     return 0;
 }

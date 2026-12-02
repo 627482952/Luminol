@@ -176,20 +176,67 @@ static inline uint32_t spk_lut33_eval_u10_y(const uint32_t *p_uv, uint32_t y10,
     return (v0 * (32u - w1) + v1 * (w1 - w2) + v2 * (w2 - w3) + v3 * w3 + 16u) >> 5;
 }
 
+#ifdef __ARM_NEON
+static const uint32_t SPK_HSP_TET33[8] = {
+    (1122u << 16) | 1089u, (1122u << 16) | 1089u, (1122u << 16) |   33u, (  34u << 16) |   33u,
+    (1090u << 16) | 1089u, (1090u << 16) |    1u, (  34u << 16) |    1u, (  34u << 16) |    1u,
+};
+
+/* Branchless 4-pixel NEON tetrahedral Y-only lookup for a 2x2 block (100% bit-exact!) */
+static inline void spk_lut33_eval_u10_y4_neon(const uint32_t *p_uv,
+                                              uint32_t y00, uint32_t y01, uint32_t y10, uint32_t y11,
+                                              uint32_t cbw, uint32_t crw, int cb_ge_cr,
+                                              uint32_t out[4]) {
+    uint32_t ys_arr[4] = { y00, y01, y10, y11 };
+    uint32x4_t vy  = vld1q_u32(ys_arr);
+    uint32x4_t vcb = vdupq_n_u32(cbw);
+    uint32x4_t vcr = vdupq_n_u32(crw);
+    uint32x4_t yw  = vsubq_u32(vandq_u32(vy, vdupq_n_u32(31u)), vcgeq_u32(vy, vdupq_n_u32(1008u)));
+    uint32x4_t cd_v = vorrq_u32(
+        vorrq_u32(vandq_u32(vcgeq_u32(yw, vcb), vdupq_n_u32(4u)),
+                  vdupq_n_u32(cb_ge_cr ? 2u : 0u)),
+        vandq_u32(vcgeq_u32(yw, vcr), vdupq_n_u32(1u)));
+
+    uint32x4_t mx = vmaxq_u32(yw, vcb), mn = vminq_u32(yw, vcb);
+    uint32x4_t w1 = vmaxq_u32(mx, vcr), t  = vminq_u32(mx, vcr);
+    uint32x4_t w2 = vmaxq_u32(mn, t),   w3 = vminq_u32(mn, t);
+
+    uint32_t yi[4], cd[4];
+    vst1q_u32(yi, vshrq_n_u32(vy, 5));
+    vst1q_u32(cd, cd_v);
+
+    uint32x4_t v0 = vdupq_n_u32(0u), v1 = vdupq_n_u32(0u), v2 = vdupq_n_u32(0u), v3 = vdupq_n_u32(0u);
+    const uint32_t *p; uint32_t off;
+    #define GH10(L) p = p_uv + yi[L]; off = SPK_HSP_TET33[cd[L]]; \
+        v0 = vld1q_lane_u32(p, v0, L); v1 = vld1q_lane_u32(p + (off & 0xFFFFu), v1, L); \
+        v2 = vld1q_lane_u32(p + (off >> 16), v2, L); v3 = vld1q_lane_u32(p + 1123u, v3, L)
+    GH10(0); GH10(1); GH10(2); GH10(3);
+    #undef GH10
+
+    const uint32x4_t m10 = vdupq_n_u32(0x3FFu);
+    uint32x4_t acc = vmlaq_u32(vdupq_n_u32(16u), vandq_u32(v0, m10), vsubq_u32(vdupq_n_u32(32u), w1));
+    acc = vmlaq_u32(acc, vandq_u32(v1, m10), vsubq_u32(w1, w2));
+    acc = vmlaq_u32(acc, vandq_u32(v2, m10), vsubq_u32(w2, w3));
+    acc = vmlaq_u32(acc, vandq_u32(v3, m10), w3);
+    vst1q_u32(out, vshrq_n_u32(acc, 5));
+}
+#endif /* __ARM_NEON */
+
 /* Full-block Linear Irradiance area-average downsample from 10-bit HLG (MSB planes, BT.2020).
- * Converts linear BT.2020 RGB -> Film Emulsion Raw if plan->use_raw_mat != 0.
- * Operates in parallel across 3 cores on disjoint optical rows [by0..by1). */
-static void spk_opt_extract_rows_hsp10(const SpkOptPlan *plan,
+ * Row-major linear scan + per-row dcache_clean_inv (50% less cache flush, zero L2 thrash!). */
+static SPK_NOINLINE void spk_opt_extract_rows_hsp10(const SpkOptPlan *plan,
                                        float *opt_r, float *opt_g, float *opt_b,
                                        uint32_t ym_va, uint32_t cm_va,
                                        uint32_t w, uint32_t h, uint32_t msb_s,
-                                       int c_is_signed, const float dec_u8_hlg[256],
+                                       int c_is_signed, int y_cached, int c_cached,
+                                       const float dec_u8_hlg[256],
                                        uint32_t by0, uint32_t by1) {
     uint32_t ow = plan->opt_w;
     uint32_t oh = plan->opt_h;
     int use_mat = (plan->use_raw_mat != 0u);
     uint32_t step_y = (h / oh >= 4u) ? 2u : 1u;
     uint32_t step_x = 2u;
+    uint32_t span   = (w + 31u) & ~31u;
 
     for (uint32_t by = by0; by < by1 && by < oh; ++by) {
         uint32_t sy0 = (by * h) / oh;
@@ -198,44 +245,73 @@ static void spk_opt_extract_rows_hsp10(const SpkOptPlan *plan,
         if (sy1 > h) sy1 = h;
         uint32_t row_off = by * ow;
 
-        for (uint32_t bx = 0u; bx < ow; ++bx) {
-            uint32_t sx0 = ((bx * w) / ow) & ~1u;
-            uint32_t sx1 = (((bx + 1u) * w) / ow + 1u) & ~1u;
-            if (sx1 <= sx0) sx1 = sx0 + 2u;
-            if (sx1 > w) sx1 = w;
-
-            float sr = 0.0f, sg = 0.0f, sb = 0.0f;
-            uint32_t cnt = 0u;
+        if (y_cached || c_cached) {
+            uint32_t prev_crow = 0xFFFFFFFFu;
             for (uint32_t sy = sy0; sy < sy1; sy += step_y) {
-                const uint8_t *yr = (const uint8_t *)(uintptr_t)(ym_va + sy * msb_s);
-                const uint8_t *cr = (const uint8_t *)(uintptr_t)(cm_va + (sy >> 1) * msb_s);
+                if (y_cached) spk_dcache_clean_inv_span(ym_va + sy * msb_s, span);
+                if (c_cached) {
+                    uint32_t crow = sy >> 1;
+                    if (crow != prev_crow) {
+                        spk_dcache_clean_inv_span(cm_va + crow * msb_s, span);
+                        prev_crow = crow;
+                    }
+                }
+            }
+            spk_dsb_sy();
+        }
+
+        float *dr = opt_r + row_off;
+        float *dg = opt_g + row_off;
+        float *db = opt_b + row_off;
+        for (uint32_t bx = 0u; bx < ow; ++bx) {
+            dr[bx] = 0.0f; dg[bx] = 0.0f; db[bx] = 0.0f;
+        }
+
+        uint32_t n_sy = 0u;
+        for (uint32_t sy = sy0; sy < sy1; sy += step_y) {
+            const uint8_t *yr = (const uint8_t *)(uintptr_t)(ym_va + sy * msb_s);
+            const uint8_t *cr = (const uint8_t *)(uintptr_t)(cm_va + (sy >> 1) * msb_s);
+            for (uint32_t bx = 0u; bx < ow; ++bx) {
+                uint32_t sx0 = ((bx * w) / ow) & ~1u;
+                uint32_t sx1 = (((bx + 1u) * w) / ow + 1u) & ~1u;
+                if (sx1 <= sx0) sx1 = sx0 + 2u;
+                if (sx1 > w) sx1 = w;
+
+                float sr = dr[bx], sg = dg[bx], sb = db[bx];
                 for (uint32_t sx = sx0; sx < sx1; sx += step_x) {
                     int32_t yv = (int32_t)yr[sx];
                     int32_t cb = c_is_signed ? (int32_t)(int8_t)cr[sx]
                                              : ((int32_t)cr[sx] - 128);
                     int32_t cv = c_is_signed ? (int32_t)(int8_t)cr[sx + 1u]
                                              : ((int32_t)cr[sx + 1u] - 128);
-                    /* BT.2020 NCL fast integer RGB */
                     uint32_t r = spk_clamp_u8_i32(yv + ((378 * cv + 128) >> 8));
                     uint32_t g = spk_clamp_u8_i32(yv - ((42 * cb + 146 * cv + 128) >> 8));
                     uint32_t b = spk_clamp_u8_i32(yv + ((482 * cb + 128) >> 8));
                     sr += dec_u8_hlg[r];
                     sg += dec_u8_hlg[g];
                     sb += dec_u8_hlg[b];
-                    cnt++;
                 }
+                dr[bx] = sr; dg[bx] = sg; db[bx] = sb;
             }
+            n_sy++;
+        }
+
+        for (uint32_t bx = 0u; bx < ow; ++bx) {
+            uint32_t sx0 = ((bx * w) / ow) & ~1u;
+            uint32_t sx1 = (((bx + 1u) * w) / ow + 1u) & ~1u;
+            if (sx1 <= sx0) sx1 = sx0 + 2u;
+            if (sx1 > w) sx1 = w;
+            uint32_t n_sx = (sx1 - sx0 + 1u) >> 1;
+            uint32_t cnt  = n_sy * n_sx;
             float inv = (cnt > 0u) ? (1.0f / (float)cnt) : 0.0f;
-            float r_avg = sr * inv;
-            float g_avg = sg * inv;
-            float b_avg = sb * inv;
+            float r_avg = dr[bx] * inv;
+            float g_avg = dg[bx] * inv;
+            float b_avg = db[bx] * inv;
             if (use_mat) {
                 spk_mat3_mul_clamp0(plan->film_raw_mat, r_avg, g_avg, b_avg,
                                     &r_avg, &g_avg, &b_avg);
             }
-            opt_r[row_off + bx] = r_avg;
-            opt_g[row_off + bx] = g_avg;
-            opt_b[row_off + bx] = b_avg;
+            dr[bx] = r_avg; dg[bx] = g_avg; db[bx] = b_avg;
         }
     }
 }
@@ -290,6 +366,60 @@ static inline void spk_opt_apply_block_u10(uint32_t *y00, uint32_t *y01,
     float c0g = plan->direct_m[1] + plan->hf_k[1][0];
     float c0b = plan->direct_m[2] + plan->hf_k[2][0];
 
+#ifdef __ARM_NEON
+    int32_t yv[4] = { (int32_t)(*y00), (int32_t)(*y01), (int32_t)(*y10), (int32_t)(*y11) };
+    float32x4_t r = vdupq_n_f32(0.0f), g = vdupq_n_f32(0.0f), b = vdupq_n_f32(0.0f);
+    #define DL10(K) \
+        r = vld1q_lane_f32(&dec_u10[spk_clamp_u10_i32(yv[K] + dr_c)], r, K); \
+        g = vld1q_lane_f32(&dec_u10[spk_clamp_u10_i32(yv[K] - dg_c)], g, K); \
+        b = vld1q_lane_f32(&dec_u10[spk_clamp_u10_i32(yv[K] + db_c)], b, K)
+    DL10(0); DL10(1); DL10(2); DL10(3);
+    #undef DL10
+
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    if (plan->use_raw_mat) {
+        const float *m = plan->film_raw_mat;
+        float32x4_t nr = vmaxq_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(r, m[0]), g, m[1]), b, m[2]), zero);
+        float32x4_t ng = vmaxq_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(r, m[3]), g, m[4]), b, m[5]), zero);
+        float32x4_t nb = vmaxq_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(r, m[6]), g, m[7]), b, m[8]), zero);
+        r = nr; g = ng; b = nb;
+    }
+    if (plan->boost_active) {
+        r = spk_boost4_neon(r, plan);
+        g = spk_boost4_neon(g, plan);
+        b = spk_boost4_neon(b, plan);
+    }
+    r = vmlaq_n_f32(vcombine_f32(vdup_n_f32(ara), vdup_n_f32(arb)), r, c0r);
+    g = vmlaq_n_f32(vcombine_f32(vdup_n_f32(aga), vdup_n_f32(agb)), g, c0g);
+    b = vmlaq_n_f32(vcombine_f32(vdup_n_f32(aba), vdup_n_f32(abb)), b, c0b);
+    if (plan->use_raw_mat) {
+        const float *m = plan->film_raw_inv;
+        float32x4_t nr = vmaxq_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(r, m[0]), g, m[1]), b, m[2]), zero);
+        float32x4_t ng = vmaxq_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(r, m[3]), g, m[4]), b, m[5]), zero);
+        float32x4_t nb = vmaxq_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(r, m[6]), g, m[7]), b, m[8]), zero);
+        r = nr; g = ng; b = nb;
+    }
+    r = spk_encode_hlg_q_f32(r, 1023.0f);
+    g = spk_encode_hlg_q_f32(g, 1023.0f);
+    b = spk_encode_hlg_q_f32(b, 1023.0f);
+
+    float32x4_t yf = vmlaq_n_f32(vmlaq_n_f32(vmlaq_n_f32(vdupq_n_f32(0.5f), r, 0.262700f), g, 0.678000f), b, 0.059300f);
+    int32_t yi[4];
+    vst1q_s32(yi, vcvtq_s32_f32(yf));
+    *y00 = spk_clamp_u10_i32(yi[0]);
+    *y01 = spk_clamp_u10_i32(yi[1]);
+    *y10 = spk_clamp_u10_i32(yi[2]);
+    *y11 = spk_clamp_u10_i32(yi[3]);
+
+    float32x2_t pr = vpadd_f32(vget_low_f32(r), vget_high_f32(r));
+    float32x2_t pg = vpadd_f32(vget_low_f32(g), vget_high_f32(g));
+    float32x2_t pb = vpadd_f32(vget_low_f32(b), vget_high_f32(b));
+    float rm = 0.25f * (vget_lane_f32(pr, 0) + vget_lane_f32(pr, 1));
+    float gm = 0.25f * (vget_lane_f32(pg, 0) + vget_lane_f32(pg, 1));
+    float bm = 0.25f * (vget_lane_f32(pb, 0) + vget_lane_f32(pb, 1));
+    *cb10 = spk_clamp_u10_i32((int32_t)(-0.139630f * rm - 0.360370f * gm + 0.500000f * bm + 512.5f));
+    *cr10 = spk_clamp_u10_i32((int32_t)( 0.500000f * rm - 0.459786f * gm - 0.040214f * bm + 512.5f));
+#else
     uint32_t *ys[4] = { y00, y01, y10, y11 };
     float r_sum = 0.0f, g_sum = 0.0f, b_sum = 0.0f;
     for (uint32_t k = 0u; k < 4u; ++k) {
@@ -309,6 +439,7 @@ static inline void spk_opt_apply_block_u10(uint32_t *y00, uint32_t *y01,
     float bm = 0.25f * b_sum;
     *cb10 = spk_clamp_u10_i32((int32_t)(-0.139630f * rm - 0.360370f * gm + 0.500000f * bm + 512.5f));
     *cr10 = spk_clamp_u10_i32((int32_t)( 0.500000f * rm - 0.459786f * gm - 0.040214f * bm + 512.5f));
+#endif
 }
 
 /* Unpack a 2x2 block at even column xo from unmodified 10-bit 8+2 planes into Film Raw + Boost */
@@ -344,7 +475,7 @@ static inline void spk_hsp_decode_pair_u10(const uint8_t *ym0, const uint8_t *ym
 }
 
 /* Post-LUT 10-bit Symmetric 5-Tap USM [1,4,6,4,1]/16 + Coordinate-Hashed 3x3 Dye-Cloud Grain.
- * Completely stateless, zero strip seams, zero asymmetric avg00/01/10/11 bias, stack < 128 B! */
+ * Completely stateless, zero strip seams, zero asymmetric avg00/01/10/11 bias, stack < 256 B! */
 static void spk_hsp_post_row_u10(uint8_t *ym, uint8_t *yl, uint8_t *cm, uint8_t *cl,
                                  int do_chroma, uint32_t w, uint32_t phys_row,
                                  int c_is_signed, int msb_first,
@@ -352,7 +483,8 @@ static void spk_hsp_post_row_u10(uint8_t *ym, uint8_t *yl, uint8_t *cm, uint8_t 
                                  const uint8_t *grain_cb_sig,
                                  const uint8_t *grain_cr_sig,
                                  int32_t grain_scale_pct, int grain_3x3,
-                                 int32_t usm_q8, uint32_t seed_base) {
+                                 int32_t usm_q8, uint32_t seed_base,
+                                 SpkGrainRing *ring) {
     uint32_t w4 = w & ~3u;
     if (w4 < 4u) return;
 
@@ -380,13 +512,29 @@ static void spk_hsp_post_row_u10(uint8_t *ym, uint8_t *yl, uint8_t *cm, uint8_t 
                 nxt[2] = (int32_t)(((uint32_t)ym[x + 6u] << 2) | lsb_n[2]);
                 nxt[3] = (int32_t)(((uint32_t)ym[x + 7u] << 2) | lsb_n[3]);
             } else {
-                /* Reflect right boundary */
                 nxt[0] = cur[3];
                 nxt[1] = cur[2];
                 nxt[2] = cur[1];
                 nxt[3] = cur[0];
             }
 
+#ifdef __ARM_NEON
+            int32_t vm2_a[4] = { ym2, ym1, cur[0], cur[1] };
+            int32_t vm1_a[4] = { ym1, cur[0], cur[1], cur[2] };
+            int32_t vp1_a[4] = { cur[1], cur[2], cur[3], nxt[0] };
+            int32_t vp2_a[4] = { cur[2], cur[3], nxt[0], nxt[1] };
+            int32x4_t vc  = vld1q_s32(cur);
+            int32x4_t s1  = vaddq_s32(vld1q_s32(vm1_a), vld1q_s32(vp1_a));
+            int32x4_t s2  = vaddq_s32(vld1q_s32(vm2_a), vld1q_s32(vp2_a));
+            int32x4_t bl  = vshrq_n_s32(vaddq_s32(vaddq_s32(s2, vshlq_n_s32(s1, 2)),
+                                                  vmlaq_n_s32(vdupq_n_s32(8), vc, 6)), 4);
+            int32x4_t hp  = vsubq_s32(vc, bl);
+            int32x4_t ov  = vaddq_s32(vc, vshrq_n_s32(vmlaq_n_s32(vdupq_n_s32(128), hp, usm_q8), 8));
+            ov = vminq_s32(vmaxq_s32(ov, vdupq_n_s32(0)), vdupq_n_s32(1023));
+            int32_t oo[4];
+            vst1q_s32(oo, ov);
+            uint32_t o0 = (uint32_t)oo[0], o1 = (uint32_t)oo[1], o2 = (uint32_t)oo[2], o3 = (uint32_t)oo[3];
+#else
             int32_t b0 = (ym2    + 4 * ym1    + 6 * cur[0] + 4 * cur[1] + cur[2] + 8) >> 4;
             int32_t b1 = (ym1    + 4 * cur[0] + 6 * cur[1] + 4 * cur[2] + cur[3] + 8) >> 4;
             int32_t b2 = (cur[0] + 4 * cur[1] + 6 * cur[2] + 4 * cur[3] + nxt[0] + 8) >> 4;
@@ -396,7 +544,7 @@ static void spk_hsp_post_row_u10(uint8_t *ym, uint8_t *yl, uint8_t *cm, uint8_t 
             uint32_t o1 = spk_clamp_u10_i32(cur[1] + (((cur[1] - b1) * usm_q8 + 128) >> 8));
             uint32_t o2 = spk_clamp_u10_i32(cur[2] + (((cur[2] - b2) * usm_q8 + 128) >> 8));
             uint32_t o3 = spk_clamp_u10_i32(cur[3] + (((cur[3] - b3) * usm_q8 + 128) >> 8));
-
+#endif
             ym[x]      = (uint8_t)(o0 >> 2);
             ym[x + 1u] = (uint8_t)(o1 >> 2);
             ym[x + 2u] = (uint8_t)(o2 >> 2);
@@ -417,6 +565,84 @@ static void spk_hsp_post_row_u10(uint8_t *ym, uint8_t *yl, uint8_t *cm, uint8_t 
                     : ((grain_scale_pct * 1254 + 50) / 100);
 
     uint32_t seed_y = seed_base ^ 0x9E3779B9u;
+#ifdef __ARM_NEON
+    if (grain_3x3 && ring && w4 <= SPK_MAX_ROW_W) {
+        const int8_t *r_m1, *r_0, *r_p1;
+        spk_grain_ring_get_y(ring, seed_y, w4, phys_row, &r_m1, &r_0, &r_p1);
+        const int32x4_t vhalf = vdupq_n_s32(131072);
+        const int32x4_t vsk   = vdupq_n_s32(scale_k);
+        for (uint32_t x = 0u; x < w4; x += 4u) {
+            uint32_t lx = x >> 2;
+            uint32_t lsb[4];
+            spk_unpack_lsb4(yl[lx], msb_first, lsb);
+            int32_t gv[4], sv[4], yv[4];
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                uint32_t xi = x + k;
+                int32_t cm1 = (int32_t)r_m1[xi]      + 2 * (int32_t)r_0[xi]      + (int32_t)r_p1[xi];
+                int32_t c0  = (int32_t)r_m1[xi + 1u] + 2 * (int32_t)r_0[xi + 1u] + (int32_t)r_p1[xi + 1u];
+                int32_t cp1 = (int32_t)r_m1[xi + 2u] + 2 * (int32_t)r_0[xi + 2u] + (int32_t)r_p1[xi + 2u];
+                gv[k] = cm1 + 2 * c0 + cp1;
+                uint32_t y8 = (uint32_t)ym[xi];
+                yv[k] = (int32_t)((y8 << 2) | lsb[k]);
+                sv[k] = grain_y_sig ? (int32_t)grain_y_sig[y8] : ((spk_grain_env_q8(y8) * 100) >> 8);
+            }
+            int32x4_t dy = vshrq_n_s32(vaddq_s32(vmulq_s32(vmulq_s32(vld1q_s32(gv), vld1q_s32(sv)), vsk), vhalf), 18);
+            int32x4_t oy = vminq_s32(vmaxq_s32(vaddq_s32(vld1q_s32(yv), dy), vdupq_n_s32(0)), vdupq_n_s32(1023));
+            int32_t oo[4];
+            vst1q_s32(oo, oy);
+            ym[x]      = (uint8_t)(oo[0] >> 2);
+            ym[x + 1u] = (uint8_t)(oo[1] >> 2);
+            ym[x + 2u] = (uint8_t)(oo[2] >> 2);
+            ym[x + 3u] = (uint8_t)(oo[3] >> 2);
+            yl[lx]     = spk_pack_lsb4((uint32_t)oo[0] & 3u, (uint32_t)oo[1] & 3u,
+                                       (uint32_t)oo[2] & 3u, (uint32_t)oo[3] & 3u, msb_first);
+        }
+
+        if (do_chroma && cm && cl) {
+            uint32_t seed_cb = seed_base ^ 0x51F15E11u;
+            uint32_t seed_cr = seed_base ^ 0xA2D37B4Du;
+            uint32_t cy      = phys_row >> 1;
+            uint32_t n_pairs = w4 >> 1;
+            const int8_t *cb_m1, *cb_0, *cb_p1, *cr_m1, *cr_0, *cr_p1;
+            spk_grain_ring_get_c(ring, seed_base, seed_cb, seed_cr, n_pairs, cy,
+                                 &cb_m1, &cb_0, &cb_p1, &cr_m1, &cr_0, &cr_p1);
+            for (uint32_t x = 0u; x < w4; x += 4u) {
+                uint32_t lx = x >> 2;
+                uint32_t cl_u[4], out_cl[4];
+                spk_unpack_lsb4(cl[lx], msb_first, cl_u);
+                for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                    uint32_t xo = x + sub * 2u;
+                    uint32_t cx = xo >> 1;
+                    uint32_t ci = sub * 2u;
+                    int32_t bm1 = (int32_t)cb_m1[cx]      + 2 * (int32_t)cb_0[cx]      + (int32_t)cb_p1[cx];
+                    int32_t b0  = (int32_t)cb_m1[cx + 1u] + 2 * (int32_t)cb_0[cx + 1u] + (int32_t)cb_p1[cx + 1u];
+                    int32_t bp1 = (int32_t)cb_m1[cx + 2u] + 2 * (int32_t)cb_0[cx + 2u] + (int32_t)cb_p1[cx + 2u];
+                    int32_t rm1 = (int32_t)cr_m1[cx]      + 2 * (int32_t)cr_0[cx]      + (int32_t)cr_p1[cx];
+                    int32_t r0  = (int32_t)cr_m1[cx + 1u] + 2 * (int32_t)cr_0[cx + 1u] + (int32_t)cr_p1[cx + 1u];
+                    int32_t rp1 = (int32_t)cr_m1[cx + 2u] + 2 * (int32_t)cr_0[cx + 2u] + (int32_t)cr_p1[cx + 2u];
+                    uint32_t y8    = ((uint32_t)ym[xo] + (uint32_t)ym[xo + 1u]) >> 1;
+                    int32_t sig_cb = grain_cb_sig ? (int32_t)grain_cb_sig[y8] : ((spk_grain_env_q8(y8) * 32) >> 8);
+                    int32_t sig_cr = grain_cr_sig ? (int32_t)grain_cr_sig[y8] : ((spk_grain_env_q8(y8) * 20) >> 8);
+                    uint32_t cb_m  = c_is_signed ? (uint32_t)(cm[xo] ^ 0x80u) : (uint32_t)cm[xo];
+                    uint32_t cr_m  = c_is_signed ? (uint32_t)(cm[xo + 1u] ^ 0x80u) : (uint32_t)cm[xo + 1u];
+                    uint32_t ocb   = spk_clamp_u10_i32((int32_t)((cb_m << 2) | cl_u[ci])      + (((bm1 + 2 * b0 + bp1) * sig_cb * scale_k + 131072) >> 18));
+                    uint32_t ocr   = spk_clamp_u10_i32((int32_t)((cr_m << 2) | cl_u[ci + 1u]) + (((rm1 + 2 * r0 + rp1) * sig_cr * scale_k + 131072) >> 18));
+                    uint8_t ocb_m  = (uint8_t)(ocb >> 2);
+                    uint8_t ocr_m  = (uint8_t)(ocr >> 2);
+                    cm[xo]         = c_is_signed ? (uint8_t)(ocb_m ^ 0x80u) : ocb_m;
+                    cm[xo + 1u]    = c_is_signed ? (uint8_t)(ocr_m ^ 0x80u) : ocr_m;
+                    out_cl[ci]     = ocb & 3u;
+                    out_cl[ci + 1u] = ocr & 3u;
+                }
+                cl[lx] = spk_pack_lsb4(out_cl[0], out_cl[1], out_cl[2], out_cl[3], msb_first);
+            }
+        }
+        return;
+    }
+#else
+    (void)ring;
+#endif
+
     int32_t c_m1 = grain_3x3 ? spk_hash_col3(seed_y, 0xFFFFFFFFu, phys_row) : 0;
     int32_t c_0  = grain_3x3 ? spk_hash_col3(seed_y, 0u, phys_row) : 0;
 
@@ -503,6 +729,7 @@ static void spk_hsp_post_row_u10(uint8_t *ym, uint8_t *yl, uint8_t *cm, uint8_t 
     }
 }
 
+#ifndef __ARM_NEON
 /* Evaluate 5-tap HF + LR additive field for one 10-bit 2-pixel pair from rolling window w[6][3] */
 static SPK_NOINLINE void spk_opt_eval_hf_pair_u10(const SpkOptPlan *plan,
                                                   const float w[6][3],
@@ -532,8 +759,72 @@ static SPK_NOINLINE void spk_opt_eval_hf_pair_u10(const SpkOptPlan *plan,
     *y_out1 = spk_clamp_u10_i32((int32_t)(0.262700f * ro + 0.678000f * go + 0.059300f * bo + 0.5f));
     *r_sum += ro; *g_sum += go; *b_sum += bo;
 }
+#else
+/* Evaluate 5-tap HF + LR additive field for an entire 2x2 block [wa0, wa1, wb0, wb1] in 1 NEON float32x4_t! */
+static SPK_HOT_NOINLINE void spk_opt_eval_hf_block2x2_u10_neon(const SpkOptPlan *plan,
+                                                           const float wa[6][3], const float wb[6][3],
+                                                           float ara, float aga, float aba,
+                                                           float arb, float agb, float abb,
+                                                           uint32_t *y00, uint32_t *y01,
+                                                           uint32_t *y10, uint32_t *y11,
+                                                           uint32_t *cb10, uint32_t *cr10) {
+    float c0r = plan->direct_m[0] + plan->hf_k[0][0];
+    float c0g = plan->direct_m[1] + plan->hf_k[1][0];
+    float c0b = plan->direct_m[2] + plan->hf_k[2][0];
+    float c1r = plan->hf_k[0][1], c1g = plan->hf_k[1][1], c1b = plan->hf_k[2][1];
+    float c2r = plan->hf_k[0][2], c2g = plan->hf_k[1][2], c2b = plan->hf_k[2][2];
 
-/* Pre-LUT 10-bit HF Optics + 33^3 Packed 10:10:10 LUT pass for a rowpair (stack <= 320 B!) */
+    float vr[4] = {
+        c0r * wa[2][0] + c1r * (wa[1][0] + wa[3][0]) + c2r * (wa[0][0] + wa[4][0]) + ara,
+        c0r * wa[3][0] + c1r * (wa[2][0] + wa[4][0]) + c2r * (wa[1][0] + wa[5][0]) + ara,
+        c0r * wb[2][0] + c1r * (wb[1][0] + wb[3][0]) + c2r * (wb[0][0] + wb[4][0]) + arb,
+        c0r * wb[3][0] + c1r * (wb[2][0] + wb[4][0]) + c2r * (wb[1][0] + wb[5][0]) + arb,
+    };
+    float vg[4] = {
+        c0g * wa[2][1] + c1g * (wa[1][1] + wa[3][1]) + c2g * (wa[0][1] + wa[4][1]) + aga,
+        c0g * wa[3][1] + c1g * (wa[2][1] + wa[4][1]) + c2g * (wa[1][1] + wa[5][1]) + aga,
+        c0g * wb[2][1] + c1g * (wb[1][1] + wb[3][1]) + c2g * (wb[0][1] + wb[4][1]) + agb,
+        c0g * wb[3][1] + c1g * (wb[2][1] + wb[4][1]) + c2g * (wb[1][1] + wb[5][1]) + agb,
+    };
+    float vb[4] = {
+        c0b * wa[2][2] + c1b * (wa[1][2] + wa[3][2]) + c2b * (wa[0][2] + wa[4][2]) + aba,
+        c0b * wa[3][2] + c1b * (wa[2][2] + wa[4][2]) + c2b * (wa[1][2] + wa[5][2]) + aba,
+        c0b * wb[2][2] + c1b * (wb[1][2] + wb[3][2]) + c2b * (wb[0][2] + wb[4][2]) + abb,
+        c0b * wb[3][2] + c1b * (wb[2][2] + wb[4][2]) + c2b * (wb[1][2] + wb[5][2]) + abb,
+    };
+    float32x4_t r = vld1q_f32(vr), g = vld1q_f32(vg), b = vld1q_f32(vb);
+    if (plan->use_raw_mat) {
+        const float *m = plan->film_raw_inv;
+        const float32x4_t zero = vdupq_n_f32(0.0f);
+        float32x4_t nr = vmaxq_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(r, m[0]), g, m[1]), b, m[2]), zero);
+        float32x4_t ng = vmaxq_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(r, m[3]), g, m[4]), b, m[5]), zero);
+        float32x4_t nb = vmaxq_f32(vmlaq_n_f32(vmlaq_n_f32(vmulq_n_f32(r, m[6]), g, m[7]), b, m[8]), zero);
+        r = nr; g = ng; b = nb;
+    }
+    r = spk_encode_hlg_q_f32(r, 1023.0f);
+    g = spk_encode_hlg_q_f32(g, 1023.0f);
+    b = spk_encode_hlg_q_f32(b, 1023.0f);
+
+    float32x4_t yf = vmlaq_n_f32(vmlaq_n_f32(vmlaq_n_f32(vdupq_n_f32(0.5f), r, 0.262700f), g, 0.678000f), b, 0.059300f);
+    int32_t yi[4];
+    vst1q_s32(yi, vcvtq_s32_f32(yf));
+    *y00 = spk_clamp_u10_i32(yi[0]);
+    *y01 = spk_clamp_u10_i32(yi[1]);
+    *y10 = spk_clamp_u10_i32(yi[2]);
+    *y11 = spk_clamp_u10_i32(yi[3]);
+
+    float32x2_t pr = vpadd_f32(vget_low_f32(r), vget_high_f32(r));
+    float32x2_t pg = vpadd_f32(vget_low_f32(g), vget_high_f32(g));
+    float32x2_t pb = vpadd_f32(vget_low_f32(b), vget_high_f32(b));
+    float rm = 0.25f * (vget_lane_f32(pr, 0) + vget_lane_f32(pr, 1));
+    float gm = 0.25f * (vget_lane_f32(pg, 0) + vget_lane_f32(pg, 1));
+    float bm = 0.25f * (vget_lane_f32(pb, 0) + vget_lane_f32(pb, 1));
+    *cb10 = spk_clamp_u10_i32((int32_t)(-0.139630f * rm - 0.360370f * gm + 0.500000f * bm + 512.5f));
+    *cr10 = spk_clamp_u10_i32((int32_t)( 0.500000f * rm - 0.459786f * gm - 0.040214f * bm + 512.5f));
+}
+#endif
+
+/* Pre-LUT 10-bit HF Optics + 33^3 Packed 10:10:10 LUT pass for a rowpair (stack <= 240 B!) */
 static SPK_NOINLINE void spk_hsp_opt_lut_hf_rowpair(uint8_t *ym0, uint8_t *ym1, uint8_t *cm,
                                                     uint8_t *yl0, uint8_t *yl1, uint8_t *cl,
                                                     uint32_t w4, uint32_t row0, uint32_t h,
@@ -541,7 +832,9 @@ static SPK_NOINLINE void spk_hsp_opt_lut_hf_rowpair(uint8_t *ym0, uint8_t *ym1, 
                                                     int c_is_signed, int msb_first,
                                                     const SpkOptPlan *plan,
                                                     const float *acc_r, const float *acc_g, const float *acc_b,
-                                                    const float dec_u10[1024]) {
+                                                    const float dec_u10[1024],
+                                                    SpkOptScratch *sc) {
+    if (!sc) return;
     uint32_t ow = plan->opt_w;
     uint32_t oh = plan->opt_h;
     int do_lr = (plan->lr_active && acc_r && acc_g && acc_b) ? 1 : 0;
@@ -555,8 +848,9 @@ static SPK_NOINLINE void spk_hsp_opt_lut_hf_rowpair(uint8_t *ym0, uint8_t *ym1, 
     float dx = (w4 > 1u) ? ((float)ow / (float)w4) : 0.0f;
     float fx = dx - 0.5f;
 
-    /* Rolling 6-element windows: [0]=m2, [1]=m1, [2]=e0, [3]=e1, [4]=p2, [5]=p3 */
-    float wa[6][3], wb[6][3];
+    /* Rolling 6-element windows in per-worker heap scratch: [0]=m2..[5]=p3 */
+    float (*wa)[3] = sc->wa;
+    float (*wb)[3] = sc->wb;
     spk_hsp_decode_pair_u10(ym0, ym1, cm, yl0, yl1, cl, 0u,
                             c_is_signed, msb_first, plan, dec_u10, wa[2], wa[3], wb[2], wb[3]);
     for (uint32_t c = 0u; c < 3u; ++c) {
@@ -589,7 +883,11 @@ static SPK_NOINLINE void spk_hsp_opt_lut_hf_rowpair(uint8_t *ym0, uint8_t *ym1, 
             }
             fx += dx * 2.0f;
 
-            uint32_t y00, y01, y10, y11;
+            uint32_t y00, y01, y10, y11, cb10, cr10;
+#ifdef __ARM_NEON
+            spk_opt_eval_hf_block2x2_u10_neon(plan, wa, wb, ara, aga, aba, arb, agb, abb,
+                                              &y00, &y01, &y10, &y11, &cb10, &cr10);
+#else
             float r_sum = 0.0f, g_sum = 0.0f, b_sum = 0.0f;
             spk_opt_eval_hf_pair_u10(plan, wa, ara, aga, aba, &y00, &y01, &r_sum, &g_sum, &b_sum);
             spk_opt_eval_hf_pair_u10(plan, wb, arb, agb, abb, &y10, &y11, &r_sum, &g_sum, &b_sum);
@@ -597,8 +895,9 @@ static SPK_NOINLINE void spk_hsp_opt_lut_hf_rowpair(uint8_t *ym0, uint8_t *ym1, 
             float rm = 0.25f * r_sum;
             float gm = 0.25f * g_sum;
             float bm = 0.25f * b_sum;
-            uint32_t cb10 = spk_clamp_u10_i32((int32_t)(-0.139630f * rm - 0.360370f * gm + 0.500000f * bm + 512.5f));
-            uint32_t cr10 = spk_clamp_u10_i32((int32_t)( 0.500000f * rm - 0.459786f * gm - 0.040214f * bm + 512.5f));
+            cb10 = spk_clamp_u10_i32((int32_t)(-0.139630f * rm - 0.360370f * gm + 0.500000f * bm + 512.5f));
+            cr10 = spk_clamp_u10_i32((int32_t)( 0.500000f * rm - 0.459786f * gm - 0.040214f * bm + 512.5f));
+#endif
 
             const uint32_t *p_uv = lut33_u10 + (cr10 >> 5) * 1089u + (cb10 >> 5) * 33u;
             uint32_t cbw = (cb10 & 31u) + (cb10 >= 1008u ? 1u : 0u);
@@ -608,10 +907,19 @@ static SPK_NOINLINE void spk_hsp_opt_lut_hf_rowpair(uint8_t *ym0, uint8_t *ym1, 
             uint32_t y_avg = (y00 + y01 + y10 + y11 + 2u) >> 2;
             uint32_t oy_tmp, ocb, ocr;
             spk_lut33_eval_u10_ycc(p_uv, y_avg, cbw, crw, cb_ge_cr, &oy_tmp, &ocb, &ocr);
+#ifdef __ARM_NEON
+            uint32_t oys[4];
+            spk_lut33_eval_u10_y4_neon(p_uv, y00, y01, y10, y11, cbw, crw, cb_ge_cr, oys);
+            out_y0[ci]      = oys[0];
+            out_y0[ci + 1u] = oys[1];
+            out_y1[ci]      = oys[2];
+            out_y1[ci + 1u] = oys[3];
+#else
             out_y0[ci]      = spk_lut33_eval_u10_y(p_uv, y00, cbw, crw, cb_ge_cr);
             out_y0[ci + 1u] = spk_lut33_eval_u10_y(p_uv, y01, cbw, crw, cb_ge_cr);
             out_y1[ci]      = spk_lut33_eval_u10_y(p_uv, y10, cbw, crw, cb_ge_cr);
             out_y1[ci + 1u] = spk_lut33_eval_u10_y(p_uv, y11, cbw, crw, cb_ge_cr);
+#endif
             out_c[ci]       = ocb;
             out_c[ci + 1u]  = ocr;
 
@@ -639,7 +947,7 @@ static SPK_NOINLINE void spk_hsp_opt_lut_hf_rowpair(uint8_t *ym0, uint8_t *ym1, 
  *     -> 33^3 Packed 10:10:10 Tetrahedral LUT
  *     -> Post-LUT 10-bit Symmetric 5-Tap USM & Deterministic 3x3 Dye-Cloud Film Grain.
  * Completely stateless (zero prev_noise/prev_y seams), stack <= 384 B (Gate 3 <= 1024 B safe!). */
-static void spk_hsp_process_rowpair(uint8_t *ym0, uint8_t *ym1, uint8_t *cm,
+static SPK_NOINLINE void spk_hsp_process_rowpair(uint8_t *ym0, uint8_t *ym1, uint8_t *cm,
                                     uint8_t *yl0, uint8_t *yl1, uint8_t *cl,
                                     uint32_t w, uint32_t row0, uint32_t h,
                                     const uint32_t *lut33_u10,
@@ -651,14 +959,16 @@ static void spk_hsp_process_rowpair(uint8_t *ym0, uint8_t *ym1, uint8_t *cm,
                                     const uint8_t *grain_cb_sig,
                                     const uint8_t *grain_cr_sig,
                                     int32_t grain_scale_pct, int grain_3x3,
-                                    int32_t usm_q8, uint32_t seed_base) {
+                                    int32_t usm_q8, uint32_t seed_base,
+                                    SpkGrainRing *ring,
+                                    SpkOptScratch *sc) {
     uint32_t w4 = w & ~3u;
     if (w4 < 4u) return;
 
     if (do_opt && opt_plan && opt_plan->hf_active) {
         spk_hsp_opt_lut_hf_rowpair(ym0, ym1, cm, yl0, yl1, cl, w4, row0, h,
                                    lut33_u10, c_is_signed, msb_first,
-                                   opt_plan, acc_r, acc_g, acc_b, dec_u10);
+                                   opt_plan, acc_r, acc_g, acc_b, dec_u10, sc);
     } else {
         uint32_t ow = 1u, r0a = 0u, r1a = 0u, r0b = 0u, r1b = 0u;
         float wy0a = 1.0f, wy1a = 0.0f, wy0b = 1.0f, wy1b = 0.0f;
@@ -719,10 +1029,16 @@ static void spk_hsp_process_rowpair(uint8_t *ym0, uint8_t *ym1, uint8_t *cm,
                 uint32_t y_avg = (y00 + y01 + y10 + y11 + 2u) >> 2;
                 uint32_t oy_tmp, ocb, ocr;
                 spk_lut33_eval_u10_ycc(p_uv, y_avg, cbw, crw, cb_ge_cr, &oy_tmp, &ocb, &ocr);
+#ifdef __ARM_NEON
+                uint32_t oys[4];
+                spk_lut33_eval_u10_y4_neon(p_uv, y00, y01, y10, y11, cbw, crw, cb_ge_cr, oys);
+                uint32_t oy00 = oys[0], oy01 = oys[1], oy10 = oys[2], oy11 = oys[3];
+#else
                 uint32_t oy00 = spk_lut33_eval_u10_y(p_uv, y00, cbw, crw, cb_ge_cr);
                 uint32_t oy01 = spk_lut33_eval_u10_y(p_uv, y01, cbw, crw, cb_ge_cr);
                 uint32_t oy10 = spk_lut33_eval_u10_y(p_uv, y10, cbw, crw, cb_ge_cr);
                 uint32_t oy11 = spk_lut33_eval_u10_y(p_uv, y11, cbw, crw, cb_ge_cr);
+#endif
 
                 ym0[xo]      = (uint8_t)(oy00 >> 2);
                 ym0[xo + 1u] = (uint8_t)(oy01 >> 2);
@@ -751,10 +1067,10 @@ static void spk_hsp_process_rowpair(uint8_t *ym0, uint8_t *ym1, uint8_t *cm,
     if (usm_q8 > 0 || grain_scale_pct > 0) {
         spk_hsp_post_row_u10(ym0, yl0, cm, cl, 1, w4, row0, c_is_signed, msb_first,
                              grain_y_sig, grain_cb_sig, grain_cr_sig,
-                             grain_scale_pct, grain_3x3, usm_q8, seed_base);
+                             grain_scale_pct, grain_3x3, usm_q8, seed_base, ring);
         spk_hsp_post_row_u10(ym1, yl1, 0,  0,  0, w4, row0 + 1u, c_is_signed, msb_first,
                              grain_y_sig, grain_cb_sig, grain_cr_sig,
-                             grain_scale_pct, grain_3x3, usm_q8, seed_base);
+                             grain_scale_pct, grain_3x3, usm_q8, seed_base, ring);
     }
 }
 

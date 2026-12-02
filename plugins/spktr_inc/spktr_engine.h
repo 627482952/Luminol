@@ -21,10 +21,15 @@
  *   2. Host golden-reference numerical verification test (tests/test_spktr_accuracy.c)
  * ============================================================================ */
 
-#if defined(__GNUC__) || defined(__clang__)
-#define SPK_NOINLINE __attribute__((noinline))
+#if defined(__GNUC__) && !defined(__clang__)
+#define SPK_NOINLINE     __attribute__((noinline))
+#define SPK_HOT_NOINLINE __attribute__((optimize("O2"), noinline))
+#elif defined(__clang__)
+#define SPK_NOINLINE     __attribute__((noinline))
+#define SPK_HOT_NOINLINE __attribute__((noinline))
 #else
 #define SPK_NOINLINE
+#define SPK_HOT_NOINLINE
 #endif
 
 #define SPK_GC_CAM16UCS 0u
@@ -38,6 +43,7 @@
 
 #define SPK_CAM16_NJ    32u
 #define SPK_CAM16_NH    64u
+#define SPK_WL_PAD      ((SPK_WL_N + 3u) & ~3u) /* 84: 4-lane NEON aligned */
 
 typedef struct {
     uint8_t  input_cs;              /* 0=V-Log(V-Gamut), 1=sRGB/709, 2=HLG(Rec2020) */
@@ -87,15 +93,15 @@ typedef struct {
 
     float    dc_print[SPK_CURVE_N][3];           /* Morphed print H&D curves */
 
-    /* Compacted valid-wavelength integration tables (skip NaN/0 bins!) */
+    /* Compacted SoA valid-wavelength integration tables (4-lane NEON aligned, tail zero-padded) */
     uint32_t n_enl_wl;
-    float    enl_d[SPK_WL_N][3];                 /* Film -log2(10)*ch_dens */
-    float    enl_w[SPK_WL_N][3];                 /* base_trans * L_filt * print_sens * mid_factor * p_exp */
+    float    enl_d[3][SPK_WL_PAD];               /* Film -log2(10)*ch_dens */
+    float    enl_w[3][SPK_WL_PAD];               /* base_trans * L_filt * print_sens * mid_factor * p_exp */
     float    preflash_raw[3];
 
     uint32_t n_scn_wl;
-    float    scn_d[SPK_WL_N][3];                 /* Media -log2(10)*ch_dens */
-    float    scn_w[SPK_WL_N][3];                 /* base_trans * L_view * CMFS / norm_y */
+    float    scn_d[3][SPK_WL_PAD];               /* Media -log2(10)*ch_dens */
+    float    scn_w[3][SPK_WL_PAD];               /* base_trans * L_view * CMFS / norm_y */
 
     /* Precomputed CIECAM16-UCS Cp_max(Jp, h) gamut boundary table (Q8: Cp_max * 256) */
     uint16_t cam16_cmax[SPK_CAM16_NJ][SPK_CAM16_NH];
@@ -104,6 +110,8 @@ typedef struct {
     uint8_t  grain_y_sig[256];
     uint8_t  grain_cb_sig[256];
     uint8_t  grain_cr_sig[256];
+    /* Scratch space for spk_build_grain_tables() (keeps CDU auto-rebake stack tiny!) */
+    uint16_t grain_tmp[4][17];
 } SpkBakeCtx;
 
 static inline void spk_default_params(SpkBakeParams *p) {
@@ -762,7 +770,7 @@ static SPK_NOINLINE void spk_build_print_curves(SpkBakeCtx *ctx, const SpkPrintF
  * Shared by spk_eval_rgb() and spk_build_grain_tables()
  * ============================================================================ */
 
-static SPK_NOINLINE void spk_eval_density_to_rgb(const SpkBakeCtx *ctx, const SpkBakeParams *p,
+static SPK_HOT_NOINLINE void spk_eval_density_to_rgb(const SpkBakeCtx *ctx, const SpkBakeParams *p,
                                                  float d0, float d1, float d2, float out_rgb[3]) {
     /* 1. Enlarger spectral projection & print paper development (unless scan_film=1) */
     if (!ctx->scan_film) {
@@ -770,14 +778,33 @@ static SPK_NOINLINE void spk_eval_density_to_rgb(const SpkBakeCtx *ctx, const Sp
         float rp1 = ctx->preflash_raw[1];
         float rp2 = ctx->preflash_raw[2];
         uint32_t nw = ctx->n_enl_wl;
-        for (uint32_t k = 0u; k < nw; ++k) {
-            float t = spk_exp2f(d0 * ctx->enl_d[k][0]
-                              + d1 * ctx->enl_d[k][1]
-                              + d2 * ctx->enl_d[k][2]);
-            rp0 += t * ctx->enl_w[k][0];
-            rp1 += t * ctx->enl_w[k][1];
-            rp2 += t * ctx->enl_w[k][2];
+#ifdef __ARM_NEON
+        float32x4_t vr0 = vdupq_n_f32(0.0f), vr1 = vdupq_n_f32(0.0f), vr2 = vdupq_n_f32(0.0f);
+        for (uint32_t k = 0u; k < nw; k += 4u) {
+            float32x4_t e = vmulq_n_f32(vld1q_f32(&ctx->enl_d[0][k]), d0);
+            e = vmlaq_n_f32(e, vld1q_f32(&ctx->enl_d[1][k]), d1);
+            e = vmlaq_n_f32(e, vld1q_f32(&ctx->enl_d[2][k]), d2);
+            float32x4_t t = spk_exp2q_f32(e);
+            vr0 = vmlaq_f32(vr0, t, vld1q_f32(&ctx->enl_w[0][k]));
+            vr1 = vmlaq_f32(vr1, t, vld1q_f32(&ctx->enl_w[1][k]));
+            vr2 = vmlaq_f32(vr2, t, vld1q_f32(&ctx->enl_w[2][k]));
         }
+        float32x2_t p0 = vpadd_f32(vget_low_f32(vr0), vget_high_f32(vr0));
+        float32x2_t p1 = vpadd_f32(vget_low_f32(vr1), vget_high_f32(vr1));
+        float32x2_t p2 = vpadd_f32(vget_low_f32(vr2), vget_high_f32(vr2));
+        rp0 += vget_lane_f32(p0, 0) + vget_lane_f32(p0, 1);
+        rp1 += vget_lane_f32(p1, 0) + vget_lane_f32(p1, 1);
+        rp2 += vget_lane_f32(p2, 0) + vget_lane_f32(p2, 1);
+#else
+        for (uint32_t k = 0u; k < nw; ++k) {
+            float t = spk_exp2f(d0 * ctx->enl_d[0][k]
+                              + d1 * ctx->enl_d[1][k]
+                              + d2 * ctx->enl_d[2][k]);
+            rp0 += t * ctx->enl_w[0][k];
+            rp1 += t * ctx->enl_w[1][k];
+            rp2 += t * ctx->enl_w[2][k];
+        }
+#endif
         float lp0 = spk_log10f(spk_maxf(rp0, 0.0f) + 1e-10f);
         float lp1 = spk_log10f(spk_maxf(rp1, 0.0f) + 1e-10f);
         float lp2 = spk_log10f(spk_maxf(rp2, 0.0f) + 1e-10f);
@@ -789,14 +816,33 @@ static SPK_NOINLINE void spk_eval_density_to_rgb(const SpkBakeCtx *ctx, const Sp
     /* 2. Scanner 81-wavelength spectral integration -> XYZ_view */
     float X = 0.0f, Y = 0.0f, Z = 0.0f;
     uint32_t ns = ctx->n_scn_wl;
-    for (uint32_t k = 0u; k < ns; ++k) {
-        float t = spk_exp2f(d0 * ctx->scn_d[k][0]
-                          + d1 * ctx->scn_d[k][1]
-                          + d2 * ctx->scn_d[k][2]);
-        X += t * ctx->scn_w[k][0];
-        Y += t * ctx->scn_w[k][1];
-        Z += t * ctx->scn_w[k][2];
+#ifdef __ARM_NEON
+    float32x4_t vX = vdupq_n_f32(0.0f), vY = vdupq_n_f32(0.0f), vZ = vdupq_n_f32(0.0f);
+    for (uint32_t k = 0u; k < ns; k += 4u) {
+        float32x4_t e = vmulq_n_f32(vld1q_f32(&ctx->scn_d[0][k]), d0);
+        e = vmlaq_n_f32(e, vld1q_f32(&ctx->scn_d[1][k]), d1);
+        e = vmlaq_n_f32(e, vld1q_f32(&ctx->scn_d[2][k]), d2);
+        float32x4_t t = spk_exp2q_f32(e);
+        vX = vmlaq_f32(vX, t, vld1q_f32(&ctx->scn_w[0][k]));
+        vY = vmlaq_f32(vY, t, vld1q_f32(&ctx->scn_w[1][k]));
+        vZ = vmlaq_f32(vZ, t, vld1q_f32(&ctx->scn_w[2][k]));
     }
+    float32x2_t px = vpadd_f32(vget_low_f32(vX), vget_high_f32(vX));
+    float32x2_t py = vpadd_f32(vget_low_f32(vY), vget_high_f32(vY));
+    float32x2_t pz = vpadd_f32(vget_low_f32(vZ), vget_high_f32(vZ));
+    X = vget_lane_f32(px, 0) + vget_lane_f32(px, 1);
+    Y = vget_lane_f32(py, 0) + vget_lane_f32(py, 1);
+    Z = vget_lane_f32(pz, 0) + vget_lane_f32(pz, 1);
+#else
+    for (uint32_t k = 0u; k < ns; ++k) {
+        float t = spk_exp2f(d0 * ctx->scn_d[0][k]
+                          + d1 * ctx->scn_d[1][k]
+                          + d2 * ctx->scn_d[2][k]);
+        X += t * ctx->scn_w[0][k];
+        Y += t * ctx->scn_w[1][k];
+        Z += t * ctx->scn_w[2][k];
+    }
+#endif
 
     /* 3. Print viewing glare (model/glare.py, default 0.03% of viewing illuminant XYZ) */
     if (!ctx->scan_film && p->glare_x100 > 0) {
@@ -1000,7 +1046,7 @@ static SPK_NOINLINE void spk_prepare_enlarger_weights(SpkBakeCtx *ctx, const Spk
                               + mid_d[2] * film->neg_ch_dens_log2[k][2]);
         for (uint32_t l = 0u; l < 3u; ++l) {
             float wl = w_base * pr->sens[k][l];
-            ctx->enl_w[n][l] = wl;
+            ctx->enl_w[l][n] = wl;
             raw_mid[l] += t_mid * wl;
         }
         if (preflash_exp > 0.0f) {
@@ -1010,12 +1056,16 @@ static SPK_NOINLINE void spk_prepare_enlarger_weights(SpkBakeCtx *ctx, const Spk
             for (uint32_t l = 0u; l < 3u; ++l)
                 ctx->preflash_raw[l] += w_pf * pr->sens[k][l];
         }
-        ctx->enl_d[n][0] = film->neg_ch_dens_log2[k][0];
-        ctx->enl_d[n][1] = film->neg_ch_dens_log2[k][1];
-        ctx->enl_d[n][2] = film->neg_ch_dens_log2[k][2];
+        ctx->enl_d[0][n] = film->neg_ch_dens_log2[k][0];
+        ctx->enl_d[1][n] = film->neg_ch_dens_log2[k][1];
+        ctx->enl_d[2][n] = film->neg_ch_dens_log2[k][2];
         n++;
     }
     ctx->n_enl_wl = n;
+    for (uint32_t k = n; k < SPK_WL_PAD; ++k) {
+        ctx->enl_d[0][k] = ctx->enl_d[1][k] = ctx->enl_d[2][k] = 0.0f;
+        ctx->enl_w[0][k] = ctx->enl_w[1][k] = ctx->enl_w[2][k] = 0.0f;
+    }
 
     float gm = spk_exp2f((spk_log2f(spk_maxf(raw_mid[0], 1e-10f))
                         + spk_log2f(spk_maxf(raw_mid[1], 1e-10f))
@@ -1023,19 +1073,22 @@ static SPK_NOINLINE void spk_prepare_enlarger_weights(SpkBakeCtx *ctx, const Spk
     float p_gain = spk_exp2f((float)p->print_exp_x10 * 0.1f);
     float norm_scale = (1.0f / spk_maxf(gm, 1e-10f)) * p_gain;
     for (uint32_t k = 0u; k < n; ++k) {
-        ctx->enl_w[k][0] *= norm_scale;
-        ctx->enl_w[k][1] *= norm_scale;
-        ctx->enl_w[k][2] *= norm_scale;
+        ctx->enl_w[0][k] *= norm_scale;
+        ctx->enl_w[1][k] *= norm_scale;
+        ctx->enl_w[2][k] *= norm_scale;
     }
     ctx->preflash_raw[0] *= p_gain;
     ctx->preflash_raw[1] *= p_gain;
     ctx->preflash_raw[2] *= p_gain;
 }
 
-/* Physical per-stock+print grain response tables in Q4 8-bit sigma units (stack < 320 B) */
+/* Physical per-stock+print grain response tables in Q4 8-bit sigma units (stack < 200 B) */
 static SPK_NOINLINE void spk_build_grain_tables(SpkBakeCtx *ctx, const SpkFilmFile *film,
                                                 const SpkBakeParams *p) {
-    uint16_t s_y[17], s_sy[17], s_cb[17], s_cr[17];
+    uint16_t *s_y  = ctx->grain_tmp[0];
+    uint16_t *s_sy = ctx->grain_tmp[1];
+    uint16_t *s_cb = ctx->grain_tmp[2];
+    uint16_t *s_cr = ctx->grain_tmp[3];
 
     float fmt_mm = (p->film_fmt_mm_x10 > 0u) ? ((float)p->film_fmt_mm_x10 * 0.1f) : 35.0f;
     fmt_mm = spk_clampf(fmt_mm, 8.0f, 120.0f);
@@ -1212,15 +1265,19 @@ static void spk_prepare_ctx(SpkBakeCtx *ctx, const SpkCoreFile *core,
     for (uint32_t k = 0u; k < SPK_WL_N; ++k) {
         if (m_bt[k] <= 0.0f) continue;
         float w = m_bt[k] * core->illum[ill_id][k] * inv_ny;
-        ctx->scn_d[ns][0] = m_d[k][0];
-        ctx->scn_d[ns][1] = m_d[k][1];
-        ctx->scn_d[ns][2] = m_d[k][2];
-        ctx->scn_w[ns][0] = w * core->cmfs[k][0];
-        ctx->scn_w[ns][1] = w * core->cmfs[k][1];
-        ctx->scn_w[ns][2] = w * core->cmfs[k][2];
+        ctx->scn_d[0][ns] = m_d[k][0];
+        ctx->scn_d[1][ns] = m_d[k][1];
+        ctx->scn_d[2][ns] = m_d[k][2];
+        ctx->scn_w[0][ns] = w * core->cmfs[k][0];
+        ctx->scn_w[1][ns] = w * core->cmfs[k][1];
+        ctx->scn_w[2][ns] = w * core->cmfs[k][2];
         ns++;
     }
     ctx->n_scn_wl = ns;
+    for (uint32_t k = ns; k < SPK_WL_PAD; ++k) {
+        ctx->scn_d[0][k] = ctx->scn_d[1][k] = ctx->scn_d[2][k] = 0.0f;
+        ctx->scn_w[0][k] = ctx->scn_w[1][k] = ctx->scn_w[2][k] = 0.0f;
+    }
 
     /* Precompute CIECAM16-UCS gamut boundary table for active destination gamut */
     spk_build_cam16_table(ctx, (p->out_mode == SPK_OUT_SRGB) ? 0 : 1);
