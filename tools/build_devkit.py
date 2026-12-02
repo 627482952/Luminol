@@ -139,21 +139,40 @@ def make_bl(pc: int, target: int) -> bytes:
 
 def audit_binary(elf_path: Path, su_files: list[Path], label: str, allow_neon: bool = False) -> tuple[int, dict[str, int], int]:
     syms: dict[str, int] = {}
+    map_by_addr: dict[int, str] = {}
     with elf_path.open("rb") as f:
         elf = ELFFile(f)
+        text_idx = next(i for i, sec in enumerate(elf.iter_sections()) if sec.name == ".text")
         for s in elf.get_section_by_name(".symtab").iter_symbols():
             if s.name:
                 syms[s.name] = s["st_value"]
+                if s["st_shndx"] == text_idx and (
+                    s.name in ("$t", "$d", "$a") or s.name.startswith(("$t.", "$d.", "$a."))
+                ):
+                    map_by_addr[s["st_value"]] = s.name[:2]
         text_sec = elf.get_section_by_name(".text")
         text_bytes, text_addr = text_sec.data(), text_sec["sh_addr"]
 
+    text_end = text_addr + len(text_bytes)
+    if map_by_addr:
+        pts = sorted(map_by_addr.items())
+        code_spans = [
+            (lo, pts[idx + 1][0] if idx + 1 < len(pts) else text_end)
+            for idx, (lo, tag) in enumerate(pts)
+            if tag == "$t" and lo < text_end
+        ]
+    else:
+        code_spans = [(text_addr, text_end)]
+
     md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
-    for insn in md.disasm(text_bytes, text_addr):
-        m = insn.mnemonic.lower()
-        if not allow_neon and m.startswith(("v", "fld", "fst", "fcp", "fcv", "fmu", "fad", "fsu", "fdi")):
-            raise RuntimeError(f"[{label}] Zero-FPU Gate FAILED at 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str}")
-        if m == "blx" and insn.op_str.strip().startswith("#"):
-            raise RuntimeError(f"[{label}] Zero-ARM-BLX Gate FAILED at 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str}")
+    for lo, hi in code_spans:
+        chunk = text_bytes[lo - text_addr : hi - text_addr]
+        for insn in md.disasm(chunk, lo):
+            m = insn.mnemonic.lower()
+            if not allow_neon and m.startswith(("v", "fld", "fst", "fcp", "fcv", "fmu", "fad", "fsu", "fdi")):
+                raise RuntimeError(f"[{label}] Zero-FPU Gate FAILED at 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str}")
+            if m == "blx" and insn.op_str.strip().startswith("#"):
+                raise RuntimeError(f"[{label}] Zero-ARM-BLX Gate FAILED at 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str}")
 
     max_stk = 0
     for p in su_files:
@@ -328,6 +347,11 @@ def main() -> None:
         help="Firmware-free CI/build mode: run Gate 1 (SSOT codegen), Gate 2 (host tests), and Gate 3 (ARMv7 Core/Plugins/Loader + static audits), skipping Gate 4/5",
     )
     ap.add_argument(
+        "--sanitize-host",
+        action="store_true",
+        help="Also compile and run Gate 2 host unit tests with ASan + UBSan",
+    )
+    ap.add_argument(
         "--with-plugin-tests",
         action="store_true",
         help="Also run standalone L2 plugin QEMU E2E suites (neon, v_patch, lut17) via run_qemu_suite.py",
@@ -406,22 +430,40 @@ def main() -> None:
 
     # GATE 2: Tier 1 Host-Native Unit Tests
     print("\n--- [Gate 2] Tier 1 Host-Native Unit Tests (Hooks + KV Store + UI Framework + Live Refresh) ---")
-    host_exe = build_dir / _exe("host_mock_test")
-    subprocess.run([
-        "gcc", "-Wall", "-Wextra", "-Werror", "-O2", "-DS5_HOST_TEST",
-        "-I", str(DEVKIT_ROOT / "loader"),
-        "-I", str(DEVKIT_ROOT / "sdk" / "include"),
-        "-I", str(gen_dir),
+    host_test_srcs = [
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_sdk_core.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_hook.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_kv.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_heap.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_photo.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c"),
         str(DEVKIT_ROOT / "tests" / "host_mock_test.c"),
+    ]
+    host_includes = [
+        "-I", str(DEVKIT_ROOT / "loader"),
+        "-I", str(DEVKIT_ROOT / "sdk" / "include"),
+        "-I", str(gen_dir),
+    ]
+    host_exe = build_dir / _exe("host_mock_test")
+    subprocess.run([
+        "gcc", "-Wall", "-Wextra", "-Werror", "-O2", "-DS5_HOST_TEST",
+        *host_includes,
+        *host_test_srcs,
         "-o", str(host_exe),
     ], check=True)
     subprocess.run([str(host_exe)], check=True)
+    if args.sanitize_host:
+        print("\n--- [Gate 2+] Tier 1 Host-Native Unit Tests (ASan + UBSan) ---")
+        host_san_exe = build_dir / _exe("host_mock_test_san")
+        subprocess.run([
+            "gcc", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-DS5_HOST_TEST",
+            *host_includes,
+            *host_test_srcs,
+            "-o", str(host_san_exe),
+        ], check=True)
+        subprocess.run([str(host_san_exe)], check=True)
 
     out_fw = out_dir / "S5___V29_DEVKIT_BASE.bin"
     out_mod = out_dir / "S5_DK.BIN"
@@ -440,6 +482,7 @@ def main() -> None:
                 DEVKIT_ROOT / "sdk" / "src" / "s5_hook.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_kv.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_heap.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_photo.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_render.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_plugin_mgr.c",
