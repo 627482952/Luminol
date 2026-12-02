@@ -382,7 +382,7 @@ def main() -> None:
             # ------------------------------------------------------------------
             # Test 5: KV Persistence + Hot-Unload deinit + Warm-Reboot dram_sleep
             # ------------------------------------------------------------------
-            assert "A:\\S5_UD_A.BIN" in sd and len(sd["A:\\S5_UD_A.BIN"]) >= 32, "Unified KV A:\S5_UD_A.BIN not saved!"
+            assert "A:\\S5_UD_A.BIN" in sd and len(sd["A:\\S5_UD_A.BIN"]) >= 32, "Unified KV A:\\S5_UD_A.BIN not saved!"
 
             # 5A: DevLink Hot-Unload restores 0x0727BEC2 byte-for-byte to stock
             name_va = SCRATCH + 0x300
