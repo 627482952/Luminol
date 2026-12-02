@@ -70,7 +70,7 @@ python3 tools/build_devkit.py --official /path/to/S5___V29.bin
 # 4. Run full pre-flight doctor (12 checks: toolchain, registry, docs, QEMU, static gates)
 python3 tools/doctor.py
 
-# 5. Run full QEMU test matrix (L2: core 14 + fdl_cjk 12 + neon 15 + vpatch 12 + lut17 13 + sfx 6 + flash 4 + menubg 5 + wfm 8 + custom 8 + lidareye 5 + devlink 10; L3: pvc03v + deploy)
+# 5. Run full QEMU test matrix (L2: core 14 + fdl_cjk 12 + neon 15 + vpatch 12 + lut17 14 + sfx 6 + flash 4 + menubg 5 + wfm 8 + custom 8 + lidareye 5 + devlink 10; L3: pvc03v + deploy)
 python3 tools/build_devkit.py --mod-only --all-tests
 
 # 6. Documentation link & anti-drift check alone

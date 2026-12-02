@@ -120,21 +120,37 @@ def enable_all_4_modules_via_ui(g: vq.GDB, h: dict) -> None:
     key(0)
     key(K_CENTER)  # Dismiss HSS modal dialog ("知道了")
     key(0)
-    key(K_DOWN)    # Row 1: 旧副厂灯兼容
+    key(K_DOWN)    # Row 1: 跳闪标志识别 (default ON)
     key(0)
-    key(K_DOWN)    # Row 2: 回退锁单闪功率
+    key(K_DOWN)    # Row 2: 应用对焦距离 (default ON)
     key(0)
-    key(K_DOWN)    # Row 3: 帧率策略
+    key(K_DOWN)    # Row 3: 回退锁单闪功率
     key(0)
-    key(K_CENTER)  # Row 3 -> 插灯120(EVF)
+    key(K_DOWN)    # Row 4: 帧率策略 (EVF120-only)
     key(0)
-    key(K_DOWN)    # Row 4: M档连拍修复
+    key(K_CENTER)  # Row 4 -> 插灯120(EVF)
     key(0)
-    key(K_CENTER)  # Row 4 -> ON
-    key(0)
-    key(K_DOWN)    # Row 5: Fn2实时预览
+    key(K_DOWN)    # Row 5: M档连拍修复
     key(0)
     key(K_CENTER)  # Row 5 -> ON
+    key(0)
+    key(K_DOWN)    # Row 6: Fn2实时预览
+    key(0)
+    key(K_CENTER)  # Row 6 -> ON
+    key(0)
+
+    # Also exercise the new "使用帮助" L2 tab (L2 index 3) and multi-page help dialog!
+    key(K_LEFT)    # LIST -> L2 rail (index 0: 功能开关)
+    key(0)
+    key(K_UP)      # Wrap to L2 index 3: 使用帮助
+    key(0)
+    key(K_RIGHT)   # L2 -> LIST (Row 0: TTL模式怎么选)
+    key(0)
+    key(K_CENTER)  # Open Help Dialog Page 1/2 (default btn = 下一页)
+    key(0)
+    key(K_CENTER)  # Advance to Help Dialog Page 2/2 (default btn = 关闭)
+    key(0)
+    key(K_CENTER)  # Close Help Dialog
     key(0)
 
 

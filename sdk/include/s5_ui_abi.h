@@ -77,8 +77,8 @@ typedef enum {
 #define S5_UI_COL_WHITE           0u
 #define S5_UI_COL_DARK            1u
 #define S5_UI_COL_MUTED           2u
-#define S5_UI_COL_GREEN           3u
-#define S5_UI_COL_AMBER           4u
+#define S5_UI_COL_AMBER           3u
+#define S5_UI_COL_GREEN           4u
 #define S5_UI_COL_RED             5u
 #define S5_UI_COL_CYAN            6u
 
@@ -94,6 +94,20 @@ typedef enum {
 #define S5_UI_KEY_Q_MENU          15u
 #define S5_UI_KEY_DIAL_L          16u        /* Top Front/Rear Dial CCW (step -1 in list / up in rail) */
 #define S5_UI_KEY_DIAL_R          17u        /* Top Front/Rear Dial CW  (step +1 in list / down in rail) */
+#define S5_UI_KEY_DELETE          18u        /* b0 0x00000080 / b1 0x00004000 / touch pkt[19] 0x840 (Back / Trash / LiveView Fn1) */
+#define S5_UI_KEY_SHUTTER_HALF    19u        /* b0 0x00000100 (S1 Half-Shutter) */
+#define S5_UI_KEY_SHUTTER_FULL    20u        /* b0 0x00000200 (S2 Full-Shutter) */
+#define S5_UI_KEY_AF_ON           21u        /* b0 0x00000400 (AF/AE Lock / AF-ON) */
+#define S5_UI_KEY_MOVIE           22u        /* b0 0x00000800 (REC) */
+#define S5_UI_KEY_LVF             23u        /* b0 0x00004000 (LCD/EVF) */
+#define S5_UI_KEY_FN1             24u        /* b0 0x00080000 (Top-deck Fn1) */
+#define S5_UI_KEY_FN2             25u        /* b0 0x00100000 (Front Fn2) */
+#define S5_UI_KEY_ISO             26u        /* b0 0x00800000 */
+#define S5_UI_KEY_WB              27u        /* b0 0x01000000 */
+#define S5_UI_KEY_EXPOSE          28u        /* b0 0x02000000 (+/-) */
+#define S5_UI_KEY_DELETE_LONG     29u        /* b1 0x00001000 (Long-press Delete/Back) */
+#define S5_UI_KEY_AF_MODE         30u        /* b0 0x00020000 (KEY_AF_MF: rear [•] AF Mode / Focus Point) */
+#define S5_UI_KEY_FN3             31u        /* b0 0x00200000 (KEY_FUNCTION_3) */
 #define S5_UI_KEY_SET             58u
 #define S5_UI_KEY_OPEN_PANEL      0x100u     /* DevLink synthetic action: open Luminol panel */
 #define S5_UI_KEY_CLOSE_PANEL     0x101u     /* DevLink synthetic action: close Luminol panel */

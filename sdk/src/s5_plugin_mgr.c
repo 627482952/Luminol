@@ -360,8 +360,10 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     s5_kv_set_loading_owner(name);
     s5_heap_set_loading_owner((int32_t)slot_idx);
     s5_photo_set_loading_owner((int32_t)slot_idx);
+    s5_key_set_loading_owner((int32_t)slot_idx);
     s5_plugin_init_fn init_fn = (s5_plugin_init_fn)(uintptr_t)(load_base + hdr.entry_off);
     int rc = init_fn(s_core_api);
+    s5_key_set_loading_owner(-1);
     s5_photo_set_loading_owner(-1);
     s5_heap_set_loading_owner(-1);
     s5_kv_set_loading_owner(0);
@@ -370,6 +372,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     s_loading_slot = -1;
     rec->init_rc = rc;
     if (rc != 0) {
+        s5_key_release_owner((int32_t)slot_idx);
         s5_photo_release_owner((int32_t)slot_idx);
         (void)s5_hook_remove_owner((int32_t)slot_idx);
         s5_ui_rollback_owner((int32_t)slot_idx);
@@ -521,7 +524,8 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
     S5PluginRecord *rec = &g_plugin_ledger.records[slot];
 
     if (m->active) {
-        /* 1. Detach Photo effects, UI items/pages/HUDs, and hooks FIRST so no new callers enter old code */
+        /* 1. Detach Key/Photo hooks, UI items/pages/HUDs, and hooks FIRST so no new callers enter old code */
+        s5_key_release_owner((int32_t)slot);
         s5_photo_release_owner((int32_t)slot);
         s5_ui_rollback_owner((int32_t)slot);
         (void)s5_hook_remove_owner((int32_t)slot);
@@ -724,8 +728,10 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
     s5_kv_set_loading_owner(rec->name);
     s5_heap_set_loading_owner((int32_t)slot);
     s5_photo_set_loading_owner((int32_t)slot);
+    s5_key_set_loading_owner((int32_t)slot);
     s5_plugin_init_fn init_fn = (s5_plugin_init_fn)(uintptr_t)(load_base + hdr.entry_off);
     int rc = init_fn(s_core_api);
+    s5_key_set_loading_owner(-1);
     s5_photo_set_loading_owner(-1);
     s5_heap_set_loading_owner(-1);
     s5_kv_set_loading_owner(0);
@@ -739,6 +745,7 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
     if (out_init_rc) *out_init_rc = rc;
 
     if (rc != 0) {
+        s5_key_release_owner((int32_t)slot);
         s5_photo_release_owner((int32_t)slot);
         (void)s5_hook_remove_owner((int32_t)slot);
         s5_ui_rollback_owner((int32_t)slot);
