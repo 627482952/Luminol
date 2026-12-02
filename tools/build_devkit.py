@@ -547,6 +547,8 @@ def main() -> None:
             "# sfx.s5p\n"
             "# menu_bg.s5p\n"
             "# flash.s5p\n"
+            "# Beta plugins (opt-in; spktr.s5p is mutually exclusive with lut17.s5p and needs A:\\SPK\\):\n"
+            "# spktr.s5p\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
             "# lidareye.s5p\n"
             "# neontst.s5p\n"

@@ -268,7 +268,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
         (hdr.payload_size & 3u) != 0u ||
         hdr.entry_off >= hdr.payload_size ||
         !(hdr.entry_off & 1u) ||
-        hdr.reloc_count > 1024u) {
+        hdr.reloc_count > 2048u) {
         s5_fw_fs_close(fd, 0u);
         rec->status = S5_PLG_ERR_HDR;
         return -1;
