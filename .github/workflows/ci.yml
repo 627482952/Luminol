@@ -104,7 +104,7 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install ARMv7 bare-metal toolchain, host GCC & QEMU
+      - name: Install ARMv7 bare-metal toolchain, host GCC, QEMU & zip
         uses: ./.github/actions/setup-apt-toolchain
 
       - name: Install Python dependencies
@@ -264,7 +264,7 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install ARMv7 toolchain, host GCC & QEMU
+      - name: Install ARMv7 toolchain, host GCC, QEMU & zip
         if: steps.fw.outputs.available == 'true'
         uses: ./.github/actions/setup-apt-toolchain
 

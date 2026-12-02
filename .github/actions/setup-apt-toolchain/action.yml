@@ -4,42 +4,67 @@ description: Install gcc, gcc-arm-none-eabi, qemu-system-arm, and zip with offli
 runs:
   using: composite
   steps:
-    - name: Detect Ubuntu runner version for apt cache key
-      id: os
+    - name: Detect Ubuntu runner & package-list hash for apt cache key
+      id: meta
       shell: bash
       run: |
+        set -euo pipefail
         . /etc/os-release
-        echo "version=${VERSION_ID}" >> "$GITHUB_OUTPUT"
+        PKGS="gcc gcc-arm-none-eabi qemu-system-arm zip"
+        PKGS_HASH="$(printf '%s' "$PKGS" | sha256sum | cut -c1-12)"
+        echo "version=${VERSION_ID:-unknown}" >> "$GITHUB_OUTPUT"
         echo "image=${ImageVersion:-default}" >> "$GITHUB_OUTPUT"
+        echo "pkgs=${PKGS}" >> "$GITHUB_OUTPUT"
+        echo "pkgs_hash=${PKGS_HASH}" >> "$GITHUB_OUTPUT"
 
     - name: Cache apt packages (ARMv7 toolchain & QEMU)
       id: apt-cache
       uses: actions/cache@v4
       with:
         path: /tmp/apt-cache
-        key: apt-ci-tools-${{ runner.os }}-${{ steps.os.outputs.version }}-${{ steps.os.outputs.image }}-v1
+        key: apt-ci-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.pkgs_hash }}-${{ steps.meta.outputs.image }}-v1
         restore-keys: |
-          apt-ci-tools-${{ runner.os }}-${{ steps.os.outputs.version }}-
+          apt-ci-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.pkgs_hash }}-
+          apt-ci-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.version }}-
 
     - name: Install ARMv7 bare-metal toolchain, host GCC, QEMU & zip
       shell: bash
+      env:
+        PKGS_STR: ${{ steps.meta.outputs.pkgs }}
+        CACHE_HIT: ${{ steps.apt-cache.outputs.cache-hit }}
       run: |
         set -euo pipefail
         APT_CACHE="/tmp/apt-cache"
-        PKGS=(gcc gcc-arm-none-eabi qemu-system-arm zip)
+        read -r -a PKGS <<< "$PKGS_STR"
+        REQUIRED_TOOLS=(
+          arm-none-eabi-gcc
+          arm-none-eabi-objcopy
+          arm-none-eabi-nm
+          gcc
+          qemu-system-arm
+          zip
+        )
         APT_OPTS=(
           -o Acquire::Retries=3
           -o Acquire::http::Timeout=30
           -o Acquire::https::Timeout=30
           -o Acquire::ForceIPv4=true
         )
+
+        has_all_tools() {
+          local cmd
+          for cmd in "$@"; do
+            command -v "$cmd" >/dev/null 2>&1 || return 1
+          done
+        }
+
         mkdir -p "$APT_CACHE/partial"
 
         INSTALLED=false
         if compgen -G "$APT_CACHE/*.deb" >/dev/null; then
-          echo "Restored apt cache (exact=${{ steps.apt-cache.outputs.cache-hit || 'false' }}); installing offline via dpkg..."
+          echo "Restored apt cache (exact=${CACHE_HIT:-false}); installing offline via dpkg..."
           if sudo DEBIAN_FRONTEND=noninteractive dpkg -i -E -G "$APT_CACHE"/*.deb \
-            && command -v arm-none-eabi-gcc arm-none-eabi-objcopy gcc qemu-system-arm zip >/dev/null; then
+            && has_all_tools "${REQUIRED_TOOLS[@]}"; then
             INSTALLED=true
             echo "[PASS] Installed ARMv7 toolchain & QEMU offline from cache"
           else
