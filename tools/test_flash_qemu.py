@@ -80,6 +80,7 @@ MBURST_SITES = (
     (0x067363DE, 4, "MB_OVERLAP_SKIP"),
     (0x066D1B92, 4, "MB_SEQ_SKIP"),
     (0x06710F66, 4, "MB_ARM_HOOK"),
+    (0x064C63F8, 4, "TB_UART_POLL"),
 )
 
 FN2_SITES = (
@@ -134,9 +135,13 @@ def enable_all_4_modules_via_ui(g: vq.GDB, h: dict) -> None:
     key(0)
     key(K_CENTER)  # Row 5 -> ON
     key(0)
-    key(K_DOWN)    # Row 6: Fn2实时预览
+    key(K_DOWN)    # Row 6: TTL连拍模式
     key(0)
-    key(K_CENTER)  # Row 6 -> ON
+    key(K_CENTER)  # Row 6 -> 快速(首张测光)
+    key(0)
+    key(K_DOWN)    # Row 7: Fn2实时预览
+    key(0)
+    key(K_CENTER)  # Row 7 -> ON
     key(0)
 
     # Also exercise the new "使用帮助" L2 tab (L2 index 3) and multi-page help dialog!
@@ -234,7 +239,7 @@ def main() -> None:
             assert led["loaded_count"] == 1 and led["trace"] == "F", f"Boot failed: {led}"
             rec = led["records"][0]
             arena_sz = rec["payload_size"] + rec["bss_size"]
-            assert arena_sz < 16384, f"flash.s5p arena too large: {arena_sz} B"
+            assert arena_sz < 24576, f"flash.s5p arena too large: {arena_sz} B"
             assert g.rmem(VA_POWER_OFF, 4) != stock_power_off, "0x0644F9BE hook not installed!"
             assert_all_stock(g, prog_bytes, "Boot default OFF")
             print(f"[PASS] QEMU Test 1 (Boot flash.s5p): trace='F', arena={arena_sz} B, all modules default OFF")
@@ -242,7 +247,7 @@ def main() -> None:
             # Test 2: Enable all 4 modules via Luminol UI
             enable_all_4_modules_via_ui(g, h)
             assert_all_active(g, prog_bytes)
-            print("[PASS] QEMU Test 2 (UI Enable All 4 Modules): TTL Adaptive + FLASH120 + 8x MBURST + Fn2 active")
+            print("[PASS] QEMU Test 2 (UI Enable All Modules): TTL Adaptive + FLASH120 + 9x MBURST/TTL-Burst + Fn2 active")
 
             # Test 3: DevLink Hot-Unload (`s5_plugin_unload("flash.s5p")` -> `flash_on_deinit`)
             name_va = SCRATCH + 0x300
@@ -250,7 +255,7 @@ def main() -> None:
             _, rc_un = vq.run_thumb(g, unload_fn, 0x0A002FF0, {RET_TRAP}, h, r0=name_va, lr=RET_TRAP)
             assert rc_un == 0, f"s5_plugin_unload('flash.s5p') failed: rc={rc_un}"
             assert_all_stock(g, prog_bytes, "Hot-Unload deinit")
-            print("[PASS] QEMU Test 3 (Hot-Unload deinit): all raw patches, TBL0/18, and 9 hooks restored byte-for-byte")
+            print("[PASS] QEMU Test 3 (Hot-Unload deinit): all raw patches, TBL0/18, and 11 hooks restored byte-for-byte")
 
         # ------------------------------------------------------------------
         # Run B: Boot -> Enable all 4 modules -> Warm-Reboot dram_sleep (0x0644F9BE)
