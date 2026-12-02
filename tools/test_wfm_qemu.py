@@ -28,6 +28,17 @@ MC801 V2.90 03_program.bin + 05_postboot1.bin + 07_postboot3.bin:
      - Verifies s5_plugin_unload("wfm.s5p") restores 0x0727BEC2 byte-for-byte to
        stock BL 0x0733E5C8 (c2 f0 81 fb), and warm-reboot dram_sleep (0x0644F9BE)
        cleanly tears down without RTOS IPC and auto-restores persisted KV settings.
+  6. Opacity-Only Pulse (AVIO_SetWfm 5-Param Dedup Bypass) & WFM_MODE_OFF Passthrough:
+     - Verifies opacity change while hw_cur_type == eff_type pulses AVIO_SetWfm(0,0,0,0,0)
+       before re-setting, real 0x0678D93E applies 50% cfg[0x20], and WFM_MODE_OFF passes
+       through stock 75% (0x4B) untouched.
+  7. HDMI / 1024x768 Surface Rect Alignment:
+     - Verifies OpenVG graticule reuses the exact dispatched LCD HW rect (448,384,488,198)
+       on a 1024x768 surface when VA_DISP_INFO_TYPE == 0 (zero misalignment).
+  8. Cold-Boot PB1 Lazy-Load Self-Heal & Zero Empty Cyan Box:
+     - Boots with 05_postboot1 absent and persisted KV WFM=ON: verifies 0 HUD draws while
+       unhooked, automatic self-heal when PB1 lands, 0 HUD draws while s_hw_active == 0,
+       and full activation once 0x0727BEC2 runs.
 """
 
 from __future__ import annotations
@@ -52,11 +63,15 @@ SCRATCH  = 0x0A120000
 
 # Verified MC801 V2.90 addresses
 VA_AVIO_SET_WFM      = 0x0678DA82
+VA_AVIO_WFM_HELPER   = 0x0678D93E
+VA_WFM_SET_CFG       = 0x0658BE58
+VA_VSC_SET_CFG       = 0x0658C04A
 VA_AVIO_WFM_STATE    = 0x08A9D560
 VA_DISP_INFO_TYPE    = 0x08A9D664
 VA_VA_MODE_U8        = 0x08AA0CA7
 VA_PB1_WFM_CALLSITE  = 0x0727BEC2
 VA_PB1_WFM_STUB      = 0x0733E5C8
+VA_PB1_WFM_DISPATCH  = 0x07300CC8
 VA_OSD_STATE_BASE    = 0x0B392E90
 VA_OSD_SCREEN_ID     = 0x0B392E98
 VA_OSD_MOVIE_REC     = 0x0B3939D8
@@ -121,6 +136,7 @@ def main() -> None:
         pb1_bytes = (unpack_dir / "05_postboot1.bin").read_bytes()
         stock_wfm_bl = pb1_bytes[VA_PB1_WFM_CALLSITE - 0x07267000 : VA_PB1_WFM_CALLSITE - 0x07267000 + 4]
         stock_wfm_stub = pb1_bytes[VA_PB1_WFM_STUB - 0x07267000 : VA_PB1_WFM_STUB - 0x07267000 + 4]
+        stock_wfm_disp = pb1_bytes[VA_PB1_WFM_DISPATCH - 0x07267000 : VA_PB1_WFM_DISPATCH - 0x07267000 + 4]
         assert stock_wfm_bl == bytes([0xC2, 0xF0, 0x81, 0xFB]), f"Unexpected stock BL: {stock_wfm_bl.hex()}"
 
         loads = [
@@ -150,6 +166,7 @@ def main() -> None:
             h, _counts, canvas = vq.make_hle(sd, vg)
 
             avio_log: list[tuple[int, int, int, int, int]] = []
+            cfg_opa_log: list[tuple[str, int]] = []
             stock_wfm_stub_hits = [0]
 
             def hle_avio_set_wfm(gdb: vq.GDB) -> None:
@@ -167,8 +184,22 @@ def main() -> None:
                 # Mirror stock S5 behavior: forces AVIO WFM type=0
                 gdb.wmem(VA_AVIO_WFM_STATE + 4, struct.pack("<5I", 0, 0, 0, 0, 0))
 
+            def hle_wfm_set_cfg(gdb: vq.GDB) -> None:
+                cfg_ptr = gdb.rreg(1)
+                if gdb.rmem(cfg_ptr, 1)[0] != 0:
+                    cfg_opa_log.append(("WFM", gdb.rmem(cfg_ptr + 0x20, 1)[0]))
+                gdb.wreg(0, 0)
+
+            def hle_vsc_set_cfg(gdb: vq.GDB) -> None:
+                cfg_ptr = gdb.rreg(1)
+                if gdb.rmem(cfg_ptr, 1)[0] != 0:
+                    cfg_opa_log.append(("VSC", gdb.rmem(cfg_ptr + 0x20, 1)[0]))
+                gdb.wreg(0, 0)
+
             h[VA_AVIO_SET_WFM] = hle_avio_set_wfm
             h[VA_PB1_WFM_STUB] = hle_stock_wfm_stub
+            h[VA_WFM_SET_CFG]  = hle_wfm_set_cfg
+            h[VA_VSC_SET_CFG]  = hle_vsc_set_cfg
 
             for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E, VA_PB1_WFM_CALLSITE + 4]:
                 g.bp(a)
@@ -376,15 +407,134 @@ def main() -> None:
             avio_log.clear()
             tick_osd_wfm()
             assert avio_log == [(2, 24, 58, 396, 264)], f"KV persisted VSC Large TL not restored after warm-reboot: {avio_log}"
+            print("[PASS] QEMU Test 5 (KV Persist + Hot-Unload + dram_sleep): 0x0727BEC2 stock restored, KV restored VSC Large TL!")
 
-            # Final dram_sleep while WFM active -> pure RAM teardown (0 AVIO_SetWfm calls inside dram_sleep!)
+            # ------------------------------------------------------------------
+            # Test 6: Opacity-Only Pulse (AVIO_SetWfm Dedup Bypass) + WFM_MODE_OFF Passthrough
+            # ------------------------------------------------------------------
+            # Currently VSC Large TL is active: (2, 24, 58, 396, 264) and VA_AVIO_WFM_STATE+4 == 2.
+            # Change ONLY Row 5 (硬件透明度: 75% -> 100% -> 50%) without ticking OSD while panel open
+            # so hw_cur_type stays == 2; next tick_osd_wfm() MUST pulse (0,0,0,0,0) before (2,24,58,396,264)!
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            key(0)
+            for _ in range(5):
+                key(K_DOWN); key(0)
+            key(K_CENTER); key(0)  # 75% -> 100%
+            key(K_CENTER); key(0)  # 100% -> 50%
+            key(K_BACK)
+
+            avio_log.clear()
+            tick_osd_wfm()
+            assert avio_log == [(0, 0, 0, 0, 0), (2, 24, 58, 396, 264)], (
+                f"Opacity-only update while hw_cur_type==eff_type must pulse type=0 first! got {avio_log}"
+            )
+
+            # Verify real stock 0x0678D93E applies 50% cfg[0x20] while WFM/VSC is ON
+            cfg_opa_log.clear()
+            sp0 = 0x0A002FE0
+            g.wmem(sp0, struct.pack("<I", 264))
+            vq.run_thumb(g, VA_AVIO_WFM_HELPER, sp0, {RET_TRAP}, h, r0=1, r1=24, r2=58, r3=396, lr=RET_TRAP)
+            g.wmem(sp0, struct.pack("<I", 264))
+            vq.run_thumb(g, VA_AVIO_WFM_HELPER, sp0, {RET_TRAP}, h, r0=2, r1=24, r2=58, r3=396, lr=RET_TRAP)
+            assert cfg_opa_log == [("WFM", 50), ("VSC", 50)], f"Expected 50% cfg[0x20] when active, got {cfg_opa_log}"
+
+            # ------------------------------------------------------------------
+            # Test 7: HDMI / 1024x768 Surface Rect Alignment (Reuses Dispatched HW Rect)
+            # ------------------------------------------------------------------
+            # Switch mode -> Waveform Medium BR (LCD HW rect = 448, 384, 488, 198), VA_DISP_INFO_TYPE=0
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            key(0)
+            key(K_CENTER); key(0)  # Row 0: VSC (2) -> OFF (0)
+            # Verify WFM_MODE_OFF passes through stock 75% (0x4B) untouched even with s_opacity==50%!
+            cfg_opa_log.clear()
+            g.wmem(sp0, struct.pack("<I", 198))
+            vq.run_thumb(g, VA_AVIO_WFM_HELPER, sp0, {RET_TRAP}, h, r0=1, r1=448, r2=384, r3=488, lr=RET_TRAP)
+            g.wmem(sp0, struct.pack("<I", 198))
+            vq.run_thumb(g, VA_AVIO_WFM_HELPER, sp0, {RET_TRAP}, h, r0=2, r1=672, r2=384, r3=264, lr=RET_TRAP)
+            assert cfg_opa_log == [("WFM", 75), ("VSC", 75)], (
+                f"WFM_MODE_OFF must pass through stock 75% opacity untouched! got {cfg_opa_log}"
+            )
+            key(K_CENTER); key(0)  # Row 0: OFF (0) -> WFM (1)
+            key(K_DOWN); key(0)
+            key(K_CENTER); key(0)  # Row 1: Large (2) -> Small (0)
+            key(K_CENTER); key(0)  # Small (0) -> Medium (1)
+            key(K_DOWN); key(0)
+            key(K_CENTER); key(0)  # Row 2: TL (3) -> BR (0)
+            key(K_BACK)
+
+            set_camera_state(g, video_mode=True, is_evf=False)
+            avio_log.clear()
+            tick_osd_wfm()
+            assert avio_log == [(1, 448, 384, 488, 198)], f"Expected LCD WFM Med BR, got {avio_log}"
+
+            # Now render on a 1024x768 HDMI surface while VA_DISP_INFO_TYPE == 0 (LCD HW rect!)
+            hdmi_canvas = vq.OpenVGCanvas(1024, 768)
+            h_hdmi, _, _ = vq.make_hle(sd, hdmi_canvas)
+            h_hdmi[VA_AVIO_SET_WFM] = hle_avio_set_wfm
+            h_hdmi[VA_PB1_WFM_STUB] = hle_stock_wfm_stub
+            h_hdmi[VA_WFM_SET_CFG]  = hle_wfm_set_cfg
+            h_hdmi[VA_VSC_SET_CFG]  = hle_vsc_set_cfg
+            hdmi_canvas.fb[:, :, :] = (0.0, 0.0, 0.0, 1.0)
+            hdmi_canvas.path_draws = 0
+            vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h_hdmi, r0=1, r1=2, lr=RET_TRAP)
+            assert hdmi_canvas.path_draws == 10, f"HDMI 1024x768 graticule draws={hdmi_canvas.path_draws}"
+            hw_top_px = int((hdmi_canvas.fb[383:384, 447:937, :3].max(axis=2) > 0.01).sum())
+            wrong_evf_top_px = int((hdmi_canvas.fb[455:456, 511:920, :3].max(axis=2) > 0.01).sum())
+            assert hw_top_px > 400, f"HDMI graticule not aligned to dispatched HW rect (px={hw_top_px})"
+            assert wrong_evf_top_px == 0, f"HDMI graticule wrongly shifted to EVF rect (px={wrong_evf_top_px})"
+            print("[PASS] QEMU Test 6 & 7 (Opacity-Only 0-Pulse + OFF Passthrough + HDMI 1024x768 Rect Alignment): OK!")
+
+            # ------------------------------------------------------------------
+            # Test 8: Cold-Boot PB1 Lazy-Load Self-Heal + Zero Empty Cyan Box
+            # ------------------------------------------------------------------
+            # Sleep cleanly, then wipe 05_postboot1 anchors to simulate cold boot before PB1 DMA lands!
             avio_log.clear()
             vq.run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert len(avio_log) == 0, f"dram_sleep must NOT invoke AVIO_SetWfm IPC, got {avio_log}"
             assert g.rmem(VA_PB1_WFM_CALLSITE, 4) == stock_wfm_bl, "0x0727BEC2 not restored after active dram_sleep!"
-            print("[PASS] QEMU Test 5 (KV Persist + Hot-Unload + dram_sleep): 0x0727BEC2 stock restored, KV restored VSC Large TL, 0 IPC in sleep!")
 
-    print(f"[DONE] ALL 5/5 Waveform & Vectorscope (wfm.s5p) QEMU TESTS PASSED in {time.perf_counter() - t0:.1f}s")
+            g.wmem(VA_PB1_WFM_CALLSITE, b"\x00\x00\x00\x00")
+            g.wmem(VA_PB1_WFM_STUB,     b"\x00\x00\x00\x00")
+            g.wmem(VA_PB1_WFM_DISPATCH, b"\x00\x00\x00\x00")
+            g.wmem(VA_AVIO_WFM_STATE,   b"\x00" * 24)
+            set_camera_state(g, video_mode=True, is_evf=False)
+
+            # Boot #3 with PB1 absent and persisted KV WFM=Waveform ON:
+            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
+            vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            led3 = vq.read_ledger(g, ledger_addr)
+            assert led3["loaded_count"] == 1 and led3["trace"] == "W", f"PB1-absent boot failed: {led3}"
+            assert g.rmem(VA_PB1_WFM_CALLSITE, 4) == b"\x00\x00\x00\x00", "Must NOT hook zeroed PB1 callsite!"
+
+            # Cold-boot render before PB1 lands -> MUST draw 0 px (NO empty cyan border box!)
+            render_hud()
+            assert canvas.path_draws == 0, f"Empty cyan box leaked while PB1 unhooked! draws={canvas.path_draws}"
+
+            # Now simulate Panasonic DMA-loading 05_postboot1.bin into 0x07267000:
+            g.wmem(VA_PB1_WFM_CALLSITE, stock_wfm_bl)
+            g.wmem(VA_PB1_WFM_STUB,     stock_wfm_stub)
+            g.wmem(VA_PB1_WFM_DISPATCH, stock_wfm_disp)
+
+            # Next passive render frame MUST self-heal 0x0727BEC2 hook, yet STILL draw 0 px while s_hw_active==0!
+            render_hud()
+            assert g.rmem(VA_PB1_WFM_CALLSITE, 4) != stock_wfm_bl, "PB1 lazy-load self-heal did NOT hook 0x0727BEC2!"
+            assert canvas.path_draws == 0, f"Empty cyan box leaked while s_hw_active==0! draws={canvas.path_draws}"
+
+            # Once OSD update runs 0x0727BEC2, HW activates and graticule renders cleanly!
+            avio_log.clear()
+            tick_osd_wfm()
+            assert avio_log == [(1, 448, 384, 488, 198)], f"Self-healed PB1 hook did not activate WFM: {avio_log}"
+            render_hud()
+            assert canvas.path_draws == 10, f"Expected 10 graticule draws after self-heal activation, got {canvas.path_draws}"
+
+            # Final dram_sleep cleanup verification
+            avio_log.clear()
+            vq.run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert len(avio_log) == 0, f"Final dram_sleep invoked AVIO_SetWfm: {avio_log}"
+            assert g.rmem(VA_PB1_WFM_CALLSITE, 4) == stock_wfm_bl, "0x0727BEC2 not restored after self-healed dram_sleep!"
+            print("[PASS] QEMU Test 8 (PB1 Lazy-Load Self-Heal + Zero Empty Cyan Box): 0 px unhooked/inactive -> auto-hook -> active OK!")
+
+    print(f"[DONE] ALL 8/8 Waveform & Vectorscope (wfm.s5p) QEMU TESTS PASSED in {time.perf_counter() - t0:.1f}s")
 
 
 if __name__ == "__main__":

@@ -2051,33 +2051,13 @@ static inline void process_pair_ycbcr33(
 
 /* ============================================================================
  * 64-Byte Cortex-A7 Strip-Batched D-Cache Maintenance (4x unrolled = 256 B/iter)
- *   - DCIMVAC  (c7, c6, 1): Invalidate-only BEFORE reading DMA-written frames
- *     when 64B-aligned inside stride (ZERO dirty writeback snoops across SCU!).
- *   - DCCIMVAC (c7, c14, 1): Safe fallback ONLY if an unaligned synthetic span
- *     could share a 64B line with adjacent non-frame data.
+ *   - DCCIMVAC (c7, c14, 1): Clean-and-Invalidate BEFORE reading cached frames.
+ *     Preserves any dirty pixels written by upstream photo plugins chained in
+ *     s5_photo.c (whereas DCIMVAC would silently drop them), while clean
+ *     DMA-received lines incur zero writeback traffic on Cortex-A7.
  *   - DCCMVAC  (c7, c10, 1): Clean AFTER CPU writes so hardware CDU DMA reads
  *     fresh pixels; 16x fewer global DSB SY barriers via strip batching.
  * ============================================================================ */
-
-static inline int lut17_row_can_inv_only(uint32_t va, uint32_t bytes, uint32_t stride) {
-    return ((va & 63u) == 0u && (stride & 63u) == 0u && ((bytes + 63u) & ~63u) <= stride) ? 1 : 0;
-}
-
-static inline void lut17_dcache_row_inv_nodsb(uint32_t va, uint32_t bytes) {
-    uint32_t p   = va & ~63u;
-    uint32_t end = (va + bytes + 63u) & ~63u;
-    for (; p + 256u <= end; p += 256u) {
-        uint32_t p1 = p + 64u, p2 = p + 128u, p3 = p + 192u;
-        __asm__ volatile(
-            "mcr p15, 0, %0, c7, c6, 1\n\t"
-            "mcr p15, 0, %1, c7, c6, 1\n\t"
-            "mcr p15, 0, %2, c7, c6, 1\n\t"
-            "mcr p15, 0, %3, c7, c6, 1"
-            :: "r"(p), "r"(p1), "r"(p2), "r"(p3) : "memory");
-    }
-    for (; p < end; p += 64u)
-        __asm__ volatile("mcr p15, 0, %0, c7, c6, 1" :: "r"(p) : "memory");
-}
 
 static inline void lut17_dcache_row_clean_inv_nodsb(uint32_t va, uint32_t bytes) {
     uint32_t p   = va & ~63u;
@@ -2109,11 +2089,6 @@ static inline void lut17_dcache_row_clean_nodsb(uint32_t va, uint32_t bytes) {
     }
     for (; p < end; p += 64u)
         __asm__ volatile("mcr p15, 0, %0, c7, c10, 1" :: "r"(p) : "memory");
-}
-
-static inline void lut17_dcache_row_inv_safe(uint32_t va, uint32_t bytes, int inv_only) {
-    if (inv_only) lut17_dcache_row_inv_nodsb(va, bytes);
-    else          lut17_dcache_row_clean_inv_nodsb(va, bytes);
 }
 
 /* ============================================================================
@@ -2960,15 +2935,13 @@ static void lut17_bake_nv16_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
                                   Lut17StripProf *prof) {
     const uint32_t *const lut4 = s_lut_buf->ycbcr;
     const uint8_t  *const luty = s_lut_buf->y17;
-    const int y_inv_only = lut17_row_can_inv_only(y_va, w, ys);
-    const int c_inv_only = lut17_row_can_inv_only(c_va, w, cs);
 
-    /* Strip-batched 64B DCIMVAC before ONE single DSB SY (16x fewer barriers!) */
+    /* Strip-batched 64B DCCIMVAC before ONE single DSB SY (safe for photo plugin chains!) */
     uint32_t t0 = prof ? s5_prof_cyc() : 0u;
     if (y_cached || c_cached) {
         for (uint32_t row = r0; row < r1; ++row) {
-            if (y_cached) lut17_dcache_row_inv_safe(y_va + row * ys, w, y_inv_only);
-            if (c_cached) lut17_dcache_row_inv_safe(c_va + row * cs, w, c_inv_only);
+            if (y_cached) lut17_dcache_row_clean_inv_nodsb(y_va + row * ys, w);
+            if (c_cached) lut17_dcache_row_clean_inv_nodsb(c_va + row * cs, w);
         }
         __asm__ volatile("dsb sy" ::: "memory");
     }
@@ -3024,18 +2997,16 @@ static void lut17_bake_nv12_strip(uint32_t y_va, uint32_t c_va, uint32_t w,
                                   Lut17StripProf *prof) {
     const uint32_t *const lut4 = s_lut_buf->ycbcr;
     const uint8_t  *const luty = s_lut_buf->y17;
-    const int y_inv_only = lut17_row_can_inv_only(y_va, w, ys);
-    const int c_inv_only = lut17_row_can_inv_only(c_va, w, cs);
 
     uint32_t t0 = prof ? s5_prof_cyc() : 0u;
     if (y_cached || c_cached) {
         for (uint32_t row = r0; row + 1u < r1; row += 2u) {
             if (y_cached) {
-                lut17_dcache_row_inv_safe(y_va + row * ys, w, y_inv_only);
-                lut17_dcache_row_inv_safe(y_va + (row + 1u) * ys, w, y_inv_only);
+                lut17_dcache_row_clean_inv_nodsb(y_va + row * ys, w);
+                lut17_dcache_row_clean_inv_nodsb(y_va + (row + 1u) * ys, w);
             }
             if (c_cached)
-                lut17_dcache_row_inv_safe(c_va + (row >> 1) * cs, w, c_inv_only);
+                lut17_dcache_row_clean_inv_nodsb(c_va + (row >> 1) * cs, w);
         }
         __asm__ volatile("dsb sy" ::: "memory");
     }
@@ -3644,12 +3615,10 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
     /* Fixed-point X reciprocal (Q16): eliminates ALL inner-loop integer divisions! */
     uint32_t step_x_q16 = (256u << 16) / dh;
 
-    /* 64B Cortex-A7 cache-line aligned horizontal span (strict DCIMVAC when 64B-bounded) */
+    /* 64B Cortex-A7 cache-line aligned horizontal span (DCCIMVAC preserves upstream chains) */
     uint32_t ca_off  = bx0 & ~63u;
     uint32_t ca_end  = (bx1 + 63u) & ~63u;
     uint32_t ca_span = ca_end - ca_off;
-    int y_inv_only = ((y_va & 63u) == 0u && (ys & 63u) == 0u && ca_end <= ys) ? 1 : 0;
-    int c_inv_only = ((c_va & 63u) == 0u && (cs & 63u) == 0u && ca_end <= cs) ? 1 : 0;
 
     if (fmt_48 != 0u) {
         /* NV16 4:2:2: 100% 8-pixel NEON PSF accumulation + 8-pixel NEON film Screen composite */
@@ -3671,8 +3640,8 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
 
                 if (!row_dirty) {
                     if (need_inv) {
-                        if (y_cached) lut17_dcache_row_inv_safe(y_row_va + ca_off, ca_span, y_inv_only);
-                        if (c_cached) lut17_dcache_row_inv_safe(c_row_va + ca_off, ca_span, c_inv_only);
+                        if (y_cached) lut17_dcache_row_clean_inv_nodsb(y_row_va + ca_off, ca_span);
+                        if (c_cached) lut17_dcache_row_clean_inv_nodsb(c_row_va + ca_off, ca_span);
                         if (y_cached || c_cached) __asm__ volatile("dsb sy" ::: "memory");
                     }
                     row_dirty = 1;
@@ -3741,10 +3710,10 @@ static void apply_quartz_date_stamp(uint32_t y_va, uint32_t c_va,
                 if (!row_dirty) {
                     if (need_inv) {
                         if (y_cached) {
-                            lut17_dcache_row_inv_safe(y0_va + ca_off, ca_span, y_inv_only);
-                            lut17_dcache_row_inv_safe(y1_va + ca_off, ca_span, y_inv_only);
+                            lut17_dcache_row_clean_inv_nodsb(y0_va + ca_off, ca_span);
+                            lut17_dcache_row_clean_inv_nodsb(y1_va + ca_off, ca_span);
                         }
-                        if (c_cached) lut17_dcache_row_inv_safe(cr_va + ca_off, ca_span, c_inv_only);
+                        if (c_cached) lut17_dcache_row_clean_inv_nodsb(cr_va + ca_off, ca_span);
                         if (y_cached || c_cached) __asm__ volatile("dsb sy" ::: "memory");
                     }
                     row_dirty = 1;
@@ -3846,11 +3815,11 @@ static void lut17_on_photo_pass(void *ctx, S5PhotoPass *pass) {
         return;
     }
 
-    /* Capture first 4 raw Y & C bytes (64B DCIMVAC invalidate-only if 64B-aligned) */
+    /* Capture first 4 raw Y & C bytes (64B DCCIMVAC preserves upstream dirty photo plugins) */
     if (pass->y_cached)
-        lut17_dcache_row_inv_safe(pass->y_va, 4u, lut17_row_can_inv_only(pass->y_va, 4u, pass->y_stride));
+        lut17_dcache_row_clean_inv_nodsb(pass->y_va, 4u);
     if (pass->c_cached)
-        lut17_dcache_row_inv_safe(pass->c_va, 4u, lut17_row_can_inv_only(pass->c_va, 4u, pass->c_stride));
+        lut17_dcache_row_clean_inv_nodsb(pass->c_va, 4u);
     if (pass->y_cached || pass->c_cached)
         __asm__ volatile("dsb sy" ::: "memory");
     rec->y_sample = *(const volatile uint32_t *)(uintptr_t)pass->y_va;

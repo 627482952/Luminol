@@ -120,6 +120,7 @@ static uint8_t          s_anchors_ok   = 0u; /* 0..4 */
 static uint8_t          s_deinited     = 0u;
 static uint8_t          s_hw_active    = 0u;
 static uint8_t          s_last_valid   = 0u;
+static uint8_t          s_opa_dirty    = 0u;
 static uint32_t         s_last_type    = 0u;
 static uint32_t         s_last_hpos    = 0u;
 static uint32_t         s_last_vpos    = 0u;
@@ -308,7 +309,9 @@ static void wfm_hook_osd_update(void) {
     }
 
     uint32_t hw_cur_type = s5_mmio_rd32(VA_AVIO_WFM_STATE + 4u);
+    int opa_reapply = (eff_type != 0u && s_opa_dirty != 0u) ? 1 : 0;
     int changed = (!s_last_valid) ||
+                  opa_reapply ||
                   (eff_type != s_last_type) ||
                   (eff_type != hw_cur_type) ||
                   (eff_type != 0u && (hp != s_last_hpos || vp_y != s_last_vpos ||
@@ -316,7 +319,15 @@ static void wfm_hook_osd_update(void) {
 
     if (changed) {
         avio_set_wfm_fn p_set_wfm = (avio_set_wfm_fn)(uintptr_t)(VA_AVIO_SET_WFM | 1u);
+        /* Disassembly-proven (AVIO_SetWfm @ 0x0678DA82, 0x0678DA98..0x0678DAF6):
+         * AVIO_SetWfm compares all 5 params against [0x08A9D564..+0x14] and skips
+         * calling 0x0678D93E (WFM/VSC_SetConfig) when identical. Pulse type=0 first
+         * whenever opacity changed while hw_cur_type == eff_type! */
+        if (opa_reapply && hw_cur_type == eff_type)
+            p_set_wfm(0u, 0u, 0u, 0u, 0u);
         p_set_wfm(eff_type, hp, vp_y, hs, vs);
+        if (eff_type != 0u)
+            s_opa_dirty = 0u;
         s_last_valid = 1u;
         s_last_type  = eff_type;
         s_last_hpos  = hp;
@@ -334,12 +345,26 @@ static void wfm_hook_osd_update(void) {
 
 static void wfm_ensure_pb1_hook(void) {
     if (!s_api || s_deinited) return;
+
+    /* Detect if 05_postboot1 DMA reload overwrote our BL back to stock and self-heal */
+    if (s_pb1_hooked && wfm_rd32_hw2(VA_PB1_WFM_CALLSITE) == PB1_WFM_CALLSITE_STOCK) {
+        if (s_hk_wfm_upd != S5_HOOK_INVALID_ID) {
+            (void)s_api->hook_remove(s_hk_wfm_upd);
+            s_hk_wfm_upd   = S5_HOOK_INVALID_ID;
+            s_next_wfm_upd = 0;
+        }
+        s_pb1_hooked = 0u;
+        s_hw_active  = 0u;
+        s_last_valid = 0u;
+    }
+
     if (wfm_verify_anchors() != 4u) return;
 
     if (!s_pb1_hooked && s_hk_wfm_upd == S5_HOOK_INVALID_ID) {
         if (s_api->hook_bl(VA_PB1_WFM_CALLSITE, (void *)wfm_hook_osd_update,
                            &s_hk_wfm_upd, (void **)&s_next_wfm_upd) == S5_HOOK_OK) {
             s_pb1_hooked = 1u;
+            s_last_valid = 0u;
             s_api->log_str("[wfm] 05_postboot1 WFM hook active @ 0x0727BEC2\n");
         }
     }
@@ -351,21 +376,30 @@ static void wfm_ensure_pb1_hook(void) {
 
 static void wfm_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
     (void)ctx;
-    if (!s_api || !s_api->gfx_fill_rrect || !s_graticule)
+    if (!s_api || s_deinited)
+        return;
+
+    /* PB1 lazy-load / DMA-reload automatic self-heal (zero extra wakeups: refresh_ms == 0) */
+    if (!s_pb1_hooked || wfm_rd32_hw2(VA_PB1_WFM_CALLSITE) == PB1_WFM_CALLSITE_STOCK)
+        wfm_ensure_pb1_hook();
+
+    /* Never draw an empty cyan border box when PB1 isn't hooked or HW scope isn't active */
+    if (!s_pb1_hooked || !s_hw_active || !s_graticule || !s_api->gfx_fill_rrect)
         return;
     if (!wfm_should_show())
         return;
 
-    int is_evf = (s5_mmio_rd32(VA_DISP_INFO_TYPE) == 1u) || (vp_w >= 1000);
-    uint32_t hp = 0u, vp_y = 0u, hs = 0u, vs = 0u;
-    wfm_compute_rect(s_wfm_mode, s_wfm_size, s_wfm_pos,
-                     (uint32_t)vp_w, (uint32_t)vp_h, is_evf,
-                     &hp, &vp_y, &hs, &vs);
+    /* Reuse the exact hardware-dispatched rect so HDMI / 1024x768 surfaces never misalign */
+    if (!s_last_valid || s_last_type != (uint32_t)s_wfm_mode ||
+        s_last_hsize == 0u || s_last_vsize == 0u)
+        return;
 
-    int32_t x = (int32_t)hp;
-    int32_t y = (int32_t)vp_y;
-    int32_t w = (int32_t)hs;
-    int32_t h = (int32_t)vs;
+    int32_t x = (int32_t)s_last_hpos;
+    int32_t y = (int32_t)s_last_vpos;
+    int32_t w = (int32_t)s_last_hsize;
+    int32_t h = (int32_t)s_last_vsize;
+    if (x < 1 || y < 1 || x + w + 1 > vp_w || y + h + 1 > vp_h)
+        return;
 
     /* 1px exterior perimeter strictly outside (x, y, w, h) — 0 interior pixels obscured */
     s_api->gfx_fill_rrect(x - 1, y - 1, w + 2, 1, 0, COL_SCOPE_BD);
@@ -400,13 +434,15 @@ static void wfm_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
  * ============================================================================ */
 
 static uint32_t wfm_bl_set_wfm_cfg(uint32_t ch, uint8_t *cfg) {
-    if (!s_deinited && cfg && s_opacity >= 0 && s_opacity < (int32_t)WFM_OPA_COUNT)
+    if (!s_deinited && s_wfm_mode != WFM_MODE_OFF && cfg &&
+        s_opacity >= 0 && s_opacity < (int32_t)WFM_OPA_COUNT)
         cfg[0x20] = WFM_OPA_PCT[s_opacity];
     return s_next_wfm_cfg ? s_next_wfm_cfg(ch, cfg) : 0u;
 }
 
 static uint32_t wfm_bl_set_vsc_cfg(uint32_t ch, uint8_t *cfg) {
-    if (!s_deinited && cfg && s_opacity >= 0 && s_opacity < (int32_t)WFM_OPA_COUNT)
+    if (!s_deinited && s_wfm_mode != WFM_MODE_OFF && cfg &&
+        s_opacity >= 0 && s_opacity < (int32_t)WFM_OPA_COUNT)
         cfg[0x20] = WFM_OPA_PCT[s_opacity];
     return s_next_vsc_cfg ? s_next_vsc_cfg(ch, cfg) : 0u;
 }
@@ -423,6 +459,7 @@ static void wfm_on_deinit(void) {
     s_wfm_mode   = WFM_MODE_OFF;
     s_hw_active  = 0u;
     s_last_valid = 0u;
+    s_opa_dirty  = 0u;
     s_last_type  = 0u;
     s5_dmb_sy();
 
@@ -454,7 +491,7 @@ static void wfm_sync_ui_and_commit(void) {
     wfm_ensure_pb1_hook();
     if (!s_api) return;
 
-    int hud_en = (s_wfm_mode != WFM_MODE_OFF && s_graticule != 0) ? 1 : 0;
+    int hud_en = (!s_deinited && (!s_pb1_hooked || (s_wfm_mode != WFM_MODE_OFF && s_graticule != 0))) ? 1 : 0;
     if (s_hud_handle >= 0) {
         (void)s_api->ui_set_hud_visible(s_hud_handle, hud_en);
     } else if (s_api->fw_commit_ui) {
@@ -503,6 +540,7 @@ static void wfm_set_opacity(void *ctx, int32_t v) {
     if (v < WFM_OPA_50) v = WFM_OPA_50;
     if (v >= (int32_t)WFM_OPA_COUNT) v = (int32_t)(WFM_OPA_COUNT - 1u);
     *(int32_t *)ctx = v;
+    s_opa_dirty = 1u;
     wfm_sync_ui_and_commit();
 }
 
@@ -516,6 +554,9 @@ static void wfm_fmt_status(void *ctx, char *buf, uint32_t cap) {
     uint32_t pos = 0u;
     if (!buf || cap < 8u) return;
     buf[0] = '\0';
+
+    if (!s_pb1_hooked || wfm_rd32_hw2(VA_PB1_WFM_CALLSITE) == PB1_WFM_CALLSITE_STOCK)
+        wfm_ensure_pb1_hook();
 
     if (!s_pb1_hooked) {
         s5_str_append(buf, &pos, cap, "等待PB1(");
@@ -576,6 +617,7 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_pb1_hooked   = 0u;
     s_hw_active    = 0u;
     s_last_valid   = 0u;
+    s_opa_dirty    = 0u;
     s_last_type    = 0u;
     s_apply_hits   = 0u;
     s_hk_wfm_upd   = S5_HOOK_INVALID_ID;
@@ -597,7 +639,9 @@ int s5_plugin_init(const S5CoreApi *api) {
     (void)api->hook_bl(VA_AVIO_WFM_CFG_BL, (void *)wfm_bl_set_wfm_cfg, &s_hk_wfm_cfg, (void **)&s_next_wfm_cfg);
     (void)api->hook_bl(VA_AVIO_VSC_CFG_BL, (void *)wfm_bl_set_vsc_cfg, &s_hk_vsc_cfg, (void **)&s_next_vsc_cfg);
 
-    /* 3. Register passive OpenVG exterior graticule HUD (0% idle wakeups) */
+    /* 3. Register passive OpenVG exterior graticule HUD (0% idle wakeups).
+     * Keep passively enabled if PB1 is not yet loaded so wfm_hud_render() auto-heals
+     * 0x0727BEC2 on the first camera frame after PB1 lands (drawing 0 px until active). */
     static const S5UiHudSpec hud_spec = {
         .plugin_fourcc = FOURCC_WFM,
         .name          = "WFM Graticule",
@@ -607,10 +651,15 @@ int s5_plugin_init(const S5CoreApi *api) {
         .on_key        = 0,
     };
     s_hud_handle = api->ui_register_hud(&hud_spec);
+    if (s_hud_handle >= 0 && !s_pb1_hooked)
+        (void)api->ui_set_hud_visible(s_hud_handle, 1);
 
     /* 4. Register Luminol L1 tab ("波形图", 9 items; rows 0..4 match baseline order) */
     S5UiHandle l1 = api->ui_add_l1_tab("波形图", FOURCC_WFM);
-    if (l1 < 0) return -10;
+    if (l1 < 0) {
+        wfm_on_deinit();
+        return -10;
+    }
 
     static const S5UiItemSpec items[9] = {
         {
@@ -675,8 +724,10 @@ int s5_plugin_init(const S5CoreApi *api) {
     };
 
     for (uint32_t i = 0u; i < 9u; ++i) {
-        if (api->ui_register_item(l1, &items[i]) < 0)
+        if (api->ui_register_item(l1, &items[i]) < 0) {
+            wfm_on_deinit();
             return -11;
+        }
     }
 
     api->trace_push('W');

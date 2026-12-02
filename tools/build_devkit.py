@@ -354,7 +354,7 @@ def main() -> None:
     ap.add_argument(
         "--with-plugin-tests",
         action="store_true",
-        help="Also run standalone L2 plugin QEMU E2E suites (neon, v_patch, lut17) via run_qemu_suite.py",
+        help="Also run standalone L2 plugin QEMU E2E suites (fdl_cjk, neon, vpatch, lut17, sfx, wfm, custom) via run_qemu_suite.py",
     )
     ap.add_argument(
         "--with-pvc03v",
@@ -539,7 +539,6 @@ def main() -> None:
             "lut17.s5p\n"
             "v_patch.s5p\n"
             "# Optional / custom suite plugins (uncomment to enable in Luminol):\n"
-            "# v_og260.s5p\n"
             "# wfm.s5p\n"
             "# cinhud.s5p\n"
             "# safefmt.s5p\n"
@@ -668,10 +667,16 @@ def main() -> None:
     ], check=True)
 
     extra_suites: list[str] = []
-    if args.with_plugin_tests or args.all_tests:
-        extra_suites.extend(["neon", "vpatch", "lut17", "sfx", "wfm"])
-    if args.with_pvc03v or args.all_tests:
-        extra_suites.extend(["pvc03v", "deploy"])
+    if args.all_tests:
+        extra_suites.extend([
+            "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash",
+            "menubg", "wfm", "custom", "lidareye", "devlink", "pvc03v", "deploy",
+        ])
+    else:
+        if args.with_plugin_tests:
+            extra_suites.extend(["fdl_cjk", "neon", "vpatch", "lut17", "sfx", "wfm", "custom"])
+        if args.with_pvc03v:
+            extra_suites.extend(["pvc03v", "deploy"])
     if extra_suites:
         print(f"\n--- [Gate 5+] Extended Multi-Tier QEMU Suites ({', '.join(extra_suites)}) ---")
         subprocess.run([

@@ -28,6 +28,7 @@
 #define FOURCC_CHUD                 0x44554843u /* "CHUD" */
 
 /* Verified MC801 V2.90 Live View / Sensor / Overheat / Recording RAM addresses */
+#define VA_UI_HEARTBEAT_CALL        0x06475E62u /* uiTSK loop BL 0x06832C1C (chained with s5_ui_mgr) */
 #define VA_VA_MODE_U8               0x08AA0CA7u /* 1=Rec/LV, 2=Playback */
 #define VA_OSD_STATE_BASE           0x0B392E90u
 #define VA_OSD_SCREEN_ID            0x0B392E98u /* 0x1001=LiveView, 0x3001=Playback */
@@ -36,6 +37,8 @@
 #define VA_OSD_HEAT_WARN_U8         0x0B39A5C5u
 #define VA_RTOS_TICK_MS             0x08AB6394u /* u32: 1ms monotonic RTOS tick */
 #define VA_AVIO_WFM_TYPE            0x08A9D564u /* u32: 0=OFF, 1=WFM, 2=VSC */
+#define VA_VIDEO_CUR_QID_U16        0x08CC2038u /* u16: active video QID (written @ 0x066B49C6) */
+#define VA_VIDEO_MOV_QID_U16        0x08CC5534u /* u16: primary MOV QID fallback (0x066B4930) */
 #define VA_LUT_SLOT_U8              0x08CC576Au
 #define VA_VA_LCD_EN_U8             0x08CC576Bu
 
@@ -113,15 +116,21 @@ typedef struct {
     uint8_t heat_warn;
 } ThermalInfo;
 
+typedef void (*ch_heartbeat_fn)(void);
+
 static const S5CoreApi *s_api         = 0;
 static S5UiHandle       s_hud_handle  = S5_UI_INVALID_HANDLE;
+static S5HookId         s_hk_hb       = S5_HOOK_INVALID_ID;
+static ch_heartbeat_fn  s_next_hb     = 0;
 static int32_t          s_rec_frame   = 1;
 static int32_t          s_aspect      = ASPECT_OFF;
 static int32_t          s_telem_pos   = TELEM_TOP;
 static int32_t          s_gate        = GATE_VIDEO_ONLY;
 static uint8_t          s_deinited    = 0u;
 static uint8_t          s_rec_was_on  = 0u;
+static uint8_t          s_hud_vis_cur = 0u;
 static uint32_t         s_rec_t0_ms   = 0u;
+static uint32_t         s_last_hb_ms  = 0u;
 
 static const char *const ASPECT_LABELS[ASPECT_COUNT] = {
     "关闭", "2.39:1 宽银幕", "9:16 竖屏", "2.39 + 9:16", "16:9 标框", "4:5 社媒",
@@ -299,48 +308,126 @@ static void ch_box_outline(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t 
     ch_vline(x + w - 2, y, h, rgba);
 }
 
-static void ch_render_aspect_guides(int32_t vw, int32_t vh, int32_t mode) {
+/* Resolve true active live picture rectangle (ax, ay, aw, ah) inside viewport (vw, vh).
+ * Does NOT blindly assume 16:9: detects 3:2 Open Gate (0x00ED..0x00F0, 5952x3968/5376x3584),
+ * 3:2 Photo mode, 4:3 Anamorphic (0x0045..0x004E, 0x00AE..0x00BB), and 17:9 C4K (4096x2160)
+ * from disassembly-verified 03_program QID table (0x070C4BB0 / 0x08AA45E0). */
+static void ch_get_active_frame_rect(int32_t vw, int32_t vh, int is_vid, int is_rec,
+                                     int32_t *out_x, int32_t *out_y,
+                                     int32_t *out_w, int32_t *out_h) {
+    int32_t anum = 16;
+    int32_t aden = 9;
+
+    if (!is_vid && !is_rec) {
+        /* Photo mode (when GATE_ALL_MODES): full-frame 3:2 CMOS (6000x4000) */
+        anum = 3;
+        aden = 2;
+    } else {
+        uint16_t qid = s5_mmio_rd16(VA_VIDEO_CUR_QID_U16);
+        if (qid == 0u)
+            qid = s5_mmio_rd16(VA_VIDEO_MOV_QID_U16);
+        qid &= 0x7FFFu;
+
+        if (qid >= 0x00EDu && qid <= 0x00F0u) {
+            /* 6K / 5.4K 3:2 Open Gate (5952x3968 / 5376x3584) */
+            anum = 3;
+            aden = 2;
+        } else if ((qid >= 0x0045u && qid <= 0x004Eu) || (qid >= 0x00AEu && qid <= 0x00BBu)) {
+            /* 4K-A 4:3 Anamorphic (3328x2496) */
+            anum = 4;
+            aden = 3;
+        } else if (qid == 0x001Bu || (qid >= 0x002Du && qid <= 0x0037u) || qid == 0x005Bu ||
+                   (qid >= 0x008Au && qid <= 0x009Au) || qid == 0x00DAu ||
+                   qid == 0x00FEu || qid == 0x00FFu) {
+            /* C4K 17:9 (4096x2160 = 256:135) */
+            anum = 256;
+            aden = 135;
+        }
+    }
+
+    int32_t aw, ah;
+    if (vw * aden <= vh * anum) {
+        aw = vw;
+        ah = (vw * aden) / anum;
+    } else {
+        ah = vh;
+        aw = (vh * anum) / aden;
+    }
+    if (aw < 64) aw = 64;
+    if (ah < 64) ah = 64;
+    if (aw > vw) aw = vw;
+    if (ah > vh) ah = vh;
+
+    *out_x = (vw - aw) / 2;
+    *out_y = (vh - ah) / 2;
+    *out_w = aw;
+    *out_h = ah;
+}
+
+static void ch_render_aspect_guides(int32_t vw, int32_t vh, int32_t mode, int is_vid, int is_rec) {
+    if (vw < 64 || vh < 64)
+        return;
     if (mode <= ASPECT_OFF || mode >= (int32_t)ASPECT_COUNT)
         return;
-    int32_t vid_h = (vw * 9) / 16;
-    if (vid_h > vh) vid_h = vh;
-    int32_t vid_y0 = (vh - vid_h) / 2;
+
+    int32_t ax = 0, ay = 0, aw = vw, ah = vh;
+    ch_get_active_frame_rect(vw, vh, is_vid, is_rec, &ax, &ay, &aw, &ah);
+    if (aw < 64 || ah < 64)
+        return;
 
     if (mode == ASPECT_169) {
-        ch_hline(0, vid_y0, vw, RGBA_GUIDE_W);
-        ch_hline(0, vid_y0 + vid_h - 2, vw, RGBA_GUIDE_W);
+        if (aw * 9 <= ah * 16) {
+            /* Letterbox 16:9 crop inside taller active frame (e.g. 3:2 Open Gate or 4:3) */
+            int32_t h169 = (aw * 9) / 16;
+            if (h169 > ah) h169 = ah;
+            int32_t y0 = ay + (ah - h169) / 2;
+            ch_hline(ax, y0,            aw, RGBA_GUIDE_W);
+            ch_hline(ax, y0 + h169 - 2, aw, RGBA_GUIDE_W);
+        } else {
+            /* Pillarbox 16:9 crop inside wider active frame (e.g. 17:9 C4K) */
+            int32_t w169 = (ah * 16) / 9;
+            if (w169 > aw) w169 = aw;
+            int32_t x0 = ax + (aw - w169) / 2;
+            ch_box_outline(x0, ay, w169, ah, RGBA_GUIDE_W);
+        }
         return;
     }
 
     if (mode == ASPECT_239 || mode == ASPECT_DUAL) {
-        int32_t h239 = (vw * 100) / 239;
-        if (h239 > vh - 16) h239 = vh - 16;
-        int32_t y0 = (vh - h239) / 2;
-        int32_t y1 = y0 + h239 - 2;
-        uint32_t c = (mode == ASPECT_DUAL) ? RGBA_GUIDE_A : RGBA_GUIDE_W;
-        ch_hline(0, y0, vw, c);
-        ch_hline(0, y1, vw, c);
-        ch_vline(12,      y0,      14, c);
-        ch_vline(vw - 14, y0,      14, c);
-        ch_vline(12,      y1 - 12, 14, c);
-        ch_vline(vw - 14, y1 - 12, 14, c);
+        int32_t h239 = (aw * 100) / 239;
+        if (h239 > ah - 4) h239 = ah - 4;
+        if (h239 >= 16) {
+            int32_t y0 = ay + (ah - h239) / 2;
+            int32_t y1 = y0 + h239 - 2;
+            uint32_t c = (mode == ASPECT_DUAL) ? RGBA_GUIDE_A : RGBA_GUIDE_W;
+            ch_hline(ax, y0, aw, c);
+            ch_hline(ax, y1, aw, c);
+            ch_vline(ax + 12,      y0,      14, c);
+            ch_vline(ax + aw - 14, y0,      14, c);
+            ch_vline(ax + 12,      y1 - 12, 14, c);
+            ch_vline(ax + aw - 14, y1 - 12, 14, c);
+        }
     }
 
     if (mode == ASPECT_916 || mode == ASPECT_DUAL) {
-        int32_t w916 = (vid_h * 9) / 16;
-        int32_t x0 = (vw - w916) / 2;
+        int32_t w916 = (ah * 9) / 16;
+        if (w916 > aw) w916 = aw;
+        int32_t x0 = ax + (aw - w916) / 2;
         uint32_t c = (mode == ASPECT_DUAL) ? RGBA_GUIDE_C : RGBA_GUIDE_W;
-        ch_box_outline(x0, vid_y0, w916, vid_h, c);
+        ch_box_outline(x0, ay, w916, ah, c);
     }
 
     if (mode == ASPECT_45) {
-        int32_t w45 = (vid_h * 4) / 5;
-        int32_t x0 = (vw - w45) / 2;
-        ch_box_outline(x0, vid_y0, w45, vid_h, RGBA_GUIDE_W);
+        int32_t w45 = (ah * 4) / 5;
+        if (w45 > aw) w45 = aw;
+        int32_t x0 = ax + (aw - w45) / 2;
+        ch_box_outline(x0, ay, w45, ah, RGBA_GUIDE_W);
     }
 }
 
 static __attribute__((noinline)) void ch_render_telemetry_bar(int32_t vw, int32_t vh, int is_rec) {
+    if (vw < 64 || vh < 64)
+        return;
     /* 1. Battery voltage (10 mV/count @ 0x062A9200) */
     uint16_t batt_raw = s5_mmio_rd16(VA_BATT_ADC_U16);
     char batt_str[8];
@@ -411,8 +498,8 @@ static __attribute__((noinline)) void ch_render_telemetry_bar(int32_t vw, int32_
         s5_str_append(hot_str, &hp, sizeof(hot_str), b_str);
     }
 
-    /* 3. Right status badge: live REC MM:SS when recording, else active WFM/VSC/LUT badges */
-    char badge_str[28];
+    /* 3. Right status badge: live REC [H:]MM:SS when recording, else active WFM/VSC/LUT badges */
+    char badge_str[32];
     badge_str[0] = '\0';
     uint32_t bpos = 0u;
     if (is_rec) {
@@ -422,9 +509,9 @@ static __attribute__((noinline)) void ch_render_telemetry_bar(int32_t vw, int32_
         uint32_t mins = (sec % 3600u) / 60u;
         uint32_t secs = sec % 60u;
         s5_str_append(badge_str, &bpos, sizeof(badge_str), "REC ");
-        if (hrs > 0u && bpos + 2u < sizeof(badge_str)) {
-            badge_str[bpos++] = (char)('0' + (hrs % 10u));
-            badge_str[bpos++] = ':';
+        if (hrs > 0u) {
+            s5_str_append_u32(badge_str, &bpos, sizeof(badge_str), hrs);
+            s5_str_append_ch(badge_str, &bpos, sizeof(badge_str), ':');
         }
         if (bpos + 5u < sizeof(badge_str)) {
             ch_put2(badge_str + bpos, mins); bpos += 2u;
@@ -532,6 +619,8 @@ static __attribute__((noinline)) void ch_render_telemetry_bar(int32_t vw, int32_
 }
 
 static void ch_render_rec_frame(int32_t vw, int32_t vh) {
+    if (vw < 64 || vh < 64)
+        return;
     const int32_t t = 6;
     s_api->gfx_fill_rrect(0,      0,      vw, t,          0, RGBA_REC_RED);
     s_api->gfx_fill_rrect(0,      vh - t, vw, t,          0, RGBA_REC_RED);
@@ -542,6 +631,8 @@ static void ch_render_rec_frame(int32_t vw, int32_t vh) {
 static void ch_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
     (void)ctx;
     if (!s_api || !s_api->gfx_fill_rrect || !s_api->gfx_draw_text)
+        return;
+    if (vp_w < 64 || vp_h < 64)
         return;
 
     int is_rec = 0;
@@ -557,8 +648,9 @@ static void ch_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
     if (!ch_should_draw(&is_rec))
         return;
 
+    int is_vid = ((ch_rd8(VA_OSD_VIDEO_MODE_U8) & 0x04u) != 0u) ? 1 : 0;
     if (s_aspect != ASPECT_OFF)
-        ch_render_aspect_guides(vp_w, vp_h, s_aspect);
+        ch_render_aspect_guides(vp_w, vp_h, s_aspect, is_vid, is_rec);
     if (s_telem_pos != TELEM_OFF)
         ch_render_telemetry_bar(vp_w, vp_h, is_rec);
     if (s_rec_frame && is_rec)
@@ -567,17 +659,57 @@ static void ch_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
 
 /* ========================= Lifecycle & UI Callbacks ========================= */
 
+static int ch_want_hud_visible(void) {
+    if (s_deinited)
+        return 0;
+    if (!s_rec_frame && s_aspect == ASPECT_OFF && s_telem_pos == TELEM_OFF)
+        return 0;
+    /* Pause 2 Hz periodic GPU redraws while idle in Photo standby (0 px drawn)
+     * whenever our uiTSK heartbeat hook is active to wake HUD back up on mode/REC change. */
+    if (s_hk_hb != S5_HOOK_INVALID_ID && s_gate == GATE_VIDEO_ONLY) {
+        int is_vid = ((ch_rd8(VA_OSD_VIDEO_MODE_U8) & 0x04u) != 0u) ? 1 : 0;
+        int is_rec = (ch_rd8(VA_OSD_MOVIE_REC) == 1u) ? 1 : 0;
+        if (!is_vid && !is_rec)
+            return 0;
+    }
+    return 1;
+}
+
 static void ch_sync_hud_vis(void) {
     if (!s_api || s_hud_handle < 0) return;
-    int any_on = (!s_deinited && (s_rec_frame || s_aspect != ASPECT_OFF || s_telem_pos != TELEM_OFF)) ? 1 : 0;
-    (void)s_api->ui_set_hud_visible(s_hud_handle, any_on);
+    int want = ch_want_hud_visible();
+    s_hud_vis_cur = (uint8_t)want;
+    (void)s_api->ui_set_hud_visible(s_hud_handle, want);
     if (s_api->ui_is_open && s_api->ui_is_open())
         s_api->ui_invalidate();
+}
+
+/* Chained uiTSK heartbeat (0x06475E62): toggles HUD active state purely on Photo<->Video/REC
+ * transitions (~5 Hz RAM check, 0 GPU wakeups in idle Photo standby!). */
+static void ch_hook_heartbeat(void) {
+    if (!s_deinited && s_api && s_hud_handle >= 0) {
+        uint32_t now_ms = s5_mmio_rd32(VA_RTOS_TICK_MS);
+        if (s_last_hb_ms == 0u || now_ms == 0u || (now_ms - s_last_hb_ms) >= 200u) {
+            s_last_hb_ms = now_ms;
+            int want = ch_want_hud_visible();
+            if ((uint8_t)want != s_hud_vis_cur) {
+                s_hud_vis_cur = (uint8_t)want;
+                (void)s_api->ui_set_hud_visible(s_hud_handle, want);
+            }
+        }
+    }
+    if (s_next_hb)
+        s_next_hb();
 }
 
 static void ch_on_deinit(void) {
     s_deinited = 1u;
     s5_dmb_sy();
+    if (s_api && s_hk_hb != S5_HOOK_INVALID_ID) {
+        (void)s_api->hook_remove(s_hk_hb);
+        s_hk_hb   = S5_HOOK_INVALID_ID;
+        s_next_hb = 0;
+    }
 }
 
 static int32_t ch_get_i32(void *ctx) {
@@ -664,35 +796,48 @@ __attribute__((section(".text.s5_plugin_init")))
 int s5_plugin_init(const S5CoreApi *api) {
     if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
         return -1;
-    s_api        = api;
-    s_rec_frame  = 1;
-    s_aspect     = ASPECT_OFF;
-    s_telem_pos  = TELEM_TOP;
-    s_gate       = GATE_VIDEO_ONLY;
-    s_deinited   = 0u;
-    s_rec_was_on = 0u;
-    s_rec_t0_ms  = 0u;
-    s_hud_handle = S5_UI_INVALID_HANDLE;
+    s_api         = api;
+    s_rec_frame   = 1;
+    s_aspect      = ASPECT_OFF;
+    s_telem_pos   = TELEM_TOP;
+    s_gate        = GATE_VIDEO_ONLY;
+    s_deinited    = 0u;
+    s_rec_was_on  = 0u;
+    s_hud_vis_cur = 0u;
+    s_rec_t0_ms   = 0u;
+    s_last_hb_ms  = 0u;
+    s_hk_hb       = S5_HOOK_INVALID_ID;
+    s_next_hb     = 0;
+    s_hud_handle  = S5_UI_INVALID_HANDLE;
 
     if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
         api->register_deinit) {
         (void)api->register_deinit(ch_on_deinit);
     }
 
+    /* Chain onto uiTSK heartbeat so we can pause 2 Hz GPU redraws during idle Photo standby */
+    (void)api->hook_bl(VA_UI_HEARTBEAT_CALL, (void *)ch_hook_heartbeat, &s_hk_hb, (void **)&s_next_hb);
+
     static const S5UiHudSpec hud_spec = {
         .plugin_fourcc = FOURCC_CHUD,
         .name          = "Cinema HUD & StatusBar",
-        .refresh_ms    = 500u, /* 2 Hz live telemetry & REC timer */
+        .refresh_ms    = 500u, /* 2 Hz live telemetry & REC timer (paused in idle Photo standby) */
         .ctx           = 0,
         .on_render     = ch_hud_render,
         .on_key        = 0,
     };
     s_hud_handle = api->ui_register_hud(&hud_spec);
-    if (s_hud_handle >= 0)
-        (void)api->ui_set_hud_visible(s_hud_handle, 1);
+    if (s_hud_handle >= 0) {
+        int want = ch_want_hud_visible();
+        s_hud_vis_cur = (uint8_t)want;
+        (void)api->ui_set_hud_visible(s_hud_handle, want);
+    }
 
     S5UiHandle l1 = api->ui_add_l1_tab("录制HUD", FOURCC_CHUD);
-    if (l1 < 0) return -10;
+    if (l1 < 0) {
+        ch_on_deinit();
+        return -10;
+    }
 
     static const S5UiItemSpec items[6] = {
         {
@@ -738,8 +883,10 @@ int s5_plugin_init(const S5CoreApi *api) {
         },
     };
     for (uint32_t i = 0u; i < 6u; ++i) {
-        if (api->ui_register_item(l1, &items[i]) < 0)
+        if (api->ui_register_item(l1, &items[i]) < 0) {
+            ch_on_deinit();
             return -11;
+        }
     }
 
     api->trace_push('H');

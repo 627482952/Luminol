@@ -9,12 +9,12 @@
 | 功能模块 | 带来的机身体验 | 默认状态 |
 | :--- | :--- | :---: |
 | **实时 3D LUT 直出与监看 (`lut17`)** | 直接放置 `.S5L` / `.VLT` / `.CUB`（exFAT 支持 `.CUBE`）于 `LUT\` 目录（免手动烘焙与 `LIST.TXT`），支持 **17³ / 33³ 机内直出 JPEG**（`pri=222` 3 核 SMP + 交错 NEON + 黑白单通道快路径 + 64B 条带缓存，24MP 实测 ~450 ms/张）、实时取景同步预览、EXIF 写入与复古石英日期水印 | 默认开启 |
-| **视频规格与时长解锁 (`v_patch` / `v_og260`)** | 默认 `v_patch` 提供 0 视频 Hook 原地内存补丁（6K OG/5.9K 200M + 6 组 400M ALL-I + 不限时）；可选融合版 **`v_og260`**（与 `v_patch` 互斥）进一步扩展至 **64 项 NTSC/PAL MOV 菜单**、**5.4K/5.9K 265M HEVC VBV2 码控**、全部 6 组 4K/C4K/4K-A 400M ALL-I 与 3 组 FHD ALL-I（含独立分项开关与 `VOG260.LOG` 诊断回读） | `v_patch` 默认开启；`v_og260` 可选替换 |
+| **视频规格与时长解锁 (`v_patch`)** | 采用 **6 处 Hook + 零 Hook `0x067E6DD8` 格式表直写** 融合架构，默认保守 **`200M (原厂)`** 码控（可选手动切换 `250M` / `265M` VBV2 提速，严守 5.9K 24p/23.98p & 6K OG 91 MiB 红线），完整保留 100% 原厂模式并扩展 **64 项 NTSC/PAL MOV 菜单**、**6 组 4K/C4K/4K-A 400M ALL-I**、**3 组 FHD ALL-I**、录制不限时、录制态防误改锁与 `VPAT.LOG` 诊断回读 | 默认开启 |
 | **自定义机身提示音与对焦静音 (`sfx`)** | 管理全部 28 个机身提示音槽位：一键安全关闭对焦音，或放自定义 48 kHz `.WAV` 替换开关机/菜单提示音（接入 16 MiB 官方动态 DRAM 堆，设置断电持久保存） | 可选开启 |
 | **闪光灯四合一优化 (`flash`)** | 缩短外接闪光灯 TTL 快门时滞、解除挂灯 60fps 锁频（支持 120Hz）、修复 M 档机械高速连拍锁速、支持 Fn2 环境光实时预览与机内曝光参数调校（详见 [`FLASH_PLUGIN_GUIDE.md`](docs/FLASH_PLUGIN_GUIDE.md)） | 可选开启 |
 | **官方菜单自定义壁纸 (`menu_bg`)** | 为官方松下深色菜单注入 `960×640` 自定义壁纸（[`tools/make_bg.py`](tools/make_bg.py) 转换 `.S5B` 放入 `BG\`），支持半透明磨砂斑马纹条目、NEON 极速混合与 LiveView 零功耗自动停用 | 可选开启 |
 | **硬件波形图与矢量示波器 (`wfm`)** | 直驱 Venus Engine 内置硬件示波器（`AVIO_SetWfm`，零 CPU 像素开销），支持亮度波形图 / 矢量示波器、小/中/大尺寸、硬件透明度调节（100%/75%/50%）、四角停靠、LCD/EVF 圆形自适应、拍照/菜单/回放自动避让与可选 OpenVG 外部 IRE/十字刻度边框 | 可选开启 |
-| **录制监控 HUD / 安全格式化 / 手动双原生 ISO (`cinhud` / `safefmt` / `dualiso`)** | 三个轻量级实用插件：`cinhud` 提供录制红框与底部状态条（NTC 温度 / 高温告警 / 自动隐藏）；`safefmt` 仅清空 `DCIM` 与缩略图缓存而不误删 SD 卡插件与 LUT；`dualiso` 允许在机内手动锁定双原生 ISO 档位 | 可选开启 |
+| **录制监控 HUD / 安全格式化 / 手动双原生 ISO (`cinhud` / `safefmt` / `dualiso`)** | 三个轻量级实用插件：`cinhud` 提供录制红框、多画幅辅助线（含 3:2 Open Gate 自适应）与**顶部状态栏**（默认顶部，可选底部；含 NTC 温度 / 高温告警 / 10h+ 计时 / 拍照待机休眠省电）；`safefmt` 仅清空 `DCIM` 与**单删 `CACHE.DAT` 缩略图缓存文件**而不误删 SD 卡插件与 LUT（双卡槽支持，Hook 失败自动中止加载）；`dualiso` 允许在机内基于 32-bit 原子 CAS 手动锁定双原生 ISO 档位 | 可选开启 |
 | **LidarEye (`lidareye`) [不稳定测试版]** | 绕过 `09_postboot5` 中 S5D 专属 USB-C PTP 对焦门禁（`0x03010031/32`），并可选在零修改 `eep_fix` 前提下将 USB/PTP 型号伪装为 `DC-S5D`，让老 S5 支持 DJI LiDAR 激光对焦并实时显示指令遥测（当前仅通过 QEMU 仿真验证，尚未完成实机联调） | 可选开启（不稳定测试版） |
 | **原生风格中文菜单 (`Luminol`)** | 直接在机身 **「设置（扳手）→ 其他 → `Luminol`」** 打开全中文控制面板，复用相机原生矢量字库，支持拨轮、摇杆与按键完整操控 | 内置 |
 | **安全可逆的热插拔体验** | 底座仅刷一次；更换或更新 SD 卡插件后**正常开关机即热生效（免拔电池）**；内置异常重启自动熔断与离线救砖兜底 | 内置 |
@@ -71,7 +71,7 @@ Luminol 在 PC 端与相机机内均内置了 **Safe-Updater 防变砖硬门禁*
 - **📸 照片处理管线与公共 SDK 指南**：[`docs/PHOTO_PIPELINE_GUIDE.md`](docs/PHOTO_PIPELINE_GUIDE.md) — Still DAG 串行化、CDU 8 槽 LRU 精确一次切片、Live View/回放 AVIO 状态机与 3 核 SMP 零开销 SDK 规范
 - **🎬 6K Open Gate 与 400M ALL-I 视频解锁踩坑总录**：[`docs/VPATCH_OPENGATE_PITFALLS.md`](docs/VPATCH_OPENGATE_PITFALLS.md) — 原地直接写内存架构、6 大实机踩坑根因、4K ALL-I vs 6K HEVC 编码器/VCL 池对比与开发红线
 - **📐 ABI 线格式与系统接口参考**：[`FIRMWARE_FEATURES.md`](FIRMWARE_FEATURES.md) — `S5DK`/`S5P1` 二进制头、`S5CoreApi` 全量 vtable、状态/错误码与内置插件规格
-- **🧪 自动化测试与双层 QEMU 仿真**：[`docs/TESTING_AND_QEMU_GUIDE.md`](docs/TESTING_AND_QEMU_GUIDE.md) · [`qemu/README.md`](qemu/README.md) — L0–L3 验证金字塔、9 大 QEMU 套件与 `pvc03v` 全启动链模型
+- **🧪 自动化测试与双层 QEMU 仿真**：[`docs/TESTING_AND_QEMU_GUIDE.md`](docs/TESTING_AND_QEMU_GUIDE.md) · [`qemu/README.md`](qemu/README.md) — L0–L3 验证金字塔、14 大 QEMU 套件与 `pvc03v` 全启动链模型
 - **🔬 硬件架构与原生固件符号字典**：[`docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md`](docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md) — SoC、MMU、MMIO、UPD-v2 48 分区、启动链与已核验固件地址
 - **🛡️ 防变砖安全规范（Safe-Updater v2.1）**：[`safe-updater/docs/SPEC.md`](safe-updater/docs/SPEC.md) — 23 硬锁分区、48 核心保护区与机内硬门禁实现细节
 

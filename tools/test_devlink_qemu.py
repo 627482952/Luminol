@@ -67,13 +67,18 @@ TR_FWD_STOCK    = 0x0A003E50
 VA_PTP_CALLSITE = 0x07F6943E
 STOCK_PTP_BL    = bytes([0x18, 0xF0, 0x9B, 0xF8])  # bl 0x07F81578
 
-# Headless v_patch.s5p direct-RAM patched sites in 03_program.bin (restored by register_deinit on hot-unload)
+# Fused v_patch.s5p sites in 03_program.bin: 6 chained hooks + zero-hook 0x067E6DD8 direct RAM table
+# (all restored byte-for-byte by register_deinit on hot-unload; 0x067E6DA4 stays zero-hook!).
 VPATCH_SITES = {
-    "rec_time_limit_hw":      (0x068261B6, 2),
-    "ntsc_wl_6k_opengate":    (0x06F15E94, 4),
-    "rom_tpl_6k_opengate":    (0x07089624, 2),
+    "hook_rec_limit":         (0x06826102, 4),
+    "hook_qid_allow":         (0x0646287E, 4),
+    "hook_menu_copy_bl":      (0x06693104, 4),
+    "hook_rcp_prof":          (0x065AF25C, 4),
+    "hook_rcp_rc12":          (0x065A6742, 4),
+    "hook_rec_bps":           (0x0656DDAA, 4),
     "fmt_tbl_4k_24p_alli":    (0x067E7074, 4),
 }
+VPATCH_ZEROHOOK_VA = 0x067E6DA4
 
 DATA_ROM_VA = 0x070879B8
 DATA_RAM_VA = 0x08A67000
@@ -221,6 +226,7 @@ def main() -> None:
             name: prog_bytes[va - 0x06280000 : va - 0x06280000 + ln]
             for name, (va, ln) in VPATCH_SITES.items()
         }
+        stock_vpatch_zerohook = prog_bytes[VPATCH_ZEROHOOK_VA - 0x06280000 : VPATCH_ZEROHOOK_VA - 0x06280000 + 4]
         data_bin = td_path / "dram_data.bin"
         data_bin.write_bytes(prog_bytes[DATA_ROM_VA - 0x06280000 : DATA_ROM_VA - 0x06280000 + DATA_LEN])
 
@@ -307,15 +313,18 @@ def main() -> None:
             _, _, ping2 = drv.transact(s5_dev.OP_PING)
             info2 = s5_dev.parse_devlink_info(ping2)
             assert info2["plugins_loaded"] == 1
-            assert info2["hooks_active"] == base_hooks + 1, (
-                f"Expected {base_hooks + 1} active hooks (+1 dram_sleep), got {info2['hooks_active']}"
+            assert info2["hooks_active"] == base_hooks + 6, (
+                f"Expected {base_hooks + 6} active hooks (+6 fused v_patch hooks), got {info2['hooks_active']}"
             )
             for name, (va, ln) in VPATCH_SITES.items():
-                assert g.rmem(va, ln) != stock_vpatch[name], f"Expected v_patch direct-RAM write active @ {name} (0x{va:08X})"
+                assert g.rmem(va, ln) != stock_vpatch[name], f"Expected v_patch site active @ {name} (0x{va:08X})"
+            assert g.rmem(VPATCH_ZEROHOOK_VA, 4) == stock_vpatch_zerohook, (
+                f"Expected 0x{VPATCH_ZEROHOOK_VA:08X} to remain zero-hook!"
+            )
             arena_used_1 = info2["arena_used_bytes"]
             print(
                 f"[PASS] DevLink Test 3 (3-Chunk USB PUSH v_patch.s5p): slot={slot_1}, "
-                f"base=0x{load_base_1:08X}, +1 dram_sleep hook + direct-RAM writes active, rec_time_limit=0"
+                f"base=0x{load_base_1:08X}, +6 hooks + 0x067E6DD8 direct-RAM active (0x067E6DA4 zero-hook), rec_time_limit=0"
             )
 
             # --- Test 4: Corrupt CRC32 push MUST fail WITHOUT harming live v_patch.s5p ---
@@ -345,7 +354,7 @@ def main() -> None:
             assert info3["arena_used_bytes"] == arena_used_1, (
                 f"Arena leaked on hot-reload: {arena_used_1} -> {info3['arena_used_bytes']}"
             )
-            assert info3["hooks_active"] == base_hooks + 1
+            assert info3["hooks_active"] == base_hooks + 6
             persisted_key = next((k for k in sd if k.upper() == "A:\\MODS\\V_PATCH.S5P"), None)
             assert persisted_key and sd[persisted_key] == vpatch_bytes, "--persist did not write A:\\MODS\\v_patch.s5p"
             print(

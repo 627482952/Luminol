@@ -247,7 +247,7 @@ int s5_plugin_init(const S5CoreApi *api) {
 # 日常插件迭代：重编 S5_DK.BIN + 全部 plugins/*.c -> out/mods/*.s5p + 静态安全审计
 python3 tools/build_devkit.py --mod-only
 
-# 构建并跑全部 L2 + L3 QEMU 自动化测试（7 套件详解见 TESTING_AND_QEMU_GUIDE.md）
+# 构建并跑全部 L2 + L3 QEMU 自动化测试（14 套件详解见 TESTING_AND_QEMU_GUIDE.md）
 python3 tools/build_devkit.py --mod-only --all-tests
 ```
 
@@ -287,14 +287,13 @@ SD 卡根目录 (A:\ 或 B:\)
 └── MODS\
     ├── LIST.TXT           # 严格显式启用清单（行序 = init 序 = Hook 链序 = UI 序）
     ├── lut17.s5p          # 默认启用：17³/33³ 直出 JPEG LUT（pri=222 3核SMP + 交错NEON + 黑白快路径）+ 实时监看 + 时间水印
-    ├── v_patch.s5p        # 默认启用：视频不限时 + 6K OG/5.9K/400M ALL-I 原地解锁（0 视频 Hook）
-    ├── v_og260.s5p        # 可选（与 v_patch 互斥）：融合版 64 项 MOV + 5.9K/5.4K 265M VBV2 + 400M ALL-I
+    ├── v_patch.s5p        # 默认启用：融合版视频解锁（6 处 Hook + 零 Hook 0x067E6DD8 格式表直写，默认 200M 原厂 / 可选 250M/265M）
     ├── sfx.s5p            # 可选（deploy_sd.py sync-mods --enable-sfx）：28 槽 48 kHz 提示音
     ├── menu_bg.s5p        # 可选：官方松下深色菜单 960x640 NEON 自定义壁纸
-    ├── wfm.s5p            # 可选（deploy_sd.py sync-mods --enable-wfm）：硬件波形图与矢量示波器（含硬件透明度）
-    ├── cinhud.s5p         # 可选：电影录制红框 + NTC 温度/状态栏 HUD
-    ├── safefmt.s5p        # 可选：仅清空 DCIM 的安全格式化（保护 SD 插件与 LUT）
-    ├── dualiso.s5p        # 可选：机内手动双原生 ISO 档位锁定
+    ├── wfm.s5p            # 可选（deploy_sd.py sync-mods --enable-wfm）：硬件波形图与矢量示波器（3 处 Hook，含硬件透明度）
+    ├── cinhud.s5p         # 可选：电影录制红框 + 顶部状态栏（默认顶部，可选底部）与 NTC 温度 HUD
+    ├── safefmt.s5p        # 可选：仅清空 DCIM 与单删 CACHE.DAT 的安全格式化（保护 SD 插件与 LUT）
+    ├── dualiso.s5p        # 可选：机内手动双原生 ISO 档位锁定（32-bit 原子 CAS）
     ├── neontst.s5p        # 可选自检（默认注释）：SMP + NEON 硬件自检
     └── my_mod.s5p         # 只有显式写入 LIST.TXT 且满足 8.3 才会加载！
 ```

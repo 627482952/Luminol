@@ -317,6 +317,22 @@ def main() -> None:
     fw_bin = args.firmware
     mod_bin = args.mod_bin
     lut17_bin = args.mods_dir / "lut17.s5p"
+    # Verify strip cache maintenance uses DCCIMVAC (c7, c14, 1) rather than DCIMVAC (c7, c6, 1)
+    # so upstream photo plugins chained in s5_photo.c never have dirty cache lines dropped.
+    lut17_blob = lut17_bin.read_bytes()
+    _plg_sz = struct.unpack_from("<I", lut17_blob, 12)[0]
+    _plg_code = lut17_blob[32 : 32 + _plg_sz]
+    _dcimvac, _dccimvac = 0, 0
+    for _off in range(0, len(_plg_code) - 2, 2):
+        _hw1, _hw2 = struct.unpack_from("<HH", _plg_code, _off)
+        if _hw1 == 0xEE07:
+            if (_hw2 & 0x0FFF) == 0x0F36:
+                _dcimvac += 1
+            elif (_hw2 & 0x0FFF) == 0x0F3E:
+                _dccimvac += 1
+    assert _dcimvac == 0 and _dccimvac > 0, (
+        f"lut17.s5p cache maintenance gate failed: DCIMVAC={_dcimvac}, DCCIMVAC={_dccimvac}"
+    )
     mod_man = json.loads(args.mod_manifest.read_text(encoding="utf-8"))
     exp = mod_man["exported_symbols"]
     ledger_addr = int(exp["g_plugin_ledger"], 16)

@@ -3,12 +3,21 @@
 
 Suites:
   L2 Fast HLE (-M none -cpu cortex-a7):
-    - core   : tools/verify_qemu.py           (14 core/UI/KV/EGL/warm-reboot scenarios)
-    - neon   : tools/test_neon_qemu.py        (15 NEON/VFPv4-D32 tests)
-    - vpatch : tools/test_vpatch_qemu.py      (6 video spec/bitrate/sanitizer tests)
-    - lut17  : tools/test_lut17_qemu.py       (8 pixel-exact 17^3/33^3 LUT, dedup, estimate-pass + date-stamp tests)
+    - core     : tools/verify_qemu.py            (14 core/UI/KV/EGL/warm-reboot scenarios)
+    - fdl_cjk  : tools/test_fdl_cjk_qemu.py      (12 FDL CJK auto-loader, CAS & sleep/wake tests)
+    - neon     : tools/test_neon_qemu.py         (15 NEON/VFPv4-D32 tests)
+    - vpatch   : tools/test_vpatch_qemu.py       (12 fused v_patch.s5p 6-guard/91MiB/rec-lock/SVPT tests)
+    - lut17    : tools/test_lut17_qemu.py        (13 pixel-exact 17^3/33^3 LUT + DAG + DCCIMVAC tests)
+    - sfx      : tools/test_sfx_qemu.py          (6 28-slot WAV SFX + streaming tests)
+    - flash    : tools/test_flash_qemu.py        (4 4-in-1 flash optimizer tests)
+    - menubg   : tools/test_menubg_qemu.py       (5 OpenVG menu wallpaper tests)
+    - wfm      : tools/test_wfm_qemu.py          (8 Hardware WFM/VSC PB1 self-heal + opacity pulse tests)
+    - custom   : tools/test_custom_suite_qemu.py (8 6-plugin custom suite + Slot2/CAS/cinhud tests)
+    - lidareye : tools/test_lidareye_qemu.py     (5 LidarEye S5D gate bypass tests)
+    - devlink  : tools/test_devlink_qemu.py      (10 USB-C PTP DevLink hot-reload & DRAM heap tests)
   L3 Full-Chain Hardware (-M pvc03v -smp 4):
-    - pvc03v : tools/test_pvc03v_fullchain.py (loader1->program->RTOS->960x640 GUI + DRAM/NAND audit)
+    - pvc03v   : tools/test_pvc03v_fullchain.py  (loader1->program->RTOS->960x640 GUI + DRAM/NAND audit)
+    - deploy   : tools/test_deploy_e2e.py        (offline SD + live pvc03v SVC EEPROM/unlock E2E)
 
 On any failure, automatically saves a self-contained forensics bundle under
 `build/qemu_failures/<timestamp>_<suite>/` containing stdout/stderr, git state,
@@ -47,25 +56,24 @@ from qemu_common import (  # noqa: E402
 
 SUITE_META = (
     ("core",   "L2", "~18s", "14 core/UI/KV/EGL/Safe-Gate/warm-reboot scenarios"),
-    ("fdl_cjk","L2", " ~6s", "5 real-stock 05_postboot1 FDL CJK non-CN auto-loader & sleep/wake tests"),
+    ("fdl_cjk","L2", "~18s", "12 real-stock 05_postboot1 FDL CJK auto-loader, CAS restore, owner=-1 & sleep/wake tests"),
     ("neon",   "L2", " ~3s", "15 NEON/VFPv4-D32 tests (UI + postboot3 + single-step)"),
-    ("vpatch", "L2", " ~3s", "6 video spec/bitrate/6K-guard/0x066B777E sanitizer tests"),
-    ("vog260", "L2", " ~3s", "9 fused v_og260.s5p (64 MOV + 265M VBV2 + 400M ALL-I + v_patch guard) tests"),
-    ("lut17",  "L2", "~45s", "13 pixel-exact 17^3/33^3 LUT (NV16/NV12/Mono) + DAG + EXIF + .VLT/.CUB cache tests"),
-    ("sfx",    "L2", " ~5s", "5 28-slot custom WAV SFX + 3.50 MiB PB3 cave + 48kHz streaming + warm-reboot tests"),
+    ("vpatch", "L2", " ~4s", "12 fused v_patch.s5p (default 200M, 6 stock guards, 91MiB redline, rec-lock, SVPT & rollback) tests"),
+    ("lut17",  "L2", "~45s", "13 pixel-exact 17^3/33^3 LUT (NV16/NV12/Mono) + DAG + EXIF + DCCIMVAC + .VLT/.CUB tests"),
+    ("sfx",    "L2", " ~5s", "6 28-slot custom WAV SFX + 3.50 MiB PB3 cave + 48kHz streaming + warm-reboot tests"),
     ("flash",  "L2", " ~4s", "4 4-in-1 flash optimizer (TTL + FLASH120 + MBURST + Fn2) UI + hot-unload + warm-reboot tests"),
     ("menubg", "L2", " ~4s", "5 1.42 MiB PB3 cave zero-copy OpenVG menu wallpaper + make_bg.py + hot-unload tests"),
-    ("wfm",    "L2", " ~3s", "5 Hardware Waveform & Vectorscope (wfm.s5p) AVIO_SetWfm + LCD/EVF + graticule tests"),
-    ("custom", "L2", " ~4s", "7 6-plugin custom suite (v_og260 + wfm + cinhud + safefmt + dualiso + lut17) tests"),
+    ("wfm",    "L2", " ~4s", "8 Hardware Waveform & Vectorscope (wfm.s5p) PB1 self-heal, opacity pulse & HDMI rect tests"),
+    ("custom", "L2", " ~6s", "8 6-plugin custom suite (lut17 + v_patch + wfm + cinhud + safefmt Slot1/2 + dualiso) tests"),
     ("lidareye","L2"," ~4s", "5 LidarEye (lidareye.s5p) 09_postboot5 S5D gate bypass + USB/PTP spoof tests"),
-    ("devlink","L2", " ~4s", "7 USB-C PTP DevLink hot-reload/unload/MEM_READ/FILE_IO/09_postboot5 hook tests"),
+    ("devlink","L2", " ~4s", "10 USB-C PTP DevLink hot-reload/unload/MEM_READ/FILE_IO/DRAM heap/09_postboot5 tests"),
     ("pvc03v", "L3", "~15s", "Full loader1->program->287-task RTOS->960x640 GUI + live DRAM/NAND audit"),
     ("deploy", "L3", "~16s", "Offline SD staging/rescue/audit + live pvc03v SVC EEPROM backup & RAM unlock E2E"),
 )
 ALL_SUITES = tuple(s[0] for s in SUITE_META)
 TIER_MAP = {
     "all": ALL_SUITES,
-    "l2": ("core", "fdl_cjk", "neon", "vpatch", "vog260", "lut17", "sfx", "flash", "menubg", "wfm", "custom", "lidareye", "devlink"),
+    "l2": ("core", "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "menubg", "wfm", "custom", "lidareye", "devlink"),
     "l3": ("pvc03v", "deploy"),
 }
 
@@ -128,7 +136,6 @@ def _save_failure_bundle(
             "S5_DK.BIN": _sha256_if_exists(out_dir / "S5_DK.BIN"),
             "lut17.s5p": _sha256_if_exists(out_dir / "mods" / "lut17.s5p"),
             "v_patch.s5p": _sha256_if_exists(out_dir / "mods" / "v_patch.s5p"),
-            "v_og260.s5p": _sha256_if_exists(out_dir / "mods" / "v_og260.s5p"),
             "sfx.s5p": _sha256_if_exists(out_dir / "mods" / "sfx.s5p"),
             "wfm.s5p": _sha256_if_exists(out_dir / "mods" / "wfm.s5p"),
             "cinhud.s5p": _sha256_if_exists(out_dir / "mods" / "cinhud.s5p"),
@@ -157,8 +164,6 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_neon_qemu.py"), *common]
     if suite == "vpatch":
         return [sys.executable, str(TOOLS_DIR / "test_vpatch_qemu.py"), *common]
-    if suite == "vog260":
-        return [sys.executable, str(TOOLS_DIR / "test_vog260_qemu.py"), *common]
     if suite == "lut17":
         return [sys.executable, str(TOOLS_DIR / "test_lut17_qemu.py"), *common]
     if suite == "sfx":

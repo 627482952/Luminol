@@ -1103,10 +1103,11 @@ void s5_ui_on_poll_tick(uint32_t elapsed_ms) {
         }
     }
 
-    /* 4. Active HUD periodic refresh (gated out of Playback / Stock Menu / Dialogs on real HW) */
-    int hud_tick_ok = 1;
+    /* 4. Active HUD periodic refresh (gated out while Luminol menu is open,
+     *    and out of Playback / Stock Menu / Dialogs on real HW) */
+    int hud_tick_ok = g_ui_state.visible ? 0 : 1;
 #ifndef S5_HOST_TEST
-    if (!g_ui_state.visible) {
+    if (hud_tick_ok) {
         uint8_t  va_m = *(const volatile uint8_t  *)(uintptr_t)0x08AA0CA7u;
         uint16_t scr  = *(const volatile uint16_t *)(uintptr_t)0x0B392E98u;
         if (va_m == 2u || (scr != 0u && scr != 0x1001u)) {

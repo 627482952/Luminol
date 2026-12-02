@@ -10,7 +10,7 @@ Subcommands:
   make-rescue       --official <fw> --target <sd_root>
                                          Verify exact official V2.90 SHA-256 and write Channel-4 MC801.upd.
   audit             --target <sd_root>   Audit FAT32 8.3 compliance, S5_DK.BIN / *.s5p CRC32, LIST.TXT,
-                                         plugin arena budget (<= 380 KiB), MC801e.upd danger, and logs.
+                                         plugin arena budget (<= 1,012 KiB), MC801e.upd danger, and logs.
 """
 
 from __future__ import annotations
@@ -47,10 +47,10 @@ S5_PLG_MAGIC = 0x31503553  # "S5P1"
 S5_PLG_ABI = 2
 # 3-segment safe 03_program tail RWX plugin arenas (matches sdk/src/s5_plugin_mgr.c Best-Fit 1:1):
 #   Arena 0: 0x07205000..0x07266FFF (392 KiB)
-#   Arena 1: 0x07140000..0x071FFFFF (768 KiB, reclaimed from 1 MiB Core slot tail!)
+#   Arena 1: 0x07140000..0x071BFFFF (512 KiB; 0x071C0000..0x071FFFFF reserved for DevLink RX)
 #   Arena 2: 0x070DD000..0x070F7FFF (108 KiB)
-PLUGIN_ARENA_SEGMENTS = (0x00062000, 0x000C0000, 0x0001B000)
-PLUGIN_ARENA_LIMIT = sum(PLUGIN_ARENA_SEGMENTS)  # 1,298,432 B (1,268 KiB)
+PLUGIN_ARENA_SEGMENTS = (0x00062000, 0x00080000, 0x0001B000)
+PLUGIN_ARENA_LIMIT = sum(PLUGIN_ARENA_SEGMENTS)  # 1,036,288 B (1,012 KiB)
 PLUGIN_MAX_COUNT = 16
 
 FAT32_83_STEM_RE = re.compile(r"^[A-Za-z0-9_-]{1,8}$")
@@ -204,7 +204,7 @@ def verify_s5_dk_bin(path: Path) -> dict[str, Any]:
         raise RuntimeError(f"S5_DK.BIN CRC32 mismatch: hdr=0x{crc_hdr:08X} calc=0x{crc_calc:08X}")
     total_ram = payload_sz + bss_sz
     if total_ram > MOD_CODE_LIMIT:
-        raise RuntimeError(f"S5_DK.BIN RAM footprint {total_ram} B exceeds 1 MiB limit ({MOD_CODE_LIMIT} B)")
+        raise RuntimeError(f"S5_DK.BIN RAM footprint {total_ram} B exceeds 256 KiB limit ({MOD_CODE_LIMIT} B)")
     return {
         "path": str(path),
         "size_bytes": len(raw),
@@ -236,9 +236,9 @@ def verify_s5p_plugin(path: Path) -> dict[str, Any]:
     crc_calc = zlib.crc32(raw[32:]) & 0xFFFFFFFF
     if crc_calc != crc_hdr:
         raise RuntimeError(f"{path.name}: CRC32 mismatch hdr=0x{crc_hdr:08X} calc=0x{crc_calc:08X}")
-    # Loader aligns each plugin allocation to 32 bytes; peak includes temporary reloc table
+    # Loader aligns each plugin allocation to 128 bytes; peak includes temporary reloc table
     peak_bytes = max(payload_sz + bss_sz, payload_sz + reloc_cnt * 4)
-    arena_bytes = ((payload_sz + bss_sz + 31) // 32) * 32
+    arena_bytes = ((payload_sz + bss_sz + 127) // 128) * 128
     return {
         "name": path.name,
         "size_bytes": len(raw),

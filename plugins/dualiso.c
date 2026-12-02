@@ -17,8 +17,12 @@
  *   - 0x0B3939D8 (u8):  1 = actively recording movie.
  *
  * Safety & Lifecycle:
- *   - Bounded LDREX/STREX spinlock with DCCMVAC D-cache clean; preserves low nibbles [3:0].
- *   - Snapshots stock bytes on first apply and restores exact originals on AUTO / unload / dram_sleep.
+ *   - Lock-free 32-bit ARMv7 LDREX/STREX atomic CAS directly on 4B-aligned 0x063029D0,
+ *     modifying ONLY bits [7:4] (Rec) and [15:12] (Mon) with mask 0x0000F0F0 so live
+ *     firmware low nibbles [3:0]/[11:8] and upper halfword [31:16] are preserved across
+ *     all mode switches and dram_sleep.
+ *   - Never writes 0x063029D0 while in AUTO unless previously locked; guarantees
+ *     unbounded atomic CAS restoration on AUTO / unload / dram_sleep + DCCMVAC clean.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -28,6 +32,8 @@
 #define FOURCC_DISO            0x4F534944u /* "DISO" */
 
 /* ========================= Disassembly-Verified Firmware Addresses ========================= */
+#define DISO_ADDR_MODE_WORD    0x063029D0u /* 4B-aligned word covering 0x063029D0..0x063029D3 */
+#define DISO_NIBBLE_MASK       0x0000F0F0u /* bits [7:4] (Rec) & [15:12] (Mon) ONLY */
 #define DISO_ADDR_REC_MODE_U8  0x063029D0u /* [7:4]: 0=AUTO, 1=LOW, 2=HIGH (Rec / 0x064B0C68) */
 #define DISO_ADDR_MON_MODE_U8  0x063029D1u /* [7:4]: 0=AUTO, 1=LOW, 2=HIGH (Mon / 0x064AE332) */
 #define DISO_ADDR_LV_CIRC_U8   0x08B442BAu /* Live View (Mon) hardware circuit: 0=LCG, 1=HCG */
@@ -52,9 +58,7 @@
 #define RGBA_CYAN              0x33E6F2FFu
 #define RGBA_RED               0xE83A3AFFu
 
-/* ========================= Compact Plugin State (< 128 B .bss) ========================= */
-static volatile uint32_t s_diso_lock __attribute__((aligned(64))) = 0u;
-
+/* ========================= Compact Plugin State (< 64 B .bss) ========================= */
 static const S5CoreApi *s_api            = 0;
 static S5UiHandle       s_hud_handle     = S5_UI_INVALID_HANDLE;
 static uint8_t          s_deinited       = 0u;
@@ -63,47 +67,38 @@ static uint8_t          s_deinited       = 0u;
 static int32_t          s_diso_mode      = DISO_MODE_AUTO;
 static int32_t          s_hud_badge      = 1;
 
-/* Saved stock RAM bytes (restored verbatim on AUTO / plugin unload / dram_sleep) */
-static uint8_t          s_diso_saved     = 0u;
-static uint8_t          s_diso_saved_rec = 0u;
-static uint8_t          s_diso_saved_mon = 0u;
+/* Saved original [7:4] & [15:12] nibbles only (restored atomically on AUTO / unload / dram_sleep) */
+static uint8_t          s_diso_locked    = 0u;
+static uint32_t         s_orig_nibbles   = 0u;
 
 static const char *const DISO_LABELS[DISO_MODE_COUNT] = {
     "自动 (原厂)", "强制低原生 (LOW)", "强制高原生 (HIGH)",
 };
 
-/* ========================= Spinlock & Safe Volatile Accessors ========================= */
+/* ========================= Atomic 32-bit LDREX/STREX CAS & Accessors ========================= */
 
-static __attribute__((noinline)) int diso_spin_lock(volatile uint32_t *lock, uint32_t max_tries) {
-    for (uint32_t tries = 0u; tries < max_tries; ++tries) {
-        uint32_t cur, st;
-        uint32_t one = 1u;
-        __asm__ volatile(
-            "ldrex %0, [%3]\n\t"
-            "cmp   %0, #0\n\t"
-            "bne   1f\n\t"
-            "strex %1, %2, [%3]\n\t"
-            "b     2f\n\t"
-            "1:\n\t"
-            "clrex\n\t"
-            "mov   %1, #1\n\t"
-            "2:\n\t"
-            : "=&r"(cur), "=&r"(st)
-            : "r"(one), "r"(lock)
-            : "cc", "memory"
-        );
-        if (cur == 0u && st == 0u) {
-            __asm__ volatile("dmb ish" ::: "memory");
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static inline void diso_spin_unlock(volatile uint32_t *lock) {
-    __asm__ volatile("dmb ish" ::: "memory");
-    *lock = 0u;
-    __asm__ volatile("dsb ish" ::: "memory");
+/* Lock-free 32-bit ARMv7 LDREX/STREX CAS on 4B-aligned 0x063029D0:
+ * Modifies ONLY bits [7:4] and [15:12] (DISO_NIBBLE_MASK), preserving live firmware
+ * low nibbles [3:0]/[11:8] and upper halfword [31:16] atomically without software locks.
+ * Guaranteed legal ARMv7 STREX register allocation: Rd(st) != Rt(next) && Rd(st) != Rn(addr). */
+static __attribute__((noinline)) uint32_t diso_cas_nibbles(volatile uint32_t *addr, uint32_t nibbles_val) {
+    uint32_t old_val, next_val, st;
+    uint32_t keep_mask  = ~DISO_NIBBLE_MASK;
+    uint32_t masked_val = nibbles_val & DISO_NIBBLE_MASK;
+    __asm__ volatile(
+        "1:\n\t"
+        "ldrex %0, [%3]\n\t"
+        "and   %1, %0, %4\n\t"
+        "orr   %1, %1, %5\n\t"
+        "strex %2, %1, [%3]\n\t"
+        "cmp   %2, #0\n\t"
+        "bne   1b\n\t"
+        "dmb   ish\n\t"
+        : "=&r"(old_val), "=&r"(next_val), "=&r"(st)
+        : "r"(addr), "r"(keep_mask), "r"(masked_val)
+        : "cc", "memory"
+    );
+    return old_val;
 }
 
 static inline uint8_t diso_rd8(uint32_t va) {
@@ -121,45 +116,42 @@ static uint32_t diso_strlen(const char *s) {
 static void diso_apply_mode(int32_t req_mode) {
     uint8_t mode = (req_mode >= 0 && req_mode < (int32_t)DISO_MODE_COUNT)
                    ? (uint8_t)req_mode : (uint8_t)DISO_MODE_AUTO;
-    if (!diso_spin_lock(&s_diso_lock, 4096u))
-        return;
+    volatile uint32_t *p_word = (volatile uint32_t *)(uintptr_t)DISO_ADDR_MODE_WORD;
 
-    volatile uint8_t *p_rec = (volatile uint8_t *)(uintptr_t)DISO_ADDR_REC_MODE_U8;
-    volatile uint8_t *p_mon = (volatile uint8_t *)(uintptr_t)DISO_ADDR_MON_MODE_U8;
-    if (!s_diso_saved) {
-        s_diso_saved_rec = *p_rec;
-        s_diso_saved_mon = *p_mon;
-        s_diso_saved     = 1u;
+    if (mode == DISO_MODE_AUTO) {
+        /* Never touch 0x063029D0 if AUTO was never locked away from stock! */
+        if (s_diso_locked) {
+            (void)diso_cas_nibbles(p_word, s_orig_nibbles);
+            if (s_api && s_api->dcache_clean)
+                s_api->dcache_clean(DISO_ADDR_MODE_WORD, 4u);
+            s_diso_locked = 0u;
+        }
+        s_diso_mode = DISO_MODE_AUTO;
+        return;
     }
 
-    uint8_t new_rec = (mode == DISO_MODE_AUTO)
-                      ? s_diso_saved_rec
-                      : (uint8_t)((s_diso_saved_rec & 0x0Fu) | ((uint32_t)(mode & 0x03u) << 4));
-    uint8_t new_mon = (mode == DISO_MODE_AUTO)
-                      ? s_diso_saved_mon
-                      : (uint8_t)((s_diso_saved_mon & 0x0Fu) | ((uint32_t)(mode & 0x03u) << 4));
-    *p_rec = new_rec;
-    *p_mon = new_mon;
-    __asm__ volatile("dmb ish" ::: "memory");
+    uint32_t nib = ((uint32_t)(mode & 0x03u) << 4) | ((uint32_t)(mode & 0x03u) << 12);
+    uint32_t prev = diso_cas_nibbles(p_word, nib);
+    if (!s_diso_locked) {
+        s_orig_nibbles = prev & DISO_NIBBLE_MASK;
+        s_diso_locked  = 1u;
+    }
     if (s_api && s_api->dcache_clean)
-        s_api->dcache_clean(DISO_ADDR_REC_MODE_U8, 4u);
+        s_api->dcache_clean(DISO_ADDR_MODE_WORD, 4u);
     s_diso_mode = (int32_t)mode;
-    diso_spin_unlock(&s_diso_lock);
 }
 
 static void diso_restore_stock(void) {
-    if (!s_diso_saved)
+    /* Guaranteed pure-RAM unbounded CAS restore on dram_sleep / unload (never gives up
+     * on timeout, never touches 0x063029D0 if never locked, preserves live low nibbles!). */
+    if (!s_diso_locked)
         return;
-    if (diso_spin_lock(&s_diso_lock, 4096u)) {
-        *(volatile uint8_t *)(uintptr_t)DISO_ADDR_REC_MODE_U8 = s_diso_saved_rec;
-        *(volatile uint8_t *)(uintptr_t)DISO_ADDR_MON_MODE_U8 = s_diso_saved_mon;
-        __asm__ volatile("dmb ish" ::: "memory");
-        if (s_api && s_api->dcache_clean)
-            s_api->dcache_clean(DISO_ADDR_REC_MODE_U8, 4u);
-        s_diso_mode  = DISO_MODE_AUTO;
-        s_diso_saved = 0u;
-        diso_spin_unlock(&s_diso_lock);
-    }
+    volatile uint32_t *p_word = (volatile uint32_t *)(uintptr_t)DISO_ADDR_MODE_WORD;
+    (void)diso_cas_nibbles(p_word, s_orig_nibbles);
+    if (s_api && s_api->dcache_clean)
+        s_api->dcache_clean(DISO_ADDR_MODE_WORD, 4u);
+    s_diso_mode   = DISO_MODE_AUTO;
+    s_diso_locked = 0u;
 }
 
 /* ========================= Live View Corner Badge HUD ========================= */
@@ -199,17 +191,17 @@ static void diso_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
     uint32_t acc = lv_circ ? RGBA_AMBER : RGBA_GREEN;
 
     if (s_diso_mode == DISO_MODE_LOW) {
-        if (lv_circ == 0u) {
+        if (lv_circ == 0u && rec_circ == 0u) {
             txt = "LOW*";  cid = S5_UI_COL_CYAN;  acc = RGBA_CYAN;
         } else {
-            /* Lock requested LOW, but live hardware circuit is still HCG */
+            /* Lock requested LOW, but live LV or Rec hardware circuit is still HCG */
             txt = "LOW!H"; cid = S5_UI_COL_RED;   acc = RGBA_RED;
         }
     } else if (s_diso_mode == DISO_MODE_HIGH) {
-        if (lv_circ == 1u) {
+        if (lv_circ == 1u && rec_circ == 1u) {
             txt = "HIGH*"; cid = S5_UI_COL_AMBER; acc = RGBA_AMBER;
         } else {
-            /* Lock requested HIGH, but live hardware circuit is still LCG */
+            /* Lock requested HIGH, but live LV or Rec hardware circuit is still LCG */
             txt = "HIGH!L"; cid = S5_UI_COL_RED;  acc = RGBA_RED;
         }
     } else if (!diso_is_video_or_rec() && rec_circ != lv_circ) {
@@ -302,12 +294,10 @@ int s5_plugin_init(const S5CoreApi *api) {
         return -1;
     s_api            = api;
     s_deinited       = 0u;
-    s_diso_lock      = 0u;
     s_diso_mode      = DISO_MODE_AUTO;
     s_hud_badge      = 1;
-    s_diso_saved     = 0u;
-    s_diso_saved_rec = 0u;
-    s_diso_saved_mon = 0u;
+    s_diso_locked    = 0u;
+    s_orig_nibbles   = 0u;
     s_hud_handle     = S5_UI_INVALID_HANDLE;
 
     if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
