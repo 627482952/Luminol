@@ -38,8 +38,8 @@ runs:
         INSTALLED=false
         if compgen -G "$APT_CACHE/*.deb" >/dev/null; then
           echo "Restored apt cache (exact=${{ steps.apt-cache.outputs.cache-hit || 'false' }}); installing offline via dpkg..."
-          if sudo DEBIAN_FRONTEND=noninteractive dpkg -i --skip-same-version "$APT_CACHE"/*.deb \
-            && command -v arm-none-eabi-gcc gcc qemu-system-arm zip >/dev/null; then
+          if sudo DEBIAN_FRONTEND=noninteractive dpkg -i -E -G "$APT_CACHE"/*.deb \
+            && command -v arm-none-eabi-gcc arm-none-eabi-objcopy gcc qemu-system-arm zip >/dev/null; then
             INSTALLED=true
             echo "[PASS] Installed ARMv7 toolchain & QEMU offline from cache"
           else
@@ -59,3 +59,4 @@ runs:
 
         sudo rm -rf "$APT_CACHE/partial" "$APT_CACHE/lock"
         sudo chown -R "$(id -u):$(id -g)" "$APT_CACHE"
+        chmod 755 "$APT_CACHE"
