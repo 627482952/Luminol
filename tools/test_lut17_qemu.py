@@ -1760,8 +1760,40 @@ def main() -> None:
                 assert np.allclose(canvas.fb[:, :, :3], bg_ref[:, :, :3], atol=1e-5), \
                     f"LUT HUD drew over {label_scr} screen!"
 
+            # 13F. Surgical bit-level consume (AF Mode + Half-Shutter S1) + Luminol Key Learn -> Lens Fn rebind
+            set_gui_screen(0x1001, rec=1, busy=0, lv_act=1, disp_en=1, disp_supp=0, disp_mode=1)
+            orig_before = c["orig_phys"]
+            # Both AF Mode (0x00200000) & Half-Shutter S1 (0x00000100) in one packet:
+            # AF Mode toggles picker open and is surgically stripped; S1 collapses picker and passes through to firmware!
+            assert phys_tick(b0=0x00200000 | 0x00000100) == 0, "Concurrent AF Mode + S1 should pass S1 through!"
+            assert c["orig_phys"] == orig_before + 1, "S1 did not reach native firmware gate!"
+            pkt_b0_after = struct.unpack("<I", g.rmem(0x0A002FF0 + 0x48 + 4, 4))[0]
+            assert pkt_b0_after == 0x00000100, f"Expected surgical strip 0x00000100, got 0x{pkt_b0_after:08X}"
+
+            # Open Luminol -> L1(LEFT) -> 全局设置(DOWN) -> L2(RIGHT) -> 按键映射(DOWN x2) -> Row 0 (RIGHT) -> SET (Learn)
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            assert phys_tick(b0=0) == 1
+            for seq_b0 in (0x01, K_DOWN, 0x02, K_DOWN, K_DOWN, 0x02, K_SET):
+                assert phys_tick(b0=seq_b0) == 1, f"Luminol key nav step 0x{seq_b0:X} failed"
+            # Learn dialog active -> capture Lens Fn (b1=0x8000)
+            assert phys_tick(b1=0x8000) == 1, "Key Learn did not capture Lens Fn!"
+            # Exit Luminol via Half-Shutter S1 -> back to Live View
+            assert phys_tick(b0=0x00000100) == 0
+            assert phys_tick(b0=0) == 0
+
+            # Now Lens Fn (b1=0x8000) MUST open the LUT picker HUD, and old AF Mode (0x00200000) MUST pass through!
+            assert phys_tick(b1=0x8000) == 1, "Rebound Lens Fn did not open LUT picker!"
+            bg_ref = seed_liveview_bg()
+            vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert not np.allclose(canvas.fb[:, :, :3], bg_ref[:, :, :3], atol=1e-5), \
+                "LUT picker did not render after Lens Fn Key Learn!"
+            assert phys_tick(b0=0x00000100) == 0, "Half-Shutter S1 did not collapse rebound picker!"
+            orig_before = c["orig_phys"]
+            assert phys_tick(b0=0x00200000) == 0 and c["orig_phys"] == orig_before + 1, \
+                "Old AF Mode key should pass through after rebinding to Lens Fn!"
+
             print(
-                f"[PASS] QEMU Test 13 (Luminol Back/DeleteLong/Touch/Half-Shutter Exit + Screen-Gated HUD + AF Mode Hijack + 1-Line Badge): "
+                f"[PASS] QEMU Test 13 (Luminol Exit + Screen-Gated HUD + Surgical Consume + Key Learn Rebind + AF/LensFn Hijack): "
                 f"shoot @80% RMSE={rp_y:.3f}/{rp_c:.3f} -> out/lut17_picker_open.png & out/lut17_picker_badge.png!"
             )
         finally:

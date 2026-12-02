@@ -119,6 +119,9 @@ static void         (*s_dialog_cb)(void *ctx, int32_t btn_idx) = 0;
 
 static S5UiHandle     s_mgr_vis_ids[S5_UI_MAX_ITEMS];
 static char           s_plg_dlg_msg[S5_UI_DIALOG_MSG_MAX];
+static char           s_key_learn_msg[S5_UI_DIALOG_MSG_MAX];
+static char           s_key_toast_buf[S5_UI_TOAST_MAX];
+static S5KeyHandle    s_learn_target_act = S5_KEY_INVALID_HANDLE;
 
 /* Left-rail focus & selection state (L1 primary rail + optional L2 secondary rail + right list) */
 static uint8_t        s_focus_zone = S5_UI_FOCUS_LIST;
@@ -133,7 +136,7 @@ typedef void     (*online_manual_fn)(uint32_t mode, uint32_t flag);
 typedef void     (*soft_key_fn)(uint32_t *ev);
 typedef void     (*ui_heartbeat_fn)(void);
 typedef int      (*phys_gate_fn)(void);
-typedef void     (*phys_disp_fn)(const uint32_t *pkt);
+typedef void     (*phys_disp_fn)(uint32_t *pkt);
 typedef uint32_t (*egl_term_fn)(uint32_t dpy);
 typedef uint32_t (*egl_destroy_ctx_fn)(uint32_t dpy, uint32_t ctx);
 typedef uint32_t (*egl_swap_fn)(uint32_t dpy, uint32_t surf);
@@ -805,6 +808,10 @@ static void ui_adjust_item(S5UiHandle item, int dir, int is_set) {
         break;
     }
     case S5_UI_INT: {
+        if (is_set && sp->on_action) {
+            sp->on_action(sp->ctx);
+            break;
+        }
         int32_t cur = sp->get_val ? sp->get_val(sp->ctx) : (int32_t)sp->int_min;
         int32_t step = is_set
             ? ((sp->int_fast_step > 0) ? (int32_t)sp->int_fast_step : 10)
@@ -849,6 +856,7 @@ void s5_ui_reset_defaults(void) {
         else if (sp->kind == S5_UI_INT)
             sp->set_val(sp->ctx, (int32_t)sp->int_min);
     }
+    s5_key_reset_defaults();
     g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
     s5_ui_toast("已恢复默认", 1200u);
 }
@@ -1158,6 +1166,8 @@ int s5_ui_cfg_save(void) {
             rec_cnt++;
     }
 
+    rec_cnt += (uint32_t)s5_key_cfg_save();
+
     if (s5_kv_flush() == S5_KV_OK) {
         g_ui_state.cfg_status = S5_UI_CFG_SAVED;
         g_ui_state.cfg_saved_records = rec_cnt;
@@ -1190,6 +1200,8 @@ int s5_ui_cfg_load(void) {
             applied++;
         }
     }
+
+    applied += (uint32_t)s5_key_cfg_load();
 
     g_ui_state.cfg_status = (applied > 0u || g_kv_state.load_ok_slots != 0u)
                               ? S5_UI_CFG_LOADED : S5_UI_CFG_DEFAULT;
@@ -1392,6 +1404,21 @@ void s5_ui_flush_diag_log(void) {
         ui_strcat_lim(b, "\n", cap);
     }
 
+    S5KeyCaptureInfo kcap;
+    if (s5_key_get_last_capture(&kcap) == S5_OK) {
+        const S5KeyDesc *kd = s5_key_get_desc(kcap.key_id);
+        ui_strcat_lim(b, "last_key id=", cap); ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)kcap.key_id); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, " b=", cap);          ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)kcap.bank); ui_strcat_lim(b, nbuf, cap);
+        ui_strcat_lim(b, " m=", cap);          ui_append_hex8(b, cap, kcap.mask);
+        ui_strcat_lim(b, " scr=", cap);        ui_append_hex8(b, cap, (uint32_t)kcap.screen_id);
+        ui_strcat_lim(b, " dm=", cap);         ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)kcap.disp_mode); ui_strcat_lim(b, nbuf, cap);
+        if (kd && kd->name) {
+            ui_strcat_lim(b, " ", cap);
+            ui_strcat_lim(b, kd->name, cap);
+        }
+        ui_strcat_lim(b, "\n", cap);
+    }
+
     uint32_t len = 0u;
     while (len < cap && b[len]) len++;
     const volatile S5BootstrapEnv *env = (const volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
@@ -1503,6 +1530,161 @@ static void ui_sys_on_reset_defaults(void *ctx) {
     (void)s5_ui_show_dialog(&dlg);
 }
 
+static const uint32_t k_bind_presets[] = {
+    0u,
+    S5_KEY_ID_AF_MODE,
+    S5_KEY_ID_DELETE,
+    S5_KEY_ID_FN2,
+    S5_KEY_ID_DISP,
+    S5_KEY_ID_AF_ON,
+    S5_KEY_ID_MOVIE,
+    S5_KEY_ID_LVF,
+    S5_KEY_ID_LENS_FN,
+    S5_KEY_ID_JOY_CENTER,
+    S5_KEY_ID_ISO,
+    S5_KEY_ID_WB,
+    S5_KEY_ID_EXPOSE,
+    S5_KEY_ID_GRIP_FN,
+    S5_KEY_ID_AF_MF,
+};
+#define K_BIND_PRESET_CNT ((uint32_t)(sizeof(k_bind_presets) / sizeof(k_bind_presets[0])))
+
+static void ui_sys_on_key_learn_dlg_res(void *ctx, int32_t btn_idx) {
+    (void)ctx;
+    if (btn_idx < 0 || btn_idx == 0)
+        s5_key_learn_cancel();
+}
+
+static void ui_sys_on_key_learn_captured(void *ctx, const S5KeyCaptureInfo *cap) {
+    (void)ctx;
+    s5_ui_close_dialog();
+    if (!cap) {
+        s5_ui_toast("已取消按键绑定", 1200u);
+        return;
+    }
+    if (s_learn_target_act < 0)
+        return;
+    if (s5_key_action_set_binding(s_learn_target_act, cap->key_id, cap->hold_key_id) == S5_OK) {
+        g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
+        S5KeyBindingInfo bi;
+        const S5KeyDesc *kd = s5_key_get_desc(cap->key_id);
+        const S5KeyDesc *hd = (cap->hold_key_id != 0u) ? s5_key_get_desc(cap->hold_key_id) : 0;
+        s_key_toast_buf[0] = '\0';
+        ui_strcat_lim(s_key_toast_buf, "已绑定: ", sizeof(s_key_toast_buf));
+        if (hd && hd->label) {
+            ui_strcat_lim(s_key_toast_buf, hd->label, sizeof(s_key_toast_buf));
+            ui_strcat_lim(s_key_toast_buf, "+", sizeof(s_key_toast_buf));
+        }
+        ui_strcat_lim(s_key_toast_buf, (kd && kd->label) ? kd->label : "按键", sizeof(s_key_toast_buf));
+        if (s5_key_action_get_binding(s_learn_target_act, &bi) == S5_OK && bi.has_conflict)
+            ui_strcat_lim(s_key_toast_buf, "(冲突)", sizeof(s_key_toast_buf));
+        s5_ui_toast(s_key_toast_buf, 1600u);
+    }
+}
+
+static void ui_sys_on_spy_captured(void *ctx, const S5KeyCaptureInfo *cap) {
+    (void)ctx;
+    s5_ui_close_dialog();
+    if (!cap) {
+        s5_ui_toast("已退出按键监听", 1200u);
+        return;
+    }
+    const S5KeyDesc *kd = s5_key_get_desc(cap->key_id);
+    s_key_toast_buf[0] = '\0';
+    ui_strcat_lim(s_key_toast_buf, "捕获: ", sizeof(s_key_toast_buf));
+    ui_strcat_lim(s_key_toast_buf, (kd && kd->label) ? kd->label : "未知", sizeof(s_key_toast_buf));
+    ui_strcat_lim(s_key_toast_buf, " ", sizeof(s_key_toast_buf));
+    ui_append_hex8(s_key_toast_buf, sizeof(s_key_toast_buf), cap->mask);
+    s5_ui_toast(s_key_toast_buf, 1800u);
+}
+
+static int32_t ui_sys_get_action_preset(void *ctx) {
+    S5KeyHandle ah = (S5KeyHandle)(intptr_t)ctx;
+    S5KeyBindingInfo bi;
+    if (s5_key_action_get_binding(ah, &bi) != S5_OK || bi.key_id == 0u)
+        return 0;
+    if (bi.hold_key_id == 0u) {
+        for (uint32_t i = 0u; i < K_BIND_PRESET_CNT; ++i) {
+            if (k_bind_presets[i] == bi.key_id)
+                return (int32_t)i;
+        }
+    }
+    return 1;
+}
+
+static void ui_sys_set_action_preset(void *ctx, int32_t v) {
+    S5KeyHandle ah = (S5KeyHandle)(intptr_t)ctx;
+    uint32_t idx = (v >= 0 && (uint32_t)v < K_BIND_PRESET_CNT) ? (uint32_t)v : 0u;
+    (void)s5_key_action_set_binding(ah, k_bind_presets[idx], 0u);
+}
+
+static void ui_sys_fmt_action_binding(void *ctx, char *buf, uint32_t max_len) {
+    S5KeyHandle ah = (S5KeyHandle)(intptr_t)ctx;
+    S5KeyBindingInfo bi;
+    if (s5_key_action_get_binding(ah, &bi) != S5_OK || bi.key_id == 0u) {
+        ui_strcpy_lim(buf, "未绑定", max_len);
+        return;
+    }
+    buf[0] = '\0';
+    if (bi.has_conflict)
+        ui_strcat_lim(buf, "[冲突]", max_len);
+    if (bi.hold_key_id != 0u) {
+        const S5KeyDesc *hd = s5_key_get_desc(bi.hold_key_id);
+        ui_strcat_lim(buf, (hd && hd->label) ? hd->label : "组合", max_len);
+        ui_strcat_lim(buf, "+", max_len);
+    }
+    const S5KeyDesc *kd = s5_key_get_desc(bi.key_id);
+    ui_strcat_lim(buf, (kd && kd->label) ? kd->label : "已绑定", max_len);
+}
+
+static void ui_sys_on_action_learn(void *ctx) {
+    S5KeyHandle ah = (S5KeyHandle)(intptr_t)ctx;
+    s_learn_target_act = ah;
+    ui_strcpy_lim(s_key_learn_msg,
+                  "请按下要绑定的按键\n(支持按住修饰键组合)\n半按快门取消",
+                  sizeof(s_key_learn_msg));
+    S5UiDialogSpec dlg;
+    uint8_t *dp = (uint8_t *)&dlg;
+    for (uint32_t i = 0u; i < sizeof(dlg); ++i) dp[i] = 0u;
+    dlg.title     = s5_key_action_get_label(ah);
+    dlg.message   = s_key_learn_msg;
+    dlg.btn_left  = "取消";
+    dlg.on_result = ui_sys_on_key_learn_dlg_res;
+    if (s5_key_learn_start(ui_sys_on_key_learn_captured, 0) == S5_OK)
+        (void)s5_ui_show_dialog(&dlg);
+}
+
+static void ui_sys_fmt_spy_last(void *ctx, char *buf, uint32_t max_len) {
+    (void)ctx;
+    S5KeyCaptureInfo cap;
+    if (s5_key_get_last_capture(&cap) != S5_OK) {
+        ui_strcpy_lim(buf, "按SET捕获", max_len);
+        return;
+    }
+    const S5KeyDesc *kd = s5_key_get_desc(cap.key_id);
+    char nbuf[12];
+    buf[0] = '\0';
+    ui_strcat_lim(buf, (kd && kd->label) ? kd->label : "未知", max_len);
+    ui_strcat_lim(buf, " #", max_len);
+    ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)cap.key_id);
+    ui_strcat_lim(buf, nbuf, max_len);
+}
+
+static void ui_sys_on_spy_start(void *ctx) {
+    (void)ctx;
+    ui_strcpy_lim(s_key_learn_msg,
+                  "按键监听模式已开启\n请按任意物理键查看定义\n半按快门取消",
+                  sizeof(s_key_learn_msg));
+    static const S5UiDialogSpec dlg = {
+        .title     = "按键诊断监听",
+        .message   = s_key_learn_msg,
+        .btn_left  = "取消",
+        .on_result = ui_sys_on_key_learn_dlg_res,
+    };
+    if (s5_key_learn_start(ui_sys_on_spy_captured, 0) == S5_OK)
+        (void)s5_ui_show_dialog(&dlg);
+}
+
 void s5_ui_finalize_boot(void) {
     s5_ui_set_loading_owner(-1);
 
@@ -1569,6 +1751,53 @@ void s5_ui_finalize_boot(void) {
             (void)s5_ui_register_item(l2_cfg, &sys_save);
             (void)s5_ui_register_item(l2_cfg, &sys_reset);
             (void)s5_ui_register_item(l2_cfg, &sys_cnt);
+        }
+
+        S5UiHandle l2_keymap = s5_ui_add_l2_tab(l1_global, "按键映射");
+        if (l2_keymap >= 0) {
+            uint32_t act_cnt = s5_key_action_count();
+            if (act_cnt == 0u) {
+                static const S5UiItemSpec no_act = {
+                    .plugin_fourcc = S5_UI_FOURCC_SYS,
+                    .item_id       = 0xF200u,
+                    .kind          = S5_UI_INFO,
+                    .label         = "暂无可绑定动作",
+                };
+                (void)s5_ui_register_item(l2_keymap, &no_act);
+            } else {
+                for (uint32_t i = 0u; i < act_cnt && i < S5_KEY_MAX_ACTIONS; ++i) {
+                    S5KeyHandle ah = s5_key_action_get_handle_at(i);
+                    if (ah < 0) continue;
+                    S5UiItemSpec act_row;
+                    uint8_t *ap = (uint8_t *)&act_row;
+                    for (uint32_t k = 0u; k < sizeof(act_row); ++k) ap[k] = 0u;
+                    act_row.plugin_fourcc = S5_UI_FOURCC_SYS;
+                    act_row.item_id       = (uint16_t)(0xF201u + i);
+                    act_row.kind          = S5_UI_INT;
+                    act_row.flags         = S5_UI_FLAG_HIGHLIGHT_ON;
+                    act_row.label         = s5_key_action_get_label(ah);
+                    act_row.int_min       = 0;
+                    act_row.int_max       = (int16_t)(K_BIND_PRESET_CNT - 1u);
+                    act_row.int_step      = 1;
+                    act_row.ctx           = (void *)(intptr_t)ah;
+                    act_row.get_val       = ui_sys_get_action_preset;
+                    act_row.set_val       = ui_sys_set_action_preset;
+                    act_row.format_val    = ui_sys_fmt_action_binding;
+                    act_row.on_action     = ui_sys_on_action_learn;
+                    (void)s5_ui_register_item(l2_keymap, &act_row);
+                }
+            }
+            static const S5UiItemSpec spy_row = {
+                .plugin_fourcc = S5_UI_FOURCC_SYS,
+                .item_id       = 0xF220u,
+                .kind          = S5_UI_ACTION,
+                .flags         = S5_UI_FLAG_LIVE,
+                .refresh_ms    = 200u,
+                .label         = "按键诊断监听",
+                .format_val    = ui_sys_fmt_spy_last,
+                .on_action     = ui_sys_on_spy_start,
+            };
+            (void)s5_ui_register_item(l2_keymap, &spy_row);
         }
     }
 
@@ -1770,7 +1999,7 @@ __attribute__((weak)) void s5_photo_poll_heal(void) {}
 
 /* Entry #3: Physical key poll gate (0x06642F5C) — captures pkt=[sp+0x48] BEFORE 0x066BFD22/0x066ADCFC!
  * Drives L3 Live Ticker + postboot1/postboot3/postboot5 self-heal + hardware-proven direct button interception! */
-static int __attribute__((used, noinline)) ui_hook_phys_gate_with_pkt(const uint32_t *pkt) {
+static int __attribute__((used, noinline)) ui_hook_phys_gate_with_pkt(uint32_t *pkt) {
     s_poll_seq++;
     if ((s_poll_seq & 7u) == 0u) {
         (void)ui_try_install_postboot1_hooks();
@@ -1779,6 +2008,15 @@ static int __attribute__((used, noinline)) ui_hook_phys_gate_with_pkt(const uint
     }
     (void)s5_ui_drain_injected_key();
     s5_ui_on_poll_tick(S5_UI_POLL_TICK_MS);
+
+    if (s5_key_learn_is_active() && pkt) {
+        if (s5_key_learn_try_capture(pkt)) {
+            s_last_consumed_seq = s_poll_seq;
+            s_hud_blocked_seq   = s_poll_seq;
+            g_ui_state.blocked_phys_events++;
+            return 1;
+        }
+    }
 
     if ((g_ui_state.visible || g_ui_state.dialog_open) && pkt) {
         uint32_t key = ui_decode_phys_pkt(pkt);
@@ -1863,7 +2101,15 @@ __attribute__((naked)) static void ui_hook_phys_poll_gate(void) {
 }
 
 /* Shared 4-way Pure-C Anti-Penetration handler for 0x0663EB5A / E87E / FE34 / E3A6 */
-static int ui_intercept_phys_pkt(const uint32_t *pkt) {
+static int ui_intercept_phys_pkt(uint32_t *pkt) {
+    if (s5_key_learn_is_active()) {
+        if (pkt && s5_key_learn_try_capture(pkt)) {
+            s_last_consumed_seq = s_poll_seq;
+            s_hud_blocked_seq   = s_poll_seq;
+        }
+        g_ui_state.blocked_phys_events++;
+        return 1;
+    }
     if (!g_ui_state.visible && !g_ui_state.dialog_open &&
         !s5_ui_has_active_huds() && !s5_key_has_active_hooks())
         return 0;
@@ -1914,22 +2160,22 @@ static int ui_intercept_phys_pkt(const uint32_t *pkt) {
     return 0;
 }
 
-static void ui_hook_phys_main(const uint32_t *pkt) {
+static void ui_hook_phys_main(uint32_t *pkt) {
     if (ui_intercept_phys_pkt(pkt)) return;
     if (s_next_phys_main) s_next_phys_main(pkt);
 }
 
-static void ui_hook_phys_rep(const uint32_t *pkt) {
+static void ui_hook_phys_rep(uint32_t *pkt) {
     if (ui_intercept_phys_pkt(pkt)) return;
     if (s_next_phys_rep) s_next_phys_rep(pkt);
 }
 
-static void ui_hook_phys_alt(const uint32_t *pkt) {
+static void ui_hook_phys_alt(uint32_t *pkt) {
     if (ui_intercept_phys_pkt(pkt)) return;
     if (s_next_phys_alt) s_next_phys_alt(pkt);
 }
 
-static void ui_hook_phys_dial(const uint32_t *pkt) {
+static void ui_hook_phys_dial(uint32_t *pkt) {
     if (ui_intercept_phys_pkt(pkt)) return;
     if (s_next_phys_dial) s_next_phys_dial(pkt);
 }

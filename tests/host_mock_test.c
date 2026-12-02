@@ -526,7 +526,7 @@ static void test_ui_framework(void) {
     assert(rv.focus_zone == S5_UI_FOCUS_L1 && rv.l1_count == 2u && rv.has_l2 == 0u);
     assert(s5_ui_handle_key(S5_UI_KEY_DOWN) == 1);  /* L1 -> "全局设置" (has L2!) */
     s5_ui_get_rail_view(&rv);
-    assert(rv.l1_sel == 1u && rv.has_l2 == 1u && rv.l2_count == 2u);
+    assert(rv.l1_sel == 1u && rv.has_l2 == 1u && rv.l2_count == 3u);
     assert(strcmp(s5_ui_get_page_title(rv.active_l1), "全局设置") == 0);
     assert(strcmp(s5_ui_get_page_title(rv.active_l2), "插件列表") == 0);
     assert(s5_ui_handle_key(S5_UI_KEY_RIGHT) == 1); /* L1 -> L2 */
@@ -542,6 +542,11 @@ static void test_ui_framework(void) {
     assert(s5_ui_handle_key(S5_UI_KEY_LEFT) == 1);  /* LIST -> L2 */
     assert(s5_ui_handle_key(S5_UI_KEY_DOWN) == 1);  /* L2 -> "配置管理" (3 items) */
     assert(s5_ui_collect_visible_items(s5_ui_get_current_page(), 0, S5_UI_MAX_ITEMS) == 3u);
+    assert(s5_ui_handle_key(S5_UI_KEY_DOWN) == 1);  /* L2 -> "按键映射" */
+    s5_ui_get_rail_view(&rv);
+    assert(rv.l2_count == 3u && rv.l2_sel == 2u);
+    assert(strcmp(s5_ui_get_page_title(rv.active_l2), "按键映射") == 0);
+    assert(s5_ui_handle_key(S5_UI_KEY_UP) == 1);    /* L2 -> "配置管理" */
     assert(s5_ui_handle_key(S5_UI_KEY_LEFT) == 1);  /* L2 -> L1 */
     assert(s5_ui_handle_key(S5_UI_KEY_UP) == 1);    /* L1 -> "插件功能" */
     assert(s5_ui_handle_key(S5_UI_KEY_RIGHT) == 1); /* L1 -> LIST (cursor=0, LiveCounter index 3 is visible!) */
@@ -1795,7 +1800,7 @@ static void test_key_service(void) {
     s5_key_init();
 
     /* 1. Hardware-verified catalog completeness & exact VAs/bitmasks */
-    assert(s5_key_desc_count() == 57u);
+    assert(s5_key_desc_count() == 97u);
     const S5KeyDesc *d_af = s5_key_get_desc(S5_KEY_ID_AF_MODE);
     assert(d_af && d_af->bank == S5_KEY_BANK_B0 && d_af->mask == 0x00200000u && d_af->fw_lv_va == 0x0664979Cu);
     const S5KeyDesc *d_afmf = s5_key_get_desc(S5_KEY_ID_AF_MF);
@@ -1901,6 +1906,7 @@ static void test_key_service(void) {
            c_hi.hits == 1u && c_lo.hits == 1u && c_hi.last_key_id == S5_KEY_ID_LENS_FN);
 
     c_hi.ret_code = S5_KEY_CONSUME;
+    pkt[5] = 0x00008000u; /* re-inject Lens Fn press (surgical consume cleared it above) */
     assert(s5_key_dispatch_pkt(pkt) == 1 && c_hi.hits == 2u && c_lo.hits == 1u && strcmp(shared_seq, "HLH") == 0);
 
     /* 6. Toggle active, unregister, S5_KEY_ID_ANY resolution & owner rollback */
@@ -1913,6 +1919,7 @@ static void test_key_service(void) {
 
     s5_key_release_owner(3);
     s5_key_set_loading_owner(-1);
+    pkt[1] = 0x00200000u;
     assert(s5_key_dispatch_pkt(pkt) == 0 && ctx_af.hits == 2u);
     assert(s5_key_unregister(h_hi) == S5_OK);
     assert(s5_key_unregister(h_lo) == S5_OK);
@@ -1924,9 +1931,50 @@ static void test_key_service(void) {
         .priority = 1, .ctx = &ctx_any, .on_key = host_key_cb,
     };
     S5KeyHandle h_any = s5_key_register(&sp_any);
+    pkt[1] = 0x00200000u;
     assert(h_any >= 0 && s5_key_dispatch_pkt(pkt) == 1 &&
            ctx_any.last_key_id == S5_KEY_ID_AF_MODE && ctx_any.last_ui_key == S5_UI_KEY_AF_MODE);
     assert(s5_key_unregister(h_any) == S5_OK);
+
+    /* 7. Surgical bit-level consume vs CONSUME_ALL */
+    pkt[1] = 0x00200100u; /* AF Mode (0x00200000) + Half-Shutter S1 (0x00000100) */
+    ctx_af.hits = 0u;
+    ctx_af.ret_code = S5_KEY_CONSUME;
+    S5KeyHookSpec sp_surg = {
+        .plugin_fourcc = 0x54535434u, .key_id = S5_KEY_ID_AF_MODE,
+        .scope_mask = S5_KEY_SCOPE_LIVEVIEW, .ev_mask = S5_KEY_EV_PRESS,
+        .priority = 5, .ctx = &ctx_af, .on_key = host_key_cb,
+    };
+    S5KeyHandle h_surg = s5_key_register(&sp_surg);
+    assert(h_surg >= 0);
+    /* Surgical consume clears AF Mode bit while leaving S1 intact and returning 0 */
+    assert(s5_key_dispatch_pkt(pkt) == 0 && ctx_af.hits == 1u && pkt[1] == 0x00000100u);
+    /* CONSUME_ALL drops the whole packet */
+    pkt[1] = 0x00200100u;
+    ctx_af.ret_code = S5_KEY_CONSUME_ALL;
+    assert(s5_key_dispatch_pkt(pkt) == 1 && ctx_af.hits == 2u);
+    assert(s5_key_unregister(h_surg) == S5_OK);
+
+    /* 8. Long-press timer (pkt[0] = b0_held, pkt[1] = b0_trig) */
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x00200000u; /* held AF Mode */
+    pkt[1] = 0x00200000u; /* trig AF Mode */
+    HostKeyTestCtx ctx_lp = { .ret_code = S5_KEY_CONSUME };
+    S5KeyHookSpec sp_lp = {
+        .plugin_fourcc = 0x54535435u, .key_id = S5_KEY_ID_AF_MODE,
+        .scope_mask = S5_KEY_SCOPE_LIVEVIEW, .ev_mask = S5_KEY_EV_LONG_PRESS,
+        .long_press_ms = 400u, .priority = 8, .ctx = &ctx_lp, .on_key = host_key_cb,
+    };
+    S5KeyHandle h_lp = s5_key_register(&sp_lp);
+    assert(h_lp >= 0);
+    assert(s5_key_dispatch_pkt(pkt) == 0 && ctx_lp.hits == 0u);
+    s5_key_test_advance_ms(450u);
+    pkt[1] = 0u; /* held continues */
+    assert(s5_key_dispatch_pkt(pkt) == 1 && ctx_lp.hits == 1u);
+    /* Re-dispatch while still held does not re-fire LONG_PRESS */
+    assert(s5_key_dispatch_pkt(pkt) == 0 && ctx_lp.hits == 1u);
+    assert(s5_key_unregister(h_lp) == S5_OK);
+
     s5_key_shutdown();
     assert(s5_key_has_active_hooks() == 0);
 }

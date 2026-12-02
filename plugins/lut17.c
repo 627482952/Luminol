@@ -187,6 +187,7 @@ static int32_t          s_picker_key  = PICKER_KEY_AF_MODE; /* Live View LUT pic
 
 static S5UiHandle       s_hud_h       = S5_UI_INVALID_HANDLE;
 static S5KeyHandle      s_key_h       = S5_KEY_INVALID_HANDLE;
+static S5KeyHandle      s_act_h       = S5_KEY_INVALID_HANDLE;
 static uint8_t          s_picker_open = 0u;
 static uint16_t         s_picker_scroll = 0u;
 
@@ -3309,6 +3310,13 @@ static void lut17_on_deinit(void) {
     s_hud_h = S5_UI_INVALID_HANDLE;
     s5_dmb_sy();
 
+    if (s_act_h != S5_KEY_INVALID_HANDLE && s_api &&
+        s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_unregister_action) + sizeof(s_api->key_unregister_action)) &&
+        s_api->key_unregister_action) {
+        (void)s_api->key_unregister_action(s_act_h);
+        s_act_h = S5_KEY_INVALID_HANDLE;
+    }
+
     if (s_key_h != S5_KEY_INVALID_HANDLE && s_api &&
         s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_unregister) + sizeof(s_api->key_unregister)) &&
         s_api->key_unregister) {
@@ -3645,10 +3653,59 @@ static void set_picker_key(void *ctx, int32_t v) {
     s_picker_key = v;
     if (s_picker_key == PICKER_KEY_OFF)
         s_picker_open = 0u;
+
+    uint32_t kid = 0u;
+    if (s_picker_key == PICKER_KEY_AF_MODE)      kid = S5_KEY_ID_AF_MODE;
+    else if (s_picker_key == PICKER_KEY_FN1_DEL) kid = S5_KEY_ID_DELETE;
+    else if (s_picker_key == PICKER_KEY_FN2)     kid = S5_KEY_ID_FN2;
+    else if (s_picker_key == PICKER_KEY_DISP)    kid = S5_KEY_ID_DISP;
+
+    if (s_act_h != S5_KEY_INVALID_HANDLE && s_api &&
+        s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_action_set_binding) + sizeof(s_api->key_action_set_binding)) &&
+        s_api->key_action_set_binding) {
+        (void)s_api->key_action_set_binding(s_act_h, kid, 0u);
+    }
+
     if (s_hud_h != S5_UI_INVALID_HANDLE && s_api && s_api->ui_set_hud_visible)
-        (void)s_api->ui_set_hud_visible(s_hud_h, (s_picker_key != PICKER_KEY_OFF) ? 1 : 0);
+        (void)s_api->ui_set_hud_visible(s_hud_h, (s_act_h != S5_KEY_INVALID_HANDLE || s_picker_key != PICKER_KEY_OFF) ? 1 : 0);
     if (s_key_h != S5_KEY_INVALID_HANDLE && s_api && s_api->key_set_active)
-        (void)s_api->key_set_active(s_key_h, (s_picker_key != PICKER_KEY_OFF) ? 1 : 0);
+        (void)s_api->key_set_active(s_key_h, (s_act_h != S5_KEY_INVALID_HANDLE || s_picker_key != PICKER_KEY_OFF) ? 1 : 0);
+}
+
+static void format_picker_key(void *ctx, char *buf, uint32_t max_len) {
+    (void)ctx;
+    if (s_act_h != S5_KEY_INVALID_HANDLE && s_api &&
+        s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_action_get_binding) + sizeof(s_api->key_action_get_binding)) &&
+        s_api->key_action_get_binding) {
+        S5KeyBindingInfo bi;
+        if (s_api->key_action_get_binding(s_act_h, &bi) == 0) {
+            if (bi.key_id == 0u) {
+                str_copy(buf, "关闭", max_len);
+                return;
+            }
+            if (bi.hold_key_id == 0u) {
+                if (bi.key_id == S5_KEY_ID_AF_MODE) { str_copy(buf, PICKER_KEY_LABELS[0], max_len); return; }
+                if (bi.key_id == S5_KEY_ID_DELETE)  { str_copy(buf, PICKER_KEY_LABELS[1], max_len); return; }
+                if (bi.key_id == S5_KEY_ID_FN2)     { str_copy(buf, PICKER_KEY_LABELS[2], max_len); return; }
+                if (bi.key_id == S5_KEY_ID_DISP)    { str_copy(buf, PICKER_KEY_LABELS[3], max_len); return; }
+            }
+            if (s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_get_desc) + sizeof(s_api->key_get_desc)) &&
+                s_api->key_get_desc) {
+                uint32_t pos = 0u;
+                buf[0] = '\0';
+                if (bi.hold_key_id != 0u) {
+                    const S5KeyDesc *hd = s_api->key_get_desc(bi.hold_key_id);
+                    str_append(buf, &pos, max_len, (hd && hd->label) ? hd->label : "组合");
+                    str_append(buf, &pos, max_len, "+");
+                }
+                const S5KeyDesc *kd = s_api->key_get_desc(bi.key_id);
+                str_append(buf, &pos, max_len, (kd && kd->label) ? kd->label : "已绑定");
+                return;
+            }
+        }
+    }
+    uint32_t idx = (s_picker_key >= 0 && s_picker_key <= PICKER_KEY_OFF) ? (uint32_t)s_picker_key : 0u;
+    str_copy(buf, PICKER_KEY_LABELS[idx], max_len);
 }
 
 /* ============================================================================
@@ -3909,11 +3966,22 @@ static int lut17_is_live_shooting(void) {
     return (s5_lv_read_disp_mode(&s_lv) != 2u) ? 1 : 0;
 }
 
+static int lut17_has_active_picker(void) {
+    if (s_act_h != S5_KEY_INVALID_HANDLE && s_api &&
+        s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_action_get_binding) + sizeof(s_api->key_action_get_binding)) &&
+        s_api->key_action_get_binding) {
+        S5KeyBindingInfo bi;
+        if (s_api->key_action_get_binding(s_act_h, &bi) == 0)
+            return (bi.key_id != 0u) ? 1 : 0;
+    }
+    return (s_picker_key != PICKER_KEY_OFF) ? 1 : 0;
+}
+
 static void lut17_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
     (void)ctx;
     if (!s_api || !s_api->gfx_fill_rrect || !s_api->gfx_draw_text || !s_api->gfx_measure_text)
         return;
-    if (!lut17_is_live_shooting()) {
+    if (!lut17_is_live_shooting() || !lut17_has_active_picker()) {
         s_picker_open = 0u;
         return;
     }
@@ -3925,7 +3993,7 @@ static void lut17_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
 
 static int lut17_hud_on_key(void *ctx, uint32_t key) {
     (void)ctx;
-    if (s_picker_key == PICKER_KEY_OFF) {
+    if (!lut17_has_active_picker()) {
         s_picker_open = 0u;
         return 0;
     }
@@ -3984,16 +4052,50 @@ static int lut17_hud_on_key(void *ctx, uint32_t key) {
     return 0;
 }
 
+static int lut17_on_picker_action(void *ctx, const S5KeyEvent *ev) {
+    (void)ctx;
+    if (!ev || !lut17_is_live_shooting()) {
+        s_picker_open = 0u;
+        return S5_KEY_PASS;
+    }
+    if (ev->ev_flags & S5_KEY_EV_PRESS) {
+        s_picker_open = s_picker_open ? 0u : 1u;
+        if (s_picker_open)
+            lut17_sync_picker_scroll(lut17_active_picker_row());
+        if (s_api) {
+            if (s_api->ui_invalidate) s_api->ui_invalidate();
+            if (s_api->fw_commit_ui)  s_api->fw_commit_ui();
+        }
+        return S5_KEY_CONSUME;
+    }
+    if (ev->ev_flags & S5_KEY_EV_REPEAT)
+        return S5_KEY_CONSUME;
+    return S5_KEY_PASS;
+}
+
 static int lut17_on_phys_key(void *ctx, const S5KeyEvent *ev) {
     if (!ev) return S5_KEY_PASS;
-    if (!s_picker_open && s_picker_key == PICKER_KEY_FN1_DEL && ev->key_id != S5_KEY_ID_DELETE)
-        return S5_KEY_PASS;
+    if (!s_picker_open) {
+        if (s_act_h != S5_KEY_INVALID_HANDLE && s_api &&
+            s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_action_get_binding) + sizeof(s_api->key_action_get_binding)) &&
+            s_api->key_action_get_binding) {
+            S5KeyBindingInfo bi;
+            if (s_api->key_action_get_binding(s_act_h, &bi) == 0 &&
+                bi.key_id == S5_KEY_ID_AF_MODE && bi.hold_key_id == 0u &&
+                ev->key_id == S5_KEY_ID_AF_MF) {
+                return lut17_on_picker_action(ctx, ev);
+            }
+            return S5_KEY_PASS;
+        }
+        if (s_picker_key == PICKER_KEY_FN1_DEL && ev->key_id != S5_KEY_ID_DELETE)
+            return S5_KEY_PASS;
+    }
     if ((ev->ev_flags & S5_KEY_EV_PRESS) == 0u) {
         if (!s_picker_open)
             return S5_KEY_PASS;
         if (lut17_is_trigger_key(ev->ui_key) ||
             ev->ui_key == S5_UI_KEY_CENTER || ev->ui_key == S5_UI_KEY_SET)
-            return S5_KEY_CONSUME;
+            return S5_KEY_CONSUME_ALL;
         if (ev->ui_key != S5_UI_KEY_UP && ev->ui_key != S5_UI_KEY_DOWN &&
             ev->ui_key != S5_UI_KEY_LEFT && ev->ui_key != S5_UI_KEY_RIGHT)
             return S5_KEY_PASS;
@@ -4009,7 +4111,7 @@ static int lut17_on_phys_key(void *ctx, const S5KeyEvent *ev) {
     if (lut17_hud_on_key(ctx, ev->ui_key)) {
         if (s_api && s_api->fw_commit_ui)
             s_api->fw_commit_ui();
-        return S5_KEY_CONSUME;
+        return S5_KEY_CONSUME_ALL;
     }
     return S5_KEY_PASS;
 }
@@ -4197,6 +4299,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         .label = "快捷选择器",
         .enum_labels = PICKER_KEY_LABELS, .enum_count = 5u,
         .ctx = &s_picker_key, .get_val = get_i32, .set_val = set_picker_key,
+        .format_val = format_picker_key,
     };
 
     /* Page 1 (rows 0..5): daily shooting workflow controls */
@@ -4214,6 +4317,24 @@ int s5_plugin_init(const S5CoreApi *api) {
     if (api->ui_register_item(l1, &it_log)    < 0) return -17;
     if (api->ui_register_item(l1, &it_picker) < 0) return -21;
 
+    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_register_action) + sizeof(api->key_register_action)) &&
+        api->key_register_action) {
+        static const S5KeyActionSpec act_spec = {
+            .plugin_fourcc   = FOURCC_LUT17,
+            .action_id       = 1u,
+            .long_press_ms   = 0u,
+            .label           = "LUT 快捷选择器",
+            .default_key_id  = S5_KEY_ID_AF_MODE,
+            .default_hold_id = 0u,
+            .scope_mask      = S5_KEY_SCOPE_LIVEVIEW,
+            .ev_mask         = S5_KEY_EV_PRESS | S5_KEY_EV_REPEAT,
+            .priority        = 12,
+            .ctx             = 0,
+            .on_action       = lut17_on_picker_action,
+        };
+        s_act_h = api->key_register_action(&act_spec);
+    }
+
     if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_register) + sizeof(api->key_register)) &&
         api->key_register && api->key_set_active) {
         static const S5KeyHookSpec key_spec = {
@@ -4227,7 +4348,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         };
         s_key_h = api->key_register(&key_spec);
         if (s_key_h != S5_KEY_INVALID_HANDLE)
-            (void)api->key_set_active(s_key_h, (s_picker_key != PICKER_KEY_OFF) ? 1 : 0);
+            (void)api->key_set_active(s_key_h, (s_act_h != S5_KEY_INVALID_HANDLE || s_picker_key != PICKER_KEY_OFF) ? 1 : 0);
     }
 
     if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, ui_register_hud) + sizeof(api->ui_register_hud)) &&
@@ -4242,7 +4363,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         };
         s_hud_h = api->ui_register_hud(&hud_spec);
         if (s_hud_h >= 0)
-            (void)api->ui_set_hud_visible(s_hud_h, (s_picker_key != PICKER_KEY_OFF) ? 1 : 0);
+            (void)api->ui_set_hud_visible(s_hud_h, (s_act_h != S5_KEY_INVALID_HANDLE || s_picker_key != PICKER_KEY_OFF) ? 1 : 0);
     }
 
     api->log_str("[lut17] initialized (CDU A/B + NEON + 3-Core SMP + PMU Profiler)\n");

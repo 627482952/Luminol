@@ -172,6 +172,14 @@ typedef struct {
     const S5KeyDesc *(*key_get_desc)(uint32_t key_id);
     uint32_t         (*key_desc_count)(void);
     int              (*is_live_shooting_view)(void);
+    /* Global Rebindable Action Registry, Key Learn & Spy Capture (v2 extension) */
+    S5KeyHandle      (*key_register_action)(const S5KeyActionSpec *spec);
+    int              (*key_unregister_action)(S5KeyHandle action_h);
+    int              (*key_action_set_binding)(S5KeyHandle action_h, uint32_t key_id, uint32_t hold_key_id);
+    int              (*key_action_get_binding)(S5KeyHandle action_h, S5KeyBindingInfo *out_info);
+    int              (*key_learn_start)(s5_key_learn_cb_fn cb, void *ctx);
+    void             (*key_learn_cancel)(void);
+    int              (*key_get_last_capture)(S5KeyCaptureInfo *out_cap);
 } S5CoreApi;
 
 typedef int  (*s5_plugin_init_fn)(const S5CoreApi *api); /* return 0=ok */

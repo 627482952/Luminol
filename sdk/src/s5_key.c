@@ -1,15 +1,18 @@
-/* Lumix DC-S5 (V2.9) DevKit Unified Core Physical Key Hook Service (Zero-FPU)
+/* Lumix DC-S5 (V2.9) DevKit Unified Core Physical Key Hook & Global Action Service (Zero-FPU)
  *
  * Centralizes:
- *   1. Hardware-verified catalog of all DC-S5 physical buttons, dials, joysticks,
- *      grip/lens switches, and touch-back softkeys (`s5_key_get_desc`).
+ *   1. Full hardware-verified catalog of 97 DC-S5 physical buttons, dials, joysticks,
+ *      grip/lens switches, and touch/remote softkeys (`s5_key_get_desc`).
  *   2. Exact Panasonic GUI screen classification (`s5_key_get_screen_state`).
- *   3. Priority-ordered plugin key dispatch (`s5_key_dispatch_pkt`) wired into
- *      Core's master poll gate (0x06642F5C) & 4-way anti-penetration interceptors
- *      (0x0663EB5A / 0x0663E87E / 0x0663FE34 / 0x0663E3A6).
+ *   3. Priority-ordered plugin key dispatch (`s5_key_dispatch_pkt`) with bit-level
+ *      surgical consumption, modifier chords (`hold_key_id`), long-press detection,
+ *      switch-change events, and 3-dial detent + body switch telemetry.
+ *   4. Global rebindable action registry + conflict detection + KV A/B persistence +
+ *      interactive Key Learn & live spy capture (`s5_key_register_action`, `s5_key_learn_start`).
  */
 #include "s5_key_abi.h"
 #include "s5_ui_abi.h"
+#include "s5_kv_abi.h"
 #include "s5_sdk.h"
 
 #define S5_VA_GUI_SCREEN_ID    0x08A9288Cu
@@ -20,19 +23,48 @@
 #define S5_VA_UI_MODE_REC      0x08AA1110u
 #define S5_VA_UI_MODE_BUSY     0x08AA1120u
 #define S5_VA_LV_DISP_MODE     0x08AA0CA7u
+#define S5_VA_RTOS_SYSTIM_MS   0x08AB6394u
 
 typedef struct {
     uint8_t       used;
     uint8_t       active;
     int8_t        owner_slot;
-    uint8_t       pad;
+    uint8_t       lp_tracking;
+    uint8_t       lp_fired;
+    uint8_t       pad[3];
+    uint32_t      lp_start_ms;
     uint32_t      order;
     S5KeyHookSpec spec;
 } S5KeySlot;
 
-static S5KeySlot s_slots[S5_KEY_MAX_HOOKS];
-static int32_t   s_loading_owner = -1;
-static uint32_t  s_next_order    = 1u;
+typedef struct {
+    uint8_t          used;
+    int8_t           owner_slot;
+    S5KeyHandle      hook_h;
+    S5KeyActionSpec  spec;
+    S5KeyBindingInfo binding;
+} S5KeyActionSlot;
+
+static S5KeySlot       s_slots[S5_KEY_MAX_HOOKS];
+static S5KeyActionSlot s_actions[S5_KEY_MAX_ACTIONS];
+static int32_t         s_loading_owner = -1;
+static uint32_t        s_next_order    = 1u;
+static uint32_t        s_fb_ms         = 0u;
+
+/* Previous body dial/lever states for S5_KEY_EV_SWITCH edge detection */
+static uint8_t         s_prev_switch_init = 0u;
+static uint8_t         s_prev_mode_dial   = 0u;
+static uint8_t         s_prev_drive_dial  = 0u;
+static uint8_t         s_prev_focus_lever = 0u;
+static uint8_t         s_prev_fn_lever    = 0u;
+
+/* Interactive Key Learn & Live Capture Spy state */
+static uint8_t            s_learn_active         = 0u;
+static uint8_t            s_has_last_cap         = 0u;
+static s5_key_learn_cb_fn s_learn_cb             = 0;
+static void              *s_learn_ctx            = 0;
+static uint32_t           s_learn_guard_until_ms = 0u;
+static S5KeyCaptureInfo   s_last_cap;
 
 #ifdef S5_HOST_TEST
 static uint16_t s_test_screen_id = S5_GUI_SCREEN_LIVEVIEW;
@@ -42,6 +74,7 @@ static uint32_t s_test_lv_act    = 1u;
 static uint8_t  s_test_disp_en   = 1u;
 static uint32_t s_test_disp_supp = 0u;
 static uint8_t  s_test_disp_mode = 1u;
+static uint32_t s_test_now_ms    = 1000u;
 
 void s5_key_test_set_screen(uint16_t screen_id, uint32_t rec, uint32_t busy,
                             uint32_t lv_act, uint8_t disp_en, uint32_t disp_supp,
@@ -54,7 +87,25 @@ void s5_key_test_set_screen(uint16_t screen_id, uint32_t rec, uint32_t busy,
     s_test_disp_supp = disp_supp;
     s_test_disp_mode = disp_mode;
 }
+
+void s5_key_test_advance_ms(uint32_t dt_ms) {
+    s_test_now_ms += dt_ms;
+}
 #endif
+
+static uint32_t key_now_ms(int advance_fallback) {
+#ifdef S5_HOST_TEST
+    (void)advance_fallback;
+    return s_test_now_ms;
+#else
+    uint32_t hw = *(const volatile uint32_t *)(uintptr_t)S5_VA_RTOS_SYSTIM_MS;
+    if (hw != 0u)
+        return hw;
+    if (advance_fallback)
+        s_fb_ms += 20u;
+    return s_fb_ms;
+#endif
+}
 
 static const S5KeyDesc k_descs[] = {
     { S5_KEY_ID_SHUTTER_FULL,    S5_KEY_BANK_B0,    S5_UI_KEY_SHUTTER_FULL, 0u, 0x00000200u, S5_VA_KEY_SHUTTER_FULL, "KEY_SHUTTER_FULL",    "全按快门" },
@@ -114,16 +165,111 @@ static const S5KeyDesc k_descs[] = {
     { S5_KEY_ID_GRIP_JOY_UP,     S5_KEY_BANK_B2,    S5_UI_KEY_UP,           0u, 0x00000080u, S5_VA_KEY_GRIP_JOY_U,   "GRIP_JOY_UP",         "手柄杆上" },
     { S5_KEY_ID_GRIP_JOY_DOWN,   S5_KEY_BANK_B2,    S5_UI_KEY_DOWN,         0u, 0x00000100u, S5_VA_KEY_GRIP_JOY_D,   "GRIP_JOY_DOWN",       "手柄杆下" },
     { S5_KEY_ID_GRIP_JOY_CENTER, S5_KEY_BANK_B2,    S5_UI_KEY_CENTER,       0u, 0x00000200u, 0u,                     "GRIP_JOY_CENTER",     "手柄杆按" },
+    /* Extended B0 (7) */
+    { S5_KEY_ID_KURU_PON,        S5_KEY_BANK_B0,    0u,                     0u, 0x00001000u, S5_VA_KEY_KURU_PON,     "KEY_KURU_PON",        "翻转屏切换" },
+    { S5_KEY_ID_FILM,            S5_KEY_BANK_B0,    0u,                     0u, 0x00008000u, S5_VA_KEY_FILM,         "KEY_FILM",            "照片格调" },
+    { S5_KEY_ID_LPSW,            S5_KEY_BANK_B0,    0u,                     0u, 0x00010000u, 0u,                     "KEY_LPSW",            "省电开关" },
+    { S5_KEY_ID_IA,              S5_KEY_BANK_B0,    0u,                     0u, 0x00040000u, 0u,                     "KEY_IA",              "iA模式键" },
+    { S5_KEY_ID_FN4,             S5_KEY_BANK_B0,    0u,                     0u, 0x00400000u, 0u,                     "KEY_FUNCTION_4",      "Fn4键" },
+    { S5_KEY_ID_STROBO_POPUP,    S5_KEY_BANK_B0,    0u,                     0u, 0x40000000u, 0u,                     "KEY_STROBO_POP_UP",   "闪灯弹出" },
+    { S5_KEY_ID_FN5,             S5_KEY_BANK_B0,    0u,                     0u, 0x80000000u, 0u,                     "KEY_FUNCTION_5",      "Fn5键" },
+    /* Extended B1 (10) */
+    { S5_KEY_ID_OIS,             S5_KEY_BANK_B1,    0u,                     0u, 0x00002000u, 0u,                     "KEY_OIS",             "防抖开关" },
+    { S5_KEY_ID_REMOCON_WIDE,    S5_KEY_BANK_B1,    0u,                     0u, 0x00010000u, S5_VA_KEY_REMOCON_ZOOM, "REMOCON_ZOOM_WIDE",   "遥控变焦W" },
+    { S5_KEY_ID_REMOCON_TELE,    S5_KEY_BANK_B1,    0u,                     0u, 0x00020000u, S5_VA_KEY_REMOCON_ZOOM, "REMOCON_ZOOM_TELE",   "遥控变焦T" },
+    { S5_KEY_ID_MODE_BTN,        S5_KEY_BANK_B1,    0u,                     0u, 0x00040000u, 0u,                     "KEY_MODE",            "模式按钮" },
+    { S5_KEY_ID_CREATIVE,        S5_KEY_BANK_B1,    0u,                     0u, 0x00080000u, S5_VA_KEY_CREATIVE,     "KEY_CREATIVE_CTRL",   "创意控制" },
+    { S5_KEY_ID_RESET,           S5_KEY_BANK_B1,    0u,                     0u, 0x00100000u, S5_VA_KEY_RESET,        "KEY_RESET",           "重置键" },
+    { S5_KEY_ID_TRIELMAR,        S5_KEY_BANK_B1,    0u,                     0u, 0x00400000u, S5_VA_KEY_TRIELMAR,     "KEY_TRIELMAR",        "镜头拨杆" },
+    { S5_KEY_ID_4K_PHOTO,        S5_KEY_BANK_B1,    0u,                     0u, 0x00800000u, 0u,                     "KEY_4K_PHOTO",        "4K连拍" },
+    { S5_KEY_ID_B1_BIT24,        S5_KEY_BANK_B1,    0u,                     0u, 0x01000000u, S5_VA_KEY_B1_BIT24,     "KEY_B1_BIT24",        "B1扩24" },
+    { S5_KEY_ID_B1_BIT31,        S5_KEY_BANK_B1,    0u,                     0u, 0x80000000u, S5_VA_KEY_B1_BIT31,     "KEY_B1_BIT31",        "B1扩31" },
+    /* Extended B2 (5) */
+    { S5_KEY_ID_GRIP_JOY_UL,     S5_KEY_BANK_B2,    0u,                     0u, 0x00004000u, S5_VA_KEY_GRIP_JOY_UL,  "GRIP_JOY_UL",         "手柄杆左上" },
+    { S5_KEY_ID_GRIP_JOY_UR,     S5_KEY_BANK_B2,    0u,                     0u, 0x00008000u, S5_VA_KEY_GRIP_JOY_UR,  "GRIP_JOY_UR",         "手柄杆右上" },
+    { S5_KEY_ID_GRIP_JOY_DL,     S5_KEY_BANK_B2,    0u,                     0u, 0x00010000u, S5_VA_KEY_GRIP_JOY_DL,  "GRIP_JOY_DL",         "手柄杆左下" },
+    { S5_KEY_ID_GRIP_JOY_DR,     S5_KEY_BANK_B2,    0u,                     0u, 0x00020000u, S5_VA_KEY_GRIP_JOY_DR,  "GRIP_JOY_DR",         "手柄杆右下" },
+    { S5_KEY_ID_B2_BIT21,        S5_KEY_BANK_B2,    0u,                     0u, 0x00200000u, S5_VA_KEY_B2_BIT21,     "KEY_B2_BIT21",        "B2扩21" },
+    /* Touch & Remote Softkeys (18 entries from 0x06F0FD8C) */
+    { S5_KEY_ID_TOUCH_LEFT,      S5_KEY_BANK_TOUCH, S5_UI_KEY_LEFT,         0u, 0x00000001u, 0u,                     "TOUCH_LEFT",          "触屏左" },
+    { S5_KEY_ID_TOUCH_RIGHT,     S5_KEY_BANK_TOUCH, S5_UI_KEY_RIGHT,        0u, 0x00000002u, 0u,                     "TOUCH_RIGHT",         "触屏右" },
+    { S5_KEY_ID_TOUCH_UP,        S5_KEY_BANK_TOUCH, S5_UI_KEY_UP,           0u, 0x00000004u, 0u,                     "TOUCH_UP",            "触屏上" },
+    { S5_KEY_ID_TOUCH_DOWN,      S5_KEY_BANK_TOUCH, S5_UI_KEY_DOWN,         0u, 0x00000008u, 0u,                     "TOUCH_DOWN",          "触屏下" },
+    { S5_KEY_ID_TOUCH_SET,       S5_KEY_BANK_TOUCH, S5_UI_KEY_CENTER,       0u, 0x00000010u, 0u,                     "TOUCH_SET",           "触屏确认" },
+    { S5_KEY_ID_TOUCH_DISP,      S5_KEY_BANK_TOUCH, S5_UI_KEY_DISP,         0u, 0x00000020u, 0u,                     "TOUCH_DISP",          "触屏DISP" },
+    { S5_KEY_ID_TOUCH_BACK1,     S5_KEY_BANK_TOUCH, S5_UI_KEY_DELETE,       0u, 0x00000040u, 0u,                     "TOUCH_BACK1",         "触屏返回1" },
+    { S5_KEY_ID_TOUCH_DIAL_L,    S5_KEY_BANK_TOUCH, S5_UI_KEY_DIAL_L,       0u, 0x00000100u, 0u,                     "TOUCH_DIAL_L",        "触屏左拨" },
+    { S5_KEY_ID_TOUCH_ALT,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00000200u, 0u,                     "TOUCH_ALT",           "触屏切换" },
+    { S5_KEY_ID_TOUCH_DIAL_R,    S5_KEY_BANK_TOUCH, S5_UI_KEY_DIAL_R,       0u, 0x00000400u, 0u,                     "TOUCH_DIAL_R",        "触屏右拨" },
+    { S5_KEY_ID_TOUCH_BACK2,     S5_KEY_BANK_TOUCH, S5_UI_KEY_DELETE,       0u, 0x00000800u, 0u,                     "TOUCH_BACK2",         "触屏返回2" },
+    { S5_KEY_ID_TOUCH_FN1,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00001000u, 0u,                     "TOUCH_FN1",           "触屏软Fn1" },
+    { S5_KEY_ID_TOUCH_FN2,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00002000u, 0u,                     "TOUCH_FN2",           "触屏软Fn2" },
+    { S5_KEY_ID_TOUCH_FN3,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00004000u, 0u,                     "TOUCH_FN3",           "触屏软Fn3" },
+    { S5_KEY_ID_TOUCH_FN4,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00008000u, 0u,                     "TOUCH_FN4",           "触屏软Fn4" },
+    { S5_KEY_ID_TOUCH_FN5,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00010000u, 0u,                     "TOUCH_FN5",           "触屏软Fn5" },
+    { S5_KEY_ID_TOUCH_FN6,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00020000u, 0u,                     "TOUCH_FN6",           "触屏软Fn6" },
+    { S5_KEY_ID_TOUCH_FN7,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00040000u, 0u,                     "TOUCH_FN7",           "触屏软Fn7" },
 };
 
 #define K_DESC_COUNT ((uint32_t)(sizeof(k_descs) / sizeof(k_descs[0])))
 
+static void key_zero_bytes(void *ptr, uint32_t bytes) {
+    uint8_t *p = (uint8_t *)ptr;
+    for (uint32_t i = 0u; i < bytes; ++i) p[i] = 0u;
+}
+
+static void key_action_kv_key(uint32_t fourcc, uint16_t action_id, char *dst, uint32_t cap) {
+    static const char HEX[] = "0123456789ABCDEF";
+    if (!dst || cap < 16u) return;
+    uint32_t pos = 0u;
+    dst[pos++] = 'K';
+    dst[pos++] = '_';
+    for (int sh = 28; sh >= 0 && pos + 1u < cap; sh -= 4)
+        dst[pos++] = HEX[(fourcc >> sh) & 0xFu];
+    if (pos + 1u < cap) dst[pos++] = '_';
+    for (int sh = 12; sh >= 0 && pos + 1u < cap; sh -= 4)
+        dst[pos++] = HEX[((uint32_t)action_id >> sh) & 0xFu];
+    dst[pos] = '\0';
+}
+
+static void key_recompute_conflicts(void) {
+    for (uint32_t i = 0u; i < S5_KEY_MAX_ACTIONS; ++i) {
+        if (!s_actions[i].used) continue;
+        s_actions[i].binding.has_conflict = 0u;
+        uint32_t ki = s_actions[i].binding.key_id;
+        if (ki == 0u) continue;
+        for (uint32_t j = 0u; j < S5_KEY_MAX_ACTIONS; ++j) {
+            if (i == j || !s_actions[j].used) continue;
+            if (s_actions[j].binding.key_id == ki &&
+                s_actions[j].binding.hold_key_id == s_actions[i].binding.hold_key_id &&
+                (s_actions[i].binding.scope_mask & s_actions[j].binding.scope_mask) != 0u) {
+                s_actions[i].binding.has_conflict = 1u;
+                break;
+            }
+        }
+    }
+}
+
 void s5_key_init(void) {
-    uint8_t *p = (uint8_t *)s_slots;
-    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_slots); ++i)
-        p[i] = 0u;
-    s_loading_owner = -1;
-    s_next_order    = 1u;
+    key_zero_bytes(s_slots, sizeof(s_slots));
+    key_zero_bytes(s_actions, sizeof(s_actions));
+    key_zero_bytes(&s_last_cap, sizeof(s_last_cap));
+    s_loading_owner        = -1;
+    s_next_order           = 1u;
+    s_fb_ms                = 0u;
+    s_prev_switch_init     = 0u;
+    s_prev_mode_dial       = 0u;
+    s_prev_drive_dial      = 0u;
+    s_prev_focus_lever     = 0u;
+    s_prev_fn_lever        = 0u;
+    s_learn_active         = 0u;
+    s_has_last_cap         = 0u;
+    s_learn_cb             = 0;
+    s_learn_ctx            = 0;
+    s_learn_guard_until_ms = 0u;
+#ifdef S5_HOST_TEST
+    s_test_now_ms          = 1000u;
+#endif
 }
 
 void s5_key_shutdown(void) {
@@ -135,12 +281,23 @@ void s5_key_set_loading_owner(int32_t owner_slot) {
 }
 
 void s5_key_release_owner(int32_t owner_slot) {
-    for (uint32_t i = 0u; i < S5_KEY_MAX_HOOKS; ++i) {
-        if (s_slots[i].used && (int32_t)s_slots[i].owner_slot == owner_slot) {
-            s_slots[i].used   = 0u;
-            s_slots[i].active = 0u;
+    for (uint32_t i = 0u; i < S5_KEY_MAX_ACTIONS; ++i) {
+        if (s_actions[i].used && (int32_t)s_actions[i].owner_slot == owner_slot) {
+            if (s_actions[i].hook_h >= 0)
+                (void)s5_key_unregister(s_actions[i].hook_h);
+            s_actions[i].used   = 0u;
+            s_actions[i].hook_h = S5_KEY_INVALID_HANDLE;
         }
     }
+    for (uint32_t i = 0u; i < S5_KEY_MAX_HOOKS; ++i) {
+        if (s_slots[i].used && (int32_t)s_slots[i].owner_slot == owner_slot) {
+            s_slots[i].used        = 0u;
+            s_slots[i].active      = 0u;
+            s_slots[i].lp_tracking = 0u;
+            s_slots[i].lp_fired    = 0u;
+        }
+    }
+    key_recompute_conflicts();
 }
 
 const S5KeyDesc *s5_key_get_desc(uint32_t key_id) {
@@ -155,20 +312,17 @@ uint32_t s5_key_desc_count(void) {
     return K_DESC_COUNT;
 }
 
-S5KeyHandle s5_key_register(const S5KeyHookSpec *spec) {
-    if (!spec || !spec->on_key)
-        return S5_KEY_INVALID_HANDLE;
-    if (spec->key_id != S5_KEY_ID_ANY && s5_key_get_desc(spec->key_id) == 0)
-        return S5_KEY_INVALID_HANDLE;
-
+static S5KeyHandle key_alloc_slot(const S5KeyHookSpec *spec, int active) {
     for (uint32_t i = 0u; i < S5_KEY_MAX_HOOKS; ++i) {
         if (!s_slots[i].used) {
-            s_slots[i].used       = 1u;
-            s_slots[i].active     = 1u;
-            s_slots[i].owner_slot = (int8_t)s_loading_owner;
-            s_slots[i].pad        = 0u;
-            s_slots[i].order      = s_next_order++;
-            s_slots[i].spec       = *spec;
+            s_slots[i].used        = 1u;
+            s_slots[i].active      = active ? 1u : 0u;
+            s_slots[i].owner_slot  = (int8_t)s_loading_owner;
+            s_slots[i].lp_tracking = 0u;
+            s_slots[i].lp_fired    = 0u;
+            s_slots[i].lp_start_ms = 0u;
+            s_slots[i].order       = s_next_order++;
+            s_slots[i].spec        = *spec;
             if (s_slots[i].spec.scope_mask == 0u)
                 s_slots[i].spec.scope_mask = S5_KEY_SCOPE_LIVEVIEW;
             if (s_slots[i].spec.ev_mask == 0u)
@@ -179,11 +333,23 @@ S5KeyHandle s5_key_register(const S5KeyHookSpec *spec) {
     return S5_KEY_INVALID_HANDLE;
 }
 
+S5KeyHandle s5_key_register(const S5KeyHookSpec *spec) {
+    if (!spec || !spec->on_key)
+        return S5_KEY_INVALID_HANDLE;
+    if (spec->key_id != S5_KEY_ID_ANY && s5_key_get_desc(spec->key_id) == 0)
+        return S5_KEY_INVALID_HANDLE;
+    if (spec->hold_key_id != 0u && s5_key_get_desc(spec->hold_key_id) == 0)
+        return S5_KEY_INVALID_HANDLE;
+    return key_alloc_slot(spec, 1);
+}
+
 int s5_key_unregister(S5KeyHandle h) {
     if (h < 0 || (uint32_t)h >= S5_KEY_MAX_HOOKS || !s_slots[h].used)
         return S5_ERR_INVAL;
-    s_slots[h].used   = 0u;
-    s_slots[h].active = 0u;
+    s_slots[h].used        = 0u;
+    s_slots[h].active      = 0u;
+    s_slots[h].lp_tracking = 0u;
+    s_slots[h].lp_fired    = 0u;
     return S5_OK;
 }
 
@@ -191,6 +357,10 @@ int s5_key_set_active(S5KeyHandle h, int active) {
     if (h < 0 || (uint32_t)h >= S5_KEY_MAX_HOOKS || !s_slots[h].used)
         return S5_ERR_INVAL;
     s_slots[h].active = active ? 1u : 0u;
+    if (!active) {
+        s_slots[h].lp_tracking = 0u;
+        s_slots[h].lp_fired    = 0u;
+    }
     return S5_OK;
 }
 
@@ -277,19 +447,178 @@ static uint32_t key_match_desc(const S5KeyDesc *d, uint32_t ev_mask, const uint3
     }
 }
 
-int s5_key_dispatch_pkt(const uint32_t *pkt) {
-    if (!pkt || !s5_key_has_active_hooks())
+static int key_is_desc_held(const S5KeyDesc *d, const uint32_t *pkt) {
+    if (!d || !pkt) return 0;
+    switch (d->bank) {
+    case S5_KEY_BANK_B0:    return (pkt[0]  & d->mask) != 0u;
+    case S5_KEY_BANK_B1:    return (pkt[4]  & d->mask) != 0u;
+    case S5_KEY_BANK_B2:    return (pkt[8]  & d->mask) != 0u;
+    case S5_KEY_BANK_TOUCH: return (pkt[19] & d->mask) != 0u;
+    default:                return 0;
+    }
+}
+
+static int key_is_held(uint32_t key_id, const uint32_t *pkt) {
+    if (key_id == 0u) return 1;
+    const S5KeyDesc *d = s5_key_get_desc(key_id);
+    return key_is_desc_held(d, pkt);
+}
+
+static void key_clear_pkt_desc(uint32_t *pkt, const S5KeyDesc *d, uint32_t matched_ev) {
+    if (!pkt || !d) return;
+    uint32_t m = d->mask;
+    uint8_t *pb = (uint8_t *)pkt;
+    int clr_press = ((matched_ev & S5_KEY_EV_PRESS) != 0u);
+    int clr_rep   = ((matched_ev & (S5_KEY_EV_REPEAT | S5_KEY_EV_LONG_PRESS)) != 0u);
+    int clr_rel   = ((matched_ev & S5_KEY_EV_RELEASE) != 0u);
+
+    switch (d->bank) {
+    case S5_KEY_BANK_B0:
+        if (clr_press) pkt[1] &= ~m;
+        if (clr_rep)   pkt[2] &= ~m;
+        if (clr_rel)   pkt[3] &= ~m;
+        if ((m & 0x0C000000u) != 0u) pb[0x3Fu] = 0u;
+        break;
+    case S5_KEY_BANK_B1:
+        if (clr_press) pkt[5] &= ~m;
+        if (clr_rep)   pkt[6] &= ~m;
+        if (clr_rel)   pkt[7] &= ~m;
+        if ((m & 0x00000003u) != 0u) pb[0x41u] = 0u;
+        if ((m & 0x0000000Cu) != 0u) pb[0x42u] = 0u;
+        break;
+    case S5_KEY_BANK_B2:
+        if (clr_press) pkt[9]  &= ~m;
+        if (clr_rep)   pkt[10] &= ~m;
+        if (clr_rel)   pkt[11] &= ~m;
+        break;
+    case S5_KEY_BANK_TOUCH:
+        if (clr_press || clr_rep) pkt[19] &= ~m;
+        break;
+    default:
+        break;
+    }
+}
+
+static void key_clear_pkt_masks(uint32_t *pkt, uint32_t b0m, uint32_t b1m, uint32_t b2m, uint32_t matched_ev) {
+    if (!pkt) return;
+    uint8_t *pb = (uint8_t *)pkt;
+    if (matched_ev & S5_KEY_EV_PRESS) {
+        pkt[1] &= ~b0m;
+        pkt[5] &= ~b1m;
+        pkt[9] &= ~b2m;
+    }
+    if (matched_ev & (S5_KEY_EV_REPEAT | S5_KEY_EV_LONG_PRESS)) {
+        pkt[2]  &= ~b0m;
+        pkt[6]  &= ~b1m;
+        pkt[10] &= ~b2m;
+    }
+    if (matched_ev & S5_KEY_EV_RELEASE) {
+        pkt[3]  &= ~b0m;
+        pkt[7]  &= ~b1m;
+        pkt[11] &= ~b2m;
+    }
+    if (b0m & 0x0C000000u) pb[0x3Fu] = 0u;
+    if (b1m & 0x00000003u) pb[0x41u] = 0u;
+    if (b1m & 0x0000000Cu) pb[0x42u] = 0u;
+}
+
+static const S5KeyDesc *key_resolve_primary(const uint32_t *pkt, uint32_t ev_mask,
+                                            uint32_t b0m, uint32_t b1m, uint32_t b2m,
+                                            int allow_touch, int skip_shutter) {
+    for (uint32_t k = 0u; k < K_DESC_COUNT; ++k) {
+        const S5KeyDesc *d = &k_descs[k];
+        if (skip_shutter && (d->id == S5_KEY_ID_SHUTTER_FULL || d->id == S5_KEY_ID_SHUTTER_HALF))
+            continue;
+        if (d->bank == S5_KEY_BANK_B0 && !(b0m & d->mask)) continue;
+        if (d->bank == S5_KEY_BANK_B1 && !(b1m & d->mask)) continue;
+        if (d->bank == S5_KEY_BANK_B2 && !(b2m & d->mask)) continue;
+        if (d->bank == S5_KEY_BANK_TOUCH && !allow_touch)  continue;
+        if (key_match_desc(d, ev_mask, pkt) != 0u)
+            return d;
+    }
+    return 0;
+}
+
+static uint32_t key_first_held_modifier(const uint32_t *pkt, uint32_t exclude_id) {
+    for (uint32_t k = 0u; k < K_DESC_COUNT; ++k) {
+        const S5KeyDesc *d = &k_descs[k];
+        if (d->id == exclude_id || d->bank == S5_KEY_BANK_TOUCH)
+            continue;
+        if (key_is_desc_held(d, pkt))
+            return d->id;
+    }
+    return 0u;
+}
+
+static void key_record_capture(const S5KeyDesc *d, const uint32_t *pkt,
+                               const S5ScreenState *scr, uint32_t hold_id) {
+    if (!d || !scr) return;
+    s_last_cap.key_id      = d->id;
+    s_last_cap.ui_key      = d->ui_key;
+    s_last_cap.mask        = d->mask;
+    s_last_cap.hold_key_id = (hold_id != 0u) ? hold_id : key_first_held_modifier(pkt, d->id);
+    s_last_cap.screen_id   = scr->screen_id;
+    s_last_cap.bank        = d->bank;
+    s_last_cap.disp_mode   = scr->disp_mode;
+    s_has_last_cap         = 1u;
+}
+
+static void key_read_switches(const uint32_t *pkt, uint8_t *out_mode, uint8_t *out_drive,
+                              uint8_t *out_focus, uint8_t *out_fn) {
+    const uint8_t *pb = (const uint8_t *)pkt;
+    *out_mode  = pb[0x3Au];
+    *out_drive = (uint8_t)((pb[0x30u] >> 4) & 0x0Fu);
+    *out_focus = (uint8_t)((pkt[0x30u / 4u] >> 15) & 0x07u);
+    *out_fn    = (uint8_t)((pb[0x34u] >> 2) & 0x07u);
+}
+
+int s5_key_dispatch_pkt(uint32_t *pkt) {
+    if (!pkt)
         return 0;
+
+    uint8_t mode_dial = 0u, drive_dial = 0u, focus_lever = 0u, fn_lever = 0u;
+    key_read_switches(pkt, &mode_dial, &drive_dial, &focus_lever, &fn_lever);
+    int switch_changed = 0;
+    if (!s_prev_switch_init) {
+        s_prev_switch_init = 1u;
+    } else if (mode_dial != s_prev_mode_dial || drive_dial != s_prev_drive_dial ||
+               focus_lever != s_prev_focus_lever || fn_lever != s_prev_fn_lever) {
+        switch_changed = 1;
+    }
+    s_prev_mode_dial   = mode_dial;
+    s_prev_drive_dial  = drive_dial;
+    s_prev_focus_lever = focus_lever;
+    s_prev_fn_lever    = fn_lever;
+
+    uint32_t now_ms = key_now_ms(1);
 
     uint32_t any_edge = pkt[1] | pkt[2] | pkt[3] |
                         pkt[5] | pkt[6] | pkt[7] |
                         pkt[9] | pkt[10] | pkt[11] |
                         pkt[19];
-    if (any_edge == 0u)
-        return 0;
 
+    uint32_t any_trig = pkt[1] | pkt[5] | pkt[9] | pkt[19];
     S5ScreenState scr;
     (void)s5_key_get_screen_state(&scr);
+
+    if (any_trig != 0u) {
+        const S5KeyDesc *cap_d = key_resolve_primary(pkt, S5_KEY_EV_PRESS,
+                                                     0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+                                                     1, 0);
+        if (cap_d)
+            key_record_capture(cap_d, pkt, &scr, 0u);
+    }
+
+    int any_lp_tracking = 0;
+    for (uint32_t i = 0u; i < S5_KEY_MAX_HOOKS; ++i) {
+        if (s_slots[i].used && s_slots[i].active && s_slots[i].lp_tracking) {
+            any_lp_tracking = 1;
+            break;
+        }
+    }
+
+    if (!s5_key_has_active_hooks() || (any_edge == 0u && !any_lp_tracking && !switch_changed))
+        return 0;
 
     /* Collect active hooks matching active screen scope, sorted by priority desc then order asc */
     uint8_t  order_idx[S5_KEY_MAX_HOOKS];
@@ -297,8 +626,11 @@ int s5_key_dispatch_pkt(const uint32_t *pkt) {
     for (uint32_t i = 0u; i < S5_KEY_MAX_HOOKS; ++i) {
         if (!s_slots[i].used || !s_slots[i].active || !s_slots[i].spec.on_key)
             continue;
-        if ((s_slots[i].spec.scope_mask & scr.scope_mask) == 0u)
+        if ((s_slots[i].spec.scope_mask & scr.scope_mask) == 0u) {
+            s_slots[i].lp_tracking = 0u;
+            s_slots[i].lp_fired    = 0u;
             continue;
+        }
         uint8_t slot_id = (uint8_t)i;
         uint32_t pos = cnt;
         while (pos > 0u) {
@@ -318,30 +650,70 @@ int s5_key_dispatch_pkt(const uint32_t *pkt) {
     if (cnt == 0u)
         return 0;
 
+    const uint8_t *pb = (const uint8_t *)pkt;
+    int consumed_any = 0;
+    int consume_all  = 0;
+
     for (uint32_t i = 0u; i < cnt; ++i) {
         uint8_t idx = order_idx[i];
         if (!s_slots[idx].used || !s_slots[idx].active || !s_slots[idx].spec.on_key)
             continue;
 
-        const S5KeyHookSpec *sp = &s_slots[idx].spec;
-        uint32_t matched_ev     = 0u;
-        uint32_t matched_id     = S5_KEY_ID_ANY;
-        uint32_t matched_ui_key = 0u;
+        S5KeySlot           *slot = &s_slots[idx];
+        const S5KeyHookSpec *sp   = &slot->spec;
+        int mod_held              = key_is_held(sp->hold_key_id, pkt);
+        uint32_t matched_ev       = 0u;
+        uint32_t matched_id       = S5_KEY_ID_ANY;
+        uint32_t matched_ui_key   = 0u;
+        uint16_t matched_hold_ms  = 0u;
+        const S5KeyDesc *matched_desc = 0;
 
         if (sp->key_id != S5_KEY_ID_ANY) {
             const S5KeyDesc *d = s5_key_get_desc(sp->key_id);
             if (!d)
                 continue;
-            matched_ev = key_match_desc(d, sp->ev_mask, pkt);
-            if (matched_ev == 0u)
-                continue;
+            matched_desc   = d;
             matched_id     = d->id;
             matched_ui_key = d->ui_key;
+
+            uint32_t press_edge = key_match_desc(d, S5_KEY_EV_PRESS, pkt);
+            uint32_t rel_edge   = key_match_desc(d, S5_KEY_EV_RELEASE, pkt);
+            int      held_now   = key_is_desc_held(d, pkt) && mod_held;
+
+            if (press_edge && mod_held) {
+                slot->lp_tracking = 1u;
+                slot->lp_fired    = 0u;
+                slot->lp_start_ms = now_ms;
+            } else if (rel_edge || !held_now) {
+                slot->lp_tracking = 0u;
+                slot->lp_fired    = 0u;
+            }
+
+            if (mod_held) {
+                matched_ev |= key_match_desc(d, sp->ev_mask & (S5_KEY_EV_PRESS | S5_KEY_EV_REPEAT | S5_KEY_EV_RELEASE), pkt);
+            }
+            if ((sp->ev_mask & S5_KEY_EV_LONG_PRESS) && slot->lp_tracking && !slot->lp_fired && !rel_edge && held_now) {
+                uint32_t elapsed = now_ms - slot->lp_start_ms;
+                uint32_t thr = sp->long_press_ms ? (uint32_t)sp->long_press_ms : S5_KEY_DEFAULT_LONG_PRESS_MS;
+                if (elapsed >= thr) {
+                    slot->lp_fired  = 1u;
+                    matched_ev     |= S5_KEY_EV_LONG_PRESS;
+                    matched_hold_ms = (elapsed > 0xFFFFu) ? 0xFFFFu : (uint16_t)elapsed;
+                }
+            }
+            if ((sp->ev_mask & S5_KEY_EV_SWITCH) && switch_changed && mod_held)
+                matched_ev |= S5_KEY_EV_SWITCH;
+
+            if (matched_ev == 0u)
+                continue;
         } else {
+            if (!mod_held)
+                continue;
             uint32_t b0m = sp->b0_mask;
             uint32_t b1m = sp->b1_mask;
             uint32_t b2m = sp->b2_mask;
-            if (b0m == 0u && b1m == 0u && b2m == 0u) {
+            int unrestricted = (b0m == 0u && b1m == 0u && b2m == 0u);
+            if (unrestricted) {
                 b0m = 0xFFFFFFFFu;
                 b1m = 0xFFFFFFFFu;
                 b2m = 0xFFFFFFFFu;
@@ -351,42 +723,324 @@ int s5_key_dispatch_pkt(const uint32_t *pkt) {
             matched_ev |= key_edge_mask(b0m, sp->ev_mask, pkt[1], pkt[2], pkt[3]);
             matched_ev |= key_edge_mask(b1m, sp->ev_mask, pkt[5], pkt[6], pkt[7]);
             matched_ev |= key_edge_mask(b2m, sp->ev_mask, pkt[9], pkt[10], pkt[11]);
+            if ((sp->ev_mask & S5_KEY_EV_SWITCH) && switch_changed)
+                matched_ev |= S5_KEY_EV_SWITCH;
             if (matched_ev == 0u)
                 continue;
 
-            /* Resolve primary matching key descriptor (shutter first via k_descs order) */
-            for (uint32_t k = 0u; k < K_DESC_COUNT; ++k) {
-                const S5KeyDesc *d = &k_descs[k];
-                if (sp->b0_mask || sp->b1_mask || sp->b2_mask) {
-                    if (d->bank == S5_KEY_BANK_B0 && !(sp->b0_mask & d->mask)) continue;
-                    if (d->bank == S5_KEY_BANK_B1 && !(sp->b1_mask & d->mask)) continue;
-                    if (d->bank == S5_KEY_BANK_B2 && !(sp->b2_mask & d->mask)) continue;
-                    if (d->bank == S5_KEY_BANK_TOUCH) continue;
-                }
-                if (key_match_desc(d, sp->ev_mask, pkt) != 0u) {
-                    matched_id     = d->id;
-                    matched_ui_key = d->ui_key;
-                    break;
-                }
+            matched_desc = key_resolve_primary(pkt, sp->ev_mask, b0m, b1m, b2m, unrestricted, 0);
+            if (matched_desc) {
+                matched_id     = matched_desc->id;
+                matched_ui_key = matched_desc->ui_key;
             }
         }
 
         S5KeyEvent ev;
-        ev.key_id      = matched_id;
-        ev.ui_key      = matched_ui_key;
-        ev.ev_flags    = matched_ev;
-        ev.screen_mask = scr.scope_mask;
-        ev.screen_id   = scr.screen_id;
-        ev.disp_mode   = scr.disp_mode;
-        ev.pad         = 0u;
-        ev.b0_held     = pkt[0];  ev.b0_trig = pkt[1];  ev.b0_rep = pkt[2];  ev.b0_rel = pkt[3];
-        ev.b1_held     = pkt[4];  ev.b1_trig = pkt[5];  ev.b1_rep = pkt[6];  ev.b1_rel = pkt[7];
-        ev.b2_held     = pkt[8];  ev.b2_trig = pkt[9];  ev.b2_rep = pkt[10]; ev.b2_rel = pkt[11];
-        ev.touch_ev    = pkt[19];
+        ev.key_id           = matched_id;
+        ev.ui_key           = matched_ui_key;
+        ev.ev_flags         = matched_ev;
+        ev.screen_mask      = scr.scope_mask;
+        ev.screen_id        = scr.screen_id;
+        ev.disp_mode        = scr.disp_mode;
+        ev.pad              = 0u;
+        ev.b0_held          = pkt[0];  ev.b0_trig = pkt[1];  ev.b0_rep = pkt[2];  ev.b0_rel = pkt[3];
+        ev.b1_held          = pkt[4];  ev.b1_trig = pkt[5];  ev.b1_rep = pkt[6];  ev.b1_rel = pkt[7];
+        ev.b2_held          = pkt[8];  ev.b2_trig = pkt[9];  ev.b2_rep = pkt[10]; ev.b2_rel = pkt[11];
+        ev.touch_ev         = pkt[19];
+        ev.ctrl_dial_delta  = (int8_t)pb[0x3Fu];
+        ev.front_dial_delta = (int8_t)pb[0x41u];
+        ev.rear_dial_delta  = (int8_t)pb[0x42u];
+        ev.mode_dial        = mode_dial;
+        ev.drive_dial       = drive_dial;
+        ev.focus_lever      = focus_lever;
+        ev.fn_lever         = fn_lever;
+        ev.pad2             = 0u;
+        ev.hold_ms          = matched_hold_ms;
+        ev.pad3             = 0u;
 
-        if (sp->on_key(sp->ctx, &ev) == S5_KEY_CONSUME)
-            return 1;
+        int rc = sp->on_key(sp->ctx, &ev);
+        if (rc == S5_KEY_CONSUME_ALL) {
+            consume_all = 1;
+            break;
+        }
+        if (rc == S5_KEY_CONSUME) {
+            consumed_any = 1;
+            if (sp->key_id == S5_KEY_ID_ANY) {
+                if (sp->b0_mask == 0u && sp->b1_mask == 0u && sp->b2_mask == 0u) {
+                    consume_all = 1;
+                    break;
+                }
+                key_clear_pkt_masks(pkt, sp->b0_mask, sp->b1_mask, sp->b2_mask, matched_ev);
+            } else {
+                key_clear_pkt_desc(pkt, matched_desc, matched_ev);
+            }
+        }
     }
 
-    return 0;
+    if (consume_all)
+        return 1;
+
+    uint32_t rem_edge = pkt[1] | pkt[2] | pkt[3] |
+                        pkt[5] | pkt[6] | pkt[7] |
+                        pkt[9] | pkt[10] | pkt[11] |
+                        pkt[19];
+    return (consumed_any && rem_edge == 0u) ? 1 : 0;
+}
+
+/* ==================== GLOBAL REBINDABLE ACTION REGISTRY ==================== */
+
+static int key_action_trampoline(void *ctx, const S5KeyEvent *ev) {
+    S5KeyActionSlot *act = (S5KeyActionSlot *)ctx;
+    if (!act || !act->used || act->binding.key_id == 0u || !act->spec.on_action)
+        return S5_KEY_PASS;
+    return act->spec.on_action(act->spec.ctx, ev);
+}
+
+S5KeyHandle s5_key_register_action(const S5KeyActionSpec *spec) {
+    if (!spec || !spec->label || !spec->on_action || spec->plugin_fourcc == 0u)
+        return S5_KEY_INVALID_HANDLE;
+    if (spec->default_key_id != 0u && s5_key_get_desc(spec->default_key_id) == 0)
+        return S5_KEY_INVALID_HANDLE;
+    if (spec->default_hold_id != 0u && s5_key_get_desc(spec->default_hold_id) == 0)
+        return S5_KEY_INVALID_HANDLE;
+
+    /* Reject duplicate (plugin_fourcc, action_id) */
+    for (uint32_t i = 0u; i < S5_KEY_MAX_ACTIONS; ++i) {
+        if (s_actions[i].used &&
+            s_actions[i].spec.plugin_fourcc == spec->plugin_fourcc &&
+            s_actions[i].spec.action_id == spec->action_id) {
+            return S5_KEY_INVALID_HANDLE;
+        }
+    }
+
+    for (uint32_t i = 0u; i < S5_KEY_MAX_ACTIONS; ++i) {
+        if (!s_actions[i].used) {
+            S5KeyActionSlot *act = &s_actions[i];
+            key_zero_bytes(act, sizeof(*act));
+            act->used                    = 1u;
+            act->owner_slot              = (int8_t)s_loading_owner;
+            act->spec                    = *spec;
+            if (act->spec.scope_mask == 0u) act->spec.scope_mask = S5_KEY_SCOPE_LIVEVIEW;
+            if (act->spec.ev_mask == 0u)    act->spec.ev_mask    = S5_KEY_EV_PRESS;
+
+            act->binding.plugin_fourcc   = spec->plugin_fourcc;
+            act->binding.action_id       = spec->action_id;
+            act->binding.key_id          = spec->default_key_id;
+            act->binding.hold_key_id     = spec->default_hold_id;
+            act->binding.default_key_id  = spec->default_key_id;
+            act->binding.default_hold_id = spec->default_hold_id;
+            act->binding.scope_mask      = act->spec.scope_mask;
+
+            S5KeyHookSpec hs;
+            key_zero_bytes(&hs, sizeof(hs));
+            hs.plugin_fourcc = spec->plugin_fourcc;
+            hs.key_id        = spec->default_key_id;
+            hs.scope_mask    = act->spec.scope_mask;
+            hs.ev_mask       = act->spec.ev_mask;
+            hs.priority      = spec->priority;
+            hs.ctx           = (void *)act;
+            hs.on_key        = key_action_trampoline;
+            hs.hold_key_id   = spec->default_hold_id;
+            hs.long_press_ms = spec->long_press_ms;
+
+            S5KeyHandle hh = key_alloc_slot(&hs, (spec->default_key_id != 0u) ? 1 : 0);
+            if (hh == S5_KEY_INVALID_HANDLE) {
+                act->used = 0u;
+                return S5_KEY_INVALID_HANDLE;
+            }
+            act->hook_h = hh;
+            key_recompute_conflicts();
+            return (S5KeyHandle)i;
+        }
+    }
+    return S5_KEY_INVALID_HANDLE;
+}
+
+int s5_key_unregister_action(S5KeyHandle action_h) {
+    if (action_h < 0 || (uint32_t)action_h >= S5_KEY_MAX_ACTIONS || !s_actions[action_h].used)
+        return S5_ERR_INVAL;
+    if (s_actions[action_h].hook_h >= 0)
+        (void)s5_key_unregister(s_actions[action_h].hook_h);
+    s_actions[action_h].used   = 0u;
+    s_actions[action_h].hook_h = S5_KEY_INVALID_HANDLE;
+    key_recompute_conflicts();
+    return S5_OK;
+}
+
+int s5_key_action_set_binding(S5KeyHandle action_h, uint32_t key_id, uint32_t hold_key_id) {
+    if (action_h < 0 || (uint32_t)action_h >= S5_KEY_MAX_ACTIONS || !s_actions[action_h].used)
+        return S5_ERR_INVAL;
+    if (key_id != 0u && s5_key_get_desc(key_id) == 0)
+        return S5_ERR_INVAL;
+    if (hold_key_id != 0u && s5_key_get_desc(hold_key_id) == 0)
+        return S5_ERR_INVAL;
+
+    S5KeyActionSlot *act = &s_actions[action_h];
+    act->binding.key_id      = key_id;
+    act->binding.hold_key_id = hold_key_id;
+
+    if (act->hook_h >= 0 && (uint32_t)act->hook_h < S5_KEY_MAX_HOOKS && s_slots[act->hook_h].used) {
+        s_slots[act->hook_h].spec.key_id      = key_id;
+        s_slots[act->hook_h].spec.hold_key_id = hold_key_id;
+        s_slots[act->hook_h].active           = (key_id != 0u) ? 1u : 0u;
+        s_slots[act->hook_h].lp_tracking      = 0u;
+        s_slots[act->hook_h].lp_fired         = 0u;
+    }
+    key_recompute_conflicts();
+    return S5_OK;
+}
+
+int s5_key_action_get_binding(S5KeyHandle action_h, S5KeyBindingInfo *out_info) {
+    if (!out_info || action_h < 0 || (uint32_t)action_h >= S5_KEY_MAX_ACTIONS || !s_actions[action_h].used)
+        return S5_ERR_INVAL;
+    *out_info = s_actions[action_h].binding;
+    return S5_OK;
+}
+
+uint32_t s5_key_action_count(void) {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < S5_KEY_MAX_ACTIONS; ++i) {
+        if (s_actions[i].used) n++;
+    }
+    return n;
+}
+
+S5KeyHandle s5_key_action_get_handle_at(uint32_t index) {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < S5_KEY_MAX_ACTIONS; ++i) {
+        if (s_actions[i].used) {
+            if (n == index) return (S5KeyHandle)i;
+            n++;
+        }
+    }
+    return S5_KEY_INVALID_HANDLE;
+}
+
+const char *s5_key_action_get_label(S5KeyHandle action_h) {
+    if (action_h < 0 || (uint32_t)action_h >= S5_KEY_MAX_ACTIONS || !s_actions[action_h].used)
+        return "";
+    return s_actions[action_h].spec.label ? s_actions[action_h].spec.label : "";
+}
+
+int s5_key_cfg_save(void) {
+    S5KvHandle kv = s5_kv_open_internal(S5_KV_SYS_MOD_NAME, 1u);
+    if (kv == S5_KV_INVALID_HANDLE)
+        return 0;
+    uint32_t saved = 0u;
+    for (uint32_t i = 0u; i < S5_KEY_MAX_ACTIONS; ++i) {
+        if (!s_actions[i].used) continue;
+        char kname[20];
+        key_action_kv_key(s_actions[i].binding.plugin_fourcc, s_actions[i].binding.action_id, kname, sizeof(kname));
+        uint32_t packed = (s_actions[i].binding.key_id & 0xFFFFu) |
+                          ((s_actions[i].binding.hold_key_id & 0xFFFFu) << 16);
+        if (s5_kv_set_u32(kv, kname, packed) == S5_KV_OK)
+            saved++;
+    }
+    return (int)saved;
+}
+
+int s5_key_cfg_load(void) {
+    if (g_kv_state.entry_count == 0u)
+        return 0;
+    S5KvHandle kv = s5_kv_open_internal(S5_KV_SYS_MOD_NAME, 1u);
+    if (kv == S5_KV_INVALID_HANDLE)
+        return 0;
+    uint32_t loaded = 0u;
+    for (uint32_t i = 0u; i < S5_KEY_MAX_ACTIONS; ++i) {
+        if (!s_actions[i].used) continue;
+        char kname[20];
+        key_action_kv_key(s_actions[i].binding.plugin_fourcc, s_actions[i].binding.action_id, kname, sizeof(kname));
+        uint32_t packed = 0u;
+        if (s5_kv_get_u32(kv, kname, &packed) == S5_KV_OK) {
+            uint32_t kid  = packed & 0xFFFFu;
+            uint32_t hold = (packed >> 16) & 0xFFFFu;
+            if (s5_key_action_set_binding((S5KeyHandle)i, kid, hold) == S5_OK)
+                loaded++;
+        }
+    }
+    return (int)loaded;
+}
+
+void s5_key_reset_defaults(void) {
+    for (uint32_t i = 0u; i < S5_KEY_MAX_ACTIONS; ++i) {
+        if (!s_actions[i].used) continue;
+        (void)s5_key_action_set_binding((S5KeyHandle)i,
+                                        s_actions[i].binding.default_key_id,
+                                        s_actions[i].binding.default_hold_id);
+    }
+}
+
+/* ==================== INTERACTIVE KEY LEARN & SPY CAPTURE ==================== */
+
+int s5_key_learn_start(s5_key_learn_cb_fn cb, void *ctx) {
+    if (!cb) return S5_ERR_INVAL;
+    s_learn_cb             = cb;
+    s_learn_ctx            = ctx;
+    s_learn_active         = 1u;
+    s_learn_guard_until_ms = key_now_ms(0) + 180u;
+    return S5_OK;
+}
+
+void s5_key_learn_cancel(void) {
+    s_learn_active = 0u;
+    s_learn_cb     = 0;
+    s_learn_ctx    = 0;
+}
+
+int s5_key_learn_is_active(void) {
+    return s_learn_active ? 1 : 0;
+}
+
+int s5_key_learn_try_capture(uint32_t *pkt) {
+    if (!s_learn_active || !pkt)
+        return 0;
+
+    uint32_t any_trig = pkt[1] | pkt[5] | pkt[9] | pkt[19];
+    uint32_t now      = key_now_ms(0);
+    if (now < s_learn_guard_until_ms) {
+        if (any_trig == 0u) {
+            s_learn_guard_until_ms = 0u; /* Released opening key -> arm immediately! */
+        } else if (pkt[1] & 0x00000010u) {
+            return 1; /* Absorb residual MENU/SET bounce from opening Learn dialog */
+        }
+    } else {
+        s_learn_guard_until_ms = 0u;
+    }
+
+    if (any_trig == 0u)
+        return 0;
+
+    /* Half/Full shutter or Touch Back cancels Learn mode safely */
+    if ((pkt[1] & 0x00000300u) != 0u || (pkt[19] & 0x00000840u) != 0u) {
+        s5_key_learn_cb_fn cb = s_learn_cb;
+        void *ctx             = s_learn_ctx;
+        s5_key_learn_cancel();
+        if (cb) cb(ctx, 0);
+        return 1;
+    }
+
+    const S5KeyDesc *d = key_resolve_primary(pkt, S5_KEY_EV_PRESS,
+                                             0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+                                             1, 1);
+    if (!d)
+        return 1;
+
+    S5ScreenState scr;
+    (void)s5_key_get_screen_state(&scr);
+    uint32_t hold_id = key_first_held_modifier(pkt, d->id);
+    key_record_capture(d, pkt, &scr, hold_id);
+
+    S5KeyCaptureInfo cap = s_last_cap;
+    s5_key_learn_cb_fn cb = s_learn_cb;
+    void *ctx             = s_learn_ctx;
+    s5_key_learn_cancel();
+    if (cb) cb(ctx, &cap);
+    return 1;
+}
+
+int s5_key_get_last_capture(S5KeyCaptureInfo *out_cap) {
+    if (!out_cap || !s_has_last_cap)
+        return S5_ERR_INVAL;
+    *out_cap = s_last_cap;
+    return S5_OK;
 }

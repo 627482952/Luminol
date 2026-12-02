@@ -108,6 +108,13 @@ static const S5CoreApi g_core_api = {
     .key_get_desc             = s5_key_get_desc,
     .key_desc_count           = s5_key_desc_count,
     .is_live_shooting_view    = s5_is_live_shooting_view,
+    .key_register_action      = s5_key_register_action,
+    .key_unregister_action    = s5_key_unregister_action,
+    .key_action_set_binding   = s5_key_action_set_binding,
+    .key_action_get_binding   = s5_key_action_get_binding,
+    .key_learn_start          = s5_key_learn_start,
+    .key_learn_cancel         = s5_key_learn_cancel,
+    .key_get_last_capture     = s5_key_get_last_capture,
 };
 
 static volatile S5BootstrapEnv *s_boot_env       = 0;
