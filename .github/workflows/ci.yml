@@ -104,57 +104,8 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Detect Ubuntu runner version for apt cache key
-        id: os
-        run: |
-          . /etc/os-release
-          echo "version=${VERSION_ID}" >> "$GITHUB_OUTPUT"
-          echo "image=${ImageVersion:-default}" >> "$GITHUB_OUTPUT"
-
-      - name: Cache apt packages (ARMv7 toolchain & QEMU)
-        id: apt-cache
-        uses: actions/cache@v4
-        with:
-          path: /tmp/apt-cache
-          key: apt-ci-tools-${{ runner.os }}-${{ steps.os.outputs.version }}-${{ steps.os.outputs.image }}-v1
-          restore-keys: |
-            apt-ci-tools-${{ runner.os }}-${{ steps.os.outputs.version }}-
-
       - name: Install ARMv7 bare-metal toolchain, host GCC & QEMU
-        run: |
-          set -euo pipefail
-          APT_CACHE="/tmp/apt-cache"
-          PKGS=(gcc gcc-arm-none-eabi qemu-system-arm zip)
-          APT_OPTS=(
-            -o Acquire::Retries=3
-            -o Acquire::http::Timeout=30
-            -o Acquire::https::Timeout=30
-            -o Acquire::ForceIPv4=true
-          )
-          mkdir -p "$APT_CACHE/partial"
-
-          INSTALLED=false
-          if [ "${{ steps.apt-cache.outputs.cache-hit }}" = "true" ] && compgen -G "$APT_CACHE/*.deb" >/dev/null; then
-            echo "Restored exact apt cache; installing offline via dpkg..."
-            if sudo dpkg -i --skip-same-version "$APT_CACHE"/*.deb && command -v arm-none-eabi-gcc gcc qemu-system-arm zip >/dev/null; then
-              INSTALLED=true
-            else
-              echo "Offline dpkg incomplete; falling back to apt-get..."
-            fi
-          fi
-
-          if [ "$INSTALLED" != "true" ]; then
-            chmod 1777 "$APT_CACHE" "$APT_CACHE/partial"
-            sudo apt-get "${APT_OPTS[@]}" update
-            sudo apt-get "${APT_OPTS[@]}" \
-              -o Dir::Cache::Archives="$APT_CACHE" \
-              -o APT::Keep-Downloaded-Packages=true \
-              install -f -y --no-install-recommends "${PKGS[@]}"
-            sudo apt-get -o Dir::Cache::Archives="$APT_CACHE" autoclean
-          fi
-
-          sudo rm -rf "$APT_CACHE/partial" "$APT_CACHE/lock"
-          sudo chown -R "$(id -u):$(id -g)" "$APT_CACHE"
+        uses: ./.github/actions/setup-apt-toolchain
 
       - name: Install Python dependencies
         run: |
@@ -313,60 +264,9 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Detect Ubuntu runner version for apt cache key
-        if: steps.fw.outputs.available == 'true'
-        id: os
-        run: |
-          . /etc/os-release
-          echo "version=${VERSION_ID}" >> "$GITHUB_OUTPUT"
-          echo "image=${ImageVersion:-default}" >> "$GITHUB_OUTPUT"
-
-      - name: Cache apt packages (ARMv7 toolchain & QEMU)
-        if: steps.fw.outputs.available == 'true'
-        id: apt-cache
-        uses: actions/cache@v4
-        with:
-          path: /tmp/apt-cache
-          key: apt-ci-tools-${{ runner.os }}-${{ steps.os.outputs.version }}-${{ steps.os.outputs.image }}-v1
-          restore-keys: |
-            apt-ci-tools-${{ runner.os }}-${{ steps.os.outputs.version }}-
-
       - name: Install ARMv7 toolchain, host GCC & QEMU
         if: steps.fw.outputs.available == 'true'
-        run: |
-          set -euo pipefail
-          APT_CACHE="/tmp/apt-cache"
-          PKGS=(gcc gcc-arm-none-eabi qemu-system-arm zip)
-          APT_OPTS=(
-            -o Acquire::Retries=3
-            -o Acquire::http::Timeout=30
-            -o Acquire::https::Timeout=30
-            -o Acquire::ForceIPv4=true
-          )
-          mkdir -p "$APT_CACHE/partial"
-
-          INSTALLED=false
-          if [ "${{ steps.apt-cache.outputs.cache-hit }}" = "true" ] && compgen -G "$APT_CACHE/*.deb" >/dev/null; then
-            echo "Restored exact apt cache; installing offline via dpkg..."
-            if sudo dpkg -i --skip-same-version "$APT_CACHE"/*.deb && command -v arm-none-eabi-gcc gcc qemu-system-arm zip >/dev/null; then
-              INSTALLED=true
-            else
-              echo "Offline dpkg incomplete; falling back to apt-get..."
-            fi
-          fi
-
-          if [ "$INSTALLED" != "true" ]; then
-            chmod 1777 "$APT_CACHE" "$APT_CACHE/partial"
-            sudo apt-get "${APT_OPTS[@]}" update
-            sudo apt-get "${APT_OPTS[@]}" \
-              -o Dir::Cache::Archives="$APT_CACHE" \
-              -o APT::Keep-Downloaded-Packages=true \
-              install -f -y --no-install-recommends "${PKGS[@]}"
-            sudo apt-get -o Dir::Cache::Archives="$APT_CACHE" autoclean
-          fi
-
-          sudo rm -rf "$APT_CACHE/partial" "$APT_CACHE/lock"
-          sudo chown -R "$(id -u):$(id -g)" "$APT_CACHE"
+        uses: ./.github/actions/setup-apt-toolchain
 
       - name: Install Python dependencies
         if: steps.fw.outputs.available == 'true'
