@@ -103,6 +103,25 @@ Offset  Size  Field          说明
 | `S5_PLG_ERR_INIT` | `6` | `s5_plugin_init()` 返回非 0（具体返回值见 `record.init_rc`） |
 | `S5_PLG_UNLOADED` | `7` | 已通过 DevLink 热卸载并回收全部 Hook 与 UI |
 
+
+### 4.3 UI 表容量与「插件全开」上限（`sdk/include/s5_ui_abi.h`）
+
+`S5CoreApi` 的 UI 注册接口（`ui_add_l1_tab` / `ui_add_l2_tab` / `ui_create_page` / `ui_register_item` / `ui_register_hud`）落在核心的固定静态表里：
+
+| 常量 | 当前值 | 说明 |
+| :--- | ---: | :--- |
+| `S5_UI_MAX_PAGES` | `40` | L1/L2/子页合计；每插件按自身页数占用 |
+| `S5_UI_MAX_ITEMS` | `192` | 菜单条目合计 |
+| `S5_UI_MAX_HUDS` | `16` | 全屏 HUD 叠加层 |
+
+**插件数量不是唯一约束，UI 槽位才是。** `plugins/` 下全部内置插件同时启用时（`lut17 v_patch sfx menu_bg spktr flash wfm cinhud dualiso shutoff`）合计约需 `30` 页 / `126` 项；其中 `spktr.s5p` 单个就占 `10` 页 / `60` 项。若把上限退回旧值（`24 / 96`），后加载的插件会在 `s5_plugin_init()` 内因 `ui_add_l2_tab()` / `ui_register_item()` 无槽位而返回负值，被账本记为 `S5_PLG_ERR_INIT (6)`，机身菜单里对应整页静默消失。
+
+排障要点：
+
+- `A:\S5_DK.LOG` 的 `plg=` 是**实际加载数**，`ui=` 是已用条目数；`ui` 触顶即为该症状。
+- `A:\S5_UI.LOG` 的 `plg list=` 段给出逐插件 `st`/`rc`；`st=6` + `rc=-11/-12` 指向 UI 注册失败。
+- 回归由 `python3 tools/run_qemu_suite.py --only allplg`（`tools/test_all_plugins_qemu.py`）守护：一次性从单个 `LIST.TXT` 加载全部内置插件，断言 `failed=0` 且竞技场用量在预算内。
+
 ---
 
 ## 5. 内置插件规格（`plugins/` → `out/mods/`）
