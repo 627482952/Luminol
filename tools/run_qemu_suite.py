@@ -10,11 +10,13 @@ Suites:
     - lut17    : tools/test_lut17_qemu.py        (13 pixel-exact 17^3/33^3 LUT + DAG + DCCIMVAC tests)
     - sfx      : tools/test_sfx_qemu.py          (6 28-slot WAV SFX + streaming tests)
     - flash    : tools/test_flash_qemu.py        (4 4-in-1 flash optimizer tests)
+    - shutoff  : tools/test_shutoff_qemu.py      (6 power-off shutter curtain close tests)
     - menubg   : tools/test_menubg_qemu.py       (5 OpenVG menu wallpaper tests)
     - wfm      : tools/test_wfm_qemu.py          (8 Hardware WFM/VSC PB1 self-heal + opacity pulse tests)
     - custom   : tools/test_custom_suite_qemu.py (6 5-plugin custom suite + CAS/cinhud/wfm tests)
     - lidareye : tools/test_lidareye_qemu.py     (5 LidarEye S5D gate bypass tests)
     - devlink  : tools/test_devlink_qemu.py      (10 USB-C PTP DevLink hot-reload & DRAM heap tests)
+    - netssh   : tools/test_netssh_qemu.py       (6 s5_net/s5_bt/ZC/Wire v2.0 tests)
   L3 Full-Chain Hardware (-M pvc03v -smp 4):
     - pvc03v   : tools/test_pvc03v_fullchain.py  (loader1->program->RTOS->960x640 GUI + DRAM/NAND audit)
     - deploy   : tools/test_deploy_e2e.py        (offline SD + live pvc03v SVC EEPROM/unlock E2E)
@@ -68,13 +70,14 @@ SUITE_META = (
     ("custom", "L2", " ~6s", "6 5-plugin custom suite (lut17 + v_patch + wfm + cinhud + dualiso) tests"),
     ("lidareye","L2"," ~4s", "5 LidarEye (lidareye.s5p) 09_postboot5 S5D gate bypass + USB/PTP spoof tests"),
     ("devlink","L2", " ~4s", "10 USB-C PTP DevLink hot-reload/unload/MEM_READ/FILE_IO/DRAM heap/09_postboot5 tests"),
+    ("netssh", "L2", " ~5s", "6 s5_net 0-overhead + UDP/ZC + s5_bt + Wire v2.0 (get_file/send_file/8.3/reboot) tests"),
     ("pvc03v", "L3", "~15s", "Full loader1->program->287-task RTOS->960x640 GUI + live DRAM/NAND audit"),
     ("deploy", "L3", "~16s", "Offline SD staging/rescue/audit + live pvc03v SVC EEPROM backup & RAM unlock E2E"),
 )
 ALL_SUITES = tuple(s[0] for s in SUITE_META)
 TIER_MAP = {
     "all": ALL_SUITES,
-    "l2": ("core", "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff", "menubg", "wfm", "custom", "lidareye", "devlink"),
+    "l2": ("core", "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff", "menubg", "wfm", "custom", "lidareye", "devlink", "netssh"),
     "l3": ("pvc03v", "deploy"),
 }
 
@@ -136,6 +139,7 @@ def _save_failure_bundle(
         "git": _git_info(),
         "artifacts_sha256": {
             "S5___V29_DEVKIT_BASE.bin": _sha256_if_exists(Path(args.firmware)),
+            "S5___V29_DEVKIT_NET.bin": _sha256_if_exists(out_dir / "S5___V29_DEVKIT_NET.bin"),
             "S5_DK.BIN": _sha256_if_exists(Path(args.mod_bin)),
             "lut17.s5p": _sha256_if_exists(mods_dir / "lut17.s5p"),
             "v_patch.s5p": _sha256_if_exists(mods_dir / "v_patch.s5p"),
@@ -145,6 +149,7 @@ def _save_failure_bundle(
             "dualiso.s5p": _sha256_if_exists(mods_dir / "dualiso.s5p"),
             "shutoff.s5p": _sha256_if_exists(mods_dir / "shutoff.s5p"),
             "neontst.s5p": _sha256_if_exists(mods_dir / "neontst.s5p"),
+            "netssh.s5p": _sha256_if_exists(mods_dir / "netssh.s5p"),
         },
     }
     (bundle / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -185,6 +190,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_lidareye_qemu.py"), *common]
     if suite == "devlink":
         return [sys.executable, str(TOOLS_DIR / "test_devlink_qemu.py"), *common]
+    if suite == "netssh":
+        return [sys.executable, str(TOOLS_DIR / "test_netssh_qemu.py"), *common]
     if suite == "pvc03v":
         cmd = [
             sys.executable, str(TOOLS_DIR / "test_pvc03v_fullchain.py"),

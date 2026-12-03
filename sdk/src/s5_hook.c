@@ -354,10 +354,15 @@ static int append_node_to_site(int site_idx, void *replacement, S5HookId *out_id
  * Public API: s5_hook_bl() & s5_hook_inline() (Chained in LIST.TXT order!)
  * ============================================================================ */
 
+static uint32_t normalize_redline_addr(uint32_t addr) {
+    /* High-VA Bank-0 uncached alias (0x80000000..0xBFFFFFFF) maps to same physical DRAM as Low-VA */
+    return (addr >= 0x80000000u && addr < 0xC0000000u) ? (addr - 0x80000000u) : addr;
+}
+
 static int hook_bl_unlocked(uint32_t callsite_addr, void *replacement, S5HookId *out_id, void **next_fn_slot) {
     if (!replacement || !out_id || !next_fn_slot || (callsite_addr & 1u))
         return S5_HOOK_ERR_INVAL;
-    if (s5_addr_is_protected(callsite_addr, 4u))
+    if (s5_addr_is_protected(normalize_redline_addr(callsite_addr), 4u))
         return S5_HOOK_ERR_PROTECTED;
     if (has_partial_overlap(callsite_addr, 4u))
         return S5_HOOK_ERR_CONFLICT;
@@ -442,7 +447,7 @@ static int hook_inline_unlocked(uint32_t func_addr, void *replacement, S5HookId 
     uint32_t target = func_addr & ~1u;
     if (!replacement || !out_id || !next_fn_slot || target == 0u)
         return S5_HOOK_ERR_INVAL;
-    if (s5_addr_is_protected(target, 8u))
+    if (s5_addr_is_protected(normalize_redline_addr(target), 8u))
         return S5_HOOK_ERR_PROTECTED;
     if (has_partial_overlap(target, 6u))
         return S5_HOOK_ERR_CONFLICT;
