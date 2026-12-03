@@ -279,6 +279,7 @@ static void photo_dispatch_cdu(uint8_t site, void *param) {
     uint32_t eff_min_h   = 0xFFFFu;
     int      any_dec16   = 0;
     int      any_nv12    = 0;
+    int      any_96mp    = 0;
     int      any_active  = 0;
 
     for (uint32_t i = 0u; i < S5_PHOTO_MAX_EFFECTS; ++i) {
@@ -292,12 +293,14 @@ static void photo_dispatch_cdu(uint8_t site, void *param) {
         if (mh < eff_min_h) eff_min_h = mh;
         if ((sl->spec.flags & S5_PHOTO_FLAG_DECIMATED_NV16) != 0u) any_dec16 = 1;
         if ((sl->spec.flags & S5_PHOTO_FLAG_NV12) != 0u)           any_nv12  = 1;
+        if ((sl->spec.flags & S5_PHOTO_FLAG_96MP_JPEG) != 0u)      any_96mp  = 1;
     }
     if (!any_active)
         return;
 
     s5_cdu_decode_raw(param, &s_cdu_raw);
-    if (s5_cdu_validate_and_map(&s_cdu_raw, eff_min_w, eff_min_h, &s_cdu_fr) != S5_CDU_MAP_OK)
+    if (s5_cdu_validate_and_map_hires(&s_cdu_raw, eff_min_w, eff_min_h, any_96mp,
+                                     &s_cdu_fr) != S5_CDU_MAP_OK)
         return;
     if (!s_cdu_raw.is_nv16 && !any_nv12)
         return;
@@ -348,6 +351,8 @@ static void photo_dispatch_cdu(uint8_t site, void *param) {
         if (s_cdu_fr.raw.w < mw || s_cdu_fr.raw.h < mh)
             continue;
         if (!s_cdu_fr.raw.is_nv16 && (sl->spec.flags & S5_PHOTO_FLAG_NV12) == 0u)
+            continue;
+        if (s_cdu_fr.raw.hires_step && (sl->spec.flags & S5_PHOTO_FLAG_96MP_JPEG) == 0u)
             continue;
         if (s_cdu_fr.raw.decimated && (sl->spec.flags & S5_PHOTO_FLAG_DECIMATED_NV16) == 0u)
             continue;

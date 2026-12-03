@@ -470,14 +470,14 @@ def main() -> None:
             return yp.read_bytes(), cp.read_bytes()
 
         # Helper to boot a fresh QemuBox with pristine NV16 already preloaded at Y_ADDR/C_ADDR!
-        def boot_lut17(custom_sd: dict[str, bytes] | None = None):
-            qb = vq.QemuBox(qemu_bin, "3G", loads, td_path / f"run_{time.time_ns()}")
+        def boot_lut17(custom_sd: dict[str, bytes] | None = None, extra_loads=(), *, bank1_alias=False):
+            qb = vq.QemuBox(qemu_bin, "3G", [*loads, *extra_loads], td_path / f"run_{time.time_ns()}")
             qb.__enter__()
             g = qb.gdb
             g.wmem(RET_TRAP, b"\x00\xbf\x00\xbf")
             g.wmem(0x064C3CDE, bytes.fromhex("0120bde8f081"))
             g.bp(RET_TRAP)
-            vq.enable_normal_mmu(g, trap=RET_TRAP)
+            vq.enable_normal_mmu(g, trap=RET_TRAP, bank1_alias=bank1_alias)
             vg = vq.OpenVGCanvas(960, 640)
             h, c, canvas = vq.make_hle(sd if custom_sd is None else custom_sd, vg)
             # HLE stub for 0x068243C0 (cdu_jpeg_enc_start): simply returns 0x12C (CDU OK)
@@ -2086,6 +2086,85 @@ def main() -> None:
         finally:
             qb.__exit__(None, None, None)
 
+        # --- Scenario 16: XL 3:2 High Resolution JPEG, real padded pitch and k=3 estimate ---
+        high_w, high_h, high_pitch = 12000, 8000, 14592
+        plane_size = high_h * high_pitch
+        guard = b"\xA5" * 128
+        initial_rows = [np.full((2, high_pitch), 0xA5, dtype=np.uint8) for _ in range(2)]
+        x = np.arange(high_w)
+        for parity in (0, 1):
+            initial_rows[0][parity, :high_w] = 24 + ((x + parity * 43) % 192)
+            initial_rows[1][parity, :high_w:2] = 42 + parity * 35
+            initial_rows[1][parity, 1:high_w:2] = 211 - parity * 44
+
+        high_images = []
+        for label, rows in zip(("y", "c"), initial_rows):
+            path = td_path / f"highres_{label}_in.bin"
+            with path.open("wb") as stream:
+                stream.truncate(plane_size + len(guard))
+                stream.seek(plane_size)
+                stream.write(guard)
+            data = np.memmap(path, mode="r+", dtype=np.uint8, shape=(high_h, high_pitch))
+            data[0::2] = rows[0]
+            data[1::2] = rows[1]
+            data.flush()
+            del data
+            high_images.append(path)
+
+        high_sd = {
+            "A:\\S5_DK.BIN": mod_bin.read_bytes(),
+            "A:\\MODS\\LIST.TXT": b"lut17.s5p\n",
+            "A:\\MODS\\lut17.s5p": lut17_bin.read_bytes(),
+            "A:\\LUT\\001.S5L": s5l33_to,
+        }
+        # Replay the captured FINE and RAW+FINE layouts in both image banks.
+        for high_y, high_c, channel, max_bytes in (
+            (0x30000000, 0x36F54080, 0, 22117376),  # FINE, Bank 0
+            (0x30000000, 0x36F54080, 1, 24928256),  # RAW+FINE, Bank 0
+            (0x40000000, 0x46F54080, 0, 21609984),  # RAW+FINE, Bank 1
+        ):
+            bank1 = high_y >= 0x40000000
+            physical = (high_y, high_c)
+            cpu_vas = tuple(base + 0x80000000 if bank1 else base for base in physical)
+            qb, g, h, _, _, _ = boot_lut17(high_sd, extra_loads=zip(high_images, physical), bank1_alias=bank1)
+            try:
+                g.wmem(0x08CC1864, b"\x0A")  # V-Log
+                run_shot(qb, g, h, w=high_w, hgt=2672, site=VA_CDU_B, ch=channel,
+                         stride=3 * high_pitch, y_addr=high_y, c_addr=high_c,
+                         is_est=True, read_back=False)
+                baked_rows = []
+                for base, rows in zip(cpu_vas, initial_rows):
+                    baked = [g.rmem(base + index * high_pitch, high_pitch) for index in (0, 3)]
+                    assert all(row[:high_w] != rows[i, :high_w].tobytes() for i, row in enumerate(baked))
+                    assert g.rmem(base + high_pitch, high_pitch) == rows[1].tobytes()
+                    assert g.rmem(base + (high_h - 2) * high_pitch, high_pitch) == baked[0]
+                    assert g.rmem(base + (high_h - 1) * high_pitch, high_pitch) == rows[1].tobytes()
+                    assert g.rmem(base + plane_size, len(guard)) == guard
+                    baked_rows.append(baked)
+
+                final_job = dict(w=high_w, hgt=high_h, site=VA_CDU_B, ch=channel,
+                                 stride=high_pitch, y_addr=high_y, c_addr=high_c,
+                                 size_limit_flag=0, max_bytes=max_bytes, read_back=False)
+                run_shot(qb, g, h, **final_job)
+                for label, pa, va, baked, original in zip(("y", "c"), physical, cpu_vas, baked_rows, initial_rows):
+                    path = td_path / f"highres_{pa:x}_{channel}_{label}_out.bin"
+                    qb.qmp.cmd("pmemsave", {"val": pa, "size": plane_size, "filename": str(path)})
+                    data = np.memmap(path, mode="r", dtype=np.uint8, shape=(high_h, high_pitch))
+                    for parity, row in enumerate(baked):
+                        assert row[high_w:] == original[parity, high_w:].tobytes()
+                        assert np.all(data[parity::2] == np.frombuffer(row, dtype=np.uint8)), (
+                            f"96 MP CH{channel} {label} plane has missing, double-baked, or out-of-width pixels"
+                        )
+                    del data
+                    assert g.rmem(va + plane_size, len(guard)) == guard
+
+                run_shot(qb, g, h, **final_job)
+                for base, baked in zip(cpu_vas, baked_rows):
+                    assert g.rmem(base, high_pitch) == baked[0], "96 MP encoder retry applied LUT again"
+            finally:
+                qb.__exit__(None, None, None)
+        print("[PASS] QEMU Test 16 (96 MP FINE/RAW+FINE, both banks: every row baked once, padding intact)")
+
         # Save side-by-side comparison PNG (Original | 100% TealOrange 17^3+Bayer | 50% Strength)
         im_orig = nv16_to_pil(orig_y, orig_c, W, H, scale=2)
         im_100  = nv16_to_pil(to100_y, to100_c, W, H, scale=2)
@@ -2096,7 +2175,7 @@ def main() -> None:
         cmp.paste(im_50, (im_orig.width * 2 + 16, 0))
         cmp_path = DEVKIT_ROOT / "out" / "lut17_qemu_compare.png"
         cmp.save(cmp_path)
-        print(f"[DONE] All 15/15 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
+        print(f"[DONE] All 16/16 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
 
 
 if __name__ == "__main__":

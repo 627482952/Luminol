@@ -1501,6 +1501,7 @@ static void build_mock_cdu_param(uint8_t buf[0x80], uint32_t ch, uint32_t y_addr
     s5_wr_u32le(buf + 0x24u, h);
     s5_wr_u32le(buf + 0x28u, ys);
     s5_wr_u32le(buf + 0x2Cu, cs);
+    s5_wr_u32le(buf + 0x44u, fmt_48);
     s5_wr_u32le(buf + 0x48u, fmt_48);
     s5_wr_u32le(buf + 0x58u, size_limit);
     s5_wr_u32le(buf + 0x74u, max_bytes);
@@ -1857,6 +1858,65 @@ static void test_photo_pipeline_sdk(void) {
 
     s5_photo_test_cdu_dispatch('B', ph_buf);
     assert(pctx.calls_a == 2u && pctx.calls_b == 1u); /* Exact retry skipped! */
+
+    /* XL 3:2: real V2.90 padded pitch, rate-control clamp, and opt-in per effect. */
+    const uint32_t xl_y = 0x30000000u, xl_c = 0x36F54080u;
+    build_mock_cdu_param(ph_buf, 0u, xl_y, xl_c, 12000u, 2672u, 43776u, 43776u, 1u, 1u, 0xFFFFFFFFu);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pctx.calls_a == 2u && pctx.calls_b == 1u);
+
+    MockPhotoEffectCtx xl_ctx = { 0 };
+    S5PhotoEffectSpec xl_spec = spec_a;
+    xl_spec.flags |= S5_PHOTO_FLAG_96MP_JPEG;
+    xl_spec.ctx = &xl_ctx;
+    S5PhotoHandle hx = s5_photo_register(&xl_spec);
+    assert(hx >= 0);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(xl_ctx.calls_a == 1u && xl_ctx.last_action_a == S5_PHOTO_ACT_BAKE_EST);
+    s5_cdu_decode_raw(ph_buf, &raw);
+    assert(raw.est_k == 3u && raw.nat_stride == 14592u);
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_OK);
+    assert(fr.bake_h == 2667u && fr.c_h == 2667u);
+    assert(s5_cdu_validate_and_map(&raw, 1024u, 512u, &fr) == S5_CDU_MAP_ERR_GEOM);
+
+    build_mock_cdu_param(ph_buf, 0u, xl_y, xl_c, 12000u, 8000u, 14592u, 14592u, 1u, 1u, 12368896u);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(xl_ctx.calls_a == 2u && xl_ctx.last_action_a == S5_PHOTO_ACT_BAKE_REMAINDER &&
+           xl_ctx.last_step_a == 3u && xl_ctx.last_slices_a == 2u);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(xl_ctx.calls_a == 2u && pctx.calls_a == 2u && pctx.calls_b == 1u);
+    assert(s5_photo_unregister(hx) == 0);
+
+    s5_cdu_decode_raw(ph_buf, &raw);
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_OK);
+    assert(fr.bake_h == 8000u && fr.y_cached == 1 && fr.c_cached == 1);
+    s5_wr_u32le(ph_buf + 0x08u, xl_y + 32u);
+    s5_cdu_decode_raw(ph_buf, &raw);
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_ERR_ADDR);
+    s5_wr_u32le(ph_buf + 0x08u, 0x3F000000u);
+    s5_cdu_decode_raw(ph_buf, &raw);
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_ERR_ADDR);
+    build_mock_cdu_param(ph_buf, 0u, xl_y, xl_c, 12000u, 8000u, 12032u, 12032u, 1u, 1u, 12368896u);
+    s5_cdu_decode_raw(ph_buf, &raw);
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_ERR_GEOM);
+
+    /* A subsequent RAW+FINE capture used the same geometry in uncached Bank 1. */
+    build_mock_cdu_param(ph_buf, 0u, 0x40000000u, 0x46F54080u,
+                         12000u, 8000u, 14592u, 14592u, 1u, 0u, 21609984u);
+    s5_cdu_decode_raw(ph_buf, &raw);
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_OK);
+    assert(fr.y_va == 0xC0000000u && fr.c_va == 0xC6F54080u && !fr.y_cached && !fr.c_cached);
+    raw.c_addr = 0xC6F54080u; /* Already an uncached alias. */
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_OK);
+    assert(fr.c_va == 0xC6F54080u && !fr.c_cached);
+
+    raw.c_addr = 0x80000000u - fr.c_bytes;
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_OK);
+    raw.y_addr = raw.c_addr - 32u;
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_ERR_ADDR);
+    raw.y_addr = 0x40000000u;
+    raw.c_addr += 32u;
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_ERR_ADDR);
 
     /* Active refcount -> 0 triggers 0-overhead bypass */
     assert(s5_photo_set_active(ha, 0) == 0);

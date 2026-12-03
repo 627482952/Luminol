@@ -29,6 +29,7 @@ typedef int32_t S5PhotoHandle;
 #define S5_PHOTO_FLAG_DECIMATED_NV16 (1u << 0) /* Supports Pass-1 decimated NV16 rows */
 #define S5_PHOTO_FLAG_NV12           (1u << 1) /* Also processes NV12 (4:2:0) full frames */
 #define S5_PHOTO_FLAG_NO_DAG_SERIAL  (1u << 2) /* Read-only observer; skip Still-DAG serialization */
+#define S5_PHOTO_FLAG_96MP_JPEG      (1u << 3) /* Supports XL 3:2 High Resolution JPEG */
 
 /* Action codes mirrored into S5PhotoPass.action */
 enum {
