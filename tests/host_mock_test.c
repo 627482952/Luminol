@@ -1620,6 +1620,84 @@ static void mock_photo_exif_dyn_cb(void *ctx, char *out_note, uint32_t cap) {
     snprintf(out_note, cap, "%s", dc->text);
 }
 
+/* Real V2.90 aspect-ratio layouts, including the nominal 4:3 LL height. */
+static void test_highres_jpeg_layouts(void) {
+    const struct { uint32_t w, h, pitch, estimate_h; } layouts[] = {
+        {10656u, 8000u, 14592u, 2672u},
+        {12000u, 6736u, 14592u, 2248u},
+        {8000u, 8000u, 10496u, 2672u},
+        {7552u, 5662u, 10496u, 1888u},
+        {7552u, 5664u, 10496u, 1888u},
+        {8496u, 4784u, 10496u, 1600u},
+        {5664u, 5664u, 6400u, 1888u},
+    };
+    uint8_t param[0x80];
+    S5CduRawInfo raw;
+    S5CduFrame frame;
+    for (uint32_t i = 0u; i < sizeof(layouts) / sizeof(layouts[0]); ++i) {
+        uint32_t w = layouts[i].w, h = layouts[i].h, pitch = layouts[i].pitch;
+        uint32_t pitch3 = pitch * 3u;
+        uint32_t phase0_h = (h + 2u) / 3u;
+        for (uint32_t bank = 0u; bank < 2u; ++bank) {
+            uint32_t y = bank ? 0x40000000u : 0x30000000u;
+            uint32_t c = y + pitch * h + 128u;
+            S5CduTracker tracker = { 0 };
+            S5CduPlan plan;
+            uint8_t visits[8000] = { 0 };
+            build_mock_cdu_param(param, bank, y, c, w, layouts[i].estimate_h,
+                                 pitch3, pitch3, 1u, 1u, UINT32_MAX);
+            s5_cdu_decode_raw_for_effects(param, &raw, S5_PHOTO_FLAG_96MP_JPEG);
+            assert(raw.hires_step == 0u);
+            s5_cdu_decode_raw_for_effects(param, &raw, S5_PHOTO_FLAG_HIGHRES_JPEG);
+            assert(raw.hires_flags == S5_PHOTO_FLAG_HIGHRES_JPEG && raw.est_k == 3u);
+            assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &frame) == S5_CDU_MAP_OK);
+            assert(frame.bake_h == phase0_h && frame.y_cached == !bank && frame.c_cached == !bank);
+            assert(frame.y_va == (y | (bank ? 0x80000000u : 0u)));
+            assert(frame.c_va == (c | (bank ? 0x80000000u : 0u)));
+            s5_cdu_plan_pass(&tracker, &frame, 1u, 1, NULL, NULL, &plan);
+            assert(plan.action == S5_CDU_ACT_BAKE_EST && plan.slice_count == 1u);
+            assert(plan.phys_h == (w == 7552u ? 5662u : h));
+            for (uint32_t row = 0u; row < plan.slices[0].h; ++row)
+                visits[row * 3u]++;
+            s5_cdu_commit_pass(&tracker, &frame, &plan, 1u, 0x1234u);
+
+            build_mock_cdu_param(param, bank, y, c, w, h, pitch, pitch, 1u, 0u, 0x01800000u);
+            s5_cdu_decode_raw_for_effects(param, &raw, S5_PHOTO_FLAG_HIGHRES_JPEG);
+            assert(raw.hires_height == h && raw.hires_step == 1u);
+            assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &frame) == S5_CDU_MAP_OK);
+            s5_cdu_plan_pass(&tracker, &frame, 1u, 1, NULL, NULL, &plan);
+            assert(plan.action == S5_CDU_ACT_BAKE_REMAINDER && plan.phys_h == h);
+            for (uint32_t s = 0u; s < plan.slice_count; ++s) {
+                const S5CduSlice *slice = &plan.slices[s];
+                for (uint32_t row = 0u; row < slice->h; ++row) {
+                    uint32_t physical = slice->phys_row0 + row * slice->phys_step;
+                    assert(physical < h);
+                    visits[physical]++;
+                }
+            }
+            for (uint32_t row = 0u; row < h; ++row)
+                assert(visits[row] == 1u);
+            s5_cdu_commit_pass(&tracker, &frame, &plan, 1u, 0x1234u);
+            s5_cdu_plan_pass(&tracker, &frame, 1u, 1, NULL, NULL, &plan);
+            assert(plan.action == S5_CDU_ACT_SKIP_DUP);
+        }
+    }
+
+    /* A synthetic tight 1:1 XL pitch must bypass both passes, including padded estimate rows. */
+    build_mock_cdu_param(param, 0u, 0x30000000u, 0x38000000u, 8000u, 2672u,
+                         24192u, 24192u, 1u, 1u, UINT32_MAX);
+    s5_cdu_decode_raw_for_effects(param, &raw, S5_PHOTO_FLAG_HIGHRES_JPEG);
+    assert(raw.hires_step == 0u);
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &frame) == S5_CDU_MAP_ERR_GEOM);
+
+    /* Each plane is checked through its final row before either estimate plane is written. */
+    build_mock_cdu_param(param, 0u, 0x30000000u, 0x30000000u + 7998u * 10496u + 8000u,
+                         8000u, 2672u, 31488u, 31488u, 1u, 1u, UINT32_MAX);
+    s5_cdu_decode_raw_for_effects(param, &raw, S5_PHOTO_FLAG_HIGHRES_JPEG);
+    assert(raw.hires_step == 3u);
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &frame) == S5_CDU_MAP_ERR_ADDR);
+}
+
 static void test_photo_pipeline_sdk(void) {
     /* 1. MC801 MMU Bank-0/Bank-1 address translation & safety bounds */
     int cached = -1;
@@ -2730,6 +2808,7 @@ int main(void) {
     test_net_and_stream_fs();
     test_devlink_and_ownership();
     test_heap_service();
+    test_highres_jpeg_layouts();
     test_photo_pipeline_sdk();
     test_dir_list();
     test_key_service();

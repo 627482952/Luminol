@@ -2086,84 +2086,98 @@ def main() -> None:
         finally:
             qb.__exit__(None, None, None)
 
-        # --- Scenario 16: XL 3:2 High Resolution JPEG, real padded pitch and k=3 estimate ---
-        high_w, high_h, high_pitch = 12000, 8000, 14592
-        plane_size = high_h * high_pitch
-        guard = b"\xA5" * 128
-        initial_rows = [np.full((2, high_pitch), 0xA5, dtype=np.uint8) for _ in range(2)]
-        x = np.arange(high_w)
-        for parity in (0, 1):
-            initial_rows[0][parity, :high_w] = 24 + ((x + parity * 43) % 192)
-            initial_rows[1][parity, :high_w:2] = 42 + parity * 35
-            initial_rows[1][parity, 1:high_w:2] = 211 - parity * 44
-
-        high_images = []
-        for label, rows in zip(("y", "c"), initial_rows):
-            path = td_path / f"highres_{label}_in.bin"
-            with path.open("wb") as stream:
-                stream.truncate(plane_size + len(guard))
-                stream.seek(plane_size)
-                stream.write(guard)
-            data = np.memmap(path, mode="r+", dtype=np.uint8, shape=(high_h, high_pitch))
-            data[0::2] = rows[0]
-            data[1::2] = rows[1]
-            data.flush()
-            del data
-            high_images.append(path)
-
+        # --- Scenario 16: measured High Resolution JPEG layouts, both image banks ---
         high_sd = {
             "A:\\S5_DK.BIN": mod_bin.read_bytes(),
             "A:\\MODS\\LIST.TXT": b"lut17.s5p\n",
             "A:\\MODS\\lut17.s5p": lut17_bin.read_bytes(),
             "A:\\LUT\\001.S5L": s5l33_to,
         }
-        # Replay the captured FINE and RAW+FINE layouts in both image banks.
-        for high_y, high_c, channel, max_bytes in (
-            (0x30000000, 0x36F54080, 0, 22117376),  # FINE, Bank 0
-            (0x30000000, 0x36F54080, 1, 24928256),  # RAW+FINE, Bank 0
-            (0x40000000, 0x46F54080, 0, 21609984),  # RAW+FINE, Bank 1
-        ):
-            bank1 = high_y >= 0x40000000
-            physical = (high_y, high_c)
-            cpu_vas = tuple(base + 0x80000000 if bank1 else base for base in physical)
-            qb, g, h, _, _, _ = boot_lut17(high_sd, extra_loads=zip(high_images, physical), bank1_alias=bank1)
-            try:
-                g.wmem(0x08CC1864, b"\x0A")  # V-Log
-                run_shot(qb, g, h, w=high_w, hgt=2672, site=VA_CDU_B, ch=channel,
-                         stride=3 * high_pitch, y_addr=high_y, c_addr=high_c,
-                         is_est=True, read_back=False)
-                baked_rows = []
-                for base, rows in zip(cpu_vas, initial_rows):
-                    baked = [g.rmem(base + index * high_pitch, high_pitch) for index in (0, 3)]
-                    assert all(row[:high_w] != rows[i, :high_w].tobytes() for i, row in enumerate(baked))
-                    assert g.rmem(base + high_pitch, high_pitch) == rows[1].tobytes()
-                    assert g.rmem(base + (high_h - 2) * high_pitch, high_pitch) == baked[0]
-                    assert g.rmem(base + (high_h - 1) * high_pitch, high_pitch) == rows[1].tobytes()
-                    assert g.rmem(base + plane_size, len(guard)) == guard
-                    baked_rows.append(baked)
+        # Width, full height, pitch, estimate height, captured channel, final size limit.
+        high_layouts = (
+            (12000, 8000, 14592, 2672, 0, 22117376),  # 3:2 XL
+            (10656, 8000, 14592, 2672, 0, 21533184),  # 4:3 XL
+            (12000, 6736, 14592, 2248, 1, 22609920),  # 16:9 XL
+            (8000, 8000, 10496, 2672, 0, 18204160),   # 1:1 XL
+            (7552, 5662, 10496, 1888, 0, 11580416),   # 4:3 LL, observed height
+            (7552, 5664, 10496, 1888, 0, 11580416),   # 4:3 LL, nominal height
+            (8496, 4784, 10496, 1600, 1, 12712960),   # 16:9 LL
+            (5664, 5664, 6400, 1888, 0, 9317888),    # 1:1 LL
+        )
+        guard = b"\xA5" * 128
+        for high_w, high_h, high_pitch, est_h, stock_ch, max_bytes in high_layouts:
+            plane_size = high_h * high_pitch
+            initial_rows = [np.full((2, high_pitch), 0xA5, dtype=np.uint8) for _ in range(2)]
+            x = np.arange(high_w)
+            for parity in (0, 1):
+                initial_rows[0][parity, :high_w] = 24 + ((x + parity * 43) % 192)
+                initial_rows[1][parity, :high_w:2] = 42 + parity * 35
+                initial_rows[1][parity, 1:high_w:2] = 211 - parity * 44
 
-                final_job = dict(w=high_w, hgt=high_h, site=VA_CDU_B, ch=channel,
-                                 stride=high_pitch, y_addr=high_y, c_addr=high_c,
-                                 size_limit_flag=0, max_bytes=max_bytes, read_back=False)
-                run_shot(qb, g, h, **final_job)
-                for label, pa, va, baked, original in zip(("y", "c"), physical, cpu_vas, baked_rows, initial_rows):
-                    path = td_path / f"highres_{pa:x}_{channel}_{label}_out.bin"
-                    qb.qmp.cmd("pmemsave", {"val": pa, "size": plane_size, "filename": str(path)})
-                    data = np.memmap(path, mode="r", dtype=np.uint8, shape=(high_h, high_pitch))
-                    for parity, row in enumerate(baked):
-                        assert row[high_w:] == original[parity, high_w:].tobytes()
-                        assert np.all(data[parity::2] == np.frombuffer(row, dtype=np.uint8)), (
-                            f"96 MP CH{channel} {label} plane has missing, double-baked, or out-of-width pixels"
-                        )
-                    del data
-                    assert g.rmem(va + plane_size, len(guard)) == guard
+            high_images = []
+            for label, rows in zip(("y", "c"), initial_rows):
+                path = td_path / f"highres_{label}_in.bin"
+                with path.open("wb") as stream:
+                    stream.truncate(plane_size + len(guard))
+                    stream.seek(plane_size)
+                    stream.write(guard)
+                data = np.memmap(path, mode="r+", dtype=np.uint8, shape=(high_h, high_pitch))
+                data[0::2] = rows[0]
+                data[1::2] = rows[1]
+                data.flush()
+                del data
+                high_images.append(path)
 
-                run_shot(qb, g, h, **final_job)
-                for base, baked in zip(cpu_vas, baked_rows):
-                    assert g.rmem(base, high_pitch) == baked[0], "96 MP encoder retry applied LUT again"
-            finally:
-                qb.__exit__(None, None, None)
-        print("[PASS] QEMU Test 16 (96 MP FINE/RAW+FINE, both banks: every row baked once, padding intact)")
+            est_last_row = (min(est_h, (high_h + 2) // 3) - 1) * 3
+            last_other_row = high_h - 1
+            if last_other_row % 3 == 0:
+                last_other_row -= 1
+            jobs = [(False, stock_ch, max_bytes), (True, 1 - stock_ch, max_bytes)]
+            if (high_w, high_h) == (12000, 8000):
+                jobs = [(False, 0, max_bytes), (False, 1, 24928256), (True, 0, 21609984)]
+            for bank1, channel, limit in jobs:
+                high_y = 0x40000000 if bank1 else 0x30000000
+                physical = (high_y, high_y + plane_size + len(guard))
+                cpu_vas = tuple(base + 0x80000000 if bank1 else base for base in physical)
+                qb, g, h, _, _, _ = boot_lut17(high_sd, extra_loads=zip(high_images, physical), bank1_alias=bank1)
+                try:
+                    g.wmem(0x08CC1864, b"\x0A")  # V-Log
+                    run_shot(qb, g, h, w=high_w, hgt=est_h, site=VA_CDU_B, ch=channel,
+                             stride=3 * high_pitch, y_addr=physical[0], c_addr=physical[1],
+                             is_est=True, read_back=False)
+                    baked_rows = []
+                    for base, rows in zip(cpu_vas, initial_rows):
+                        baked = [g.rmem(base + index * high_pitch, high_pitch) for index in (0, 3)]
+                        assert all(row[:high_w] != rows[i, :high_w].tobytes() for i, row in enumerate(baked))
+                        assert g.rmem(base + high_pitch, high_pitch) == rows[1].tobytes()
+                        assert g.rmem(base + est_last_row * high_pitch, high_pitch) == baked[est_last_row % 2]
+                        assert g.rmem(base + last_other_row * high_pitch, high_pitch) == rows[last_other_row % 2].tobytes()
+                        assert g.rmem(base + plane_size, len(guard)) == guard
+                        baked_rows.append(baked)
+
+                    final_job = dict(w=high_w, hgt=high_h, site=VA_CDU_B, ch=channel,
+                                     stride=high_pitch, y_addr=physical[0], c_addr=physical[1],
+                                     size_limit_flag=0, max_bytes=limit, read_back=False)
+                    run_shot(qb, g, h, **final_job)
+                    for label, pa, va, baked, original in zip(("y", "c"), physical, cpu_vas, baked_rows, initial_rows):
+                        path = td_path / f"highres-{label}-out.bin"
+                        qb.qmp.cmd("pmemsave", {"val": pa, "size": plane_size, "filename": str(path)})
+                        data = np.memmap(path, mode="r", dtype=np.uint8, shape=(high_h, high_pitch))
+                        for parity, row in enumerate(baked):
+                            assert row[high_w:] == original[parity, high_w:].tobytes()
+                            assert np.all(data[parity::2] == np.frombuffer(row, dtype=np.uint8)), (
+                                f"{high_w}x{high_h} CH{channel} {label} has missing, double-baked, or out-of-width pixels"
+                            )
+                        del data
+                        assert g.rmem(va + plane_size, len(guard)) == guard
+
+                    run_shot(qb, g, h, **final_job)
+                    for base, baked in zip(cpu_vas, baked_rows):
+                        assert g.rmem(base, high_pitch) == baked[0], "High Resolution encoder retry applied LUT again"
+                finally:
+                    qb.__exit__(None, None, None)
+            print(f"[PASS] QEMU 16 High Resolution {high_w}x{high_h}, pitch {high_pitch}, both memory banks")
+        print("[PASS] QEMU Test 16 (High Resolution JPEG: every physical row baked once, padding intact)")
 
         # Save side-by-side comparison PNG (Original | 100% TealOrange 17^3+Bayer | 50% Strength)
         im_orig = nv16_to_pil(orig_y, orig_c, W, H, scale=2)
