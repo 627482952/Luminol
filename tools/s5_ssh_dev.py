@@ -125,6 +125,16 @@ class S5WireClient:
             self.connect()
         assert self.sock is not None
 
+        if not self._authed:
+            # Authenticate before streaming large uploads so auth/lockout errors surface cleanly
+            if stdin_bytes is not None and len(stdin_bytes) > S5_WIRE_MAX_PAYLOAD:
+                self.sock.sendall(pack_frame(S5_FRM_AUTH, self.password.encode("utf-8")))
+                ftype, pay = self.recv_frame()
+                if ftype != S5_FRM_AUTH:
+                    self.close()
+                    raise PermissionError(pay.decode("utf-8", errors="replace").strip() or "auth failed")
+                self._authed = True
+
         out_pkt = bytearray()
         need_auth_reply = False
         if not self._authed:
@@ -140,11 +150,15 @@ class S5WireClient:
                 off += len(chunk)
             out_pkt.extend(pack_frame(S5_FRM_EOF))
 
-        self.sock.sendall(out_pkt)
+        try:
+            self.sock.sendall(out_pkt)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
         if need_auth_reply:
             ftype, pay = self.recv_frame()
             if ftype != S5_FRM_AUTH:
+                self.close()
                 raise PermissionError(pay.decode("utf-8", errors="replace").strip() or "auth failed")
             self._authed = True
 
@@ -161,6 +175,7 @@ class S5WireClient:
                 return int(rc), bytes(stdout), bytes(stderr)
             elif ftype == S5_FRM_ERR:
                 stderr.extend(pay)
+                self.close()
                 return 1, bytes(stdout), bytes(stderr)
 
 

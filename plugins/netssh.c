@@ -1,15 +1,16 @@
-/* Wi-Fi Hand-Written SSH-2.0 Server Plugin: netssh.s5p (strict FAT32 8.3)
+/* Wi-Fi Remote Debug Server Plugin: netssh.s5p (strict FAT32 8.3)
  *
  * Built strictly on top of DevKit's general-purpose s5_net cross-CPU TCP layer:
  *   - Strict Zero-Overhead when disabled (default OFF): no ICC kicks, no SHM touches,
  *     Linux s5netd stays in 0% CPU kernel read(/dev/icc2) sleep.
- *   - Self-contained RFC 4251-4254 SSH-2.0 server (NO Dropbear, NO OpenSSL):
- *       KEX      : curve25519-sha256
- *       Host Key : ssh-ed25519 (seed persisted in KV for stable fingerprint)
- *       Cipher   : chacha20-poly1305@openssh.com (AEAD)
- *       Auth     : password (default "lumixs5", optional A:\SSH.CFG override)
- *   - Commands : reboot, get_file <8.3 path>, send_file <8.3 path>, status, help
- *   - Control Center UI: L1 tab "网络SSH" (all labels use GB2312 L1 + ASCII -> 0B font bloat)
+ *   - Ultra-lean S5 Wire v2.0 plaintext framed binary protocol (companion: tools/s5_ssh_dev.py):
+ *       Transport : CLEARTEXT TCP (NO encryption! Intended ONLY for standalone camera AP
+ *                   or trusted local dev LAN — never expose to untrusted networks)
+ *       Auth      : constant-time token (default "lumixs5", optional A:\SSH.CFG override)
+ *                   with global cross-session backoff lockout on repeated failures
+ *   - Commands  : status, reboot, ls, get_file, send_file, crc32, mem_read/dump/find/snap/diff,
+ *                 patch/poke (49-redline guarded), trace_*, watch_*, call, udp_echo, bt_*, log
+ *   - Control Center UI: L1 tab "网络调试" (GB2312 L1 + ASCII -> 0B font bloat)
  */
 #include "s5_plugin_abi.h"
 #include "netssh_inc/s5_ssh_proto.h"
@@ -39,6 +40,8 @@ static int32_t   s_net_enable   = 0; /* Default OFF -> strict 0 overhead! */
 static int32_t   s_ssh_enable   = 1; /* Auto-listen when net layer enabled */
 static int32_t   s_ssh_port     = SSH_DEFAULT_PORT;
 static int32_t   s_listener_id  = -1;
+static uint8_t   s_net_held     = 0u; /* Tracks this plugin's refcount hold on s5_net */
+static uint8_t   s_srv_inited   = 0u;
 static uint8_t   s_custom_pass  = 0u;
 static char      s_cfg_pass[32];
 static SshServer s_ssh_srv;
@@ -208,10 +211,14 @@ static void netssh_apply_state(void) {
     if (!s_net_enable) {
         s5_ssh_debug_cleanup(s_api);
         netssh_stop_listener();
-        (void)s_api->net_set_enabled(0);
+        s_srv_inited = 0u; /* Reload A:\SSH.CFG cleanly on next enable */
+        if (s_net_held) {
+            s_net_held = 0u;
+            (void)s_api->net_set_enabled(0);
+        }
         return;
     }
-    if (!s_api->net_is_enabled()) {
+    if (!s_srv_inited) {
         netssh_load_cfg_pass();
         SshBackend be = {
             0, be_tcp_send, be_tcp_close,
@@ -219,7 +226,11 @@ static void netssh_apply_state(void) {
             be_on_reboot, be_log_str, be_exec_ext
         };
         ssh_server_init(&s_ssh_srv, &be, s_cfg_pass);
-        (void)s_api->net_set_enabled(1);
+        s_srv_inited = 1u;
+    }
+    if (!s_net_held) {
+        if (s_api->net_set_enabled(1) == S5_NET_OK)
+            s_net_held = 1u;
     }
     if (s_ssh_enable) {
         if (s_listener_id < 0) {
@@ -331,6 +342,10 @@ static void netssh_deinit(void) {
     s5_ssh_debug_cleanup(s_api);
     netssh_stop_listener();
     s5_ssh_bt_deinit(s_api);
+    if (s_net_held) {
+        s_net_held = 0u;
+        (void)s_api->net_set_enabled(0);
+    }
 }
 
 __attribute__((section(".text.s5_plugin_init")))
@@ -339,6 +354,8 @@ int s5_plugin_init(const S5CoreApi *api) {
         return -1;
     s_api = api;
     s_listener_id = -1;
+    s_net_held    = 0u;
+    s_srv_inited  = 0u;
     s_net_enable  = 0;
     s_ssh_enable  = 1;
     s_ssh_port    = SSH_DEFAULT_PORT;
@@ -365,7 +382,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         S5UiItemSpec it_ssh = {
             .plugin_fourcc = FOURCC_NETSSH, .item_id = 2u,
             .kind = S5_UI_TOGGLE, .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "调试服务",
+            .label = "调试服务(明文)",
             .get_val = ui_get_ssh_en, .set_val = ui_set_ssh_en,
         };
         S5UiItemSpec it_port = {

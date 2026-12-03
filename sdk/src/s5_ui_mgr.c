@@ -1620,7 +1620,7 @@ extern void s5_photo_poll_heal(void);
  *   3. Periodically self-heals 05_postboot1 & 09_postboot5 hooks even when idle. */
 static void ui_hook_heartbeat(void) {
     (void)s5_ui_drain_injected_key();
-    (void)s5_net_poll(); /* Strict 0-overhead early exit when disabled; ~100 Hz background net/BT pump when enabled */
+    int polled_net = 0;
     uint32_t hw = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
     if (hw != 0u) {
         if (!s_hw_ms_init || (hw - s_last_hb_ms) >= 50u) {
@@ -1628,6 +1628,7 @@ static void ui_hook_heartbeat(void) {
             if (g_ui_state.visible || g_ui_state.dialog_open ||
                 s_toast_msg[0] || g_ui_state.dirty || s5_ui_has_active_huds()) {
                 s5_ui_on_poll_tick(0u);
+                polled_net = 1;
             }
             if ((++s_hb_div & 7u) == 0u) {
                 (void)ui_try_install_postboot1_hooks();
@@ -1636,6 +1637,8 @@ static void ui_hook_heartbeat(void) {
             }
         }
     }
+    if (!polled_net)
+        (void)s5_net_poll(); /* Strict 0-overhead early exit when disabled; ~100 Hz net/BT pump */
     if (s_next_ui_heartbeat)
         s_next_ui_heartbeat();
 }

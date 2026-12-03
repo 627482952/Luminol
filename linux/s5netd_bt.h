@@ -28,6 +28,16 @@ typedef struct {
 } BtBridgeState;
 
 static BtBridgeState s_bt;
+static uint8_t s_rfs2_mounted = 0u;
+static uint8_t s_wmt_owned    = 0u;
+static uint8_t s_bt_mod_owned = 0u;
+
+static int bt_file_exists(const char *path) {
+    int fd = sys_open(path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    (void)sys_close(fd);
+    return 1;
+}
 
 static void bt_init_state(void) {
     k_memset(&s_bt, 0, (uint32_t)sizeof(s_bt));
@@ -41,6 +51,8 @@ static void bt_push_status(volatile uint8_t *shm) {
 static void bt_run_helper(const char *path, char *const argv[]) {
     int32_t pid = sys_fork();
     if (pid == 0) {
+        /* Defense-in-depth: never leak /dev/mem, /dev/stpbt, /proc/s5_dma, /dev/icc2 or sockets */
+        for (int fd = 3; fd < 64; ++fd) (void)sys_close(fd);
         char *envp[2];
         envp[0] = "PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/pvc/bin";
         envp[1] = 0;
@@ -48,7 +60,17 @@ static void bt_run_helper(const char *path, char *const argv[]) {
         sys_exit(127);
     } else if (pid > 0) {
         int32_t st = 0;
-        (void)sys_wait4(pid, &st, 0, 0);
+        uint32_t t0 = sys_mono_ms();
+        for (;;) {
+            int32_t r = sys_wait4(pid, &st, WNOHANG, 0);
+            if (r == pid || (r < 0 && r != -EINTR)) break;
+            if ((sys_mono_ms() - t0) >= 8000u) {
+                (void)sys_kill(pid, SIGKILL);
+                (void)sys_wait4(pid, &st, 0, 0);
+                break;
+            }
+            sys_sleep_ms(20u);
+        }
     }
 }
 
@@ -71,14 +93,14 @@ static int bt_write_hci(const uint8_t *pkt, uint32_t len) {
     return 0;
 }
 
-static void bt_send_cmd(uint16_t opcode, const uint8_t *params, uint8_t plen) {
+static int bt_send_cmd(uint16_t opcode, const uint8_t *params, uint8_t plen) {
     uint8_t pkt[260];
     pkt[0] = 0x01u; /* HCI Command H4 indicator */
     pkt[1] = (uint8_t)(opcode & 0xFFu);
     pkt[2] = (uint8_t)((opcode >> 8) & 0xFFu);
     pkt[3] = plen;
     if (plen > 0u && params) k_memcpy(pkt + 4, params, plen);
-    (void)bt_write_hci(pkt, 4u + (uint32_t)plen);
+    return bt_write_hci(pkt, 4u + (uint32_t)plen);
 }
 
 static void bt_close_dev(volatile uint8_t *shm, int notify) {
@@ -103,6 +125,29 @@ static void bt_close_dev(volatile uint8_t *shm, int notify) {
     if (notify && shm) bt_push_status(shm);
 }
 
+static void bt_ensure_rfs2(void) {
+    if (bt_file_exists("/lib/firmware/mt6630_patch_e3_0_hdr.bin")) return;
+    /* Mount rfs2 directly instead of running /etc/init.d/netstart so we NEVER
+     * spawn Panasonic's stock /usr/pvc/bin/net daemon behind RTOS's back! */
+    char *av_mnt[8] = {
+        "/bin/mount", "-t", "squashfs", "-n", "-r", "/dev/mtdblock1", "/mnt/rfs2", 0
+    };
+    bt_run_helper("/bin/mount", av_mnt);
+    sys_sleep_ms(100u);
+    if (bt_file_exists("/lib/firmware/mt6630_patch_e3_0_hdr.bin"))
+        s_rfs2_mounted = 1u;
+}
+
+static void bt_ensure_wmt_loaded(void) {
+    if (bt_file_exists("/dev/wmtWifi")) return;
+    bt_ensure_rfs2();
+    char *av_net[2] = { "/etc/init.d/netdevstart", 0 };
+    bt_run_helper("/etc/init.d/netdevstart", av_net);
+    sys_sleep_ms(300u);
+    if (bt_file_exists("/dev/wmtWifi"))
+        s_wmt_owned = 1u;
+}
+
 static void bt_open_dev(volatile uint8_t *shm, uint8_t flags) {
     if (s_bt.fd >= 0 && s_bt.st.ready) {
         bt_push_status(shm);
@@ -113,21 +158,25 @@ static void bt_open_dev(volatile uint8_t *shm, uint8_t flags) {
     s_bt.st.last_err = S5_BT_ERR_NONE;
 
     /* Exact open flags verified from libbtdrv.so @ 0x416b566c: O_RDWR | O_NOCTTY | O_NONBLOCK */
-    int fd = sys_open(BT_DEV_PATH, O_RDWR | O_NOCTTY | O_NONBLOCK, 0);
-    if (fd < 0 && (fd == -ENODEV || fd == -ENXIO)) {
+    int fd = sys_open(BT_DEV_PATH, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC, 0);
+    if (fd < 0 && (fd == -ENOENT || fd == -ENODEV || fd == -ENXIO)) {
+        int had_mod = bt_file_exists("/sys/module/mtk_stp_bt/initstate");
         char *av_mp[3] = { "/sbin/modprobe", "mtk_stp_bt", 0 };
         bt_run_helper("/sbin/modprobe", av_mp);
         sys_sleep_ms(150u);
-        fd = sys_open(BT_DEV_PATH, O_RDWR | O_NOCTTY | O_NONBLOCK, 0);
+        if (!had_mod && bt_file_exists("/sys/module/mtk_stp_bt/initstate"))
+            s_bt_mod_owned = 1u;
+        fd = sys_open(BT_DEV_PATH, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC, 0);
     }
     if (fd < 0 && (flags & S5_BT_FLAG_FORCE_WMT)) {
-        char *av_net[2] = { "/etc/init.d/netdevstart", 0 };
+        bt_ensure_wmt_loaded();
+        int had_mod = bt_file_exists("/sys/module/mtk_stp_bt/initstate");
         char *av_mp[3]  = { "/sbin/modprobe", "mtk_stp_bt", 0 };
-        bt_run_helper("/etc/init.d/netdevstart", av_net);
-        sys_sleep_ms(300u);
         bt_run_helper("/sbin/modprobe", av_mp);
         sys_sleep_ms(150u);
-        fd = sys_open(BT_DEV_PATH, O_RDWR | O_NOCTTY | O_NONBLOCK, 0);
+        if (!had_mod && bt_file_exists("/sys/module/mtk_stp_bt/initstate"))
+            s_bt_mod_owned = 1u;
+        fd = sys_open(BT_DEV_PATH, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC, 0);
     }
     if (fd < 0) {
         s_bt.st.enabled  = 0u;
@@ -145,14 +194,24 @@ static void bt_open_dev(volatile uint8_t *shm, uint8_t flags) {
     static const uint8_t EVT_MASK[8]       = { 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x3Fu };
     static const uint8_t LE_EVT_MASK[8]    = { 0x1Fu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
 
-    bt_send_cmd(0xFC79u, MTK_RADIO_6630, 6u);
+    int hci_rc = 0;
+    hci_rc |= bt_send_cmd(0xFC79u, MTK_RADIO_6630, 6u);
     sys_sleep_ms(30u);
-    bt_send_cmd(0x0C03u, 0, 0u);             /* HCI_Reset */
+    hci_rc |= bt_send_cmd(0x0C03u, 0, 0u);             /* HCI_Reset */
     sys_sleep_ms(40u);
-    bt_send_cmd(0x0C01u, EVT_MASK, 8u);      /* HCI_Set_Event_Mask */
-    bt_send_cmd(0x2001u, LE_EVT_MASK, 8u);   /* HCI_LE_Set_Event_Mask (enables LE Conn/Adv Events) */
-    bt_send_cmd(0x2002u, 0, 0u);             /* HCI_LE_Read_Buffer_Size (ACL MTU & credit count) */
-    bt_send_cmd(0x1009u, 0, 0u);             /* HCI_Read_BD_ADDR */
+    hci_rc |= bt_send_cmd(0x0C01u, EVT_MASK, 8u);      /* HCI_Set_Event_Mask */
+    hci_rc |= bt_send_cmd(0x2001u, LE_EVT_MASK, 8u);   /* HCI_LE_Set_Event_Mask (enables LE Conn/Adv Events) */
+    hci_rc |= bt_send_cmd(0x2002u, 0, 0u);             /* HCI_LE_Read_Buffer_Size (ACL MTU & credit count) */
+    hci_rc |= bt_send_cmd(0x1009u, 0, 0u);             /* HCI_Read_BD_ADDR */
+    if (hci_rc != 0) {
+        (void)sys_close(s_bt.fd);
+        s_bt.fd = -1;
+        s_bt.st.enabled  = 0u;
+        s_bt.st.ready    = 0u;
+        s_bt.st.last_err = S5_BT_ERR_INIT_HCI;
+        bt_push_status(shm);
+        return;
+    }
 
     s_bt.st.ready    = 1u;
     s_bt.st.last_err = S5_BT_ERR_NONE;
@@ -181,6 +240,10 @@ static void bt_handle_scan_cfg(volatile uint8_t *shm, const S5BtScanCfg *cfg) {
         return;
     }
 
+    if (cfg->mode > S5_BT_SCAN_MODE_DUAL) {
+        bt_push_status(shm);
+        return;
+    }
     if (cfg->mode == S5_BT_SCAN_MODE_BLE || cfg->mode == S5_BT_SCAN_MODE_DUAL) {
         uint8_t dis[2] = { 0x00u, 0x00u };
         bt_send_cmd(0x200Cu, dis, 2u);
@@ -206,65 +269,6 @@ static void bt_handle_scan_cfg(volatile uint8_t *shm, const S5BtScanCfg *cfg) {
     }
     s_bt.st.scanning  = 1u;
     s_bt.st.scan_mode = cfg->mode;
-    bt_push_status(shm);
-}
-
-static void bt_handle_adv_cfg(volatile uint8_t *shm, const S5BtAdvCfg *cfg) {
-    if (s_bt.fd < 0 || !s_bt.st.ready) {
-        bt_push_status(shm);
-        return;
-    }
-    uint8_t dis = 0x00u;
-    bt_send_cmd(0x200Au, &dis, 1u); /* Disable before updating */
-    if (!cfg->enable) {
-        s_bt.st.advertising = 0u;
-        bt_push_status(shm);
-        return;
-    }
-
-    uint16_t iv = bt_ms_to_units625(cfg->interval_ms ? cfg->interval_ms : 200u, 0x0020u, 0x4000u);
-    uint8_t ap[15];
-    k_memset(ap, 0, sizeof(ap));
-    ap[0]  = (uint8_t)(iv & 0xFFu);
-    ap[1]  = (uint8_t)(iv >> 8);
-    ap[2]  = (uint8_t)(iv & 0xFFu);
-    ap[3]  = (uint8_t)(iv >> 8);
-    ap[4]  = cfg->connectable ? 0x00u : 0x03u; /* ADV_IND or ADV_NONCONN_IND */
-    ap[13] = 0x07u;                            /* Channels 37, 38, 39 */
-    bt_send_cmd(0x2006u, ap, 15u);             /* HCI_LE_Set_Advertising_Parameters */
-
-    /* Build standard 31-byte BLE AD payload: Flags + Complete Local Name + optional Mfg Data */
-    uint8_t ad[32];
-    k_memset(ad, 0, sizeof(ad));
-    uint8_t pos = 1u;
-    ad[pos++] = 0x02u; ad[pos++] = 0x01u; ad[pos++] = 0x06u; /* LE General Disc + No BR/EDR */
-
-    uint8_t nlen = cfg->name_len;
-    if (nlen > S5_BT_ADV_NAME_MAX) nlen = S5_BT_ADV_NAME_MAX;
-    if (nlen > 0u && pos + 2u < 32u) {
-        uint8_t room = (uint8_t)(32u - pos - 2u);
-        if (nlen > room) nlen = room;
-        ad[pos++] = (uint8_t)(nlen + 1u);
-        ad[pos++] = 0x09u; /* Complete Local Name */
-        k_memcpy(ad + pos, cfg->name, nlen);
-        pos += nlen;
-    }
-    uint8_t mlen = cfg->mfg_len;
-    if (mlen > S5_BT_ADV_MFG_MAX) mlen = S5_BT_ADV_MFG_MAX;
-    if (mlen > 0u && pos + 2u < 32u) {
-        uint8_t room = (uint8_t)(32u - pos - 2u);
-        if (mlen > room) mlen = room;
-        ad[pos++] = (uint8_t)(mlen + 1u);
-        ad[pos++] = 0xFFu; /* Manufacturer Specific Data */
-        k_memcpy(ad + pos, cfg->mfg_data, mlen);
-        pos += mlen;
-    }
-    ad[0] = (uint8_t)(pos - 1u);
-    bt_send_cmd(0x2008u, ad, 32u); /* HCI_LE_Set_Advertising_Data */
-
-    uint8_t en = 0x01u;
-    bt_send_cmd(0x200Au, &en, 1u); /* HCI_LE_Set_Advertising_Enable(1) */
-    s_bt.st.advertising = 1u;
     bt_push_status(shm);
 }
 
@@ -484,12 +488,6 @@ static int bt_handle_rtos_frame(volatile uint8_t *shm, const S5NetFrameHdr *fh, 
         S5BtScanCfg cfg;
         k_memcpy(&cfg, payload, sizeof(cfg));
         bt_handle_scan_cfg(shm, &cfg);
-        return 1;
-    }
-    if (fh->type == S5_NET_MSG_BT_ADV_CFG && fh->len >= sizeof(S5BtAdvCfg)) {
-        S5BtAdvCfg cfg;
-        k_memcpy(&cfg, payload, sizeof(cfg));
-        bt_handle_adv_cfg(shm, &cfg);
         return 1;
     }
     if (fh->type == S5_NET_MSG_BT_ADV_RAW && fh->len >= sizeof(S5BtAdvRawCfg)) {

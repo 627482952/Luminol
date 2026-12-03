@@ -63,12 +63,13 @@ typedef struct {
     uint8_t    authed;
     uint8_t    cmd_mode;
     uint8_t    file_open_flag;
-    uint8_t    auth_fails;
     uint8_t    pending_eof;
+    uint8_t    pending_exit_valid;
     uint8_t    pad[2];
 
     int32_t    conn_id;
     uint32_t   idle_ticks;
+    uint32_t   pending_exit_code;
 
     uint8_t    rx_buf[S5_WIRE_RX_BUF_CAP];
     uint32_t   rx_len;
@@ -91,6 +92,8 @@ typedef struct SshServer {
     SshSession sess;
     uint32_t   total_sessions;
     uint32_t   cmd_count;
+    uint32_t   auth_fails;
+    uint32_t   auth_lockout_ticks;
 } SshServer;
 
 /* ========================= TINY HELPERS (ZERO-LIBC) ====================== */
@@ -181,6 +184,9 @@ static void ssh_abort_session(SshServer *srv) {
     SshSession *s = &srv->sess;
     if (!s->active) return;
     int32_t cid = s->conn_id;
+    /* Never trigger deferred reboot on forced abort / disable / plugin unload */
+    s->cmd_mode = SSH_CMD_NONE;
+    s->pending_exit_valid = 0u;
     srv->backend.tcp_close(srv->backend.ctx, cid);
     ssh_server_on_close(srv, cid);
 }
@@ -235,7 +241,12 @@ static void ssh_finish_channel(SshServer *srv, uint32_t exit_code) {
     s->mem_ptr = 0;
     uint8_t eb[4];
     ssh_wr32le(eb, exit_code);
-    (void)wire_send_frame(srv, S5_FRM_EXIT, eb, 4u);
+    if (wire_send_frame(srv, S5_FRM_EXIT, eb, 4u) == -3) {
+        s->pending_exit_valid = 1u;
+        s->pending_exit_code  = exit_code;
+    } else {
+        s->pending_exit_valid = 0u;
+    }
 }
 
 static inline void ssh_start_mem_stream(SshServer *srv, const volatile uint8_t *ptr, uint32_t len) {
@@ -349,8 +360,18 @@ static void ssh_exec_command(SshServer *srv, const char *cmdline) {
 
 /* Pump up to 12 x 4,088 B (~49 KiB) per tick with clean TX backpressure retry */
 static void ssh_server_tick(SshServer *srv) {
+    if (srv->auth_lockout_ticks > 0u) srv->auth_lockout_ticks--;
     SshSession *s = &srv->sess;
     if (!s->active) return;
+
+    if (s->pending_exit_valid) {
+        uint8_t eb[4];
+        ssh_wr32le(eb, s->pending_exit_code);
+        int erc = wire_send_frame(srv, S5_FRM_EXIT, eb, 4u);
+        if (erc == -3) return;
+        s->pending_exit_valid = 0u;
+        if (erc != 0) return;
+    }
 
     s->idle_ticks++;
     uint32_t limit = s->authed ? S5_WIRE_IDLE_TIMEOUT : S5_WIRE_AUTH_TIMEOUT;
@@ -455,6 +476,12 @@ static void wire_handle_frame(SshServer *srv, uint8_t type, const uint8_t *pay, 
     SshSession *s = &srv->sess;
 
     if (type == S5_FRM_AUTH) {
+        if (srv->auth_lockout_ticks > 0u) {
+            const char *m = "ERR auth locked out, retry later\n";
+            (void)wire_send_frame(srv, S5_FRM_ERR, m, ssh_strlen(m));
+            ssh_abort_session(srv);
+            return;
+        }
         uint32_t exp_len = ssh_strlen(srv->password);
         uint8_t pad_in[32], pad_exp[32];
         ssh_memset(pad_in, 0u, sizeof(pad_in));
@@ -467,13 +494,19 @@ static void wire_handle_frame(SshServer *srv, uint8_t type, const uint8_t *pay, 
         ssh_memset(pad_exp, 0u, sizeof(pad_exp));
         if (ok) {
             s->authed = 1u;
+            srv->auth_fails = 0u;
+            srv->auth_lockout_ticks = 0u;
             (void)wire_send_frame(srv, S5_FRM_AUTH, 0, 0u);
             if (srv->backend.log_str) srv->backend.log_str(srv->backend.ctx, "[net] auth ok\n");
         } else {
-            s->auth_fails++;
+            srv->auth_fails++;
             const char *m = "ERR bad token\n";
             (void)wire_send_frame(srv, S5_FRM_ERR, m, ssh_strlen(m));
-            if (s->auth_fails >= S5_WIRE_MAX_FAILS) ssh_abort_session(srv);
+            if (srv->auth_fails >= S5_WIRE_MAX_FAILS) {
+                /* Global cross-session lockout: 30s after 5 fails, 120s after 10+ fails */
+                srv->auth_lockout_ticks = (srv->auth_fails >= (S5_WIRE_MAX_FAILS * 2u)) ? 6000u : 1500u;
+                ssh_abort_session(srv);
+            }
         }
         return;
     }
@@ -486,10 +519,14 @@ static void wire_handle_frame(SshServer *srv, uint8_t type, const uint8_t *pay, 
     }
 
     if (type == S5_FRM_EXEC) {
-        char cbuf[192];
-        uint32_t n = (len < sizeof(cbuf) - 1u) ? len : (uint32_t)(sizeof(cbuf) - 1u);
-        ssh_memcpy(cbuf, pay, n);
-        cbuf[n] = '\0';
+        char cbuf[256];
+        if (len >= sizeof(cbuf)) {
+            ssh_send_chan_str(srv, "ERR command too long\n", 1);
+            ssh_finish_channel(srv, 1u);
+            return;
+        }
+        ssh_memcpy(cbuf, pay, len);
+        cbuf[len] = '\0';
         ssh_exec_command(srv, cbuf);
         ssh_server_tick(srv);
     } else if (type == S5_FRM_DATA && s->cmd_mode == SSH_CMD_SEND_FILE && s->file_open_flag) {

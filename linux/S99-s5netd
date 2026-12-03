@@ -1,13 +1,13 @@
 #!/bin/sh
-# LumiMod DC-S5 Network Bridge (zero CPU/RAM/socket overhead until explicitly enabled by RTOS)
+# Luminol DC-S5 Network Bridge (zero CPU/RAM/socket overhead until explicitly enabled by RTOS)
 case "$1" in
   start)
-    if [ -x /usr/pvc/bin/s5netd ]; then
+    if [ -x /usr/pvc/bin/s5netd ] && ! pgrep -x s5netd >/dev/null 2>&1; then
       /usr/pvc/bin/s5netd >/dev/null 2>&1 &
     fi
     ;;
   stop)
-    pkill s5netd 2>/dev/null || true
+    pkill -x s5netd 2>/dev/null || true
     ;;
   *)
     ;;

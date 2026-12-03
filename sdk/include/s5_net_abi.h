@@ -9,7 +9,7 @@
  * Bridges CPU0~2 RTOS (S5_DK.BIN + .s5p plugins) and CPU3 ARM Linux 3.18.18
  * (MT6630 Wi-Fi + TCP/IP stack) via:
  *   - Control doorbell : Unused Panasonic ICC Channel 2 (0xC002 <-> /dev/icc2, SGI14)
- *   - High-speed data  : 128 KiB uncached shared-memory dual ring @ 0x87A00000
+ *   - High-speed data  : 384 KiB shared-memory dual ring + ZC pools @ 0x87A00000
  *                        (07_postboot3 tail cave: 0B NAND patch, 0B from S5_DK.BIN)
  *
  * Strict Zero-Overhead Guarantee when disabled:
@@ -171,10 +171,13 @@ typedef struct {
 #define S5_NET_WIFI_MODE_STOP     0u
 #define S5_NET_WIFI_MODE_AP       1u
 
+/* S5NetWifiCtrlReq.flags */
+#define S5_NET_WIFI_F_WPA2_ONLY   (1u << 0) /* Force stock WPA2-PSK instead of auto WPA3-SAE */
+
 typedef struct {
     uint8_t  mode;          /* S5_NET_WIFI_MODE_* */
-    uint8_t  channel;       /* 1..11 (2.4GHz; 0 = default ch 6) */
-    uint16_t flags;         /* reserved, 0 */
+    uint8_t  channel;       /* 1..11 (2.4GHz; 0=ch6) or 36/40/44/48/149/153/157/161 (5GHz) */
+    uint16_t flags;         /* S5_NET_WIFI_F_* (0 = auto WPA3-SAE if installed, else WPA2) */
     uint32_t ipv4_be;       /* AP IPv4 in network byte order (0 = 192.168.54.1) */
     char     ssid[32];      /* NUL-terminated ASCII SSID (1..31 chars) */
     char     psk[64];       /* NUL-terminated WPA2-PSK (8..63 chars; empty = open) */

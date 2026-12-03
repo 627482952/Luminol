@@ -67,13 +67,15 @@ static int cmd_next_tok(const char **pp, char *dst, uint32_t cap) {
         return 0;
     }
     uint32_t n = 0u;
+    int overflow = 0;
     while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
         if (n + 1u < cap) dst[n++] = *p;
+        else overflow = 1;
         p++;
     }
     if (cap > 0u) dst[n] = '\0';
     *pp = p;
-    return 1;
+    return overflow ? 0 : 1;
 }
 
 static int cmd_streq(const char *a, const char *b) {
@@ -179,7 +181,7 @@ static int cmd_mem_is_readable(uint32_t addr, uint32_t len) {
     if (addr >= 0x00001000u && end <= 0x40000000u) return 1; /* Bank 0 Cached DRAM */
     if (addr >= 0x70028000u && end <= 0x7002C000u) return 1; /* 16 KiB Low-Power SRAM */
     if (addr >= 0x80001000u && end <= 0xC0000000u) return 1; /* Bank 0 Uncached High-VA DRAM */
-    if (addr >= 0xC0000000u && end >= addr)        return 1; /* Bank 1 Uncached DRAM */
+    if (addr >= 0xC0000000u && end <= 0xFFFE0000u) return 1; /* Bank 1 Uncached DRAM */
     return 0;
 }
 
@@ -297,8 +299,7 @@ static void cmd_handle_help(SshServer *srv, int from_shell) {
         "  bt_on [wmt] / bt_off / bt_status - Power on/off /dev/stpbt & inspect BD_ADDR\n"
         "  bt_scan <start|stop|list|clear> [ble|classic|dual] - BLE/Classic discovery\n"
         "  bt_adv <start [name]|stop>   - Broadcast custom BLE advertising packet\n"
-        "  bt_hci <hex> / bt_hci_log    - Send raw HCI H4 cmd & view raw HCI events\n"
-        "  exit                         - Close interactive shell\n", 0);
+        "  bt_hci <hex> / bt_hci_log    - Send raw HCI H4 cmd & view raw HCI events\n", 0);
     cmd_finish(srv, from_shell, 0u);
 }
 
@@ -691,7 +692,7 @@ static void cmd_apply_patch_bytes(const S5CoreApi *api, SshServer *srv,
 
 __attribute__((noinline))
 static void cmd_handle_patch(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
-    char t_addr[24], t_hex[140], t_flag[16];
+    char t_addr[24], t_hex[200], t_flag[16];
     const char *ap = arg;
     uint32_t addr = 0u, blen = 0u;
     uint8_t bytes[SSH_PATCH_MAX_BYTES];

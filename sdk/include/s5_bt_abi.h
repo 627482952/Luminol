@@ -6,7 +6,7 @@
 /* ============================================================================
  * Lumix DC-S5 (MC801 V2.9) First-Class Cross-CPU Bluetooth Layer ABI (s5_bt)
  *
- * Rides transparently over the existing s5_net 128 KiB uncached shared-memory
+ * Rides transparently over the existing s5_net 384 KiB shared-memory
  * dual ring (@ 0x87A00000) + ICC Ch2 (/dev/icc2) bridge to CPU3 Linux s5netd,
  * which directly drives MediaTek MT6630 Bluetooth 4.2 (BR/EDR + BLE) via
  * `/dev/stpbt` (mtk_stp_bt.ko, standard HCI H4 packets).
@@ -46,8 +46,8 @@
 #define S5_NET_MSG_BT_CTRL        0x0020u /* payload: S5BtCtrlReq */
 #define S5_NET_MSG_BT_HCI_TX      0x0021u /* payload: raw H4 packet (1..S5_BT_MAX_HCI_PKT) */
 #define S5_NET_MSG_BT_SCAN_CFG    0x0022u /* payload: S5BtScanCfg */
-#define S5_NET_MSG_BT_ADV_CFG     0x0023u /* payload: S5BtAdvCfg */
-#define S5_NET_MSG_BT_ADV_RAW     0x0024u /* payload: S5BtAdvRawCfg (connectable ADV_IND + ScanRsp) */
+/* 0x0023u reserved (superseded by S5_NET_MSG_BT_ADV_RAW) */
+#define S5_NET_MSG_BT_ADV_RAW     0x0024u /* payload: S5BtAdvRawCfg (ADV_IND / NONCONN + ScanRsp) */
 
 /* Ring message types (Linux -> RTOS) */
 #define S5_NET_MSG_BT_STATUS      0x8020u /* payload: S5BtStatus */
@@ -69,16 +69,6 @@ typedef struct {
     uint16_t interval_ms; /* e.g. 60 ms (clamped to valid BLE range) */
     uint16_t window_ms;   /* e.g. 30 ms */
 } S5BtScanCfg;
-
-typedef struct {
-    uint8_t  enable;                      /* 1 = start BLE advertising, 0 = stop */
-    uint8_t  connectable;                 /* 0 = ADV_SCAN_IND/NONCONN, 1 = ADV_IND */
-    uint16_t interval_ms;                 /* e.g. 200 ms */
-    uint8_t  name_len;                    /* 0..S5_BT_ADV_NAME_MAX */
-    uint8_t  mfg_len;                     /* 0..S5_BT_ADV_MFG_MAX */
-    char     name[S5_BT_ADV_NAME_MAX];    /* Complete Local Name (AD Type 0x09) */
-    uint8_t  mfg_data[S5_BT_ADV_MFG_MAX]; /* Manufacturer Specific Data (AD Type 0xFF) */
-} S5BtAdvCfg;
 
 typedef struct {
     uint8_t  enable;                      /* 1 = start BLE advertising, 0 = stop */

@@ -2,16 +2,18 @@
 """Build & Strictly Verify S5___V29_DEVKIT_NET.bin ([3]program + [30]rootfs1 s5netd bridge).
 
 Zero-bloat, zero-overhead-when-disabled CPU3 Linux bridge packaging pipeline:
-  1. Compiles `linux/s5netd.c` via arm-none-eabi-gcc (zero-glibc static ARMv7 ELF, ~9 KB,
-     matching Panasonic's exact e_flags=0x5000200 soft-float EABI5).
+  1. Compiles `linux/s5netd.c` (zero-glibc static ARMv7 ELF, e_flags=0x5000200) and
+     `linux/s5_sae.c` (Linux 3.18.18 WPA3-SAE + 5 GHz VHT80 + /proc/s5_dma LKM).
   2. Unpacks `[30] rootfs1` (3,145,728 B LZO SquashFS 4.0) from `out/S5___V29_DEVKIT_BASE.bin`.
-  3. Uses WSL root `unsquashfs` + `mksquashfs -comp lzo -b 131072 -noI -no-xattrs` to preserve
+  3. Uses root `unsquashfs` + `mksquashfs -comp lzo -b 131072 -noI -no-xattrs` to preserve
      100% of original `/dev/*` character/block nodes, symlinks, and permissions while adding ONLY:
-       - /usr/pvc/bin/s5netd      (0755 root:root, ~9 KB)
-       - /etc/init.d/S99-s5netd   (0755 root:root, ~220 B)
+       - /usr/pvc/bin/s5netd      (0755 root:root)
+       - /etc/init.d/S99-s5netd   (0755 root:root)
+       - /usr/pvc/bin/hostapd_sae (0755 root:root, static soft-float hostapd-2.11 SAE)
+       - /usr/pvc/bin/s5_sae.ko   (0644 root:root, companion WPA3-SAE/VHT80/DMA LKM)
   4. Audits `unsquashfs -ll` diff between stock & modified rootfs1:
        - Asserts 0 deleted/corrupted `/dev/*` nodes, symlinks, or existing files
-       - Asserts EXACTLY +2 new files added
+       - Asserts EXACTLY +4 new files added
        - Asserts SquashFS size < 3,145,728 - 4096 B, padded with 0xFF to exact 3,145,728 B
   5. Packs `out/S5___V29_DEVKIT_NET.bin` via `pack_from_safe_updater.mjs --rootfs1` which
      mandatorily passes `safe-updater/tools/verify_s5_v29_flash_safety.mjs --strict --allow-partition rootfs1`.
@@ -21,7 +23,7 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
+import shlex
 import struct
 import subprocess
 import sys
@@ -74,6 +76,44 @@ def compile_s5netd(arm_bin: Path | None, out_elf: Path) -> bytes:
     return raw
 
 
+def compile_s5_sae_ko(arm_bin: Path | None, out_ko: Path) -> bytes:
+    gcc = resolve_arm_tool(arm_bin, "arm-none-eabi-gcc")
+    nm = resolve_arm_tool(arm_bin, "arm-none-eabi-nm")
+    src = DEVKIT_ROOT / "linux" / "s5_sae.c"
+    cmd = [
+        gcc,
+        "-march=armv7-a", "-marm", "-mfloat-abi=soft",
+        "-fno-pic", "-fno-stack-protector", "-fno-common",
+        "-ffreestanding", "-mword-relocations",
+        "-Os", "-Wall", "-Wextra", "-Werror",
+        "-c", str(src), "-o", str(out_ko),
+    ]
+    subprocess.run(cmd, check=True)
+    raw = out_ko.read_bytes()
+    assert raw[:4] == b"\x7fELF", "s5_sae.ko not an ELF!"
+    assert b"vermagic=3.18.18 SMP mod_unload ARMv7 \x00" in raw, "s5_sae.ko missing exact Linux 3.18.18 vermagic!"
+    assert b"license=GPL\x00" in raw, "s5_sae.ko missing license=GPL!"
+    undef = sorted(
+        line.split()[-1]
+        for line in subprocess.check_output([nm, "-u", str(out_ko)], text=True).splitlines()
+        if line.strip()
+    )
+    assert undef == ["kallsyms_lookup_name", "printk"], f"Unexpected s5_sae.ko imports: {undef}"
+    print(f"[PASS] Compiled Linux 3.18.18 WPA3-SAE companion module s5_sae.ko: {len(raw)} B (imports={undef})")
+    return raw
+
+
+def verify_hostapd_sae(bin_path: Path) -> None:
+    assert bin_path.is_file(), f"Missing prebuilt static hostapd_sae at {bin_path}"
+    raw = bin_path.read_bytes()
+    assert raw[:4] == b"\x7fELF", "hostapd_sae not an ELF!"
+    e_type = struct.unpack_from("<H", raw, 16)[0]
+    e_flags = struct.unpack_from("<I", raw, 36)[0]
+    assert e_type == 2, f"hostapd_sae must be static ET_EXEC (got e_type={e_type})"
+    assert e_flags == 0x05000200, f"Unexpected hostapd_sae e_flags=0x{e_flags:08X} (expected 0x05000200)"
+    print(f"[PASS] Verified static soft-float ARMv7 hostapd_sae: {len(raw):,} B (e_flags=0x{e_flags:08X})")
+
+
 def parse_unsquashfs_ll(txt: str) -> dict[str, str]:
     """Map path -> 'mode owner type/dev/link' (ignoring mtime & file size for dirs)."""
     out: dict[str, str] = {}
@@ -97,46 +137,64 @@ def parse_unsquashfs_ll(txt: str) -> dict[str, str]:
     return out
 
 
-def repack_rootfs1_wsl(stock_rfs1: Path, s5netd_bin: Path, init_script: Path, out_rfs1: Path, distro: str) -> None:
-    wsl_in   = win_to_wsl_path(stock_rfs1)
-    wsl_bin  = win_to_wsl_path(s5netd_bin)
-    wsl_init = win_to_wsl_path(init_script)
-    wsl_out  = win_to_wsl_path(out_rfs1)
+def repack_rootfs1_wsl(
+    stock_rfs1: Path,
+    s5netd_bin: Path,
+    init_script: Path,
+    hostapd_sae_bin: Path,
+    s5_sae_ko: Path,
+    out_rfs1: Path,
+    distro: str,
+) -> None:
+    q_in   = shlex.quote(win_to_wsl_path(stock_rfs1))
+    q_bin  = shlex.quote(win_to_wsl_path(s5netd_bin))
+    q_init = shlex.quote(win_to_wsl_path(init_script))
+    q_hapd = shlex.quote(win_to_wsl_path(hostapd_sae_bin))
+    q_ko   = shlex.quote(win_to_wsl_path(s5_sae_ko))
+    q_out  = shlex.quote(win_to_wsl_path(out_rfs1))
 
-    script = f"""set -euo pipefail
+    with tempfile.TemporaryDirectory(prefix="s5-rfs1-audit-") as ad:
+        before_p = Path(ad) / "before.txt"
+        after_p  = Path(ad) / "after.txt"
+        q_bef    = shlex.quote(win_to_wsl_path(before_p))
+        q_aft    = shlex.quote(win_to_wsl_path(after_p))
+
+        script = f"""set -euo pipefail
 WORK=$(mktemp -d /tmp/s5-rfs1-XXXXXX)
 case "$WORK" in /tmp/s5-rfs1-*) ;; *) echo "BAD WORK=$WORK" >&2; exit 99 ;; esac
 trap 'rm -rf "$WORK"' EXIT
-unsquashfs -ll "{wsl_in}" > "$WORK/before.txt"
-unsquashfs -d "$WORK/root" "{wsl_in}" >/dev/null
-install -m 0755 -o 0 -g 0 "{wsl_bin}" "$WORK/root/usr/pvc/bin/s5netd"
-tr -d '\\r' < "{wsl_init}" > "$WORK/root/etc/init.d/S99-s5netd"
+unsquashfs -ll {q_in} > "$WORK/before.txt"
+unsquashfs -d "$WORK/root" {q_in} >/dev/null
+install -m 0755 -o 0 -g 0 {q_bin} "$WORK/root/usr/pvc/bin/s5netd"
+install -m 0755 -o 0 -g 0 {q_hapd} "$WORK/root/usr/pvc/bin/hostapd_sae"
+install -m 0644 -o 0 -g 0 {q_ko} "$WORK/root/usr/pvc/bin/s5_sae.ko"
+tr -d '\\r' < {q_init} > "$WORK/root/etc/init.d/S99-s5netd"
 chown 0:0 "$WORK/root/etc/init.d/S99-s5netd"
 chmod 0755 "$WORK/root/etc/init.d/S99-s5netd"
 mksquashfs "$WORK/root" "$WORK/new.sqfs" -comp lzo -b 131072 -noI -no-xattrs -noappend >/dev/null
 unsquashfs -ll "$WORK/new.sqfs" > "$WORK/after.txt"
-cp "$WORK/new.sqfs" "{wsl_out}"
-cp "$WORK/before.txt" "{wsl_out}.before.txt"
-cp "$WORK/after.txt" "{wsl_out}.after.txt"
+cp "$WORK/new.sqfs" {q_out}
+cp "$WORK/before.txt" {q_bef}
+cp "$WORK/after.txt" {q_aft}
 """
-    if os.name == "nt":
-        subprocess.run(["wsl", "-d", distro, "-u", "root", "--", "bash", "-s"], input=script.encode("utf-8"), check=True)
-    else:
-        if os.geteuid() == 0:
-            subprocess.run(["bash", "-s"], input=script.encode("utf-8"), check=True)
+        if os.name == "nt":
+            subprocess.run(["wsl", "-d", distro, "-u", "root", "--", "bash", "-s"], input=script.encode("utf-8"), check=True)
         else:
-            uid, gid = os.getuid(), os.getgid()
-            script_sudo = script + f'chown {uid}:{gid} "{wsl_out}" "{wsl_out}.before.txt" "{wsl_out}.after.txt"\n'
-            subprocess.run(["sudo", "bash", "-s"], input=script_sudo.encode("utf-8"), check=True)
+            if os.geteuid() == 0:
+                subprocess.run(["bash", "-s"], input=script.encode("utf-8"), check=True)
+            else:
+                uid, gid = os.getuid(), os.getgid()
+                script_sudo = script + f"chown {uid}:{gid} {q_out} {q_bef} {q_aft}\n"
+                subprocess.run(["sudo", "bash", "-s"], input=script_sudo.encode("utf-8"), check=True)
 
-    raw_sqfs = out_rfs1.read_bytes()
-    assert raw_sqfs[:4] == b"hsqs", "Repacked rootfs1 missing SquashFS 'hsqs' magic!"
-    assert len(raw_sqfs) <= ROOTFS1_EXACT_SIZE - 4096, (
-        f"Repacked rootfs1 too large: {len(raw_sqfs)} > {ROOTFS1_EXACT_SIZE - 4096}"
-    )
+        raw_sqfs = out_rfs1.read_bytes()
+        assert raw_sqfs[:4] == b"hsqs", "Repacked rootfs1 missing SquashFS 'hsqs' magic!"
+        assert len(raw_sqfs) <= ROOTFS1_EXACT_SIZE - 4096, (
+            f"Repacked rootfs1 too large: {len(raw_sqfs)} > {ROOTFS1_EXACT_SIZE - 4096}"
+        )
 
-    before_map = parse_unsquashfs_ll(Path(str(out_rfs1) + ".before.txt").read_text(encoding="utf-8", errors="replace"))
-    after_map  = parse_unsquashfs_ll(Path(str(out_rfs1) + ".after.txt").read_text(encoding="utf-8", errors="replace"))
+        before_map = parse_unsquashfs_ll(before_p.read_text(encoding="utf-8", errors="replace"))
+        after_map  = parse_unsquashfs_ll(after_p.read_text(encoding="utf-8", errors="replace"))
 
     missing = sorted(set(before_map) - set(after_map))
     added   = sorted(set(after_map) - set(before_map))
@@ -144,7 +202,12 @@ cp "$WORK/after.txt" "{wsl_out}.after.txt"
 
     assert not missing, f"ABORT: Repacked rootfs1 lost entries: {missing[:10]}"
     assert not changed, f"ABORT: Repacked rootfs1 mutated existing entries (e.g. /dev nodes!): {changed[:10]}"
-    expected_added = ["squashfs-root/etc/init.d/S99-s5netd", "squashfs-root/usr/pvc/bin/s5netd"]
+    expected_added = [
+        "squashfs-root/etc/init.d/S99-s5netd",
+        "squashfs-root/usr/pvc/bin/hostapd_sae",
+        "squashfs-root/usr/pvc/bin/s5_sae.ko",
+        "squashfs-root/usr/pvc/bin/s5netd",
+    ]
     assert added == expected_added, f"ABORT: Unexpected added entries: {added}"
 
     # Verify critical device nodes preserved verbatim
@@ -156,12 +219,12 @@ cp "$WORK/after.txt" "{wsl_out}.after.txt"
     out_rfs1.write_bytes(padded)
     print(
         f"[PASS] Repacked 30_rootfs1.bin (LZO SquashFS 4.0): used={len(raw_sqfs):,}/{ROOTFS1_EXACT_SIZE:,} B "
-        f"(free={ROOTFS1_EXACT_SIZE - len(raw_sqfs):,} B), +2 files verified, 0 existing entries/dev nodes altered!"
+        f"(free={ROOTFS1_EXACT_SIZE - len(raw_sqfs):,} B), +4 files verified, 0 existing entries/dev nodes altered!"
     )
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Build Safe-Updater-verified S5___V29_DEVKIT_NET.bin with s5netd")
+    ap = argparse.ArgumentParser(description="Build Safe-Updater-verified S5___V29_DEVKIT_NET.bin with s5netd + WPA3-SAE")
     ap.add_argument("--base", type=Path, default=DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_BASE.bin")
     ap.add_argument("--out", type=Path, default=DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_NET.bin")
     ap.add_argument("--arm-bin", type=Path, default=find_default_arm_bin())
@@ -172,7 +235,12 @@ def main() -> None:
     build_dir = DEVKIT_ROOT / "build"
     build_dir.mkdir(parents=True, exist_ok=True)
     s5netd_elf = build_dir / "s5netd"
+    s5_sae_ko  = build_dir / "s5_sae.ko"
+    hostapd_sae = DEVKIT_ROOT / "linux" / "prebuilt" / "hostapd_sae"
+
     compile_s5netd(args.arm_bin, s5netd_elf)
+    compile_s5_sae_ko(args.arm_bin, s5_sae_ko)
+    verify_hostapd_sae(hostapd_sae)
 
     with tempfile.TemporaryDirectory(prefix="s5-net-fw-") as td:
         td_path = Path(td)
@@ -184,7 +252,8 @@ def main() -> None:
         stock_rfs1 = unpacked / "30_rootfs1.bin"
         new_rfs1 = build_dir / "30_rootfs1_net.bin"
         repack_rootfs1_wsl(
-            stock_rfs1, s5netd_elf, DEVKIT_ROOT / "linux" / "S99-s5netd", new_rfs1, args.wsl_distro
+            stock_rfs1, s5netd_elf, DEVKIT_ROOT / "linux" / "S99-s5netd",
+            hostapd_sae, s5_sae_ko, new_rfs1, args.wsl_distro,
         )
 
         subprocess.run([

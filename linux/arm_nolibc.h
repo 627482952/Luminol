@@ -22,13 +22,16 @@
 #define __NR_unlink       10
 #define __NR_execve       11
 #define __NR_kill         37
+#define __NR_mkdir        39
 #define __NR_ioctl        54
 #define __NR_munmap       91
 #define __NR_wait4        114
 #define __NR_nanosleep    162
 #define __NR_poll         168
+#define __NR_rt_sigaction 174
 #define __NR_mmap2        192
 #define __NR_fcntl64      221
+#define __NR_clock_gettime 263
 #define __NR_socket       281
 #define __NR_bind         282
 #define __NR_connect      283
@@ -49,24 +52,33 @@
 #define O_NOCTTY          0x100
 #define O_TRUNC           0x200
 #define O_NONBLOCK        0x800
+#define O_CLOEXEC         0x80000
 #define O_SYNC            0x101000
+#define SIGKILL           9
 #define SIGTERM           15
+#define WNOHANG           1
 
+#define F_SETFD           2
 #define F_GETFL           3
 #define F_SETFL           4
+#define FD_CLOEXEC        1
 
 #define PROT_READ         1
 #define PROT_WRITE        2
 #define MAP_SHARED        1
+#define MAP_PRIVATE       2
+#define MAP_ANONYMOUS     0x20
 #define MAP_FAILED        ((void *)-1)
 
 #define AF_INET           2
 #define SOCK_STREAM       1
 #define SOCK_DGRAM        2
+#define SOCK_CLOEXEC      0x80000
 #define SOL_SOCKET        1
 #define SO_REUSEADDR      2
 #define SO_ERROR          4
 #define SO_BROADCAST      6
+#define SO_SNDBUF         7
 #define IPPROTO_TCP       6
 #define TCP_NODELAY       1
 #define MSG_DONTWAIT      0x0040
@@ -77,6 +89,7 @@
 #define POLLERR           0x0008
 #define POLLHUP           0x0010
 
+#define ENOENT            2
 #define EAGAIN            11
 #define EINTR             4
 #define ENXIO             6
@@ -87,7 +100,6 @@
 #define SIOCGIFADDR       0x8915
 #define SIOCGIFFLAGS      0x8913
 #define IFF_UP            0x0001
-#define IFF_RUNNING       0x0040
 
 struct linux_pollfd {
     int   fd;
@@ -169,7 +181,7 @@ static inline int32_t sys6(int nr, int32_t a1, int32_t a2, int32_t a3, int32_t a
     return r0;
 }
 
-static inline void sys_exit(int code) { (void)sys1(__NR_exit, code); for (;;) {} }
+static inline __attribute__((noreturn)) void sys_exit(int code) { (void)sys1(__NR_exit, code); for (;;) {} }
 static inline int32_t sys_fork(void) { return sys1(__NR_fork, 0); }
 static inline int32_t sys_execve(const char *path, char *const argv[], char *const envp[]) {
     return sys3(__NR_execve, (int32_t)(uintptr_t)path, (int32_t)(uintptr_t)argv, (int32_t)(uintptr_t)envp);
@@ -180,6 +192,7 @@ static inline int32_t sys_wait4(int32_t pid, int32_t *status, int32_t opts, void
 static inline int32_t sys_open(const char *path, int flags, int mode) { return sys3(__NR_open, (int32_t)(uintptr_t)path, flags, mode); }
 static inline int32_t sys_close(int fd) { return sys1(__NR_close, fd); }
 static inline int32_t sys_unlink(const char *path) { return sys1(__NR_unlink, (int32_t)(uintptr_t)path); }
+static inline int32_t sys_mkdir(const char *path, int mode) { return sys2(__NR_mkdir, (int32_t)(uintptr_t)path, mode); }
 static inline int32_t sys_kill(int32_t pid, int sig) { return sys2(__NR_kill, pid, sig); }
 static inline int32_t sys_read(int fd, void *buf, uint32_t n) { return sys3(__NR_read, fd, (int32_t)(uintptr_t)buf, (int32_t)n); }
 static inline int32_t sys_write(int fd, const void *buf, uint32_t n) { return sys3(__NR_write, fd, (int32_t)(uintptr_t)buf, (int32_t)n); }
@@ -189,6 +202,11 @@ static inline int32_t sys_poll(struct linux_pollfd *fds, uint32_t nfds, int time
 static inline int32_t sys_munmap(void *addr, uint32_t len) { return sys2(__NR_munmap, (int32_t)(uintptr_t)addr, (int32_t)len); }
 static inline void *sys_mmap_phys(uint32_t len, int prot, int flags, int fd, uint32_t phys_addr) {
     int32_t r = sys6(__NR_mmap2, 0, (int32_t)len, prot, flags, fd, (int32_t)(phys_addr >> 12));
+    if (r < 0 && r > -4096) return MAP_FAILED;
+    return (void *)(uintptr_t)(uint32_t)r;
+}
+static inline void *sys_mmap_anon(uint32_t len) {
+    int32_t r = sys6(__NR_mmap2, 0, (int32_t)len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (r < 0 && r > -4096) return MAP_FAILED;
     return (void *)(uintptr_t)(uint32_t)r;
 }
@@ -205,7 +223,16 @@ static inline int32_t sys_getsockopt(int fd, int lvl, int opt, void *val, uint32
     return sys5(__NR_getsockopt, fd, lvl, opt, (int32_t)(uintptr_t)val, (int32_t)(uintptr_t)len);
 }
 static inline int32_t sys_send(int fd, const void *buf, uint32_t n, int flags) {
-    return sys5(__NR_send, fd, (int32_t)(uintptr_t)buf, (int32_t)n, flags, 0);
+    return sys4(__NR_send, fd, (int32_t)(uintptr_t)buf, (int32_t)n, flags);
+}
+struct linux_sigaction {
+    void     (*sa_handler)(int);
+    uint32_t sa_flags;
+    void     (*sa_restorer)(void);
+    uint32_t sa_mask[2];
+};
+static inline int32_t sys_rt_sigaction(int sig, const struct linux_sigaction *act) {
+    return sys4(__NR_rt_sigaction, sig, (int32_t)(uintptr_t)act, 0, 8);
 }
 static inline int32_t sys_sendto(int fd, const void *buf, uint32_t n, int flags,
                                  const void *dest_addr, uint32_t addrlen) {
@@ -222,6 +249,12 @@ static inline void sys_sleep_ms(uint32_t ms) {
     ts.tv_sec  = (int32_t)(ms / 1000u);
     ts.tv_nsec = (int32_t)((ms % 1000u) * 1000000u);
     (void)sys2(__NR_nanosleep, (int32_t)(uintptr_t)&ts, 0);
+}
+static inline uint32_t sys_mono_ms(void) {
+    struct linux_timespec ts;
+    ts.tv_sec = 0; ts.tv_nsec = 0;
+    (void)sys2(__NR_clock_gettime, 1 /* CLOCK_MONOTONIC */, (int32_t)(uintptr_t)&ts);
+    return (uint32_t)ts.tv_sec * 1000u + (uint32_t)(ts.tv_nsec / 1000000);
 }
 
 static inline uint16_t htons16(uint16_t v) { return (uint16_t)((v << 8) | (v >> 8)); }

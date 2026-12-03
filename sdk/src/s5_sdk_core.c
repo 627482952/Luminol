@@ -397,6 +397,10 @@ int s5_file_validate_83(const char *path) {
     if (!path) return S5_ERR_INVAL;
     if (!((path[0] == 'A' || path[0] == 'B') && path[1] == ':' && path[2] == '\\'))
         return S5_ERR_INVAL;
+    uint32_t total_len = 0u;
+    while (path[total_len]) {
+        if (++total_len >= 64u) return S5_ERR_INVAL;
+    }
     const char *p = path + 3;
     if (*p == '\0') return S5_ERR_INVAL;
     while (*p) {
@@ -492,8 +496,10 @@ int s5_dir_list(const char *dir_path, s5_dir_cb cb, void *ctx) {
     if (!((dir_path[0] == 'A' || dir_path[0] == 'B') && dir_path[1] == ':' && dir_path[2] == '\\'))
         return S5_ERR_INVAL;
 
-    /* Validate FAT32 strict 8.3 directory segments and build "<dir>\*" within 63 chars
-     * (stock 0x063E9110 copies "A:" + pattern into a fixed 64-byte stack buffer!) */
+    /* Validate FAT32 strict 8.3 directory segments and build "<dir>\*.*" within 63 chars
+     * (stock 0x063E9110 copies "A:" + pattern into a fixed 64-byte stack buffer;
+     *  on <=32 GB FAT32 SDHC, "*" matches extensionless dirs only whereas "*.*"
+     *  matches both dirs and files uniformly on FAT32 and exFAT!) */
     char pat[64];
     pat[0] = dir_path[0];
     pat[1] = ':';
@@ -503,7 +509,7 @@ int s5_dir_list(const char *dir_path, s5_dir_cb cb, void *ctx) {
     while (*p) {
         uint32_t seg = 0u;
         while (*p && *p != '\\') {
-            if (!is_fat83_char(*p) || ++seg > 8u || plen + 3u >= sizeof(pat))
+            if (!is_fat83_char(*p) || ++seg > 8u || plen + 5u >= sizeof(pat))
                 return S5_ERR_INVAL;
             pat[plen++] = *p++;
         }
@@ -514,9 +520,12 @@ int s5_dir_list(const char *dir_path, s5_dir_cb cb, void *ctx) {
         }
     }
     if (pat[plen - 1u] != '\\') {
-        if (plen + 2u >= sizeof(pat)) return S5_ERR_INVAL;
+        if (plen + 4u >= sizeof(pat)) return S5_ERR_INVAL;
         pat[plen++] = '\\';
     }
+    if (plen + 3u >= sizeof(pat)) return S5_ERR_INVAL;
+    pat[plen++] = '*';
+    pat[plen++] = '.';
     pat[plen++] = '*';
     pat[plen]   = '\0';
 

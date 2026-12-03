@@ -102,8 +102,8 @@ static uint32_t ssh_trace_dispatch(uint32_t idx, uint32_t r0, uint32_t r1,
     ssh_thumb4_fn next = (ssh_thumb4_fn)sl->next_fn;
     uint32_t ret = next ? next(r0, r1, r2, r3) : 0u;
 
-    sl->hits++;
-    uint32_t seq = s_trace_seq++;
+    __sync_fetch_and_add(&sl->hits, 1u);
+    uint32_t seq = __sync_fetch_and_add(&s_trace_seq, 1u);
     SshTraceEvent *ev = &s_trace_ring[seq % SSH_TRACE_RING_CAP];
     ev->seq     = seq + 1u;
     ev->tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6398u;
@@ -182,8 +182,8 @@ static void s5_ssh_debug_cleanup(const S5CoreApi *api) {
     for (uint32_t i = 0u; i < SSH_TRACE_MAX_SLOTS; ++i) {
         if (s_trace_slots[i].active) {
             (void)api->hook_remove(s_trace_slots[i].hook_id);
-            s_trace_slots[i].active  = 0u;
-            s_trace_slots[i].next_fn = 0;
+            s_trace_slots[i].active = 0u;
+            /* Keep next_fn intact for any in-flight SMP core until slot reuse */
         }
     }
     for (uint32_t i = 0u; i < SSH_WATCH_MAX_SLOTS; ++i)
@@ -219,15 +219,20 @@ static void dbg_handle_trace_add(const S5CoreApi *api, SshServer *srv, const cha
         }
     }
 
-    /* Prevent recursive self-hooking into DevKit Core & all 3 Plugin Arenas (keeps 0x070F8000..0x070FFFFF on redline guard) */
-    uint32_t low = (addr >= 0x80000000u && addr < 0xC0000000u) ? (addr - 0x80000000u) : addr;
-    if ((low >= 0x070DD000u && low < 0x070F8000u) || (low >= S5_MOD_LOAD_ADDR && low < 0x07267000u)) {
-        ssh_send_chan_str(srv, "ERR refusing to trace DevKit core/plugin arena (recursion guard)\n", 1);
+    /* Restrict strictly to firmware text:
+     *   Low-VA:  0x06280000..0x079F78FF (excluding DevKit core/arena/BootEnv; redline checked by s5_hook)
+     *   High-VA: 0x87707000..0x879F78FF (07_postboot3 uncached alias; blocks High-VA redline/SHM/heap!) */
+    int ok_low  = (addr >= 0x06280000u && addr < 0x079F7900u);
+    int ok_high = (addr >= 0x87707000u && addr < 0x879F7900u);
+    uint32_t low = ok_high ? (addr - 0x80000000u) : addr;
+    if ((low >= 0x070DD000u && low < 0x070F8000u) ||
+        (low >= 0x070FC000u && low < 0x07267000u)) {
+        ssh_send_chan_str(srv, "ERR refusing to trace DevKit core/BootEnv/plugin arena (recursion risk)\n", 1);
         cmd_finish(srv, from_shell, 1u);
         return;
     }
-    if (!((low >= 0x06280000u && low < 0x07EE7000u))) {
-        ssh_send_chan_str(srv, "ERR address outside hookable firmware text (0x06280000..0x07EE6FFF / 0x87707000..0x87EE6FFF)\n", 1);
+    if (!ok_low && !ok_high) {
+        ssh_send_chan_str(srv, "ERR address outside hookable firmware text (0x06280000..0x079F78FF / 0x87707000..0x879F78FF)\n", 1);
         cmd_finish(srv, from_shell, 1u);
         return;
     }
@@ -361,8 +366,7 @@ static void dbg_handle_trace_del(const S5CoreApi *api, SshServer *srv, const cha
         for (uint32_t i = 0u; i < SSH_TRACE_MAX_SLOTS; ++i) {
             if (s_trace_slots[i].active) {
                 (void)api->hook_remove(s_trace_slots[i].hook_id);
-                s_trace_slots[i].active  = 0u;
-                s_trace_slots[i].next_fn = 0;
+                s_trace_slots[i].active = 0u;
                 removed++;
             }
         }
@@ -376,8 +380,7 @@ static void dbg_handle_trace_del(const S5CoreApi *api, SshServer *srv, const cha
         for (uint32_t i = 0u; i < SSH_TRACE_MAX_SLOTS; ++i) {
             if (s_trace_slots[i].active && s_trace_slots[i].id == tid) {
                 (void)api->hook_remove(s_trace_slots[i].hook_id);
-                s_trace_slots[i].active  = 0u;
-                s_trace_slots[i].next_fn = 0;
+                s_trace_slots[i].active = 0u;
                 removed = 1u;
                 break;
             }
@@ -749,10 +752,13 @@ static void dbg_handle_call(SshServer *srv, const char *arg, int from_shell) {
         }
     }
     uint32_t aligned = addr & ~1u;
-    int ok_range = (aligned >= 0x06280000u && aligned < 0x07EE7000u) ||
-                   (aligned >= 0x87707000u && aligned < 0x87EE7000u);
-    if (!ok_range || dbg_call_is_blocked(aligned)) {
-        ssh_send_chan_str(srv, "ERR target address outside callable firmware text or blocked\n", 1);
+    int ok_low  = (aligned >= 0x06280000u && aligned < 0x079F7900u);
+    int ok_high = (aligned >= 0x87707000u && aligned < 0x879F7900u);
+    uint32_t low = ok_high ? (aligned - 0x80000000u) : aligned;
+    int blocked_region = (low >= 0x070F8000u && low < 0x07267000u) ||
+                         s5_addr_is_protected(low, 4u);
+    if ((!ok_low && !ok_high) || blocked_region || dbg_call_is_blocked(low)) {
+        ssh_send_chan_str(srv, "ERR target address outside callable firmware text or protected\n", 1);
         cmd_finish(srv, from_shell, 1u);
         return;
     }
@@ -809,11 +815,14 @@ static void dbg_handle_mem_map(SshServer *srv, int from_shell) {
         "DC-S5 (MC801 V2.9) Key Address Cheat Sheet:\n"
         "  0x06280000..0x07266FFF : 03_program (eep_adj @ 0x062E0000 128K)\n"
         "  0x070F8000..0x070FBFFF : [LOCKED] Safe-Updater Gate + Stage-1 Loader\n"
-        "  0x07100000..0x071FFFFF : DevKit Core Runtime (S5_DK.BIN, 1 MiB)\n"
+        "  0x07100000..0x0713FFFF : DevKit Core Runtime (S5_DK.BIN, 256 KiB)\n"
+        "  0x07140000..0x071BFFFF : Plugin Arena 1 (512 KiB RWX)\n"
+        "  0x071C0000..0x071FFFFF : DevLink Buffers (256 KiB)\n"
         "  0x07202000..0x07203FFF : BootGuard (+0x00) + 4KB Ring Log (+0x40)\n"
-        "  0x07208000..0x07266FFF : Relocatable Plugin Arena (~380 KiB RWX)\n"
+        "  0x07205000..0x07266FFF : Plugin Arena 0 (~392 KiB RWX; 3-seg total ~1 MiB)\n"
         "  0x07267000..0x076E6FFF : 05_postboot1 (GUI/EGL/OSD)\n"
-        "  0x07707000..0x07EE6FFF : 07_postboot3 (VCL/Video; High-VA 0x87707000)\n"
+        "  0x07707000..0x079F78FF : 07_postboot3 code (VCL/Video; High-VA 0x87707000)\n"
+        "  0x07A60000..0x07EE6FFF : PB3 Fallback Heap Cave (4.53 MiB)\n"
         "  0x08A67000..0x0DFFFFFF : RTOS .data/.bss/TCBs (OSD FB 0x0DA0A800/DD0A800)\n"
         "  0x08AA047A / 0x08AB6398: RTC struct / 1ms RTOS tick\n"
         "  0x08CC1864 / 0x08CC576A: PhotoStyle / LUT slot, va_lcd, va_hdmi\n"

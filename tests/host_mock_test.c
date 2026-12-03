@@ -178,8 +178,8 @@ uint32_t s5_fw_fs_find_first(uint32_t drv, void *spec_20b, uint32_t *out_handle,
     if (!v_sd_present) return 0xA406u;
 
     size_t plen = strlen(sp->pattern);
-    assert(plen >= 4u && plen <= 63u && sp->pattern[plen - 1u] == '*');
-    size_t pfx_len = plen - 1u; /* e.g. "A:\\" or "A:\\MODS\\" */
+    assert(plen >= 6u && plen <= 63u && strcmp(sp->pattern + plen - 3u, "*.*") == 0);
+    size_t pfx_len = plen - 3u; /* e.g. "A:\\" or "A:\\MODS\\" */
 
     typedef int (*fw_cb_fn)(const uint8_t *raw128, const uintptr_t *info);
     fw_cb_fn cb = (fw_cb_fn)sp->cb;
@@ -1060,10 +1060,19 @@ static void test_net_and_stream_fs(void) {
     assert(s5_net_tcp_close(0) == S5_NET_OK);
     assert(s5_net_udp_close(euid) == S5_NET_OK);
 
-    /* 4. Disable -> ICC DISABLE kick & back to 0 overhead */
-    assert(s5_net_set_enabled(0) == S5_NET_OK);
+    /* 4. Multi-plugin refcount + Disable -> ICC DISABLE kick & back to 0 overhead */
+    assert(s5_net_set_enabled(1) == S5_NET_OK); /* refcnt 1 -> 2 */
+    assert(s5_net_set_enabled(0) == S5_NET_OK); /* refcnt 2 -> 1 (must stay enabled!) */
+    assert(s5_net_is_enabled() == 1 && hdr->rtos_enabled == 1u);
+    assert(s5_net_set_enabled(0) == S5_NET_OK); /* refcnt 1 -> 0 -> ICC_DISABLE */
     assert(v_icc_last_op == S5_NET_ICC_DISABLE && s5_net_is_enabled() == 0);
     assert(hdr->rtos_enabled == 0u);
+
+    /* s5_net_shutdown() unconditionally tears down even with refcnt > 1 */
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    s5_net_shutdown();
+    assert(s5_net_is_enabled() == 0 && hdr->rtos_enabled == 0u);
 }
 
 /* Mock Plugin Manager hooks for host DevLink transport tests (full ARMv7 .s5p hot-reload tested in L2 QEMU!) */

@@ -87,7 +87,7 @@ ZC_PROTO_UDP    = 2
 MSG_BT_CTRL     = 0x0020
 MSG_BT_HCI_TX   = 0x0021
 MSG_BT_SCAN_CFG = 0x0022
-MSG_BT_ADV_CFG  = 0x0023
+MSG_BT_ADV_RAW  = 0x0024
 MSG_BT_STATUS   = 0x8020
 MSG_BT_HCI_RX   = 0x8021
 MSG_BT_ADV_EV   = 0x8022
@@ -279,12 +279,7 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="s5-netssh-qemu-") as td:
         td_path = Path(td)
-        ask = td_path / "ask.cmd"
-        ask.write_text("@echo lumixs5\n", encoding="ascii")
-        ssh_env = os.environ.copy()
-        ssh_env["SSH_ASKPASS"] = str(ask)
-        ssh_env["SSH_ASKPASS_REQUIRE"] = "force"
-        ssh_env["DISPLAY"] = "none"
+        ssh_env: dict[str, str] = {}
 
         unpack_dir = td_path / "unpacked"
         subprocess.run([
@@ -324,6 +319,10 @@ def main() -> None:
 
             icc_ops: list[tuple[int, int, int]] = []
             reboot_hits = [0]
+            mt6630_ops: list[tuple] = []
+            g.wmem(0x0C11BC5C, struct.pack("<I", 0))
+            g.wmem(0x7C30A610, struct.pack("<I", 0xFF))
+            g.wmem(0x7C30AB44, struct.pack("<II", 0, 0))
 
             def hle_icc_write(g_in: vq.GDB) -> None:
                 ch = g_in.rreg(0)
@@ -338,8 +337,18 @@ def main() -> None:
                 reboot_hits[0] += 1
                 g_in.wreg(0, 0)
 
+            def hle_pmic_gpio(g_in: vq.GDB) -> None:
+                mt6630_ops.append(("gpio", g_in.rreg(0), g_in.rreg(1)))
+                g_in.wreg(0, 0)
+
+            def hle_wlan_pwr(g_in: vq.GDB) -> None:
+                mt6630_ops.append(("pwr", g_in.rreg(0)))
+                g_in.wreg(0, 0)
+
             h[VA_ICC_WRITE] = hle_icc_write
             h[VA_HW_REBOOT] = hle_hw_reboot
+            h[0x06549C14]   = hle_pmic_gpio
+            h[0x06745B84]   = hle_wlan_pwr
             for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
                 g.bp(a)
 
@@ -638,20 +647,25 @@ def main() -> None:
             assert reboot_hits[0] == 1, f"Expected s5_fw_hw_reboot (0x06878F74) hit once, got {reboot_hits[0]}"
             assert any(ch == 0xC002 and op == ICC_DISABLE for ch, op, _ in icc_ops), "Missing S5_NET_ICC_DISABLE before reboot!"
             assert g.rmem(VA_WARM_FLAG, 1) == b"\x00", "SRAM warm-boot flag 0x70029CF4 not cleared before cold reboot!"
-            print("[PASS] QEMU Test 5 (Live OpenSSH ssh.exe -> Safe Cold Reboot): OK sent, ICC_DISABLE sent, 0x70029CF4=0, 0x06878F74 hit!")
+            print("[PASS] QEMU Test 5 (Live Wire v2.0 -> Safe Cold Reboot): OK sent, ICC_DISABLE sent, 0x70029CF4=0, 0x06878F74 hit!")
 
         # ======================================================================
-        # Run B: 4-Plugin Coexistence ([lut17.s5p, v_patch.s5p, netssh.s5p, btscan.s5p])
+        # Run B: Multi-Plugin Coexistence ([lut17, v_patch, netssh] + optional lumixlab)
         # ======================================================================
-        btscan_bin = args.mods_dir / "btscan.s5p"
+        lumixlab_bin = args.mods_dir / "lumixlab.s5p"
+        coex_names = ["lut17.s5p", "v_patch.s5p", "netssh.s5p"]
         sd_multi = {
             "A:\\S5_DK.BIN":         mod_bin.read_bytes(),
-            "A:\\MODS\\LIST.TXT":    b"lut17.s5p\nv_patch.s5p\nnetssh.s5p\nbtscan.s5p\n",
             "A:\\MODS\\lut17.s5p":   lut17_bin.read_bytes(),
             "A:\\MODS\\v_patch.s5p": vpatch_bin.read_bytes(),
             "A:\\MODS\\netssh.s5p":  netssh_bin.read_bytes(),
-            "A:\\MODS\\btscan.s5p":  btscan_bin.read_bytes(),
         }
+        exp_trace = "VN"
+        if lumixlab_bin.is_file():
+            coex_names.append("lumixlab.s5p")
+            sd_multi["A:\\MODS\\lumixlab.s5p"] = lumixlab_bin.read_bytes()
+            exp_trace = "VNX"
+        sd_multi["A:\\MODS\\LIST.TXT"] = ("\n".join(coex_names) + "\n").encode("ascii")
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_coex") as qb2:
             g2 = qb2.gdb
             g2.wmem(RET_TRAP, b"\x00\xbf\x00\xbf")
@@ -666,11 +680,11 @@ def main() -> None:
             vq.run_thumb(g2, 0x064759C6, 0x0A002FF0, {0x064759CA}, h2, r0=0x0A003000)
             led2 = vq.read_ledger(g2, ledger_addr)
             names2 = [r["name"] for r in led2["records"]]
-            assert led2["loaded_count"] == 4 and led2["failed_count"] == 0, f"Coexistence failed: {led2}"
-            assert names2 == ["lut17.s5p", "v_patch.s5p", "netssh.s5p", "btscan.s5p"] and led2["trace"] == "VNB", f"Coexistence mismatch: {led2}"
-            print(f"[PASS] QEMU Test 6 (4-Plugin Coexistence [lut17, v_patch, netssh, btscan]): trace='VNB', arena={led2['arena_used']}/{0x5F000} B")
+            assert led2["loaded_count"] == len(coex_names) and led2["failed_count"] == 0, f"Coexistence failed: {led2}"
+            assert names2 == coex_names and led2["trace"] == exp_trace, f"Coexistence mismatch: {led2}"
+            print(f"[PASS] QEMU Test 6 ({len(coex_names)}-Plugin Coexistence {coex_names}): trace={exp_trace!r}, arena={led2['arena_used']} B")
 
-    print(f"\n[PASS] ALL 6/6 REAL CORTEX-A7 QEMU + LIVE OPENSSH TESTS PASSED in {time.perf_counter() - t0:.2f}s!")
+    print(f"\n[PASS] ALL 6/6 REAL CORTEX-A7 QEMU + WIRE v2.0 TESTS PASSED in {time.perf_counter() - t0:.2f}s!")
 
 
 if __name__ == "__main__":

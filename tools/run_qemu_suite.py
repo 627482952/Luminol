@@ -55,7 +55,7 @@ SUITE_META = (
     ("menubg", "L2", " ~4s", "5 1.42 MiB PB3 cave zero-copy OpenVG menu wallpaper + make_bg.py + hot-unload tests"),
     ("lidareye","L2"," ~4s", "5 LidarEye (lidareye.s5p) 09_postboot5 S5D gate bypass + USB/PTP spoof tests"),
     ("devlink","L2", " ~4s", "7 USB-C PTP DevLink hot-reload/unload/MEM_READ/FILE_IO/09_postboot5 hook tests"),
-    ("netssh", "L2", " ~5s", "6 s5_net 0-overhead + UDP/ZC + s5_bt + live SSH-2.0 (get_file/send_file/8.3/reboot) tests"),
+    ("netssh", "L2", " ~5s", "6 s5_net 0-overhead + UDP/ZC + s5_bt + Wire v2.0 (get_file/send_file/8.3/reboot) tests"),
     ("pvc03v", "L3", "~15s", "Full loader1->program->287-task RTOS->960x640 GUI + live DRAM/NAND audit"),
     ("deploy", "L3", "~16s", "Offline SD staging/rescue/audit + live pvc03v SVC EEPROM backup & RAM unlock E2E"),
 )
@@ -122,11 +122,13 @@ def _save_failure_bundle(
         "git": _git_info(),
         "artifacts_sha256": {
             "S5___V29_DEVKIT_BASE.bin": _sha256_if_exists(out_dir / "S5___V29_DEVKIT_BASE.bin"),
+            "S5___V29_DEVKIT_NET.bin": _sha256_if_exists(out_dir / "S5___V29_DEVKIT_NET.bin"),
             "S5_DK.BIN": _sha256_if_exists(out_dir / "S5_DK.BIN"),
             "lut17.s5p": _sha256_if_exists(out_dir / "mods" / "lut17.s5p"),
             "v_patch.s5p": _sha256_if_exists(out_dir / "mods" / "v_patch.s5p"),
             "sfx.s5p": _sha256_if_exists(out_dir / "mods" / "sfx.s5p"),
             "neontst.s5p": _sha256_if_exists(out_dir / "mods" / "neontst.s5p"),
+            "netssh.s5p": _sha256_if_exists(out_dir / "mods" / "netssh.s5p"),
         },
     }
     (bundle / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

@@ -156,10 +156,10 @@ static void core_hook_power_off(void) {
     void (*orig_tramp)(void) = s_next_power_off;
     if (__sync_lock_test_and_set(&s_powering_off, 1u) == 0u) {
         s5_log_str("[core] pwr_off -> unload for warm-boot reload\n");
-        s5_net_shutdown();
         s5_devlink_shutdown();
         s5_ui_shutdown();
         s5_plugin_deinit_all();
+        s5_net_shutdown();
         s5_photo_shutdown();
         s5_hook_remove_all();
         s5_heap_shutdown();
@@ -184,10 +184,10 @@ static void core_hook_power_off(void) {
 }
 
 int core_shutdown(void) {
-    s5_net_shutdown();
     s5_devlink_shutdown();
     s5_ui_shutdown();
     s5_plugin_deinit_all();
+    s5_net_shutdown();
     s5_photo_shutdown();
     s5_hook_remove_all();
     s5_heap_shutdown();
@@ -196,15 +196,16 @@ int core_shutdown(void) {
     return (int)s5_hook_active_count();
 }
 
-/* Safe cold reboot: flush KV, disable Linux net bridge, tear down hooks,
+/* Safe cold reboot: flush KV, deinit plugins, disable Linux net bridge, tear down hooks,
  * clear SRAM warm-boot flag (0x70029CF4 = 0), then invoke native 0x06878F74. */
 static void core_cold_reboot(void) {
+    if (__sync_lock_test_and_set(&s_powering_off, 1u) != 0u) return;
     s5_log_str("[core] cold_reboot requested\n");
     (void)s5_kv_flush();
-    s5_net_shutdown();
     s5_devlink_shutdown();
     s5_ui_shutdown();
     s5_plugin_deinit_all();
+    s5_net_shutdown();
     s5_photo_shutdown();
     s5_hook_remove_all();
     s5_heap_shutdown();
@@ -285,6 +286,10 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     g_core_state.rc_ch4_firewall  = s5_hook_inline(VA_CH4_PROTECTED,     (void *)dummy_stub, &tmp_id, &tmp_next);
     g_core_state.rc_gate_firewall = s5_hook_inline(VA_SAFE_UPDATER_GATE, (void *)dummy_stub, &tmp_id, &tmp_next);
 
+    /* 0B. Install USB-C PTP DevLink hook BEFORE plugins so DevLink always anchors the
+     *     bottom of any chained 0x07F6943E PTP plugin hook and self-heals via poll. */
+    s5_devlink_init();
+
     /* 1. Load ONLY plugins explicitly listed in A:\MODS\LIST.TXT in exact order!
      *    Each plugin's s5_plugin_init(api) registers its hooks AND UI widgets/pages/HUDs. */
     g_core_state.plugins_loaded = s5_plugin_mgr_load_list();
@@ -296,9 +301,6 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     /* 3. Install pure-C dynamic UI hooks (Online Manual 0x0685942A, 4-way phys key
      *    anti-penetration, soft key, poll ticker, eglSwapBuffers, & self-healing postboot1). */
     s5_ui_install_hooks();
-
-    /* 3B. Install USB-C PTP DevLink hook (09_postboot5 @ 0x07F6943E, self-healing via poll ticker). */
-    s5_devlink_init();
 
     /* 4. Install tail power-off / dram_sleep teardown hook (0x0644F9BE) so warm reboots
      *    (power switch OFF -> ON without pulling battery) cleanly unload hooks & reload SD! */

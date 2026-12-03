@@ -27,7 +27,7 @@ import time
 import zlib
 from pathlib import Path
 
-from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB
+from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
@@ -519,12 +519,10 @@ def main() -> None:
             "lut17.s5p\n"
             "v_patch.s5p\n"
             "# Optional plugins (uncomment to enable in Luminol):\n"
-            "# spktr.s5p   # SpektraFilm 81-wl engine (mutually exclusive with lut17.s5p; needs A:\\SPK\\)\n"
             "# sfx.s5p\n"
             "# menu_bg.s5p\n"
             "# flash.s5p\n"
-            "# netssh.s5p  # Wi-Fi SSH-2.0 (reboot/get_file/send_file; requires S5___V29_DEVKIT_NET.bin)\n"
-            "# btscan.s5p  # Bluetooth discovery/adv (requires S5___V29_DEVKIT_NET.bin)\n"
+            "# netssh.s5p  # Wi-Fi Wire v2.0 remote debug (cleartext AP/LAN; requires S5___V29_DEVKIT_NET.bin)\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
             "# lidareye.s5p\n"
             "# neontst.s5p\n"

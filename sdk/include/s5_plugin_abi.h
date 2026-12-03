@@ -39,10 +39,6 @@
 /* Real-HW verified 07_postboot3 tail cave (0x079FC000..0x07EE6FFF, 4.92 MiB RW, 0B NAND patch) */
 #define S5_PB3_BASE_ADDR           0x07707000u  /* 07_postboot3.bin cached Low-VA load base */
 #define S5_PB3_LOAD_MAGIC          0x44414F4Cu  /* "LOAD" header magic once TID 254 loads postboot3 */
-#define S5_NET_SHM_CAVE_ADDR       0x87A00000u  /* 384 KiB cross-CPU s5_net/s5_bt SHM + Plan A ZC pool */
-#define S5_NET_SHM_CAVE_SIZE       0x00060000u
-#define S5_PB3_HEAP_FALLBACK_ADDR  0x07A60000u  /* 4.53 MiB PB3 tail cave fallback heap (after s5_net SHM) */
-#define S5_PB3_HEAP_FALLBACK_SIZE  0x00487000u
 #define S5_PLUGIN_ARENA_SEG_COUNT  3u
 #define S5_PLUGIN_ARENA_TOTAL_SIZE (S5_PLUGIN_ARENA_SIZE + S5_PLUGIN_ARENA1_SIZE + S5_PLUGIN_ARENA2_SIZE) /* 1,012 KB */
 #define S5_PLUGIN_MAX_COUNT        16u

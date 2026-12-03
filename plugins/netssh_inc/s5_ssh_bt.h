@@ -119,7 +119,7 @@ static void sb_mac(char *buf, uint32_t *pos, uint32_t cap, const uint8_t a[6]) {
 }
 
 static void sb_i32(char *buf, uint32_t *pos, uint32_t cap, int32_t v) {
-    if (v < 0) { sb_ch(buf, pos, cap, '-'); sb_u32(buf, pos, cap, (uint32_t)(-v)); }
+    if (v < 0) { sb_ch(buf, pos, cap, '-'); sb_u32(buf, pos, cap, (uint32_t)(-(int64_t)v)); }
     else       { sb_u32(buf, pos, cap, (uint32_t)v); }
 }
 
