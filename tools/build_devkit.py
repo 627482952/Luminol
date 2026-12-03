@@ -552,6 +552,7 @@ def main() -> None:
             "# flash.s5p\n"
             "# shutoff.s5p\n"
             "# netssh.s5p  # Wi-Fi Wire v2.0 remote debug (cleartext AP/LAN; requires S5___V29_DEVKIT_NET.bin)\n"
+            "# lumixlab.s5p  # Official LUMIX Lab v3.1.0 USB-C & Wireless Wi-Fi AP compat (requires S5___V29_DEVKIT_NET.bin)\n"
             "# Beta plugins (opt-in; spktr.s5p is mutually exclusive with lut17.s5p and needs A:\\SPK\\):\n"
             "# spktr.s5p\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
@@ -679,11 +680,11 @@ def main() -> None:
     if args.all_tests:
         extra_suites.extend([
             "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff",
-            "menubg", "wfm", "custom", "lidareye", "devlink", "netssh", "pvc03v", "deploy",
+            "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])
     else:
         if args.with_plugin_tests:
-            extra_suites.extend([*plugin_test_suites, "netssh"])
+            extra_suites.extend([*plugin_test_suites, "netssh", "lumixlab"])
         if args.with_pvc03v:
             extra_suites.extend(["pvc03v", "deploy"])
     if extra_suites:
