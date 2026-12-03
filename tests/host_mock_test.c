@@ -15,6 +15,7 @@
 #include "common/s5_photo_cdu.h"
 #include "common/s5_lv_lut.h"
 #include "common/s5_smp_pool.h"
+#include "../plugins/lumixlab_inc/s5_lab_ble_codec.h"
 
 extern int s5_hook_test_thumb16_safe(uint16_t hw);
 extern int s5_hook_test_thumb32_safe(uint16_t hw1, uint16_t hw2);
@@ -2242,6 +2243,217 @@ static void test_ble_gatt_generic(void) {
     assert(g.connected == 0u && g.conn_handle == 0xFFFFu && ctx.eff_mtu == 0u);
 }
 
+/* ============================================================================
+ * LUMIX Lab BLE L2CAP/ATT/GATT Server Host Verification (s5_lab_ble_codec.h)
+ * ============================================================================ */
+typedef struct {
+    uint8_t  last_att[S5_GATT_MAX_PDU];
+    uint32_t last_att_len;
+    uint32_t tx_frags;
+    uint8_t  l2_buf[4u + S5_GATT_MAX_PDU];
+    uint32_t l2_got;
+    uint32_t l2_exp;
+    uint8_t  key4[4];
+    uint8_t  got_uuid[16];
+    char     got_app_info[40];
+    char     got_friendly[32];
+    int      steps_mask;
+    int      conn_ev_cnt;
+    uint16_t eff_mtu;
+} LabBleTestCtx;
+
+static int lab_ble_test_hci_tx(void *io_ctx, const uint8_t *pkt, uint32_t len) {
+    LabBleTestCtx *c = (LabBleTestCtx *)io_ctx;
+    assert(len >= 5u && pkt[0] == 0x02u);
+    uint16_t hf = (uint16_t)pkt[1] | ((uint16_t)pkt[2] << 8);
+    uint8_t pb = (uint8_t)((hf >> 12) & 0x03u);
+    uint16_t dlen = (uint16_t)pkt[3] | ((uint16_t)pkt[4] << 8);
+    assert(5u + dlen == len && dlen <= 27u);
+    c->tx_frags++;
+    if (pb == 0x00u) {
+        assert(dlen >= 4u);
+        uint16_t l2_len = (uint16_t)pkt[5] | ((uint16_t)pkt[6] << 8);
+        uint16_t l2_cid = (uint16_t)pkt[7] | ((uint16_t)pkt[8] << 8);
+        assert(l2_cid == 0x0004u);
+        c->l2_exp = 4u + l2_len;
+        assert(c->l2_exp <= sizeof(c->l2_buf) && dlen <= sizeof(c->l2_buf));
+        memcpy(c->l2_buf, pkt + 5u, dlen);
+        c->l2_got = dlen;
+    } else {
+        assert(pb == 0x01u && c->l2_got + dlen <= sizeof(c->l2_buf));
+        memcpy(c->l2_buf + c->l2_got, pkt + 5u, dlen);
+        c->l2_got += dlen;
+    }
+    if (c->l2_got == c->l2_exp && c->l2_exp >= 4u) {
+        c->last_att_len = c->l2_exp - 4u;
+        assert(c->last_att_len <= sizeof(c->last_att));
+        memcpy(c->last_att, c->l2_buf + 4u, c->last_att_len);
+        c->l2_got = 0u;
+        c->l2_exp = 0u;
+    }
+    return 0;
+}
+
+static int lab_ble_test_on_read(void *user_ctx, uint16_t char_id, uint8_t *out, uint32_t cap) {
+    LabBleTestCtx *c = (LabBleTestCtx *)user_ctx;
+    if (char_id == 1u && cap >= 4u) {
+        memcpy(out, c->key4, 4u);
+        c->steps_mask |= 1;
+        return 4;
+    }
+    return 0;
+}
+
+static void lab_ble_test_on_write(void *user_ctx, uint16_t char_id, const uint8_t *data,
+                                  uint32_t len, int is_cmd) {
+    LabBleTestCtx *c = (LabBleTestCtx *)user_ctx;
+    if (char_id == 2u && len == 20u && is_cmd) {
+        uint8_t plain[20];
+        s5_lumix_ble_descramble(c->key4, data, plain, 20u);
+        assert(plain[0] == 0x10u);
+        memcpy(c->got_uuid, plain + 1u, 16u);
+        c->steps_mask |= 2;
+    } else if (char_id == 3u && len == 32u && is_cmd) {
+        memcpy(c->got_app_info, data, 32u);
+        c->got_app_info[32] = '\0';
+        c->steps_mask |= 4;
+    } else if (char_id == 4u && len >= 4u && (len & 3u) == 0u && is_cmd) {
+        uint8_t plain[40];
+        assert(len <= sizeof(plain));
+        s5_lumix_ble_descramble(c->key4, data, plain, len);
+        uint8_t flen = plain[0];
+        assert(flen < sizeof(c->got_friendly) && 1u + flen <= len);
+        memcpy(c->got_friendly, plain + 1u, flen);
+        c->got_friendly[flen] = '\0';
+        c->steps_mask |= 8;
+    }
+}
+
+static void lab_ble_test_on_conn(void *user_ctx, uint32_t ev, uint32_t arg) {
+    LabBleTestCtx *c = (LabBleTestCtx *)user_ctx;
+    c->conn_ev_cnt++;
+    if (ev == S5_GATT_EV_MTU_CHANGED) c->eff_mtu = (uint16_t)arg;
+}
+
+static void lab_ble_inject_att(S5GattServer *g, uint16_t conn_h, const uint8_t *att, uint32_t att_len) {
+    assert(att_len <= S5_GATT_MAX_PDU);
+    uint8_t l2[4u + S5_GATT_MAX_PDU];
+    s5_gatt_wr16(l2 + 0u, (uint16_t)att_len);
+    s5_gatt_wr16(l2 + 2u, 0x0004u);
+    memcpy(l2 + 4u, att, att_len);
+    uint32_t total = 4u + att_len;
+    uint32_t off = 0u;
+    while (off < total) {
+        uint32_t chunk = total - off;
+        if (chunk > 27u) chunk = 27u; /* Simulate MT6630 27B LE ACL fragmentation */
+        uint8_t hci[5u + 27u];
+        hci[0] = 0x02u;
+        uint16_t hf = (uint16_t)((conn_h & 0x0FFFu) | ((off == 0u) ? 0x2000u : 0x1000u));
+        s5_gatt_wr16(hci + 1u, hf);
+        s5_gatt_wr16(hci + 3u, (uint16_t)chunk);
+        memcpy(hci + 5u, l2 + off, chunk);
+        s5_gatt_on_hci_rx(g, hci, 5u + chunk);
+        off += chunk;
+    }
+}
+
+static void test_ble_gatt_lumix_lab(void) {
+    uint8_t pub4[4] = { 0xAAu, 0xBBu, 0xCCu, 0xDDu };
+    uint8_t adv[31], sr[31];
+    assert(s5_lumix_build_adv_ind(adv, 1u, pub4) == 31u);
+    assert(adv[0] == 0x02u && adv[1] == 0x01u && adv[2] == 0x06u);
+    assert(adv[3] == 0x11u && adv[4] == 0x07u && adv[5] == 0x1Bu && adv[20] == 0x05u);
+    assert(adv[21] == 0x09u && adv[22] == 0xFFu && adv[23] == 0x3Au && adv[24] == 0x00u);
+    assert(adv[25] == 0x03u && adv[26] == 0x00u);
+    assert(memcmp(adv + 27u, pub4, 4u) == 0);
+    assert(s5_lumix_build_scan_rsp(sr, "DC-S9", 0x01u) == 9u);
+    assert(sr[0] == 0x08u && sr[1] == 0x09u && memcmp(sr + 2u, "DC-S9\x0A\x01", 7u) == 0);
+
+    static const uint8_t k_svc_le[16] = {
+        0xAFu, 0xF8u, 0xB3u, 0xCDu, 0x7Au, 0xACu, 0x1Au, 0xBFu,
+        0x6Au, 0x4Eu, 0x44u, 0x83u, 0x85u, 0x1Bu, 0xE7u, 0x1Fu
+    };
+    static const S5GattCharDef k_chars[5] = {
+        { 1u, S5_GATT_PROP_READ, 0u,
+          { 0x3Fu, 0xF4u, 0xF6u, 0xEDu, 0x1Fu, 0x6Du, 0xF1u, 0xBDu, 0xE9u, 0x43u, 0x2Fu, 0x92u, 0x03u, 0x72u, 0x9Cu, 0x23u } },
+        { 2u, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+          { 0xEAu, 0x57u, 0x61u, 0x78u, 0xD8u, 0x48u, 0x0Fu, 0xA9u, 0xB6u, 0x4Eu, 0x44u, 0x59u, 0x7Fu, 0x2Eu, 0xF1u, 0xBFu } },
+        { 3u, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+          { 0x32u, 0x19u, 0xDDu, 0x92u, 0x12u, 0x52u, 0xC9u, 0xB7u, 0x55u, 0x41u, 0xA7u, 0x5Au, 0x52u, 0x13u, 0x8Bu, 0xEDu } },
+        { 4u, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+          { 0xFEu, 0x0Bu, 0x88u, 0xA3u, 0x61u, 0xFAu, 0xA7u, 0x99u, 0x18u, 0x4Du, 0x2Fu, 0x9Cu, 0xB6u, 0x97u, 0xA7u, 0x05u } },
+        { 5u, S5_GATT_PROP_NOTIFY, 0u,
+          { 0xDDu, 0x20u, 0xCCu, 0x99u, 0x9Fu, 0x0Cu, 0xF4u, 0x8Eu, 0x19u, 0x49u, 0xBCu, 0x80u, 0x74u, 0x3Au, 0xBAu, 0xDCu } },
+    };
+
+    S5GattServer g;
+    LabBleTestCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.key4[0] = 0x12u; ctx.key4[1] = 0x34u; ctx.key4[2] = 0x56u; ctx.key4[3] = 0x78u;
+    s5_gatt_init(&g, "DC-S9", k_svc_le, k_chars, 5u,
+                 lab_ble_test_hci_tx, &ctx, lab_ble_test_on_read, lab_ble_test_on_write,
+                 lab_ble_test_on_conn, &ctx);
+
+    uint8_t ev_bufsz[10] = { 0x04u, 0x0Eu, 0x07u, 0x01u, 0x02u, 0x20u, 0x00u, 27u, 0x00u, 4u };
+    s5_gatt_on_hci_rx(&g, ev_bufsz, sizeof(ev_bufsz));
+    assert(g.le_acl_mtu == 27u && g.le_acl_max_pkts == 4u);
+
+    uint8_t ev_conn[22] = { 0x04u, 0x3Eu, 0x13u, 0x01u, 0x00u, 0x40u, 0x00u, 0x01u, 0x00u };
+    s5_gatt_on_hci_rx(&g, ev_conn, sizeof(ev_conn));
+    assert(g.connected == 1u && g.conn_handle == 0x0040u);
+
+    uint8_t mtu_req[3] = { S5_ATT_OP_MTU_REQ, 57u, 0u };
+    lab_ble_inject_att(&g, 0x0040u, mtu_req, 3u);
+    assert(ctx.last_att[0] == S5_ATT_OP_MTU_RSP && s5_gatt_rd16(ctx.last_att + 1u) == S5_GATT_SERVER_MTU);
+    assert(g.att_mtu == 57u && ctx.eff_mtu == 57u);
+
+    uint8_t grp_req[7] = { S5_ATT_OP_READ_GRP_REQ, 0x01u, 0x00u, 0xFFu, 0xFFu, 0x00u, 0x28u };
+    lab_ble_inject_att(&g, 0x0040u, grp_req, 7u);
+    assert(ctx.last_att[0] == S5_ATT_OP_READ_GRP_RSP && ctx.last_att[1] == 6u);
+    grp_req[1] = 0x05u;
+    lab_ble_inject_att(&g, 0x0040u, grp_req, 7u);
+    assert(ctx.last_att[0] == S5_ATT_OP_READ_GRP_RSP && ctx.last_att[1] == 20u);
+    assert(s5_gatt_rd16(ctx.last_att + 2u) == 0x0010u && memcmp(ctx.last_att + 6u, k_svc_le, 16u) == 0);
+
+    uint8_t rd_type[7] = { S5_ATT_OP_READ_TYPE_REQ, 0x10u, 0x00u, 0xFFu, 0xFFu, 0x03u, 0x28u };
+    lab_ble_inject_att(&g, 0x0040u, rd_type, 7u);
+    assert(ctx.last_att[0] == S5_ATT_OP_READ_TYPE_RSP && ctx.last_att[1] == 21u);
+
+    uint8_t rd_req[3] = { S5_ATT_OP_READ_REQ, 0u, 0u };
+    s5_gatt_wr16(rd_req + 1u, g.char_val_handles[0]);
+    lab_ble_inject_att(&g, 0x0040u, rd_req, 3u);
+    assert(ctx.last_att[0] == S5_ATT_OP_READ_RSP && ctx.last_att_len == 5u);
+    assert(memcmp(ctx.last_att + 1u, ctx.key4, 4u) == 0);
+
+    uint8_t uplain[20] = { 0x10u, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15, 0xFFu, 0xFFu, 0xFFu };
+    uint8_t wcmd[3u + 32u];
+    wcmd[0] = S5_ATT_OP_WRITE_CMD;
+    s5_gatt_wr16(wcmd + 1u, g.char_val_handles[1]);
+    s5_lumix_ble_scramble(ctx.key4, uplain, wcmd + 3u, 20u);
+    lab_ble_inject_att(&g, 0x0040u, wcmd, 3u + 20u);
+    assert(memcmp(ctx.got_uuid, uplain + 1u, 16u) == 0);
+
+    memset(wcmd + 3u, 0, 32u);
+    strcpy((char *)(wcmd + 3u), "LUMIX LUT Creators APP 3.1.0");
+    s5_gatt_wr16(wcmd + 1u, g.char_val_handles[2]);
+    lab_ble_inject_att(&g, 0x0040u, wcmd, 3u + 32u);
+    assert(strcmp(ctx.got_app_info, "LUMIX LUT Creators APP 3.1.0") == 0);
+
+    uint8_t fplain[12] = { 7u, 'P','i','x','e','l',' ','8', 0u, 0xFFu, 0xFFu, 0xFFu };
+    s5_gatt_wr16(wcmd + 1u, g.char_val_handles[3]);
+    s5_lumix_ble_scramble(ctx.key4, fplain, wcmd + 3u, 12u);
+    lab_ble_inject_att(&g, 0x0040u, wcmd, 3u + 12u);
+    assert(strcmp(ctx.got_friendly, "Pixel 8") == 0 && ctx.steps_mask == 0x0F);
+
+    uint8_t ap_up = 0x01u;
+    assert(s5_gatt_notify(&g, 5u, &ap_up, 1u) == 0);
+    assert(ctx.last_att[0] == S5_ATT_OP_NOTIFY && s5_gatt_rd16(ctx.last_att + 1u) == g.char_val_handles[4] && ctx.last_att[3] == 0x01u);
+
+    uint8_t ev_disc[7] = { 0x04u, 0x05u, 0x04u, 0x00u, 0x40u, 0x00u, 0x13u };
+    s5_gatt_on_hci_rx(&g, ev_disc, sizeof(ev_disc));
+    assert(g.connected == 0u && g.conn_handle == 0xFFFFu);
+}
+
 typedef struct {
     uint32_t  hits;
     uint32_t  last_key_id;
@@ -2462,6 +2674,7 @@ int main(void) {
     test_dir_list();
     test_key_service();
     test_ble_gatt_generic();
-    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + s5_net/s5_bt/ZC + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK + s5_dir_list + s5_key + BLE GATT\n");
+    test_ble_gatt_lumix_lab();
+    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + s5_net/s5_bt/ZC + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK + s5_dir_list + s5_key + BLE GATT (Generic + LUMIX Lab)\n");
     return 0;
 }
