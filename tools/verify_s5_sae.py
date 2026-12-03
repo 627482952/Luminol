@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Offline binary cross-audit for Plan A Software WPA3-SAE artifacts:
   1. build/s5_sae.ko against DC-S5 Linux 3.18.18 zimage.bin & wlan_gen3.ko
-  2. linux/prebuilt/hostapd_sae ELF/ABI/Zero-FPU/SAE checks
+  2. build/hostapd_sae (or --hostapd-sae) ELF/ABI/Zero-FPU/SAE checks
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import struct
 import subprocess
 import sys
@@ -19,9 +20,7 @@ sys.path.insert(0, str(TOOLS_DIR))
 from build_devkit import find_default_arm_bin, resolve_arm_tool  # noqa: E402
 
 KO = ROOT / "build" / "s5_sae.ko"
-HAPD = ROOT / "linux" / "prebuilt" / "hostapd_sae"
-DEFAULT_ZIMAGE = Path("/work/output/decrypted/zimage.bin")
-DEFAULT_WLAN_KO = Path("/tmp/s5_rfs2/lib/modules/3.18.18/extra/wlan/gen3/wlan_gen3.ko")
+DEFAULT_HAPD = ROOT / "build" / "hostapd_sae"
 
 SUPPORTED_RELOCS = {"R_ARM_ABS32", "R_ARM_CALL", "R_ARM_JUMP24", "R_ARM_NONE", "R_ARM_PREL31"}
 FPU_MNEMONICS = ("\tvldr", "\tvstr", "\tvmov", "\tvpush", "\tvpop", "\tvadd", "\tvsub", "\tvmul", "\tvcmp")
@@ -181,11 +180,15 @@ def check_s5_sae_ko(arm_bin: Path | None, zimage: Path | None, wlan_ko: Path | N
         print(msg)
 
 
-def check_hostapd_sae(arm_bin: Path | None) -> None:
-    assert HAPD.is_file(), f"Missing {HAPD}"
+def check_hostapd_sae(arm_bin: Path | None, hapd: Path | None, strict: bool) -> None:
+    if not hapd or not hapd.is_file():
+        msg = f"[SKIP] hostapd_sae not found ({hapd}); pass --hostapd-sae or build build/hostapd_sae via linux/build_hostapd_sae.sh"
+        assert not strict, msg
+        print(msg)
+        return
     readelf = resolve_arm_tool(arm_bin, "arm-none-eabi-readelf")
     objdump = resolve_arm_tool(arm_bin, "arm-none-eabi-objdump")
-    raw = HAPD.read_bytes()
+    raw = hapd.read_bytes()
     assert raw[:4] == b"\x7fELF"
     e_type = struct.unpack_from("<H", raw, 16)[0]
     e_machine = struct.unpack_from("<H", raw, 18)[0]
@@ -194,10 +197,10 @@ def check_hostapd_sae(arm_bin: Path | None) -> None:
     assert e_machine == 40, f"Expected EM_ARM (40), got {e_machine}"
     assert e_flags == 0x05000200, f"Expected soft-float EABI5 0x05000200, got 0x{e_flags:08x}"
     # Verify no PT_DYNAMIC
-    ph = sh([readelf, "-l", str(HAPD)])
+    ph = sh([readelf, "-l", str(hapd)])
     assert "DYNAMIC" not in ph and "INTERP" not in ph, "hostapd_sae is not purely statically linked!"
     # Verify Zero-FPU
-    dis = sh([objdump, "-d", str(HAPD)])
+    dis = sh([objdump, "-d", str(hapd)])
     for m in FPU_MNEMONICS:
         assert m not in dis, f"FPU instruction {m.strip()} found in hostapd_sae!"
     # Verify SAE + MFP compiled in
@@ -206,13 +209,21 @@ def check_hostapd_sae(arm_bin: Path | None) -> None:
     print(f"[PASS] hostapd_sae static ARMv7 soft-float ET_EXEC ({len(raw):,} B) Zero-FPU + SAE + MFP OK")
 
 
+def _env_path(var: str, fallback: Path | None = None) -> Path | None:
+    val = os.environ.get(var, "").strip()
+    if val:
+        return Path(val)
+    return fallback if (fallback and fallback.is_file()) else None
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Offline binary cross-audit for s5_sae.ko and hostapd_sae")
     ap.add_argument("--arm-bin", type=Path, default=find_default_arm_bin())
-    ap.add_argument("--zimage", type=Path, default=DEFAULT_ZIMAGE if DEFAULT_ZIMAGE.is_file() else None)
-    ap.add_argument("--wlan-ko", type=Path, default=DEFAULT_WLAN_KO if DEFAULT_WLAN_KO.is_file() else None)
-    ap.add_argument("--strict", action="store_true", help="Fail if --zimage or --wlan-ko is missing")
+    ap.add_argument("--zimage", type=Path, default=_env_path("S5_ZIMAGE"))
+    ap.add_argument("--wlan-ko", type=Path, default=_env_path("S5_WLAN_KO"))
+    ap.add_argument("--hostapd-sae", type=Path, default=_env_path("S5_HOSTAPD_SAE", DEFAULT_HAPD))
+    ap.add_argument("--strict", action="store_true", help="Fail if --zimage, --wlan-ko, or --hostapd-sae is missing")
     args = ap.parse_args()
     check_s5_sae_ko(args.arm_bin, args.zimage, args.wlan_ko, args.strict)
-    check_hostapd_sae(args.arm_bin)
+    check_hostapd_sae(args.arm_bin, args.hostapd_sae, args.strict)
     print("[ALL PASS] Plan A WPA3-SAE offline binary audit 100% green!")

@@ -339,6 +339,7 @@ static void ui_action_reboot(void *ctx) {
 
 static void netssh_deinit(void) {
     if (!s_api) return;
+    (void)cmd_undo_all_patches(s_api);
     s5_ssh_debug_cleanup(s_api);
     netssh_stop_listener();
     s5_ssh_bt_deinit(s_api);

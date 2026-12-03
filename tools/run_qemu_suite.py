@@ -3,12 +3,19 @@
 
 Suites:
   L2 Fast HLE (-M none -cpu cortex-a7):
-    - core   : tools/verify_qemu.py           (14 core/UI/KV/EGL/warm-reboot scenarios)
-    - neon   : tools/test_neon_qemu.py        (15 NEON/VFPv4-D32 tests)
-    - vpatch : tools/test_vpatch_qemu.py      (6 video spec/bitrate/sanitizer tests)
-    - lut17  : tools/test_lut17_qemu.py       (8 pixel-exact 17^3/33^3 LUT, dedup, estimate-pass + date-stamp tests)
+    - core    : tools/verify_qemu.py           (14 core/UI/KV/EGL/warm-reboot scenarios)
+    - neon    : tools/test_neon_qemu.py        (15 NEON/VFPv4-D32 tests)
+    - vpatch  : tools/test_vpatch_qemu.py      (6 video spec/bitrate/sanitizer tests)
+    - lut17   : tools/test_lut17_qemu.py       (12 pixel-exact 17^3/33^3 LUT, dedup, estimate-pass + date-stamp tests)
+    - sfx     : tools/test_sfx_qemu.py         (5 streaming 48kHz audio SFX tests)
+    - flash   : tools/test_flash_qemu.py       (4 4-in-1 flash optimizer tests)
+    - menubg  : tools/test_menubg_qemu.py      (5 menu wallpaper tests)
+    - lidareye: tools/test_lidareye_qemu.py    (5 LidarEye USB/PTP spoof tests)
+    - devlink : tools/test_devlink_qemu.py     (7 USB-C PTP DevLink tests)
+    - netssh  : tools/test_netssh_qemu.py      (6 s5_net/s5_bt/ZC/Wire v2.0 tests)
   L3 Full-Chain Hardware (-M pvc03v -smp 4):
-    - pvc03v : tools/test_pvc03v_fullchain.py (loader1->program->RTOS->960x640 GUI + DRAM/NAND audit)
+    - pvc03v  : tools/test_pvc03v_fullchain.py (loader1->program->RTOS->960x640 GUI + DRAM/NAND audit)
+    - deploy  : tools/test_deploy_qemu.py      (offline SD staging + live pvc03v SVC EEPROM E2E)
 
 On any failure, automatically saves a self-contained forensics bundle under
 `build/qemu_failures/<timestamp>_<suite>/` containing stdout/stderr, git state,

@@ -766,6 +766,28 @@ static void cmd_handle_patch_list(SshServer *srv, int from_shell) {
     cmd_finish(srv, from_shell, 0u);
 }
 
+static uint32_t cmd_undo_all_patches(const S5CoreApi *api) {
+    uint32_t undone = 0u;
+    if (!api) return 0u;
+    /* Restore in strictly reverse chronological order (highest id first) */
+    for (;;) {
+        int best = -1;
+        uint32_t best_id = 0u;
+        for (uint32_t i = 0u; i < SSH_PATCH_MAX_RECORDS; ++i) {
+            if (s_ssh_patches[i].active && s_ssh_patches[i].id >= best_id) {
+                best_id = s_ssh_patches[i].id;
+                best = (int)i;
+            }
+        }
+        if (best < 0) break;
+        SshPatchRec *r = &s_ssh_patches[best];
+        cmd_write_with_cache(api, r->addr, r->orig, r->len, r->is_code);
+        r->active = 0u;
+        undone++;
+    }
+    return undone;
+}
+
 __attribute__((noinline))
 static void cmd_handle_patch_undo(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
     char tok[24];
@@ -777,22 +799,7 @@ static void cmd_handle_patch_undo(const S5CoreApi *api, SshServer *srv, const ch
     }
     uint32_t undone = 0u;
     if (cmd_streq(tok, "all")) {
-        /* Restore in strictly reverse chronological order (highest id first) */
-        for (;;) {
-            int best = -1;
-            uint32_t best_id = 0u;
-            for (uint32_t i = 0u; i < SSH_PATCH_MAX_RECORDS; ++i) {
-                if (s_ssh_patches[i].active && s_ssh_patches[i].id >= best_id) {
-                    best_id = s_ssh_patches[i].id;
-                    best = (int)i;
-                }
-            }
-            if (best < 0) break;
-            SshPatchRec *r = &s_ssh_patches[best];
-            cmd_write_with_cache(api, r->addr, r->orig, r->len, r->is_code);
-            r->active = 0u;
-            undone++;
-        }
+        undone = cmd_undo_all_patches(api);
     } else {
         uint32_t tid = 0u;
         if (!cmd_parse_u32(tok, &tid)) {

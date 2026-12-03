@@ -1,32 +1,34 @@
 #!/usr/bin/env python3
-r"""Real Cortex-A7 QEMU End-to-End Verification for s5_net + netssh.s5p.
+r"""Real Cortex-A7 QEMU End-to-End Verification for s5_net + s5_bt + netssh.s5p (Wire v2.0).
 
-Runs the REAL compiled ARMv7 Thumb-2 `S5_DK.BIN` + `netssh.s5p` inside QEMU 11.1.0
-(`-M none -cpu cortex-a7`) with live MMU, real `03_program.bin` `s5_fw_sha256`
-(0x068C3384), real FAT32 8.3 FS stubs, and a live Python s5netd bridge over
-`0x87A00000` (128 KiB shared-memory ring) connected directly to REAL Windows OpenSSH `ssh.exe`!
+Runs the REAL compiled ARMv7 Thumb-2 `S5_DK.BIN` + `netssh.s5p` inside QEMU
+(`-M none -cpu cortex-a7`) with live MMU, real FAT32 8.3 FS stubs, and a live
+Python s5netd bridge over `0x87A00000` (384 KiB shared-memory ring + Plan A ZC
+pool) driven by the real S5Wire v2.0 binary client (`S5WireClient`).
 
 Tests:
   1. Strict Zero-Overhead Disabled Mode:
      - Boot netssh.s5p (default OFF), run 10 poll ticks.
      - Assert 0 ICC writes, 0x87A00000 SHM 100% untouched (0xA5), OpenVG UI renders
        `out/netssh_ui_off.png` with 0 OpenVG state leaks.
-  2. UI Toggle ON + Real OpenSSH `ssh.exe` -> ARMv7 `get_file A:\S5_DK.LOG`:
+  2. UI Toggle ON + Live S5Wire v2.0 -> ARMv7 `get_file A:\S5_DK.LOG`:
      - Toggle "网络层总开关" ON via Luminol UI -> verifies S5_NET_ICC_ENABLE doorbell +
        S5_NET_MSG_LISTEN_REQ(port=2222), renders `out/netssh_ui_on.png`.
-     - Real `ssh.exe` performs curve25519-sha256 + ssh-ed25519 + chacha20-poly1305@openssh.com
-       against ARMv7 Cortex-A7 `netssh.s5p` and downloads 4,096 binary bytes bit-exact!
-  3. Real OpenSSH `ssh.exe` -> ARMv7 `send_file A:\MODS\PUSH.S5P`:
-     - Streams 4,096 binary bytes from `ssh.exe` stdin -> decrypted & written to virtual SD
-       via DMA-aligned FAT32 8.3 FS stubs -> verifies exact CRC32 + byte-exact SD file!
-  4. FAT32 8.3 Path Enforcement over Live SSH:
+     - Downloads A:\S5_DK.LOG & 4,096 binary bytes bit-exact!
+  3. Live S5Wire v2.0 -> ARMv7 `send_file A:\MODS\PUSH.S5P`:
+     - Streams 4,096 binary bytes -> written to virtual SD via DMA-aligned FAT32 8.3
+       FS stubs -> verifies exact CRC32 + byte-exact SD file!
+  4. FAT32 8.3 Path Enforcement + Extended Camera/Memory/Patch/Debug/ZC/BT Commands:
      - `get_file A:\ILLEGAL_LONG_NAME.CUBE` cleanly rejected with rc != 0.
-  5. Real OpenSSH `ssh.exe` -> Safe Cold `reboot`:
-     - `ssh.exe` receives "OK rebooting camera..." (rc=0), S5_NET_ICC_DISABLE doorbell sent,
+     - `cam_info`/`cam_set`, `mem_read`/`peek`/`mem_dump`, 49-redline `patch`/`undo`,
+       `trace_add`/`call`/`mem_find`/`mem_snap`/`mem_diff`/`watch`, Plan A ZC + UDP,
+       and `bt_on`/`bt_scan`/`bt_adv`/`bt_hci`/`bt_off`.
+  5. Live S5Wire v2.0 -> Safe Cold `reboot`:
+     - Receives "OK rebooting camera..." (rc=0), S5_NET_ICC_DISABLE doorbell sent,
        hooks torn down, SRAM warm-boot flag 0x70029CF4 cleared to 0, and native
        0x06878F74 (s5_fw_hw_reboot) invoked!
   6. Multi-Plugin Coexistence ([lut17.s5p, v_patch.s5p, netssh.s5p]):
-     - Verifies all 3 plugins load cleanly inside the 380 KiB plugin arena (trace='LVN').
+     - Verifies all 3 plugins load cleanly inside the plugin arena (trace='VN').
 """
 
 from __future__ import annotations
@@ -407,26 +409,26 @@ def main() -> None:
 
             rc1, out1, err1 = run_ssh_with_qemu_bridge(g, pump_tick, [r"get_file A:\TESTDL.BIN"], ssh_env, cid=1)
             assert rc1 == 0 and out1 == dl_fixture, f"get_file TESTDL.BIN failed: rc={rc1} len={len(out1)} err={err1!r}"
-            print(f"[PASS] QEMU Test 2 (Live OpenSSH ssh.exe -> Cortex-A7 get_file): A:\\S5_DK.LOG ({len(out0)} B) & A:\\TESTDL.BIN (4,096 B) bit-exact over chacha20-poly1305! UI -> out/netssh_ui_on.png")
+            print(f"[PASS] QEMU Test 2 (Live Wire v2.0 -> Cortex-A7 get_file): A:\\S5_DK.LOG ({len(out0)} B) & A:\\TESTDL.BIN (4,096 B) bit-exact! UI -> out/netssh_ui_on.png")
 
             # ------------------------------------------------------------------
-            # Test 3: Real ssh.exe `send_file A:\MODS\PUSH.S5P` (4,096 binary bytes)
+            # Test 3: Live Wire v2.0 `send_file A:\MODS\PUSH.S5P` (4,096 binary bytes)
             # ------------------------------------------------------------------
             rc2, out2, err2 = run_ssh_with_qemu_bridge(
                 g, pump_tick, [r"send_file A:\MODS\PUSH.S5P"], ssh_env, stdin_bytes=up_fixture, cid=2
             )
             assert rc2 == 0 and f"0x{up_crc:08X}".encode() in out2, f"send_file failed: rc={rc2} out={out2!r} err={err2!r}"
             assert sd.get("A:\\MODS\\PUSH.S5P") == up_fixture, "Uploaded SD file mismatch!"
-            print(f"[PASS] QEMU Test 3 (Live OpenSSH ssh.exe -> Cortex-A7 send_file): 4,096 B written to SD, CRC32=0x{up_crc:08X} bit-exact!")
+            print(f"[PASS] QEMU Test 3 (Live Wire v2.0 -> Cortex-A7 send_file): 4,096 B written to SD, CRC32=0x{up_crc:08X} bit-exact!")
 
             # ------------------------------------------------------------------
-            # Test 4: FAT32 8.3 Violation Reject over Live SSH
+            # Test 4: FAT32 8.3 Violation Reject over Live Wire v2.0
             # ------------------------------------------------------------------
             rc3, _out3, err3 = run_ssh_with_qemu_bridge(
                 g, pump_tick, [r"get_file A:\ILLEGAL_LONG_NAME.CUBE"], ssh_env, cid=3
             )
             assert rc3 != 0, f"Expected non-zero rc for illegal 8.3 path, got {rc3}"
-            print(f"[PASS] QEMU Test 4 (FAT32 8.3 Reject over Live SSH): rc={rc3} cleanly rejected")
+            print(f"[PASS] QEMU Test 4 (FAT32 8.3 Reject over Live Wire v2.0): rc={rc3} cleanly rejected")
 
             # ------------------------------------------------------------------
             # Test 4B: Extended Camera, Memory Read/Dump, Firewall-Guarded Patch/Undo, Log & SHA-256
@@ -650,9 +652,8 @@ def main() -> None:
             print("[PASS] QEMU Test 5 (Live Wire v2.0 -> Safe Cold Reboot): OK sent, ICC_DISABLE sent, 0x70029CF4=0, 0x06878F74 hit!")
 
         # ======================================================================
-        # Run B: Multi-Plugin Coexistence ([lut17, v_patch, netssh] + optional lumixlab)
+        # Run B: 3-Plugin Coexistence ([lut17.s5p, v_patch.s5p, netssh.s5p])
         # ======================================================================
-        lumixlab_bin = args.mods_dir / "lumixlab.s5p"
         coex_names = ["lut17.s5p", "v_patch.s5p", "netssh.s5p"]
         sd_multi = {
             "A:\\S5_DK.BIN":         mod_bin.read_bytes(),
@@ -661,10 +662,6 @@ def main() -> None:
             "A:\\MODS\\netssh.s5p":  netssh_bin.read_bytes(),
         }
         exp_trace = "VN"
-        if lumixlab_bin.is_file():
-            coex_names.append("lumixlab.s5p")
-            sd_multi["A:\\MODS\\lumixlab.s5p"] = lumixlab_bin.read_bytes()
-            exp_trace = "VNX"
         sd_multi["A:\\MODS\\LIST.TXT"] = ("\n".join(coex_names) + "\n").encode("ascii")
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_coex") as qb2:
             g2 = qb2.gdb

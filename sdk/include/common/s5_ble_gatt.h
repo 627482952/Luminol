@@ -259,7 +259,7 @@ static inline void s5_gatt_init(S5GattServer *g,
 
 /* ========================== L2CAP / HCI ACL TX ============================= */
 
-static inline int s5_gatt_send_att(S5GattServer *g, const uint8_t *pdu, uint32_t len) {
+static __attribute__((noinline, unused)) int s5_gatt_send_att(S5GattServer *g, const uint8_t *pdu, uint32_t len) {
     if (!g || !g->connected || !g->hci_send || !pdu || len == 0u || len > S5_GATT_MAX_PDU)
         return -1;
 
@@ -384,7 +384,7 @@ static inline uint32_t s5_gatt_read_attr_val(S5GattServer *g, const S5GattAttr *
     return 0u;
 }
 
-static inline void s5_gatt_handle_read_grp(S5GattServer *g, const uint8_t *pdu, uint32_t len) {
+static __attribute__((noinline, unused)) void s5_gatt_handle_read_grp(S5GattServer *g, const uint8_t *pdu, uint32_t len) {
     if (len < 7u) { s5_gatt_send_err(g, S5_ATT_OP_READ_GRP_REQ, 0u, S5_ATT_ERR_INVALID_PDU); return; }
     uint16_t start_h = s5_gatt_rd16(pdu + 1u);
     uint16_t end_h   = s5_gatt_rd16(pdu + 3u);
@@ -430,7 +430,7 @@ static inline void s5_gatt_handle_read_grp(S5GattServer *g, const uint8_t *pdu, 
     (void)s5_gatt_send_att(g, rsp, pos);
 }
 
-static inline void s5_gatt_handle_read_type(S5GattServer *g, const uint8_t *pdu, uint32_t len) {
+static __attribute__((noinline, unused)) void s5_gatt_handle_read_type(S5GattServer *g, const uint8_t *pdu, uint32_t len) {
     if (len != 7u && len != 21u) {
         s5_gatt_send_err(g, S5_ATT_OP_READ_TYPE_REQ, 0u, S5_ATT_ERR_INVALID_PDU);
         return;
@@ -492,7 +492,7 @@ static inline void s5_gatt_handle_read_type(S5GattServer *g, const uint8_t *pdu,
     (void)s5_gatt_send_att(g, rsp, pos);
 }
 
-static inline void s5_gatt_handle_find_info(S5GattServer *g, const uint8_t *pdu, uint32_t len) {
+static __attribute__((noinline, unused)) void s5_gatt_handle_find_info(S5GattServer *g, const uint8_t *pdu, uint32_t len) {
     if (len < 5u) { s5_gatt_send_err(g, S5_ATT_OP_FIND_INFO_REQ, 0u, S5_ATT_ERR_INVALID_PDU); return; }
     uint16_t start_h = s5_gatt_rd16(pdu + 1u);
     uint16_t end_h   = s5_gatt_rd16(pdu + 3u);
@@ -537,7 +537,7 @@ static inline void s5_gatt_handle_find_info(S5GattServer *g, const uint8_t *pdu,
     (void)s5_gatt_send_att(g, rsp, pos);
 }
 
-static inline void s5_gatt_handle_read(S5GattServer *g, uint8_t op, const uint8_t *pdu, uint32_t len) {
+static __attribute__((noinline, unused)) void s5_gatt_handle_read(S5GattServer *g, uint8_t op, const uint8_t *pdu, uint32_t len) {
     uint32_t min_l = (op == S5_ATT_OP_READ_BLOB_REQ) ? 5u : 3u;
     if (len < min_l) { s5_gatt_send_err(g, op, 0u, S5_ATT_ERR_INVALID_PDU); return; }
     uint16_t handle = s5_gatt_rd16(pdu + 1u);
@@ -566,7 +566,7 @@ static inline void s5_gatt_handle_read(S5GattServer *g, uint8_t op, const uint8_
     (void)s5_gatt_send_att(g, rsp, 1u + rem);
 }
 
-static inline void s5_gatt_handle_write(S5GattServer *g, uint8_t op, const uint8_t *pdu, uint32_t len) {
+static __attribute__((noinline, unused)) void s5_gatt_handle_write(S5GattServer *g, uint8_t op, const uint8_t *pdu, uint32_t len) {
     int is_cmd = (op == S5_ATT_OP_WRITE_CMD);
     if (len < 3u) {
         if (!is_cmd) s5_gatt_send_err(g, op, 0u, S5_ATT_ERR_INVALID_PDU);

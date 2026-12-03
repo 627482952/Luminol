@@ -78,7 +78,7 @@ static SshTraceEvent s_trace_ring[SSH_TRACE_RING_CAP];
 static uint32_t      s_trace_seq     = 0u;
 static uint32_t      s_trace_next_id = 1u;
 
-static uint8_t       s_snap_buf[SSH_SNAP_MAX_BYTES];
+static uint8_t      *s_snap_buf  = 0; /* Lazily allocated via api->heap_alloc(16 KiB, 64) */
 static uint32_t      s_snap_addr = 0u;
 static uint32_t      s_snap_len  = 0u;
 
@@ -192,6 +192,12 @@ static void s5_ssh_debug_cleanup(const S5CoreApi *api) {
         (void)api->net_udp_close(s_udp_echo_id);
         s_udp_echo_id = -1;
         s_udp_echo_port = 0u;
+    }
+    if (s_snap_buf) {
+        if (api->heap_free) api->heap_free(s_snap_buf);
+        s_snap_buf = 0;
+        s_snap_addr = 0u;
+        s_snap_len = 0u;
     }
 }
 
@@ -474,7 +480,7 @@ static void dbg_handle_mem_find(SshServer *srv, const char *arg, int from_shell)
 }
 
 __attribute__((noinline))
-static void dbg_handle_mem_snap(SshServer *srv, const char *arg, int from_shell) {
+static void dbg_handle_mem_snap(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
     char t_addr[24], t_len[24];
     const char *ap = arg;
     uint32_t addr = 0u, len = 4096u;
@@ -495,6 +501,19 @@ static void dbg_handle_mem_snap(SshServer *srv, const char *arg, int from_shell)
         cmd_finish(srv, from_shell, 1u);
         return;
     }
+    if (!s_snap_buf) {
+        if (!api || !api->heap_alloc) {
+            ssh_send_chan_str(srv, "ERR heap_alloc unavailable\n", 1);
+            cmd_finish(srv, from_shell, 1u);
+            return;
+        }
+        s_snap_buf = (uint8_t *)api->heap_alloc(SSH_SNAP_MAX_BYTES, 64u);
+        if (!s_snap_buf) {
+            ssh_send_chan_str(srv, "ERR out of DRAM heap for 16 KiB snapshot\n", 1);
+            cmd_finish(srv, from_shell, 1u);
+            return;
+        }
+    }
     const volatile uint8_t *src = (const volatile uint8_t *)(uintptr_t)addr;
     for (uint32_t i = 0u; i < len; ++i) s_snap_buf[i] = src[i];
     s_snap_addr = addr;
@@ -512,7 +531,7 @@ static void dbg_handle_mem_snap(SshServer *srv, const char *arg, int from_shell)
 
 __attribute__((noinline))
 static void dbg_handle_mem_diff(SshServer *srv, const char *arg, int from_shell) {
-    if (s_snap_len == 0u) {
+    if (!s_snap_buf || s_snap_len == 0u) {
         ssh_send_chan_str(srv, "ERR no active snapshot (run mem_snap <0xADDR> [len] first)\n", 1);
         cmd_finish(srv, from_shell, 1u);
         return;
@@ -930,7 +949,7 @@ static int s5_ssh_exec_debug(const S5CoreApi *api, SshServer *srv,
     if (cmd_streq(verb, "trace_read")) { dbg_handle_trace_read(srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "trace_del"))  { dbg_handle_trace_del(api, srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "mem_find"))   { dbg_handle_mem_find(srv, arg, from_shell); return 1; }
-    if (cmd_streq(verb, "mem_snap"))   { dbg_handle_mem_snap(srv, arg, from_shell); return 1; }
+    if (cmd_streq(verb, "mem_snap"))   { dbg_handle_mem_snap(api, srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "mem_diff"))   { dbg_handle_mem_diff(srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "watch_add"))  { dbg_handle_watch_add(srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "watch_list")) { dbg_handle_watch_list(srv, from_shell); return 1; }

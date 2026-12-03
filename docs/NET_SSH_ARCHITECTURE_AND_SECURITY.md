@@ -83,7 +83,8 @@ flowchart LR
     - 严格按 `POLLOUT`（含 `SO_ERROR` 校验）→ `POLLIN` → `POLLERR|POLLHUP` 顺序处理，确保对端发完尾包即 `FIN` 时不丢尾部字节。
   - **退出态与原厂 Wi-Fi 共存**：收到 `S5_NET_ICC_DISABLE` 或 `hdr->rtos_enabled == 0` 时，关闭所有监听与连接 socket，仅停止自身拉起的独立 AP/BLE，卸载 `s5_sae.ko` 回收内核补丁与 DMA 缓冲，清 `linux_ready = 0`，`munmap` 并关闭 `/dev/mem`，恢复 `icc_fd` `timeout=-1` 回到 0% CPU 休眠。**特别地，当用户开启原厂 Wi-Fi 并退出菜单时，`s5_sae.ko` 完整恢复 `wlan_gen3.ko` 补丁点与 `wiphy->features`（经 `g_active_hooks` 引用计数安全排空），避免 MT6630 WMT 状态冲突或原厂卸载死机 `[实机验证]`**。
 - **底包自动化构建：[tools/build_net_firmware.py](../tools/build_net_firmware.py)**：
-  - 通过 `unsquashfs` / `mksquashfs -comp lzo -b 131072 -noI -no-xattrs` 解包并重打包 `[30] rootfs1`（剩余充足空闲空间，尾部全 `0xFF` 填充），随后在临时审计目录执行全量 `unsquashfs -ll` 逐行对比门禁，硬断言**仅新增 `/usr/pvc/bin/s5netd`、`/etc/init.d/S99-s5netd`、`/lib/modules/s5_sae.ko` 与 `/usr/pvc/bin/hostapd_sae` 四个文件、0 个原有文件/权限/符号链接/`/dev/*` 节点被改写**，最后调用 `pack_from_safe_updater.mjs --rootfs1` 触发 `safe-updater --strict --allow-partition rootfs1` 并原子发布 `out/S5___V29_DEVKIT_NET.bin`。
+  - 通过 `unsquashfs` / `mksquashfs -comp lzo -b 131072 -noI -no-xattrs` 解包并重打包 `[30] rootfs1`（剩余充足空闲空间，尾部全 `0xFF` 填充），随后在临时审计目录执行全量 `unsquashfs -ll` 逐行对比门禁，硬断言**仅新增 `/usr/pvc/bin/s5netd`、`/etc/init.d/S99-s5netd`、`/usr/pvc/bin/s5_sae.ko`（及可选 `/usr/pvc/bin/hostapd_sae`）文件、0 个原有文件/权限/符号链接/`/dev/*` 节点被改写**，最后调用 `pack_from_safe_updater.mjs --rootfs1` 触发 `safe-updater --strict --allow-partition rootfs1` 并原子发布 `out/S5___V29_DEVKIT_NET.bin`。
+  - **WPA3-SAE `hostapd_sae` 获取与合规**：为遵守 GPLv2+ 与仓库无预编译二进制规范，仓库不直接提交 `hostapd_sae` 二进制；可通过 `--hostapd-sae-url <URL>`（或环境变量 `S5_HOSTAPD_SAE_URL` + 可选 `--hostapd-sae-sha256`）由脚本自动下载至 `build/hostapd_sae`，或运行 [linux/build_hostapd_sae.sh](../linux/build_hostapd_sae.sh) 从上游源码复现编译；若未提供则自动打包 `+3` 文件并运行时优雅回退原厂 `/usr/pvc/bin/hostapd`（WPA2-PSK）。
 
 #### 3. RTOS 核心运行时扩展：[sdk/src/s5_net.c](../sdk/src/s5_net.c)、[sdk/src/s5_sdk_core.c](../sdk/src/s5_sdk_core.c)、[core/core_main.c](../core/core_main.c)
 - **`s5_net.c`**：
@@ -216,8 +217,8 @@ if (s_api->net_is_enabled()) {
    - 先通过相机独立热点或原厂 Wi-Fi 接入同一受控局域网。
    - 呼出 DevKit 控制中心（Luminol）→ 切换到 **「网络调试」** 标签页 → 开启 **「网络层总开关」** 与 **「调试服务(明文)」** → 待「连接地址」显示 `IP:2222` 后即可通过 `tools/s5_ssh_dev.py` 连接：
      ```bash
-     python3 tools/s5_ssh_dev.py --host <相机IP> --password lumixs5 cmd "status"
-     python3 tools/s5_ssh_dev.py --host <相机IP> --password lumixs5 get "A:\S5_DK.LOG" S5_DK.LOG
+     python3 tools/s5_ssh_dev.py --host <相机IP> --password lumixs5 exec "status"
+     python3 tools/s5_ssh_dev.py --host <相机IP> --password lumixs5 pull "A:\S5_DK.LOG" S5_DK.LOG
      python3 tools/s5_ssh_dev.py --host <相机IP> --password lumixs5 deploy netssh.s5p --build --beep --reboot
      ```
    - 无需使用时关闭「调试服务(明文)」或「网络层总开关」，整机立即恢复严格零开销状态。
@@ -300,7 +301,7 @@ if (s_api->net_is_enabled()) {
 ### 8.3 通用 BLE GATT 头文件与远程蓝牙调试指令
 
 1. **通用零堆 BLE GATT 服务端（[sdk/include/common/s5_ble_gatt.h](../sdk/include/common/s5_ble_gatt.h)）**：
-   - 运行在 `s5_bt` 原始 HCI H4 通道之上，实现完整 L2CAP ACL 分片重组与 ATT/GATT 外设服务端（通用层与 LUMIX 专有编解码完全解耦，后者位于 [plugins/lumixlab_inc/s5_lab_ble_codec.h](../plugins/lumixlab_inc/s5_lab_ble_codec.h)），供 `lumixlab.s5p` 及未来自定义 BLE 外设插件直接复用。
+   - 运行在 `s5_bt` 原始 HCI H4 通道之上，实现完整 L2CAP ACL 分片重组与 ATT/GATT 外设服务端（纯通用 GATT 层，零厂商私有编解码耦合），供上层无线插件与自定义 BLE 外设插件直接复用。
 2. **远程调试蓝牙命令（[plugins/netssh_inc/s5_ssh_bt.h](../plugins/netssh_inc/s5_ssh_bt.h)）**：
    - `bt_on [wmt]` / `bt_off` / `bt_status`：开关 `/dev/stpbt` 桥接（加 `wmt` 参数可在未开原厂 Wi-Fi 时主动触发 `/etc/init.d/netdevstart` 初始化 WMT）并查询本机 BD_ADDR 与状态。
    - `bt_scan <start|stop|list|clear> [ble|classic|dual]`：启动/停止发现，按 RSSI 查看附近 BLE 与经典蓝牙设备清单。

@@ -126,6 +126,8 @@ jobs:
             sdk/src/s5_hook.c \
             sdk/src/s5_kv.c \
             sdk/src/s5_heap.c \
+            sdk/src/s5_photo.c \
+            sdk/src/s5_net.c \
             sdk/src/s5_ui_mgr.c \
             sdk/src/s5_devlink.c \
             tests/host_mock_test.c \

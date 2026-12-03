@@ -22,12 +22,14 @@ Zero-bloat, zero-overhead-when-disabled CPU3 Linux bridge packaging pipeline:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import shlex
 import struct
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
 
 DEVKIT_ROOT = Path(__file__).resolve().parent.parent
@@ -36,6 +38,7 @@ sys.path.insert(0, str(TOOLS_DIR))
 from build_devkit import find_default_arm_bin, resolve_arm_tool  # noqa: E402
 
 ROOTFS1_EXACT_SIZE = 3 * 1024 * 1024  # 3,145,728 B (0x300000)
+DEFAULT_HOSTAPD_CACHE = DEVKIT_ROOT / "build" / "hostapd_sae"
 
 
 def win_to_wsl_path(p: Path) -> str:
@@ -103,8 +106,59 @@ def compile_s5_sae_ko(arm_bin: Path | None, out_ko: Path) -> bytes:
     return raw
 
 
+def download_hostapd_sae(url: str, dst: Path, expected_sha256: str | None) -> Path:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(".tmp")
+    print(f"[INFO] Downloading hostapd_sae from {url} -> {dst} ...")
+    req = urllib.request.Request(url, headers={"User-Agent": "Luminol-build_net_firmware/1.0"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = resp.read()
+    got_sha = hashlib.sha256(data).hexdigest()
+    if expected_sha256:
+        want = expected_sha256.strip().lower()
+        assert got_sha == want, f"hostapd_sae SHA-256 mismatch: got {got_sha}, expected {want}"
+    tmp.write_bytes(data)
+    os.chmod(tmp, 0o755)
+    tmp.replace(dst)
+    print(f"[PASS] Downloaded hostapd_sae ({len(data):,} B, SHA-256={got_sha})")
+    return dst
+
+
+def resolve_hostapd_sae(
+    cli_path: Path | None,
+    cli_url: str | None,
+    cli_sha256: str | None,
+    no_hostapd_sae: bool,
+) -> Path | None:
+    if no_hostapd_sae:
+        print("[INFO] --no-hostapd-sae set: building WPA2-PSK-only rootfs1 (+3 files; stock hostapd fallback)")
+        return None
+    if cli_path is not None:
+        assert cli_path.is_file(), f"Specified --hostapd-sae not found: {cli_path}"
+        return cli_path
+    env_path = os.environ.get("S5_HOSTAPD_SAE", "").strip()
+    if env_path:
+        p = Path(env_path)
+        assert p.is_file(), f"S5_HOSTAPD_SAE not found: {p}"
+        return p
+    if DEFAULT_HOSTAPD_CACHE.is_file():
+        return DEFAULT_HOSTAPD_CACHE
+    url = (cli_url or os.environ.get("S5_HOSTAPD_SAE_URL", "")).strip()
+    sha = (cli_sha256 or os.environ.get("S5_HOSTAPD_SAE_SHA256", "")).strip() or None
+    if url:
+        return download_hostapd_sae(url, DEFAULT_HOSTAPD_CACHE, sha)
+    print(
+        "[INFO] Optional WPA3-SAE binary build/hostapd_sae not found; packing +3 files "
+        "(s5netd falls back to stock /usr/pvc/bin/hostapd WPA2-PSK).\n"
+        "       To enable WPA3-SAE, either:\n"
+        "         - pass --hostapd-sae-url <URL> (or set S5_HOSTAPD_SAE_URL) to auto-download, or\n"
+        "         - run linux/build_hostapd_sae.sh to build build/hostapd_sae reproducibly from source."
+    )
+    return None
+
+
 def verify_hostapd_sae(bin_path: Path) -> None:
-    assert bin_path.is_file(), f"Missing prebuilt static hostapd_sae at {bin_path}"
+    assert bin_path.is_file(), f"Missing static hostapd_sae at {bin_path}"
     raw = bin_path.read_bytes()
     assert raw[:4] == b"\x7fELF", "hostapd_sae not an ELF!"
     e_type = struct.unpack_from("<H", raw, 16)[0]
@@ -141,7 +195,7 @@ def repack_rootfs1_wsl(
     stock_rfs1: Path,
     s5netd_bin: Path,
     init_script: Path,
-    hostapd_sae_bin: Path,
+    hostapd_sae_bin: Path | None,
     s5_sae_ko: Path,
     out_rfs1: Path,
     distro: str,
@@ -149,9 +203,12 @@ def repack_rootfs1_wsl(
     q_in   = shlex.quote(win_to_wsl_path(stock_rfs1))
     q_bin  = shlex.quote(win_to_wsl_path(s5netd_bin))
     q_init = shlex.quote(win_to_wsl_path(init_script))
-    q_hapd = shlex.quote(win_to_wsl_path(hostapd_sae_bin))
     q_ko   = shlex.quote(win_to_wsl_path(s5_sae_ko))
     q_out  = shlex.quote(win_to_wsl_path(out_rfs1))
+    hapd_install = ""
+    if hostapd_sae_bin is not None:
+        q_hapd = shlex.quote(win_to_wsl_path(hostapd_sae_bin))
+        hapd_install = f'install -m 0755 -o 0 -g 0 {q_hapd} "$WORK/root/usr/pvc/bin/hostapd_sae"\n'
 
     with tempfile.TemporaryDirectory(prefix="s5-rfs1-audit-") as ad:
         before_p = Path(ad) / "before.txt"
@@ -166,8 +223,7 @@ trap 'rm -rf "$WORK"' EXIT
 unsquashfs -ll {q_in} > "$WORK/before.txt"
 unsquashfs -d "$WORK/root" {q_in} >/dev/null
 install -m 0755 -o 0 -g 0 {q_bin} "$WORK/root/usr/pvc/bin/s5netd"
-install -m 0755 -o 0 -g 0 {q_hapd} "$WORK/root/usr/pvc/bin/hostapd_sae"
-install -m 0644 -o 0 -g 0 {q_ko} "$WORK/root/usr/pvc/bin/s5_sae.ko"
+{hapd_install}install -m 0644 -o 0 -g 0 {q_ko} "$WORK/root/usr/pvc/bin/s5_sae.ko"
 tr -d '\\r' < {q_init} > "$WORK/root/etc/init.d/S99-s5netd"
 chown 0:0 "$WORK/root/etc/init.d/S99-s5netd"
 chmod 0755 "$WORK/root/etc/init.d/S99-s5netd"
@@ -204,10 +260,12 @@ cp "$WORK/after.txt" {q_aft}
     assert not changed, f"ABORT: Repacked rootfs1 mutated existing entries (e.g. /dev nodes!): {changed[:10]}"
     expected_added = [
         "squashfs-root/etc/init.d/S99-s5netd",
-        "squashfs-root/usr/pvc/bin/hostapd_sae",
         "squashfs-root/usr/pvc/bin/s5_sae.ko",
         "squashfs-root/usr/pvc/bin/s5netd",
     ]
+    if hostapd_sae_bin is not None:
+        expected_added.append("squashfs-root/usr/pvc/bin/hostapd_sae")
+        expected_added.sort()
     assert added == expected_added, f"ABORT: Unexpected added entries: {added}"
 
     # Verify critical device nodes preserved verbatim
@@ -219,7 +277,7 @@ cp "$WORK/after.txt" {q_aft}
     out_rfs1.write_bytes(padded)
     print(
         f"[PASS] Repacked 30_rootfs1.bin (LZO SquashFS 4.0): used={len(raw_sqfs):,}/{ROOTFS1_EXACT_SIZE:,} B "
-        f"(free={ROOTFS1_EXACT_SIZE - len(raw_sqfs):,} B), +4 files verified, 0 existing entries/dev nodes altered!"
+        f"(free={ROOTFS1_EXACT_SIZE - len(raw_sqfs):,} B), +{len(expected_added)} files verified, 0 existing entries/dev nodes altered!"
     )
 
 
@@ -230,17 +288,22 @@ def main() -> None:
     ap.add_argument("--arm-bin", type=Path, default=find_default_arm_bin())
     ap.add_argument("--wsl-distro", default="Ubuntu-24.04")
     ap.add_argument("--version-bcd", default="0x0300")
+    ap.add_argument("--hostapd-sae", type=Path, default=None, help="Path to static soft-float ARMv7 hostapd_sae binary")
+    ap.add_argument("--hostapd-sae-url", default=None, help="URL to auto-download hostapd_sae into build/hostapd_sae")
+    ap.add_argument("--hostapd-sae-sha256", default=None, help="Optional expected SHA-256 for downloaded hostapd_sae")
+    ap.add_argument("--no-hostapd-sae", action="store_true", help="Skip hostapd_sae (+3 files, WPA2-PSK stock fallback)")
     args = ap.parse_args()
 
     build_dir = DEVKIT_ROOT / "build"
     build_dir.mkdir(parents=True, exist_ok=True)
     s5netd_elf = build_dir / "s5netd"
     s5_sae_ko  = build_dir / "s5_sae.ko"
-    hostapd_sae = DEVKIT_ROOT / "linux" / "prebuilt" / "hostapd_sae"
 
     compile_s5netd(args.arm_bin, s5netd_elf)
     compile_s5_sae_ko(args.arm_bin, s5_sae_ko)
-    verify_hostapd_sae(hostapd_sae)
+    hostapd_sae = resolve_hostapd_sae(args.hostapd_sae, args.hostapd_sae_url, args.hostapd_sae_sha256, args.no_hostapd_sae)
+    if hostapd_sae is not None:
+        verify_hostapd_sae(hostapd_sae)
 
     with tempfile.TemporaryDirectory(prefix="s5-net-fw-") as td:
         td_path = Path(td)

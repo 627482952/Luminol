@@ -11,6 +11,7 @@
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
 #include "s5_devlink.h"
+#include "common/s5_ble_gatt.h"
 #include "common/s5_photo_cdu.h"
 #include "common/s5_lv_lut.h"
 #include "common/s5_smp_pool.h"
@@ -2077,6 +2078,110 @@ static void test_dir_list(void) {
     assert(s5_dir_list("A:\\BAD.DIR", host_dir_test_cb, &c) == S5_ERR_INVAL);
     assert(s5_dir_list("A:\\TOOLONGDIR", host_dir_test_cb, &c) == S5_ERR_INVAL);
     assert(s5_dir_list("A:\\\\MODS", host_dir_test_cb, &c) == S5_ERR_INVAL);
+    /* Defense-in-depth: MC801E.UPD factory-mode filename must ALWAYS be rejected */
+    assert(s5_file_validate_83("A:\\MC801E.UPD") == S5_ERR_INVAL);
+    assert(s5_file_validate_83("B:\\mc801e.upd") == S5_ERR_INVAL);
+    assert(s5_file_validate_83("A:\\MC801.UPD") == S5_OK);
+}
+
+/* ============================================================================
+ * Generic BLE L2CAP/ATT/GATT Server Host Verification (sdk/include/common/s5_ble_gatt.h)
+ * ============================================================================ */
+typedef struct {
+    uint8_t  last_att[S5_GATT_MAX_PDU];
+    uint32_t last_att_len;
+    uint8_t  val[16];
+    uint32_t val_len;
+    uint16_t eff_mtu;
+} GenericGattCtx;
+
+static int generic_gatt_hci_tx(void *ctx, const uint8_t *h4, uint32_t len) {
+    GenericGattCtx *c = (GenericGattCtx *)ctx;
+    if (len >= 9u && h4[0] == 0x02u && ((h4[2] >> 4) & 3u) == 0u) {
+        uint16_t l2_len = s5_gatt_rd16(h4 + 5u);
+        uint16_t cid    = s5_gatt_rd16(h4 + 7u);
+        if (cid == 0x0004u && l2_len <= sizeof(c->last_att) && 9u + l2_len <= len) {
+            memcpy(c->last_att, h4 + 9u, l2_len);
+            c->last_att_len = l2_len;
+        }
+    }
+    return 0;
+}
+
+static int generic_gatt_on_read(void *ctx, uint16_t char_id, uint8_t *out, uint32_t cap) {
+    GenericGattCtx *c = (GenericGattCtx *)ctx;
+    if (char_id == 1u && cap >= c->val_len) {
+        memcpy(out, c->val, c->val_len);
+        return (int)c->val_len;
+    }
+    return 0;
+}
+
+static void generic_gatt_on_write(void *ctx, uint16_t char_id, const uint8_t *val, uint32_t len, int is_cmd) {
+    GenericGattCtx *c = (GenericGattCtx *)ctx;
+    (void)is_cmd;
+    if (char_id == 1u && len <= sizeof(c->val)) {
+        memcpy(c->val, val, len);
+        c->val_len = len;
+    }
+}
+
+static void generic_gatt_on_conn(void *ctx, uint32_t ev, uint32_t arg) {
+    GenericGattCtx *c = (GenericGattCtx *)ctx;
+    if (ev == S5_GATT_EV_MTU_CHANGED) c->eff_mtu = (uint16_t)arg;
+    else if (ev == S5_GATT_EV_DISCONNECTED) c->eff_mtu = 0u;
+}
+
+static void test_ble_gatt_generic(void) {
+    static const uint8_t k_svc[16] = {
+        0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F,0x10
+    };
+    static const S5GattCharDef k_ch[1] = {
+        { 1u, S5_GATT_PROP_READ | S5_GATT_PROP_WRITE | S5_GATT_PROP_NOTIFY, 1u,
+          { 0x10,0x0F,0x0E,0x0D,0x0C,0x0B,0x0A,0x09,0x08,0x07,0x06,0x05,0x04,0x03,0x02,0x01 } }
+    };
+    S5GattServer g;
+    GenericGattCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    memcpy(ctx.val, "PING", 4u);
+    ctx.val_len = 4u;
+
+    s5_gatt_init(&g, "LUMINOL", k_svc, k_ch, 1u,
+                 generic_gatt_hci_tx, &ctx, generic_gatt_on_read, generic_gatt_on_write,
+                 generic_gatt_on_conn, &ctx);
+
+    uint8_t ev_conn[22] = { 0x04u, 0x3Eu, 0x13u, 0x01u, 0x00u, 0x40u, 0x00u, 0x01u, 0x00u };
+    s5_gatt_on_hci_rx(&g, ev_conn, sizeof(ev_conn));
+    assert(g.connected == 1u && g.conn_handle == 0x0040u);
+
+    /* Inject ATT Exchange MTU (64) wrapped in HCI ACL + L2CAP CID 0x0004 */
+    uint8_t acl[32];
+    acl[0] = 0x02u; s5_gatt_wr16(acl + 1u, 0x0040u | (2u << 12));
+    s5_gatt_wr16(acl + 3u, 7u); s5_gatt_wr16(acl + 5u, 3u); s5_gatt_wr16(acl + 7u, 0x0004u);
+    acl[9] = S5_ATT_OP_MTU_REQ; s5_gatt_wr16(acl + 10u, 64u);
+    s5_gatt_on_hci_rx(&g, acl, 12u);
+    assert(ctx.last_att[0] == S5_ATT_OP_MTU_RSP && g.att_mtu == 64u && ctx.eff_mtu == 64u);
+
+    /* ATT Write Request -> updates value & replies Write Response */
+    s5_gatt_wr16(acl + 3u, 11u); s5_gatt_wr16(acl + 5u, 7u);
+    acl[9] = S5_ATT_OP_WRITE_REQ; s5_gatt_wr16(acl + 10u, g.char_val_handles[0]);
+    memcpy(acl + 12u, "PONG", 4u);
+    s5_gatt_on_hci_rx(&g, acl, 16u);
+    assert(ctx.last_att[0] == S5_ATT_OP_WRITE_RSP && memcmp(ctx.val, "PONG", 4u) == 0);
+
+    /* ATT Read Request -> returns updated value */
+    s5_gatt_wr16(acl + 3u, 7u); s5_gatt_wr16(acl + 5u, 3u);
+    acl[9] = S5_ATT_OP_READ_REQ; s5_gatt_wr16(acl + 10u, g.char_val_handles[0]);
+    s5_gatt_on_hci_rx(&g, acl, 12u);
+    assert(ctx.last_att[0] == S5_ATT_OP_READ_RSP && ctx.last_att_len == 5u && memcmp(ctx.last_att + 1u, "PONG", 4u) == 0);
+
+    /* Unsolicited Notify + Disconnect reset */
+    uint8_t ntf[2] = { 0xABu, 0xCDu };
+    assert(s5_gatt_notify(&g, 1u, ntf, 2u) == 0);
+    assert(ctx.last_att[0] == S5_ATT_OP_NOTIFY && ctx.last_att[3] == 0xABu && ctx.last_att[4] == 0xCDu);
+    uint8_t ev_disc[7] = { 0x04u, 0x05u, 0x04u, 0x00u, 0x40u, 0x00u, 0x13u };
+    s5_gatt_on_hci_rx(&g, ev_disc, sizeof(ev_disc));
+    assert(g.connected == 0u && g.conn_handle == 0xFFFFu && ctx.eff_mtu == 0u);
 }
 
 int main(void) {
@@ -2088,6 +2193,7 @@ int main(void) {
     test_heap_service();
     test_photo_pipeline_sdk();
     test_dir_list();
-    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + s5_net/s5_bt/ZC + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK + s5_dir_list\n");
+    test_ble_gatt_generic();
+    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + s5_net/s5_bt/ZC + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK + s5_dir_list + BLE GATT\n");
     return 0;
 }

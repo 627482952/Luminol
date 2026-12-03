@@ -207,8 +207,9 @@ static int shm_push_rx(volatile uint8_t *shm, uint16_t type, int32_t handle,
     return 0;
 }
 
-/* Peek header of next RTOS -> Linux frame without consuming it; returns 1 if complete frame ready */
-static int shm_peek_tx_hdr(volatile uint8_t *shm, S5NetFrameHdr *out_hdr) {
+/* Peek header (and optional leading payload bytes) of next RTOS -> Linux frame without consuming it */
+static int shm_peek_tx_hdr(volatile uint8_t *shm, S5NetFrameHdr *out_hdr,
+                           void *out_pay_prefix, uint32_t pay_prefix_len) {
     S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
     volatile uint8_t *tx_buf = shm + S5_NET_TX_RING_OFF;
     uint32_t cap = hdr->tx_cap;
@@ -220,6 +221,12 @@ static int shm_peek_tx_hdr(volatile uint8_t *shm, S5NetFrameHdr *out_hdr) {
     uint32_t avail = ring_used(head, tail, cap);
     if (avail < (uint32_t)sizeof(S5NetFrameHdr)) return 0;
     ring_read_bytes(tx_buf, cap, tail, (uint8_t *)out_hdr, (uint32_t)sizeof(*out_hdr));
+    if (out_pay_prefix && pay_prefix_len > 0u) {
+        if (avail < (uint32_t)sizeof(S5NetFrameHdr) + pay_prefix_len || out_hdr->len < pay_prefix_len)
+            return 0;
+        uint32_t pos = (tail + (uint32_t)sizeof(S5NetFrameHdr)) % cap;
+        ring_read_bytes(tx_buf, cap, pos, (uint8_t *)out_pay_prefix, pay_prefix_len);
+    }
     return 1;
 }
 
@@ -867,9 +874,14 @@ static void on_sigterm(int sig) { (void)sig; s_sigterm = 1; }
  * Prevents one stalled peer from blocking unrelated BT, Wi-Fi, UDP, or CLOSE_CONN frames! */
 static int tx_head_blocked(volatile uint8_t *shm) {
     S5NetFrameHdr peek;
-    if (!shm_peek_tx_hdr(shm, &peek)) return 0;
-    if (peek.type != S5_NET_MSG_SEND_DATA && peek.type != S5_NET_MSG_ZC_TX)
+    if (!shm_peek_tx_hdr(shm, &peek, 0, 0u)) return 0;
+    if (peek.type == S5_NET_MSG_ZC_TX) {
+        S5NetZcDesc zc;
+        if (!shm_peek_tx_hdr(shm, &peek, &zc, (uint32_t)sizeof(zc))) return 0;
+        if (zc.proto != S5_NET_ZC_PROTO_TCP) return 0; /* Never stall UDP ZC behind TCP sockets */
+    } else if (peek.type != S5_NET_MSG_SEND_DATA) {
         return 0;
+    }
     int32_t cid = peek.handle;
     if (cid < 0 || (uint32_t)cid >= S5_NET_MAX_CONNS || !s_conns[cid].active)
         return 0;
