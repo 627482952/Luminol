@@ -373,6 +373,24 @@ static void test_hook_engine(void) {
     assert(s5_hook_site_count() == 0u && s5_hook_active_count() == 0u);
 }
 
+static int m_hud_open = 0;
+static uint32_t m_hud_last_key = 0u;
+static void t_hud_render(void *ctx, int32_t w, int32_t h) { (void)ctx; (void)w; (void)h; }
+static int t_hud_on_key(void *ctx, uint32_t key) {
+    (void)ctx;
+    m_hud_last_key = key;
+    if (!m_hud_open) {
+        if (key == S5_UI_KEY_AF_MODE || key == S5_UI_KEY_DELETE || key == S5_UI_KEY_FN2) {
+            m_hud_open = 1;
+            return 1;
+        }
+        return 0;
+    }
+    if (key == S5_UI_KEY_DIAL_R) return 1;
+    m_hud_open = 0;
+    return 0; /* Half-shutter S1/S2 etc. collapse AND pass straight through! */
+}
+
 static void test_ui_framework(void) {
     vsd_reset();
     v_commit_calls = 0u;
@@ -525,7 +543,7 @@ static void test_ui_framework(void) {
     assert(rv.focus_zone == S5_UI_FOCUS_L1 && rv.l1_count == 2u && rv.has_l2 == 0u);
     assert(s5_ui_handle_key(S5_UI_KEY_DOWN) == 1);  /* L1 -> "全局设置" (has L2!) */
     s5_ui_get_rail_view(&rv);
-    assert(rv.l1_sel == 1u && rv.has_l2 == 1u && rv.l2_count == 2u);
+    assert(rv.l1_sel == 1u && rv.has_l2 == 1u && rv.l2_count == 3u);
     assert(strcmp(s5_ui_get_page_title(rv.active_l1), "全局设置") == 0);
     assert(strcmp(s5_ui_get_page_title(rv.active_l2), "插件列表") == 0);
     assert(s5_ui_handle_key(S5_UI_KEY_RIGHT) == 1); /* L1 -> L2 */
@@ -541,6 +559,11 @@ static void test_ui_framework(void) {
     assert(s5_ui_handle_key(S5_UI_KEY_LEFT) == 1);  /* LIST -> L2 */
     assert(s5_ui_handle_key(S5_UI_KEY_DOWN) == 1);  /* L2 -> "配置管理" (3 items) */
     assert(s5_ui_collect_visible_items(s5_ui_get_current_page(), 0, S5_UI_MAX_ITEMS) == 3u);
+    assert(s5_ui_handle_key(S5_UI_KEY_DOWN) == 1);  /* L2 -> "按键映射" */
+    s5_ui_get_rail_view(&rv);
+    assert(rv.l2_count == 3u && rv.l2_sel == 2u);
+    assert(strcmp(s5_ui_get_page_title(rv.active_l2), "按键映射") == 0);
+    assert(s5_ui_handle_key(S5_UI_KEY_UP) == 1);    /* L2 -> "配置管理" */
     assert(s5_ui_handle_key(S5_UI_KEY_LEFT) == 1);  /* L2 -> L1 */
     assert(s5_ui_handle_key(S5_UI_KEY_UP) == 1);    /* L1 -> "插件功能" */
     assert(s5_ui_handle_key(S5_UI_KEY_RIGHT) == 1); /* L1 -> LIST (cursor=0, LiveCounter index 3 is visible!) */
@@ -603,6 +626,41 @@ static void test_ui_framework(void) {
     assert(g_ui_diag.evt_head == 5u);
     assert(g_ui_diag.need_flush == 1u);
     assert(g_ui_diag.events[4].c == S5_UI_DIAG_MAX_EVTS + 4u);
+
+    /* Close Control Panel via S5_UI_KEY_DELETE / DELETE_LONG / SHUTTER_HALF (and dismiss Modal Dialog on SHUTTER_HALF) */
+    if (!s5_ui_is_open()) s5_ui_open(S5_UI_PAGE_ROOT);
+    assert(s5_ui_is_open() == 1);
+    assert(s5_ui_handle_key(S5_UI_KEY_DELETE) == 1 && s5_ui_is_open() == 0);
+
+    s5_ui_open(S5_UI_PAGE_ROOT);
+    assert(s5_ui_is_open() == 1);
+    assert(s5_ui_handle_key(S5_UI_KEY_DELETE_LONG) == 1 && s5_ui_is_open() == 0);
+
+    s5_ui_open(S5_UI_PAGE_ROOT);
+    assert(s5_ui_is_open() == 1);
+    assert(s5_ui_handle_key(S5_UI_KEY_SHUTTER_HALF) == 1 && s5_ui_is_open() == 0);
+
+    m_dlg_res = -99;
+    s5_ui_open(S5_UI_PAGE_ROOT);
+    assert(s5_ui_show_dialog(&dlg) == 0 && s5_ui_is_dialog_open() == 1 && s5_ui_is_open() == 1);
+    assert(s5_ui_handle_key(S5_UI_KEY_SHUTTER_HALF) == 1 && m_dlg_res == -1 &&
+           s5_ui_is_dialog_open() == 0 && s5_ui_is_open() == 0);
+
+    /* Verify HUD key routing (AF_MODE / DELETE / FN2 / Half-Shutter S1) */
+    m_hud_open = 0;
+    m_hud_last_key = 0u;
+    S5UiHudSpec hs = {
+        .plugin_fourcc = 0x48504C41u, .name = "HOST_HUD",
+        .refresh_ms = 0u, .ctx = 0, .on_render = t_hud_render, .on_key = t_hud_on_key,
+    };
+    S5UiHandle hh = s5_ui_register_hud(&hs);
+    assert(hh >= 0 && s5_ui_set_hud_visible(hh, 1) == 0 && s5_ui_has_active_huds() == 1);
+    assert(s5_ui_handle_key(S5_UI_KEY_SHUTTER_HALF) == 0 && m_hud_open == 0);
+    assert(s5_ui_handle_key(S5_UI_KEY_AF_MODE) == 1 && m_hud_open == 1 && m_hud_last_key == S5_UI_KEY_AF_MODE);
+    assert(s5_ui_handle_key(S5_UI_KEY_DIAL_R) == 1 && m_hud_open == 1);
+    assert(s5_ui_handle_key(S5_UI_KEY_SHUTTER_HALF) == 0 && m_hud_open == 0 && m_hud_last_key == S5_UI_KEY_SHUTTER_HALF);
+    assert(s5_ui_handle_key(S5_UI_KEY_FN2) == 1 && m_hud_open == 1);
+    assert(s5_ui_set_hud_visible(hh, 0) == 0);
 }
 
 static int buf_contains_ascii(const uint8_t *buf, uint32_t len, const char *needle) {
@@ -2184,6 +2242,215 @@ static void test_ble_gatt_generic(void) {
     assert(g.connected == 0u && g.conn_handle == 0xFFFFu && ctx.eff_mtu == 0u);
 }
 
+typedef struct {
+    uint32_t  hits;
+    uint32_t  last_key_id;
+    uint32_t  last_ui_key;
+    uint32_t  last_ev;
+    uint32_t  last_b1;
+    char     *order_buf;
+    uint32_t *order_len;
+    char      tag;
+    int       ret_code;
+} HostKeyTestCtx;
+
+static int host_key_cb(void *ctx, const S5KeyEvent *ev) {
+    HostKeyTestCtx *hc = (HostKeyTestCtx *)ctx;
+    hc->hits++;
+    hc->last_key_id = ev->key_id;
+    hc->last_ui_key = ev->ui_key;
+    hc->last_ev     = ev->ev_flags;
+    hc->last_b1     = ev->b1_trig;
+    if (hc->tag && hc->order_buf && hc->order_len && *hc->order_len + 1u < 16u) {
+        hc->order_buf[(*hc->order_len)++] = hc->tag;
+        hc->order_buf[*hc->order_len]     = '\0';
+    }
+    return hc->ret_code;
+}
+
+static void test_key_service(void) {
+    s5_key_init();
+
+    /* 1. Hardware-verified catalog completeness & exact VAs/bitmasks */
+    assert(s5_key_desc_count() == 97u);
+    const S5KeyDesc *d_af = s5_key_get_desc(S5_KEY_ID_AF_MODE);
+    assert(d_af && d_af->bank == S5_KEY_BANK_B0 && d_af->mask == 0x00200000u && d_af->fw_lv_va == 0x0664979Cu);
+    const S5KeyDesc *d_afmf = s5_key_get_desc(S5_KEY_ID_AF_MF);
+    assert(d_afmf && d_afmf->bank == S5_KEY_BANK_B0 && d_afmf->mask == 0x00020000u && d_afmf->fw_lv_va == 0x06649D1Au);
+    const S5KeyDesc *d_del = s5_key_get_desc(S5_KEY_ID_DELETE);
+    assert(d_del && d_del->bank == S5_KEY_BANK_B0 && d_del->mask == 0x00000080u && d_del->fw_lv_va == 0x0664999Eu);
+    const S5KeyDesc *d_fn2 = s5_key_get_desc(S5_KEY_ID_FN2);
+    assert(d_fn2 && d_fn2->bank == S5_KEY_BANK_B0 && d_fn2->mask == 0x00100000u && d_fn2->fw_lv_va == 0x0664977Eu);
+    const S5KeyDesc *d_lfn = s5_key_get_desc(S5_KEY_ID_LENS_FN);
+    assert(d_lfn && d_lfn->bank == S5_KEY_BANK_B1 && d_lfn->mask == 0x00008000u && d_lfn->fw_lv_va == 0x0664C888u);
+    const S5KeyDesc *d_fdl = s5_key_get_desc(S5_KEY_ID_FRONT_DIAL_R);
+    assert(d_fdl && d_fdl->bank == S5_KEY_BANK_B1 && d_fdl->mask == 0x00000002u && d_fdl->fw_lv_va == 0x0664A3E6u);
+    const S5KeyDesc *d_joy = s5_key_get_desc(S5_KEY_ID_JOY_CENTER);
+    assert(d_joy && d_joy->bank == S5_KEY_BANK_B2 && d_joy->mask == 0x00000010u && d_joy->fw_lv_va == 0x06647CA0u);
+    assert(s5_key_get_desc(9999u) == NULL);
+
+    /* 2. Screen classification (LIVEVIEW / MENU / PLAYBACK) */
+    S5ScreenState st;
+    s5_key_test_set_screen(0x1001u, 1u, 0u, 1u, 1u, 0u, 1u);
+    assert(s5_key_get_screen_state(&st) == S5_KEY_SCOPE_LIVEVIEW && st.is_live_shooting == 1u);
+    assert(s5_is_live_shooting_view() == 1);
+    s5_key_test_set_screen(0x5020u, 1u, 1u, 0u, 0u, 1u, 1u);
+    assert(s5_key_get_screen_state(&st) == S5_KEY_SCOPE_MENU && st.is_live_shooting == 0u);
+    assert(s5_is_live_shooting_view() == 0);
+    s5_key_test_set_screen(0x3001u, 2u, 0u, 0u, 0u, 1u, 2u);
+    assert(s5_key_get_screen_state(&st) == S5_KEY_SCOPE_PLAYBACK && st.is_live_shooting == 0u);
+    assert(s5_is_live_shooting_view() == 0);
+
+    /* 3. Targeted AF_MODE hook (LIVEVIEW + PRESS only) */
+    HostKeyTestCtx ctx_af = { .ret_code = S5_KEY_CONSUME };
+    s5_key_set_loading_owner(3);
+    S5KeyHookSpec sp_af = {
+        .plugin_fourcc = 0x54535431u, .key_id = S5_KEY_ID_AF_MODE,
+        .scope_mask = S5_KEY_SCOPE_LIVEVIEW, .ev_mask = S5_KEY_EV_PRESS,
+        .priority = 5, .ctx = &ctx_af, .on_key = host_key_cb,
+    };
+    S5KeyHandle h_af = s5_key_register(&sp_af);
+    assert(h_af >= 0);
+
+    uint32_t pkt[20];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[1] = 0x00200000u; /* DC-S5 rear [•] AF Mode (KEY_FUNCTION_3) press */
+
+    /* Blocked on MENU & PLAYBACK screens! */
+    s5_key_test_set_screen(0x5020u, 1u, 0u, 1u, 1u, 0u, 1u);
+    assert(s5_key_dispatch_pkt(pkt) == 0 && ctx_af.hits == 0u);
+    s5_key_test_set_screen(0x1001u, 1u, 0u, 1u, 1u, 0u, 2u);
+    assert(s5_key_dispatch_pkt(pkt) == 0 && ctx_af.hits == 0u);
+
+    /* Fires on LIVEVIEW press, NOT on release edge */
+    s5_key_test_set_screen(0x1001u, 1u, 0u, 1u, 1u, 0u, 1u);
+    assert(s5_key_dispatch_pkt(pkt) == 1 && ctx_af.hits == 1u &&
+           ctx_af.last_key_id == S5_KEY_ID_AF_MODE && ctx_af.last_ui_key == S5_UI_KEY_AF_MODE &&
+           ctx_af.last_ev == S5_KEY_EV_PRESS);
+    memset(pkt, 0, sizeof(pkt));
+    pkt[3] = 0x00200000u; /* release edge only */
+    assert(s5_key_dispatch_pkt(pkt) == 0 && ctx_af.hits == 1u);
+
+    /* 4. REPEAT & RELEASE specific edge hooks */
+    HostKeyTestCtx ctx_rel = { .ret_code = S5_KEY_CONSUME };
+    S5KeyHookSpec sp_rel = {
+        .plugin_fourcc = 0x54535431u, .key_id = S5_KEY_ID_AF_MODE,
+        .scope_mask = S5_KEY_SCOPE_LIVEVIEW, .ev_mask = S5_KEY_EV_RELEASE,
+        .priority = 1, .ctx = &ctx_rel, .on_key = host_key_cb,
+    };
+    S5KeyHandle h_rel = s5_key_register(&sp_rel);
+    assert(h_rel >= 0 && s5_key_dispatch_pkt(pkt) == 1 &&
+           ctx_rel.hits == 1u && ctx_rel.last_ev == S5_KEY_EV_RELEASE);
+
+    HostKeyTestCtx ctx_rep = { .ret_code = S5_KEY_CONSUME };
+    S5KeyHookSpec sp_rep = {
+        .plugin_fourcc = 0x54535431u, .key_id = S5_KEY_ID_UP,
+        .scope_mask = S5_KEY_SCOPE_LIVEVIEW, .ev_mask = S5_KEY_EV_REPEAT,
+        .priority = 1, .ctx = &ctx_rep, .on_key = host_key_cb,
+    };
+    assert(s5_key_register(&sp_rep) >= 0);
+    memset(pkt, 0, sizeof(pkt));
+    pkt[2] = 0x00000004u; /* UP repeat */
+    assert(s5_key_dispatch_pkt(pkt) == 1 && ctx_rep.hits == 1u && ctx_rep.last_ev == S5_KEY_EV_REPEAT);
+
+    /* 5. Priority ordering & PASS -> CONSUME chaining */
+    char shared_seq[16] = { 0 };
+    uint32_t shared_len = 0u;
+    HostKeyTestCtx c_hi = { .order_buf = shared_seq, .order_len = &shared_len, .tag = 'H', .ret_code = S5_KEY_PASS };
+    HostKeyTestCtx c_lo = { .order_buf = shared_seq, .order_len = &shared_len, .tag = 'L', .ret_code = S5_KEY_CONSUME };
+    s5_key_set_loading_owner(4);
+    S5KeyHookSpec sp_lo = {
+        .plugin_fourcc = 0x54535432u, .key_id = S5_KEY_ID_LENS_FN,
+        .scope_mask = S5_KEY_SCOPE_ALL, .ev_mask = S5_KEY_EV_PRESS,
+        .priority = 5, .ctx = &c_lo, .on_key = host_key_cb,
+    };
+    S5KeyHookSpec sp_hi = {
+        .plugin_fourcc = 0x54535432u, .key_id = S5_KEY_ID_ANY,
+        .scope_mask = S5_KEY_SCOPE_ALL, .ev_mask = S5_KEY_EV_PRESS,
+        .priority = 20, .b1_mask = 0x00008000u, .ctx = &c_hi, .on_key = host_key_cb,
+    };
+    S5KeyHandle h_lo = s5_key_register(&sp_lo);
+    S5KeyHandle h_hi = s5_key_register(&sp_hi);
+    assert(h_lo >= 0 && h_hi >= 0);
+    memset(pkt, 0, sizeof(pkt));
+    pkt[5] = 0x00008000u; /* Lens Fn */
+    assert(s5_key_dispatch_pkt(pkt) == 1 && strcmp(shared_seq, "HL") == 0 &&
+           c_hi.hits == 1u && c_lo.hits == 1u && c_hi.last_key_id == S5_KEY_ID_LENS_FN);
+
+    c_hi.ret_code = S5_KEY_CONSUME;
+    pkt[5] = 0x00008000u; /* re-inject Lens Fn press (surgical consume cleared it above) */
+    assert(s5_key_dispatch_pkt(pkt) == 1 && c_hi.hits == 2u && c_lo.hits == 1u && strcmp(shared_seq, "HLH") == 0);
+
+    /* 6. Toggle active, unregister, S5_KEY_ID_ANY resolution & owner rollback */
+    assert(s5_key_set_active(h_af, 0) == S5_OK);
+    memset(pkt, 0, sizeof(pkt));
+    pkt[1] = 0x00200000u;
+    assert(s5_key_dispatch_pkt(pkt) == 0 && ctx_af.hits == 1u);
+    assert(s5_key_set_active(h_af, 1) == S5_OK);
+    assert(s5_key_dispatch_pkt(pkt) == 1 && ctx_af.hits == 2u);
+
+    s5_key_release_owner(3);
+    s5_key_set_loading_owner(-1);
+    pkt[1] = 0x00200000u;
+    assert(s5_key_dispatch_pkt(pkt) == 0 && ctx_af.hits == 2u);
+    assert(s5_key_unregister(h_hi) == S5_OK);
+    assert(s5_key_unregister(h_lo) == S5_OK);
+
+    HostKeyTestCtx ctx_any = { .ret_code = S5_KEY_CONSUME };
+    S5KeyHookSpec sp_any = {
+        .plugin_fourcc = 0x54535433u, .key_id = S5_KEY_ID_ANY,
+        .scope_mask = S5_KEY_SCOPE_LIVEVIEW, .ev_mask = S5_KEY_EV_PRESS,
+        .priority = 1, .ctx = &ctx_any, .on_key = host_key_cb,
+    };
+    S5KeyHandle h_any = s5_key_register(&sp_any);
+    pkt[1] = 0x00200000u;
+    assert(h_any >= 0 && s5_key_dispatch_pkt(pkt) == 1 &&
+           ctx_any.last_key_id == S5_KEY_ID_AF_MODE && ctx_any.last_ui_key == S5_UI_KEY_AF_MODE);
+    assert(s5_key_unregister(h_any) == S5_OK);
+
+    /* 7. Surgical bit-level consume vs CONSUME_ALL */
+    pkt[1] = 0x00200100u; /* AF Mode (0x00200000) + Half-Shutter S1 (0x00000100) */
+    ctx_af.hits = 0u;
+    ctx_af.ret_code = S5_KEY_CONSUME;
+    S5KeyHookSpec sp_surg = {
+        .plugin_fourcc = 0x54535434u, .key_id = S5_KEY_ID_AF_MODE,
+        .scope_mask = S5_KEY_SCOPE_LIVEVIEW, .ev_mask = S5_KEY_EV_PRESS,
+        .priority = 5, .ctx = &ctx_af, .on_key = host_key_cb,
+    };
+    S5KeyHandle h_surg = s5_key_register(&sp_surg);
+    assert(h_surg >= 0);
+    /* Surgical consume clears AF Mode bit while leaving S1 intact and returning 0 */
+    assert(s5_key_dispatch_pkt(pkt) == 0 && ctx_af.hits == 1u && pkt[1] == 0x00000100u);
+    /* CONSUME_ALL drops the whole packet */
+    pkt[1] = 0x00200100u;
+    ctx_af.ret_code = S5_KEY_CONSUME_ALL;
+    assert(s5_key_dispatch_pkt(pkt) == 1 && ctx_af.hits == 2u);
+    assert(s5_key_unregister(h_surg) == S5_OK);
+
+    /* 8. Long-press timer (pkt[0] = b0_held, pkt[1] = b0_trig) */
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x00200000u; /* held AF Mode */
+    pkt[1] = 0x00200000u; /* trig AF Mode */
+    HostKeyTestCtx ctx_lp = { .ret_code = S5_KEY_CONSUME };
+    S5KeyHookSpec sp_lp = {
+        .plugin_fourcc = 0x54535435u, .key_id = S5_KEY_ID_AF_MODE,
+        .scope_mask = S5_KEY_SCOPE_LIVEVIEW, .ev_mask = S5_KEY_EV_LONG_PRESS,
+        .long_press_ms = 400u, .priority = 8, .ctx = &ctx_lp, .on_key = host_key_cb,
+    };
+    S5KeyHandle h_lp = s5_key_register(&sp_lp);
+    assert(h_lp >= 0);
+    assert(s5_key_dispatch_pkt(pkt) == 0 && ctx_lp.hits == 0u);
+    s5_key_test_advance_ms(450u);
+    pkt[1] = 0u; /* held continues */
+    assert(s5_key_dispatch_pkt(pkt) == 1 && ctx_lp.hits == 1u);
+    /* Re-dispatch while still held does not re-fire LONG_PRESS */
+    assert(s5_key_dispatch_pkt(pkt) == 0 && ctx_lp.hits == 1u);
+    assert(s5_key_unregister(h_lp) == S5_OK);
+
+    s5_key_shutdown();
+    assert(s5_key_has_active_hooks() == 0);
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
@@ -2193,7 +2460,8 @@ int main(void) {
     test_heap_service();
     test_photo_pipeline_sdk();
     test_dir_list();
+    test_key_service();
     test_ble_gatt_generic();
-    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + s5_net/s5_bt/ZC + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK + s5_dir_list + BLE GATT\n");
+    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + s5_net/s5_bt/ZC + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK + s5_dir_list + s5_key + BLE GATT\n");
     return 0;
 }

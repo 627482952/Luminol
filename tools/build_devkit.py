@@ -347,9 +347,15 @@ def main() -> None:
         help="Firmware-free CI/build mode: run Gate 1 (SSOT codegen), Gate 2 (host tests), and Gate 3 (ARMv7 Core/Plugins/Loader + static audits), skipping Gate 4/5",
     )
     ap.add_argument(
+        "--sanitize-host",
+        action="store_true",
+        help="Also compile and run Gate 2 host unit tests with ASan + UBSan",
+    )
+    plugin_test_suites = ["fdl_cjk", "neon", "vpatch", "lut17", "sfx", "shutoff", "wfm", "custom"]
+    ap.add_argument(
         "--with-plugin-tests",
         action="store_true",
-        help="Also run standalone L2 plugin QEMU E2E suites (neon, v_patch, lut17) via run_qemu_suite.py",
+        help=f"Also run standalone L2 plugin QEMU E2E suites ({', '.join(plugin_test_suites)}) via run_qemu_suite.py",
     )
     ap.add_argument(
         "--with-pvc03v",
@@ -425,24 +431,42 @@ def main() -> None:
 
     # GATE 2: Tier 1 Host-Native Unit Tests
     print("\n--- [Gate 2] Tier 1 Host-Native Unit Tests (Hooks + KV Store + UI Framework + Live Refresh) ---")
-    host_exe = build_dir / _exe("host_mock_test")
-    subprocess.run([
-        "gcc", "-Wall", "-Wextra", "-Werror", "-O2", "-DS5_HOST_TEST",
-        "-I", str(DEVKIT_ROOT / "loader"),
-        "-I", str(DEVKIT_ROOT / "sdk" / "include"),
-        "-I", str(gen_dir),
+    host_test_srcs = [
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_sdk_core.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_hook.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_kv.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_heap.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_photo.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_key.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_net.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c"),
         str(DEVKIT_ROOT / "tests" / "host_mock_test.c"),
+    ]
+    host_includes = [
+        "-I", str(DEVKIT_ROOT / "loader"),
+        "-I", str(DEVKIT_ROOT / "sdk" / "include"),
+        "-I", str(gen_dir),
+    ]
+    host_exe = build_dir / _exe("host_mock_test")
+    subprocess.run([
+        "gcc", "-Wall", "-Wextra", "-Werror", "-O2", "-DS5_HOST_TEST",
+        *host_includes,
+        *host_test_srcs,
         "-o", str(host_exe),
     ], check=True)
     subprocess.run([str(host_exe)], check=True)
+    if args.sanitize_host:
+        print("\n--- [Gate 2+] Tier 1 Host-Native Unit Tests (ASan + UBSan) ---")
+        host_san_exe = build_dir / _exe("host_mock_test_san")
+        subprocess.run([
+            "gcc", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-DS5_HOST_TEST",
+            *host_includes,
+            *host_test_srcs,
+            "-o", str(host_san_exe),
+        ], check=True)
+        subprocess.run([str(host_san_exe)], check=True)
 
     out_fw = out_dir / "S5___V29_DEVKIT_BASE.bin"
     out_mod = out_dir / "S5_DK.BIN"
@@ -462,6 +486,7 @@ def main() -> None:
                 DEVKIT_ROOT / "sdk" / "src" / "s5_kv.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_heap.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_photo.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_key.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_net.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_render.c",
@@ -518,11 +543,17 @@ def main() -> None:
             "# ONLY plugins explicitly listed below are loaded (top -> bottom = 1st -> last in hook chain)\n"
             "lut17.s5p\n"
             "v_patch.s5p\n"
-            "# Optional plugins (uncomment to enable in Luminol):\n"
+            "# Optional / custom suite plugins (uncomment to enable in Luminol):\n"
+            "# wfm.s5p\n"
+            "# cinhud.s5p\n"
+            "# dualiso.s5p\n"
             "# sfx.s5p\n"
             "# menu_bg.s5p\n"
             "# flash.s5p\n"
+            "# shutoff.s5p\n"
             "# netssh.s5p  # Wi-Fi Wire v2.0 remote debug (cleartext AP/LAN; requires S5___V29_DEVKIT_NET.bin)\n"
+            "# Beta plugins (opt-in; spktr.s5p is mutually exclusive with lut17.s5p and needs A:\\SPK\\):\n"
+            "# spktr.s5p\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
             "# lidareye.s5p\n"
             "# neontst.s5p\n"
@@ -645,10 +676,16 @@ def main() -> None:
     ], check=True)
 
     extra_suites: list[str] = []
-    if args.with_plugin_tests or args.all_tests:
-        extra_suites.extend(["neon", "vpatch", "lut17", "sfx", "netssh"])
-    if args.with_pvc03v or args.all_tests:
-        extra_suites.extend(["pvc03v", "deploy"])
+    if args.all_tests:
+        extra_suites.extend([
+            "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff",
+            "menubg", "wfm", "custom", "lidareye", "devlink", "netssh", "pvc03v", "deploy",
+        ])
+    else:
+        if args.with_plugin_tests:
+            extra_suites.extend([*plugin_test_suites, "netssh"])
+        if args.with_pvc03v:
+            extra_suites.extend(["pvc03v", "deploy"])
     if extra_suites:
         print(f"\n--- [Gate 5+] Extended Multi-Tier QEMU Suites ({', '.join(extra_suites)}) ---")
         subprocess.run([

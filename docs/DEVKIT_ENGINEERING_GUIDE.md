@@ -27,7 +27,7 @@
 | `0x07100000..0x0713FFFF` | 256 KB | Stage-2 核心 `S5_DK.BIN` | RWX，载荷 ~39 KB + BSS ~94 KB = ~134 KB（余 ~128 KB，含 `s5_heap` / DevLink / 16 KB 复用 DMA 缓冲） |
 | `0x07140000..0x071BFFFF` | 512 KB | **Plugin Arena 1**（Core 尾洞回收） | 0 新官方地址，与 `S5_DK.BIN` 硬隔离，支持大体积单插件 |
 | `0x071C0000..0x071FFFFF` | 256 KB | **DevLink 暂存区** (`devlink_stage`) | 专供 USB-C PTP 热加载 `.s5p` 与流式文件写入分块 |
-| `0x07200000..0x07201FFF` | 8 KB | Core 持久化状态区 (`S5_APP_STATE_ADDR`) | `+0x0000`: **`S5HeapPersistRec` (`"S5HP"` 官方 DRAM 句柄热重启防泄漏守卫)** |
+| `0x07200000..0x07201FFF` | 8 KB | Core 持久化状态区 (`S5_APP_STATE_ADDR`) | `+0x0000`: **`S5HeapPersistRec` (`"S5HP"` 官方 DRAM 句柄热重启防泄漏守卫)**；`+0x1000`: **`VpPersistTables` (`"SVPT"`, 2,368 B 写一次不可变视频码控表，热卸载后悬空指针安全)** |
 | `0x07202000..0x07203FFF` | 8 KB | **持久暂存区** (`S5BootGuard` + 4 KB 环形日志) | 替代旧文档错误的 `0x0F300000`！连续崩溃 2 次自动熔断入 `safe_mode` |
 | `0x07204000..0x07204FFF` | 4 KB | Low-VA 动态 Hook 蹦床池 | 128 槽 × 32 B（匹配 `S5_HOOK_MAX_SITES = 128`），服务 `03_program` / `05_postboot1` |
 | `0x07205000..0x07266FFF` | 392 KB | **Plugin Arena 0** 主竞技场（3 段合计 **`1,012 KB`**） | Best-Fit + 卸载立即合并，128 B 对齐，最多 16 个插件，零重刷 NAND |
@@ -56,7 +56,7 @@
   2. **Gate 2**：Host 原生单元测试（Thumb-16/32 序言分类器、链式 Hook 增删/回滚、UI 框架、A/B KV 存储、DevLink PTP、托管动态 DRAM 堆 `s5_heap`）。
   3. **Gate 3**：ARMv7 交叉编译 + 5 项二进制审计——**FAT32 8.3 文件名**、**Zero-FPU（除非 Opt-in `S5_ALLOW_NEON`）**、**Zero-ARM-BLX**、**单函数静态栈 `<= 1024 B`（禁 VLA）**、**重定位白名单（仅 PC 相对 + 4B 对齐 `R_ARM_ABS32`/`R_ARM_TARGET1`，零未定义符号）**，以及 `.bss` 起始偏移零填充与 `> 64 KiB` 静态 `.bss` 膨胀警告。
   4. **Gate 4**：零依赖 5 轮 AES-128-CBC 重打包 + `safe-updater v2.1 --strict`（`FAIL=0, WARN=0`）硬门禁。
-  5. **Gate 5**：真实 `qemu-system-arm` (Cortex-A7) 14 场景仿真 + 6 个专项套件（`neon`/`vpatch`/`lut17`/`sfx`/`menubg`/`devlink` 含官方 1.75 GiB DRAM 后端验证）与 L3 `pvc03v` / `deploy`（详见 [`TESTING_AND_QEMU_GUIDE.md`](TESTING_AND_QEMU_GUIDE.md)）。
+  5. **Gate 5**：真实 `qemu-system-arm` (Cortex-A7) 14 场景仿真 + 11 个专项 L2 套件（`fdl_cjk`/`neon`/`vpatch`/`lut17`/`sfx`/`flash`/`menubg`/`wfm`/`custom`/`lidareye`/`devlink` 含官方 1.75 GiB DRAM 后端验证）与 L3 `pvc03v` / `deploy`（详见 [`TESTING_AND_QEMU_GUIDE.md`](TESTING_AND_QEMU_GUIDE.md)）。
 
 ---
 
@@ -104,8 +104,9 @@
    - **`VG_SCISSORING (0x1131)`**（注意 `0x1102` 是 `VG_IMAGE_QUALITY`，历史曾写错！）；
    - **`VG_COLOR_TRANSFORM (0x1170)`**、`VG_CLEAR_COLOR (0x1121)`、`VG_BLEND_MODE (0x1104)`、`VG_IMAGE_MODE (0x1105)`、`VG_RENDERING_QUALITY (0x1103)`、`VG_IMAGE_QUALITY (0x1102)`、`VG_FILL_RULE (0x1101)`、`VG_STROKE_LINE_WIDTH (0x1110)`、**`VG_STROKE_JOIN_STYLE (0x1112)`**；
    - 原厂 Fill / Stroke 两个 `VGPaint` 句柄（注意 FDL 绘制可能临时切换 Paint，出帧前必须恢复原厂 Paint）。
-3. **官方原生 FDL 矢量字库与文本防越界**：
+3. **官方原生 FDL 矢量字库、海外非简中机身自动回退与文本防越界**：
    - 文本渲染直接调用松下官方 `05_postboot1` FDL 矢量字体引擎（`0x072A09B7` 创建路径 / `0x072A09F1` 绘制 / `0x072A09BF` 释放，运行期先守卫 `*(void **)0x0B14BF4C != NULL`），原生复用 `05_postboot1 @ 0x170BA4`（`2,411` 个基础/ASCII/全角标点字形）+ `20_osdover @ 0x12B4EC`（`21,107` 个简中字形，含 `20,902/20,902` 完整 Unicode 基本汉字 `U+4E00..U+9FA5` 与 100% GB2312 一二级汉字，主文字 `26px` / 辅文字 `20px`），**0 字节内嵌字库 `.rodata`、0 字节位图缓存 `.bss`、0 TTF 构建依赖**，且与圆角矩形同属一次 `eglSwapBuffers` OpenVG 命令流。
+   - **非简中语言/海外机身（英/欧/美/日/繁/韩等）自动补全简体中文 FDL 字库** `[反汇编][QEMU]`：当原厂激活字库号 `*(uint32_t *)0x0B14BF50 != 2`（例如英版/欧版机身默认英文仅加载 Bank 0 基础字库导致汉字呈 `■` 方块）时，Core 在 `eglSwapBuffers` 外（`s5_ui_open()` / `uiTSK` 心跳 `s5_ui_ensure_cjk_font()`）通过官方 NAND 读取接口 `0x068099B6` 按 512B 扇区对齐从 `[20] osdover`（`0x4138B400`，`0x000FDC00` B，字库头偏移 `+0xEC`）一次性读入 `s5_heap` 64B 对齐缓冲，在官方 FDL 信号量 `0x06F4968C` 保护下调用 `0x072A50BA` + `0x072A38A8` 打开独立 Mode-1 简中上下文（主字库 `SC` + 回退 `0x073D7BA4` 基础字库，不碰原厂 `0x0D180800` 暂存区、不改 `0x0B14BF50`、不影响原厂 UTF-16 OSD）；仅在绘制含非 ASCII 字符的 UTF-8 文本瞬间临时切换 `0x0B14BF4C` 并立即还原；休眠 `eglTerminate` 通过 `0x072A5206` 关闭旧上下文且保留 RAM 字库实现唤醒 `< 0.1 ms` 零 NAND 重开，`dram_sleep` 则执行纯内存零阻塞清理；原厂已设简体中文（`bank == 2`）时零内存分配、零 NAND 读取。
    - 右对齐文字绘制必须使用带右字形边界计算的截断函数（保留左右最小间距 `16 px`，按 UTF-8 字符边界安全截断 `...`），且绝不越出 `vp_w = 960`。
 4. **实机物理按键真值表与四路防穿透**（`03_program @ 0x06F10054` + 真机日志验证）：
 
@@ -179,18 +180,17 @@
   └─ 下发 07_postboot3 VCL (setInitVideoParam 0x077C96B0, 固定池上限 0x0773E3A0)
 ```
 
-#### (2) 7 个 100% 落在 `03_program` 的红线安全 Hook 点（零触碰 `07_postboot3`）
-> **切勿挂接**：`0x06547BA4` / `0x06547F4C` 位于保护红线区 `0x065439C0..0x06549620`；`07_postboot3 @ 0x077C1110` 仅用于元数据展示且切换模式会重载。
+#### (2) 融合版 `v_patch.c` 架构：6 处红线安全 Hook + 零 Hook `0x067E6DD8` 格式表直写（零触碰 `07_postboot3`）
+> **切勿挂接**：`0x06547BA4` / `0x06547F4C` 位于保护红线区 `0x065439C0..0x06549620`；`07_postboot3 @ 0x077C1110` 仅用于元数据展示且切换模式会重载。`0x067E6DA4` 无需挂钩，改为零 Hook 原地写 13 处 `0x067E6DD8` 格式跳转表（`0x03FA -> 0x03FC`）。
 
 | 目标地址 | 类型 | 作用与关键要点 |
 | :--- | :---: | :--- |
 | `0x06826102` | Inline 4B | **解除录制时长限制**：先调原函数保留初始化，再将欧版状态字 `0x08CC2048 == 0x707` 改为 `0x00057E3F` (99h59m59s)，最后返回 `0` |
-| `0x067E6DA4` | Inline 6B | **补全 51 个隐藏 MOV QID 识别**：原函数返回未识别时回退查 `0x066B2848(qid & 0x7FFF)`，若 `row[1] == 6` 则返回 `6` |
-| `0x0646287E` | Inline 4B | **菜单白名单放行**：避开 HDMI RAW 模式，严格按 NTSC/PAL 分频过滤，并调用 `0x0645DCE0` 禁止给全画幅 5.4K/5.9K 生成 `0x8000` APS-C 裁切别名 |
-| `0x06693104` | BL 4B | **无损追加菜单项 + 同步 UI 码率**：往 `0x08A6836C` 追加不超 154 项，并同步更新 DRAM UI 表 `0x08AA45E0` 的 `row[5]` |
-| `0x065AF25C` | Inline 4B | **突破 96M/核硬钳位与提升有效码率**：使用 4 槽静态环形缓冲复制 116B RCP，缩放 `w[6]`/`w[7]`/`w[18]` 并**清零 `w[17] = 0`**（绕过 `0x06547BF4` 96M/核钳位） |
-| `0x065A6742` | Inline 4B | **同比缩放硬件 12B 码控窗口 `rc12`**：使用 4 槽静态缓冲将 `{max_kbps, avg_kbps, flags}` 同步放大（如 200M `(206249, 185624)` → 300M `(309373, 278436)`），否则硬件编码器仍压死在 200M |
-| `0x0656DDAA` | Inline 4B | **同步 `rec_mode` 标称码率**：同步 `0x02A9..0x02AE`（及可选 4K60）返回值，确保缓存与文件估算一致 |
+| `0x0646287E` | Inline 4B | **菜单白名单放行**：完整复现原厂 `0x06462892..0x06462960` 全部 6 道前置硬件/模式护栏（10-bit/4K Mode-7、APS-C/Ex-Tele 裁切、特殊模式、Live Cropping、VFR/S&Q）及 `0x06462962` HDMI RAW 门禁，严格按 NTSC/PAL 分频过滤 |
+| `0x06693104` | BL 4B | **无损追加菜单项 + 同步缓存**：往 `0x08A6836C` 追加不超 92 项（严格 `< 0x08A68654` 下一张原厂表）并执行 `dcache_clean_inv` |
+| `0x065AF25C` | Inline 4B | **突破 96M/核硬钳位与预填不可变码控表**：默认 `200M (原厂)` 与 91 MiB 红线模式（`0x1058`/`0x1059`）直接透传原厂 ROM 指针；启动时一次性预填 12 槽写一次不可变 RCP 表，仅对 `0x1054..0x1057` 在用户手动切至 `250M`/`265M` 时返回缩放配置并置 `w[17] = 0`（录制中锁死） |
+| `0x065A6742` | Inline 4B | **同比缩放硬件 12B 码控窗口 `rc12`**：使用启动预填的 12 槽不可变表同步放大 `0x1054..0x1057` 的 `{max_kbps, avg_kbps, flags}`（并零 Hook 同步 4 处 `struct_74C[+0x654]` VBV2），`0x1058`/`0x1059` 永久保持原厂 |
+| `0x0656DDAA` | Inline 4B | **同步 `rec_mode` 标称码率**：当有效码率 `> 200M` 时同步 `0x02AB`/`0x02AC` 返回值，确保缓存与文件估算一致 |
 
 #### (3) 视频类插件 2 个实机硬件铁壁
 1. **NTSC / PAL 频率域清洗器（`0x066B777E`）** `[实机][反汇编]`：

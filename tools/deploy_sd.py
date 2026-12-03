@@ -10,7 +10,7 @@ Subcommands:
   make-rescue       --official <fw> --target <sd_root>
                                          Verify exact official V2.90 SHA-256 and write Channel-4 MC801.upd.
   audit             --target <sd_root>   Audit FAT32 8.3 compliance, S5_DK.BIN / *.s5p CRC32, LIST.TXT,
-                                         plugin arena budget (<= 380 KiB), MC801e.upd danger, and logs.
+                                         plugin arena budget (<= 1,012 KiB), MC801e.upd danger, and logs.
 """
 
 from __future__ import annotations
@@ -47,10 +47,10 @@ S5_PLG_MAGIC = 0x31503553  # "S5P1"
 S5_PLG_ABI = 2
 # 3-segment safe 03_program tail RWX plugin arenas (matches sdk/src/s5_plugin_mgr.c Best-Fit 1:1):
 #   Arena 0: 0x07205000..0x07266FFF (392 KiB)
-#   Arena 1: 0x07140000..0x071FFFFF (768 KiB, reclaimed from 1 MiB Core slot tail!)
+#   Arena 1: 0x07140000..0x071BFFFF (512 KiB; 0x071C0000..0x071FFFFF reserved for DevLink RX)
 #   Arena 2: 0x070DD000..0x070F7FFF (108 KiB)
-PLUGIN_ARENA_SEGMENTS = (0x00062000, 0x000C0000, 0x0001B000)
-PLUGIN_ARENA_LIMIT = sum(PLUGIN_ARENA_SEGMENTS)  # 1,298,432 B (1,268 KiB)
+PLUGIN_ARENA_SEGMENTS = (0x00062000, 0x00080000, 0x0001B000)
+PLUGIN_ARENA_LIMIT = sum(PLUGIN_ARENA_SEGMENTS)  # 1,036,288 B (1,012 KiB)
 PLUGIN_MAX_COUNT = 16
 
 FAT32_83_STEM_RE = re.compile(r"^[A-Za-z0-9_-]{1,8}$")
@@ -204,7 +204,7 @@ def verify_s5_dk_bin(path: Path) -> dict[str, Any]:
         raise RuntimeError(f"S5_DK.BIN CRC32 mismatch: hdr=0x{crc_hdr:08X} calc=0x{crc_calc:08X}")
     total_ram = payload_sz + bss_sz
     if total_ram > MOD_CODE_LIMIT:
-        raise RuntimeError(f"S5_DK.BIN RAM footprint {total_ram} B exceeds 1 MiB limit ({MOD_CODE_LIMIT} B)")
+        raise RuntimeError(f"S5_DK.BIN RAM footprint {total_ram} B exceeds 256 KiB limit ({MOD_CODE_LIMIT} B)")
     return {
         "path": str(path),
         "size_bytes": len(raw),
@@ -236,9 +236,9 @@ def verify_s5p_plugin(path: Path) -> dict[str, Any]:
     crc_calc = zlib.crc32(raw[32:]) & 0xFFFFFFFF
     if crc_calc != crc_hdr:
         raise RuntimeError(f"{path.name}: CRC32 mismatch hdr=0x{crc_hdr:08X} calc=0x{crc_calc:08X}")
-    # Loader aligns each plugin allocation to 32 bytes; peak includes temporary reloc table
+    # Loader aligns each plugin allocation to 128 bytes; peak includes temporary reloc table
     peak_bytes = max(payload_sz + bss_sz, payload_sz + reloc_cnt * 4)
-    arena_bytes = ((payload_sz + bss_sz + 31) // 32) * 32
+    arena_bytes = ((payload_sz + bss_sz + 127) // 128) * 128
     return {
         "name": path.name,
         "size_bytes": len(raw),
@@ -290,7 +290,12 @@ def parse_list_txt(text: str) -> list[str]:
     return entries
 
 
-def build_list_txt(available_plugins: list[str], enable_sfx: bool, enable_neon: bool) -> str:
+def build_list_txt(
+    available_plugins: list[str],
+    enable_sfx: bool,
+    enable_neon: bool,
+    enable_wfm: bool = False,
+) -> str:
     avail_map = {p.lower(): p for p in available_plugins}
     lines = [
         "# Luminol explicit plugin load list (strict FAT32 8.3, top-to-bottom Hook & UI order)",
@@ -299,6 +304,8 @@ def build_list_txt(available_plugins: list[str], enable_sfx: bool, enable_neon: 
     preferred_enabled = ["lut17.s5p", "v_patch.s5p"]
     if enable_sfx:
         preferred_enabled.append("sfx.s5p")
+    if enable_wfm:
+        preferred_enabled.append("wfm.s5p")
     if enable_neon:
         preferred_enabled.append("neontst.s5p")
 
@@ -313,6 +320,8 @@ def build_list_txt(available_plugins: list[str], enable_sfx: bool, enable_neon: 
         if low not in emitted:
             if low == "lidareye.s5p":
                 lines.append("# Unstable test build (not yet real-hardware verified):")
+            elif low == "spktr.s5p":
+                lines.append("# Beta plugin (mutually exclusive with lut17.s5p; requires A:\\SPK\\):")
             lines.append(f"# {p}")
             emitted.add(low)
 
@@ -341,6 +350,7 @@ def _stage_mods_tree(
     write_list: bool,
     enable_sfx: bool,
     enable_neon: bool,
+    enable_wfm: bool = False,
 ) -> dict[str, Any]:
     dk_info = verify_s5_dk_bin(mod_bin)
     if not mods_dir.is_dir():
@@ -358,7 +368,12 @@ def _stage_mods_tree(
     dst_mods = target / "MODS"
     dst_list = dst_mods / "LIST.TXT"
     if write_list or not dst_list.is_file():
-        list_text = build_list_txt([p.name for p in s5ps], enable_sfx=enable_sfx, enable_neon=enable_neon)
+        list_text = build_list_txt(
+            [p.name for p in s5ps],
+            enable_sfx=enable_sfx,
+            enable_neon=enable_neon,
+            enable_wfm=enable_wfm,
+        )
         enabled = parse_list_txt(list_text)
         will_write_list = True
     else:
@@ -439,6 +454,7 @@ def cmd_stage_first_flash(args: argparse.Namespace) -> int:
             write_list=True,
             enable_sfx=args.enable_sfx,
             enable_neon=args.enable_neon,
+            enable_wfm=args.enable_wfm,
         )
     else:
         if not args.json:
@@ -484,7 +500,7 @@ def cmd_sync_mods(args: argparse.Namespace) -> int:
     if danger:
         raise SystemExit(f"REFUSED: Dangerous `MC801e.upd` detected on {target}; remove it first!")
 
-    write_list = bool(args.update_list or args.enable_sfx or args.enable_neon)
+    write_list = bool(args.update_list or args.enable_sfx or args.enable_neon or args.enable_wfm)
     mods_res = _stage_mods_tree(
         target=target,
         mod_bin=Path(args.mod_bin).resolve(),
@@ -492,6 +508,7 @@ def cmd_sync_mods(args: argparse.Namespace) -> int:
         write_list=write_list,
         enable_sfx=args.enable_sfx,
         enable_neon=args.enable_neon,
+        enable_wfm=args.enable_wfm,
     )
     audit_res = run_audit(target)
     if not audit_res["ok"]:
@@ -717,6 +734,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_first.add_argument("--mod-bin", default=str(DEFAULT_MOD_BIN), help="Path to S5_DK.BIN")
     p_first.add_argument("--mods-dir", default=str(DEFAULT_MODS_DIR), help="Directory containing *.s5p plugins")
     p_first.add_argument("--enable-sfx", action="store_true", help="Enable sfx.s5p in MODS/LIST.TXT")
+    p_first.add_argument("--enable-wfm", action="store_true", help="Enable wfm.s5p (Hardware Waveform & Vectorscope) in MODS/LIST.TXT")
     p_first.add_argument("--enable-neon", action="store_true", help="Enable neontst.s5p in MODS/LIST.TXT")
     p_first.add_argument("--only-firmware", action="store_true", help="Stage only the base firmware UPD without S5_DK.BIN/MODS")
 
@@ -726,6 +744,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--mods-dir", default=str(DEFAULT_MODS_DIR), help="Directory containing *.s5p plugins")
     p_sync.add_argument("--update-list", action="store_true", help="Regenerate MODS/LIST.TXT (default: preserve existing)")
     p_sync.add_argument("--enable-sfx", action="store_true", help="Enable sfx.s5p (implies --update-list)")
+    p_sync.add_argument("--enable-wfm", action="store_true", help="Enable wfm.s5p (implies --update-list)")
     p_sync.add_argument("--enable-neon", action="store_true", help="Enable neontst.s5p (implies --update-list)")
 
     p_res = sub.add_parser("make-rescue", help="Build Channel 4 emergency recovery SD card (MC801.upd)")

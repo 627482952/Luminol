@@ -122,6 +122,20 @@ void s5_dcache_clean_inv(uint32_t addr, uint32_t bytes) {
 #endif
 }
 
+/* Invalidate-only (DCIMVAC, c7, c6, 1) for 64B-aligned DMA RX buffers after DMA completes */
+void s5_dcache_inval(uint32_t addr, uint32_t bytes) {
+#ifdef S5_HOST_TEST
+    (void)addr; (void)bytes;
+#else
+    uint32_t p = addr & ~63u;
+    uint32_t end = (addr + bytes + 63u) & ~63u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (; p < end; p += 64u)
+        __asm__ volatile("mcr p15, 0, %0, c7, c6, 1" :: "r"(p) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
+
 void s5_icache_sync_smp(uint32_t addr, uint32_t bytes) {
 #ifdef S5_HOST_TEST
     (void)addr; (void)bytes;
@@ -129,9 +143,10 @@ void s5_icache_sync_smp(uint32_t addr, uint32_t bytes) {
     s5_dcache_clean(addr, bytes);
     uint32_t z = 0u;
     __asm__ volatile(
-        "mcr p15, 0, %0, c7, c1, 0\n\t"
-        "mcr p15, 0, %0, c7, c5, 0\n\t"
-        "mcr p15, 0, %0, c7, c5, 6\n\t"
+        "mcr p15, 0, %0, c7, c1, 0\n\t"  /* ICIALLUIS */
+        "mcr p15, 0, %0, c7, c1, 6\n\t"  /* BPIALLIS  */
+        "mcr p15, 0, %0, c7, c5, 0\n\t"  /* ICIALLU   */
+        "mcr p15, 0, %0, c7, c5, 6\n\t"  /* BPIALL    */
         "dsb sy\n\t"
         "isb"
         :: "r"(z) : "memory"

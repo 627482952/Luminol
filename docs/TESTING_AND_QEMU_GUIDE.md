@@ -1,6 +1,6 @@
 # 测试工作流与双层 QEMU 仿真指南（L0 ～ L3）
 
-> **定位（唯一权威来源）**：`Luminol` 全链路自动化验证（L0 `doctor` / `check_docs`、L1 Host 单测、L2 快速 HLE 5 套件、L3 `pvc03v` 全启动链与 `deploy`）及失败自动取证手册。  
+> **定位（唯一权威来源）**：`Luminol` 全链路自动化验证（L0 `doctor` / `check_docs`、L1 Host 单测、L2 快速 HLE 13 套件、L3 `pvc03v` 全启动链与 `deploy`）及失败自动取证手册。  
 > **文档路由**：总览见 [`README.md`](../README.md)，AI Agent 速查见 [`AGENTS.md`](../AGENTS.md)，`pvc03v` 硬件模型构建与 VNC 交互见 [`qemu/README.md`](../qemu/README.md)。
 
 ---
@@ -13,7 +13,7 @@
 flowchart TB
     L0["L0 极速预检 (< 1s)<br/>tools/doctor.py + tools/check_docs.py<br/>工具链 / QEMU 能力 / 256 KiB MOD_CODE 余量 / 原生 FDL 零字体依赖 / 8.3 / 文档防漂移"]
     L1["L1 Host 原生单测 (< 1s)<br/>tests/host_mock_test.c (Gate 2)<br/>19/19 链式 Hook / UI / KV A-B 逻辑回归"]
-    L2["L2 快速 Cortex-A7 HLE (~45s)<br/>-M none -cpu cortex-a7<br/>core (14 场景) + neon (15 项) + vpatch (6 项) + lut17 (8 项) + sfx (5 项)"]
+    L2["L2 快速 Cortex-A7 HLE (~2 min)<br/>-M none -cpu cortex-a7<br/>13 套件：core(14) + fdl_cjk(12) + neon(15) + vpatch(12) + lut17(15) + sfx(6) + flash(4) + shutoff(6) + menubg(5) + wfm(8) + custom(6) + lidareye(5) + devlink(10)"]
     L3["L3 全启动链硬件级仿真 (~15s cached)<br/>-M pvc03v -smp 4<br/>loader1->loader2->loader3->program->287 RTOS 任务<br/>+ DMP 960x640 原厂 GUI + 6 活体 DRAM 锚点 + NAND PROGRAM=0"]
     L0 --> L1 --> L2 --> L3
 ```
@@ -28,7 +28,7 @@ flowchart TB
 | **查看全部套件与当前 QEMU 层级支持** | `python3 tools/run_qemu_suite.py --list` | `< 1s` |
 | **日常迭代单个 `.s5p` 插件** | `python3 tools/build_devkit.py --mod-only` | `~25s` |
 | **只复跑某 1～2 个 QEMU 套件** | `python3 tools/run_qemu_suite.py --only lut17,vpatch` | `~20s` |
-| **只跑 L2 快速 HLE 全套（5 套件 / 46 项）** | `python3 tools/run_qemu_suite.py --tier l2` | `~45s` |
+| **只跑 L2 快速 HLE 全套（13 套件 / 117 项）** | `python3 tools/run_qemu_suite.py --tier l2` | `~2 min` |
 | **只跑 L3 `pvc03v` 全启动链 + 部署 SVC 冒烟** | `python3 tools/run_qemu_suite.py --tier l3 --require-pvc03v` | `~30s`（命中缓存） |
 | **单独演练新机部署（离线 SD + 活体 `pvc03v` SVC）** | `python3 tools/run_qemu_suite.py --only deploy --require-pvc03v` | `~16s` |
 | **构建 + 顺带跑全部 L2 插件套件** | `python3 tools/build_devkit.py --mod-only --with-plugin-tests` | `~50s` |
@@ -52,7 +52,7 @@ flowchart TB
 | **未装 `pvc03v` 时的行为** | 强制运行 | 自动输出 `[SKIP]` 并返回 `0`（不阻塞上游标准 QEMU 用户；传 `--require-pvc03v` 可设为强检） |
 
 > [!TIP]
-> 只要编译一次 `./qemu/build_qemu.sh`，生成的 `qemu/build/qemu-system-arm` 会被 `tools/qemu_common.py` **自动发现**，一套二进制即可同时驱动 L2 与 L3 全部 7 个套件。
+> 只要编译一次 `./qemu/build_qemu.sh`，生成的 `qemu/build/qemu-system-arm` 会被 `tools/qemu_common.py` **自动发现**，一套二进制即可同时驱动 L2 与 L3 全部 15 个套件。
 
 ---
 
@@ -91,17 +91,19 @@ flowchart TB
 
 ## 六、GitHub Actions CI 自动化门禁
 
-仓库在 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 与 [`.github/workflows/qemu-pvc03v.yml`](../.github/workflows/qemu-pvc03v.yml) 中配置了面向 PR 与 `main` 分支的持续集成流水线（不依赖专有官方固件即可完整运行核心静态与单测门禁）：
+仓库在 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)、[`.github/workflows/qemu-pvc03v.yml`](../.github/workflows/qemu-pvc03v.yml) 与 [`.github/workflows/release.yml`](../.github/workflows/release.yml) 中配置了面向 PR、`main` 分支与版本发布的持续集成流水线（不依赖专有官方固件即可完整运行核心静态与单测门禁）：
 
 1. **`L0 Docs, Hygiene & Syntax`（`lint-and-hygiene`）**：
    - 执行 `python3 tools/check_docs.py`（断链、孤立文档与事实防漂移）；
    - 执行 `python3 tools/sdkgen.py`（校验 `registry/s5_v29.json` 内存地图互不重叠且不越界 47 处保护区）；
    - 拦截误提交的固件/媒体/构建产物、`MC801e.upd` 与非 FAT32 8.3 插件源码，并校验全部 Python 与 Node.js ESM 脚本语法。
 2. **`L1-L2 Build, Host Tests & ARMv7 Safety Audits`（`build-and-audit`）**：
-   - 执行 `python3 tools/build_devkit.py --no-firmware`（SSOT 代码生成 + Host 单测 + `arm-none-eabi-gcc` 全量交叉编译 `S5_DK.BIN`、全部 `plugins/*.c` 与 Stage-1 Loader，并强制通过 Zero-FPU/opt-in NEON、Zero-ARM-BLX、栈 `<= 1,024 B`、重定位与 8.3 审计）；
-   - 在 ASan + UBSan 下重跑 `tests/host_mock_test.c`，并执行 `python3 tools/doctor.py` 与 `deploy_sd.py` / `bake_s5l.py` / `make_bg.py` 离线冒烟测试；
-   - 自动输出 Core 内存余量与插件审计摘要表，并上传开源 SD 产物（`S5_DK.BIN`、`MODS/*.s5p`、`LIST.TXT`）。
-3. **可选全量固件与 L2 QEMU 回归（`qemu-full`）**：
-   - 若维护者在仓库 Secrets 中配置了 `S5_OFFICIAL_FW_URL`（严格比对官方 V2.90 SHA-256），非 Fork 流水线将自动补跑底座打包、Safe-Updater `--strict` 与全部 L2 QEMU 套件，失败时自动上传 `build/qemu_failures/` 取证包；未配置时自动跳过，不阻塞外部 PR。
+   - 执行 `python3 tools/build_devkit.py --no-firmware --sanitize-host`（SSOT 代码生成 + Host 单测与 ASan/UBSan 复测 + `arm-none-eabi-gcc` 全量交叉编译 `S5_DK.BIN`、全部 `plugins/*.c` 与 Stage-1 Loader，并强制通过 Zero-FPU/opt-in NEON、Zero-ARM-BLX、栈 `<= 1,024 B`、重定位与 8.3 审计）；
+   - 执行 `python3 tools/doctor.py` 与 `deploy_sd.py` / `bake_s5l.py` / `make_bg.py` 离线冒烟测试；
+   - 自动输出 Core 内存余量与插件审计摘要表，并上传带 1:1 `SHA256SUMS.txt` 的纯开源产物（`S5_DK.BIN`、`MODS/*.s5p`、`LIST.TXT`、`s5_devkit_loader.bin`、`mod_manifest.json`）。
+3. **可选全量固件与 L2 QEMU 验证门禁（`qemu-full`）**：
+   - 若维护者在仓库 Secrets 中配置了 `S5_OFFICIAL_FW_URL`（严格比对官方 V2.90 SHA-256），非 Fork 流水线将自动补跑底座打包、Safe-Updater `--strict` 与全部 L2 QEMU 套件（仅作验证门禁，不公开上传含原厂分区的底座固件；失败时自动上传 `build/qemu_failures/` 取证包）；未配置时自动跳过，不阻塞外部 PR。
 4. **`QEMU pvc03v Build Check`（`qemu-pvc03v.yml`）**：
    - 仅在 `qemu/**` 变更或手动触发时编译 QEMU 8.2.2 + `pvc03v` 机型，验证补丁集与机器模型可干净构建。
+5. **版本打包与可选发布流水线（`release.yml`）**：
+   - 支持手动触发（`workflow_dispatch`）或推送 `v*` 标签，统一打包纯开源产物 `luminol-sd-<tag>.zip`、`s5_devkit_loader.bin`、`mod_manifest.json` 与 1:1 `SHA256SUMS.txt`；若配置了 `S5_OFFICIAL_FW_URL` 则先跑完 5-Gate + Safe-Updater `--strict` + 全量 L2 QEMU 门禁，未配置时自动优雅降级为 `--no-firmware` 审计而不阻断发版。手动触发默认仅上传 Actions Artifact，勾选 `publish_release`（或推送 `v*` 标签）才会同步创建/更新 GitHub Release。

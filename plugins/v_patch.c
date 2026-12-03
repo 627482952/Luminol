@@ -1,517 +1,1539 @@
-/* OpenGate + 4K/C4K/4K-A 400M All-Intra Direct RAM Patch Plugin: v_patch.s5p (strict FAT32 8.3)
+/* Unified Video Unlock + 5.9K/OpenGate Bitrate Control Plugin: v_patch.s5p (strict FAT32 8.3)
  *
- * Extends the verified Lumix Tool OpenGate direct-RAM method (rileydeacon/s5-unlocker,
- * MC801 firmware 2.9) strictly in-place via volatile pointer writes:
+ * Architecture: 6 处 Hook + 零 Hook 0x067E6DD8 格式表直写 + 零 Hook VBV2/实时菜单同步
  *
- *   - 0 video function hooks (only 1 dram_sleep teardown hook + register_deinit hot-unload).
- *   - Minimal Luminol L1 UI tab ("视频解锁") with persistent ON/OFF toggle, live anchor/patch
- *     status readout, and one-key re-verify/re-apply action (toggling OFF immediately restores
- *     all 79 writes back to 100% stock and persists across reboots via unified A/B KV).
- *   - NEVER touches table pointers (0x06462C34/C40, 0x066931B8/1D4) or expands table length!
- *   - NEVER mutates HEVC 200M bitrate/rate-control tables (6K/5.9K stay 100% stock 200M;
- *     4K/C4K/4K-A All-Intra natively run at 400M 4:2:2 10-bit H.264 from stock firmware).
- *   - Preserves 100% of stock 10-bit 4K/C4K modes (C4K 30p/24p, 4K 60p/30p/24p, FHD 60p/30p),
- *     the firmware fallback QID (0x00BE), and the Lumix Tool runtime anchor (0x00CE).
- *   - Verifies 13 MC801 V2.9 firmware signature anchors (11 core 03_program anchors + 2
- *     runtime .data/UI anchors) and all 6 0x067E6DD8 entries before writing any memory.
- *   - Directly writes 73 volatile RAM halfwords + 6 uint32_t format-table words (79 total):
- *       1) NTSC validator whitelist in-place (0x06F15E30, 8 pairs = 16 halfwords)
- *       2) Master ROM-in-RAM MOV template    (0x07089524, 8 pairs = 16 halfwords)
- *       3) Active NTSC MOV source template   (0x08A68B6C, 8 pairs = 16 halfwords, 0x00CE gated)
- *       4) Live UI menu table                (0x08A6836C, 8 pairs = 24 halfwords, 0x00CE gated)
- *       5) Unlimited recording time limit    (0x068261B6, 1 halfword: 0x4628 -> 0x2000)
- *       6) Hidden MOV format jump table      (0x067E6DD8, 6 uint32_t: 0x03FA -> 0x03FC)
- *   - Unlocked NTSC MOV modes (all strict (qid, qid|0x8000) pairs, replacing redundant 8-bit slots):
- *       [ 4, 5] 0x0095 -> 0x0090 : C4K  (4096x2160) 29.97p 400M 4:2:2 10-bit ALL-I
- *       [ 8, 9] 0x0097 -> 0x0098 : C4K  (4096x2160) 23.98p 400M 4:2:2 10-bit ALL-I
- *       [12,13] 0x009F -> 0x00B5 : 4K-A (3328x2496) 29.97p 400M 4:2:2 10-bit ALL-I
- *       [16,17] 0x00A5 -> 0x00A3 : 4K   (3840x2160) 29.97p 400M 4:2:2 10-bit ALL-I
- *       [20,21] 0x00A7 -> 0x00A9 : 4K   (3840x2160) 23.98p 400M 4:2:2 10-bit ALL-I
- *       [24,25] 0x00C0 -> 0x00B8 : 4K-A (3328x2496) 23.98p 400M 4:2:2 10-bit ALL-I
- *       [30,31] 0x00D1 -> 0x00F1 : 5.9K (5888x3312) 23.98p 200M 4:2:0 10-bit HEVC
- *       [32,33] 0x00D2 -> 0x00ED : 6K OG(5952x3968) 23.98p 200M 4:2:0 10-bit HEVC
- *   - Cleanly restores every patched location back to stock on dram_sleep power-off (0x0644F9BE).
- *   - Writes one-shot diagnostic readback log A:\VPAT.LOG (fallback B:\VPAT.LOG).
+ * Fuses Luminol's anchor-guarded MC801 V2.90 safety, zero-hook 0x067E6DD8 MOV format
+ * jump-table direct RAM writes, instant live UI menu sync, A:\VPAT.LOG readback telemetry,
+ * and unified "视频解锁" Luminol tab (backwards-compatible with "v_patch" KV namespace)
+ * with Round-4 real-HW verified 250M/265M HEVC rate-control + VBV2 boost (opt-in; defaults
+ * conservatively to 200M 原厂), non-destructive NTSC + PAL menu append preserving 100% of
+ * stock modes, and 99h59m59s unlimited recording timer:
+ *
+ *   1. Multi-Anchor Firmware Guard (100% verified BEFORE any prefill, hook, or RAM write):
+ *        - 11 core MC801 V2.90 03_program.bin signature anchors (including stock 0x068261B6=0x4628).
+ *        - 13 aligned uint32_t 0x067E6DD8 MOV format jump-table entries (0x03FA / 0x03FC).
+ *        - 6 aligned uint32_t struct_74C[+0x654] VBV2 anchors (182,400..300,000).
+ *        - Distinct error reporting for anchor mismatch vs prefill failure vs partial hook rollback.
+ *
+ *   2. Minimal-Invasion Hybrid Patching (6 处 Hook + 零 Hook 0x067E6DD8 格式表直写):
+ *        - Data Patch A (0 hooks): 13 aligned uint32_t words in 0x067E6DD8 (0x03FA -> 0x03FC),
+ *          enabling 6x 4K/C4K/4K-A 400M ALL-I + 3x FHD 200M ALL-I + 4x Extra MOV modes without
+ *          hooking 0x067E6DA4.
+ *        - Data Patch B (0 hooks): aligned uint32_t struct_74C[+0x654] VBV2 refill rate
+ *          (0x069C0FC4..0x069C25A8 for 0x1054..0x1057 only; 0x1058/0x1059 stay 100% stock 182,400),
+ *          strictly locked while recording (0x0B3939D8 != 0) and atomically restored on 200M / OFF /
+ *          hot-unload / dram_sleep.
+ *        - Data Patch C (anchor-guarded instant live menu sync): updates live UI table 0x08A6836C
+ *          on init & UI toggles when verified to hold stock NTSC MOV (34 entries) or PAL MOV (22
+ *          entries), skipping MP4/non-MOV tables and strictly capped at 92 entries (0x08A6836C..
+ *          0x08A68653, strictly before next stock table @ 0x08A68654).
+ *        - 6 Clean 4B Chained Hooks (all restored byte-for-byte on hot-unload / dram_sleep):
+ *            * 0x06826102 (inline 4B): Unlimited recording time + 0x08CC2048 0x707 -> 0x57E3F
+ *            * 0x0646287E (inline 4B): Dynamic QID validator faithfully preserving ALL 6 stock
+ *                                      pre-whitelist hardware/mode guards (0x06462892..0x06462960)
+ *                                      plus HDMI RAW (0x06462962), NTSC/PAL isolation, and crop check
+ *            * 0x06693104 (BL     4B): Non-destructive MOV menu append (NTSC/PAL) + dcache_clean_inv
+ *            * 0x065AF25C (inline 4B): Prefilled write-once immutable HEVC profile table (12 x 128B)
+ *            * 0x065A6742 (inline 4B): Prefilled write-once immutable HEVC rc12 table (12 x 64B)
+ *            * 0x0656DDAA (inline 4B): Recording bitrate reporting (0x02AB/0x02AC when > 200M)
+ *
+ *   3. DDR-Safe Per-Mode Bitrate Ceilings (91.00 MiB fixed HEVC pool @ 07:0x0773E3C0):
+ *        - Default tier: 200M (原厂) — 100% stock HEVC rate-control & VBV2 (182,400) passthrough.
+ *        - 0x1054 (5.4K OG 29.97p, w[0]=83M) & 0x1056 (5.9K 29.97p, w[0]=83M): up to 265M (88.9M).
+ *        - 0x1055 (5.4K OG 25.00p, w[0]=89M) & 0x1057 (5.9K 25.00p, w[0]=89M): up to 210M (88.6M).
+ *        - 0x1058 (5.9K 24.00p, w[0]=91M) & 0x1059 (5.9K 23.98p, w[0]=91M): 100% untouched stock
+ *          passthrough (w[17]=1, w[18]=192M, rc12=stock, VBV2=182,400) even under 250M/265M!
+ *        - 0x00ED (6K OG 23.98p, w[0]=91M): 100% untouched stock 200M (strict OOM redline).
+ *        - 4K/C4K/4K-A ALL-I (0x0090..B8): 100% untouched native stock 400M 4:2:2 10-bit H.264.
+ *
+ * ZERO FPU/VFP, ZERO libc/heap, ZERO SD I/O inside hooks or dram_sleep teardown, stack <= 256 B.
  */
+#include <stddef.h>
 #include "s5_plugin_abi.h"
+#include "common/s5_common.h"
 
-#define FOURCC_VPAT             0x54415056u /* "VPAT" */
-#define VA_POWER_OFF_DRAM_SLEEP 0x0644F9BEu
+#define FOURCC_VPAT                  0x54415056u /* "VPAT" */
 
-#define VA_ANCHOR_G3_ACTIVE_TPL 0x08A68C4Cu /* Expected 0x00CE when .data initialized */
-#define VA_ANCHOR_G4_LIVE_MENU  0x08A6844Cu /* Expected 0x00CE when live UI holds NTSC MOV */
-#define VA_REC_LIMIT_PATCH      0x068261B6u /* 0x4628 (stock) -> 0x2000 (movs r0, #0) */
+/* Verified MC801 V2.90 03_program.bin hook sites (all clear of S5_PROTECTED_RANGES) */
+#define VA_VP_REC_LIMIT              0x06826102u
+#define VA_VP_QID_ALLOW              0x0646287Eu
+#define VA_VP_MENU_COPY_BL           0x06693104u
+#define VA_VP_RCP_PROF               0x065AF25Cu
+#define VA_VP_RCP_RC12               0x065A6742u
+#define VA_VP_REC_BPS                0x0656DDAAu
+
+/* Verified MC801 V2.90 stock Thumb helper addresses (odd |1 for Thumb interworking)
+ * Disassembled directly from stock 03_program.bin @ 0x0646287E..0x064629B0:
+ *   Guard 1 (0x06462892..0x064628AC): desc[+0x24]==1 && 0x066B6BAA(rec_dial) && *(u8*)0x08CC1C08==7
+ *   Guard 2 (0x064628AE..0x064628D0): 0x066B3B78(q16) && !0x0666CBFC() && 0x066B6BAA(rec_dial) && *(u8*)0x08CC1C08==7
+ *   Guard 3 (0x064628D2..0x064628DF): 0x0668642E() (APS-C/Ex-Tele crop lock) && 0x066B709C(q16) (res_cls 10/11: 5.4K/5.9K/6K)
+ *   Guard 4 (0x064628E0..0x06462908): 0x066B6A10() (*(u8*)0x08CC0DCC==1) -> blocks {0x0D,0x0F,0x2B,0x6B,0x6C,0x800D,0x800F}
+ *   Guard 5 (0x0646290A..0x06462942): 0x066B6CFC(rec_dial) (Live Cropping) -> allows only {7,8,0x8007} or {0x8008,0x802C,0x8086}&0x066B7108
+ *   Guard 6 (0x06462944..0x06462960): 0x066B26E6() (VFR/S&Q) -> blocks 0x066BD98C(q16) (0xF9..0xFD) & (0x0668642E() && desc[+0x08]==4)
+ *   HDMI RAW (0x06462962..0x06462968): *(u8*)0x08CC59E6==1 -> strictly HDMI RAW whitelist only */
+#define VP_FN_QID_SUPPORTS_CROP      0x0645DCE1u /* 0x0645DCE0|1 */
+#define VP_FN_QID_DESC               0x066B2849u /* 0x066B2848|1: returns 40B QID row in 0x08AA45E0 */
+#define VP_FN_GUARD_MODE_A           0x066B6BABu /* 0x066B6BAA|1: mode-7 / 10-bit / hi-res exclusion check */
+#define VP_FN_IS_HIRES_QID           0x066B3B79u /* 0x066B3B78|1: desc[+8] in {5, 6, 8} (4K/C4K/4K-A) */
+#define VP_FN_HAS_HIGH_CAP           0x0666CBFDu /* 0x0666CBFC|1: *(u8*)0x08AB18AB != 0 */
+#define VP_FN_IS_CROP_LOCKED         0x0668642Fu /* 0x0668642E|1: APS-C lens / Ex-Tele crop active */
+#define VP_FN_IS_5K_6K_QID           0x066B709Du /* 0x066B709C|1: desc[+8] in {10, 11} (5.4K/5.9K/6K) */
+#define VP_FN_IS_SPECIAL_MODE        0x066B6A11u /* 0x066B6A10|1: *(u8*)0x08CC0DCC == 1 */
+#define VP_FN_IS_LIVE_CROP           0x066B6CFDu /* 0x066B6CFC|1: Live Cropping / strict QID mode */
+#define VP_FN_LIVE_CROP_SUB          0x066B7109u /* 0x066B7108|1: Live Cropping sub-mode check on 0x08CC4B48 */
+#define VP_FN_IS_VFR_SQ              0x066B26E7u /* 0x066B26E6|1: VFR / S&Q mode active */
+#define VP_FN_IS_VFR_BANNED_QID      0x066BD98Du /* 0x066BD98C|1: q16 in 0x00F9..0x00FD */
+
+/* Verified MC801 V2.90 DRAM state addresses */
+#define VP_ADDR_REC_DIAL_MODE        0x08CC1820u /* 0x08CC0DA0 + 0xA80 */
+#define VP_ADDR_GUARD_MODE7          0x08CC1C08u /* 0x08CC0DA0 + 0xE68 */
+#define VP_ADDR_LIVE_CROP_TYPE       0x08CC4B48u /* u8: Live Cropping mode byte */
+#define VP_ADDR_CROP_MODE_0646       0x08CC5485u /* u8: 1=APS-C/PIXEL-PIXEL crop menu view */
+#define VP_ADDR_HDMI_RAW_EN          0x08CC59E6u /* u8: 1=HDMI RAW output active */
+#define VP_ADDR_SYS_FREQ_PAL         0x08CC59ECu /* u8: 1=PAL 50Hz, 0=NTSC 59.94Hz */
+#define VP_ADDR_REC_MAX_SEC_STATE    0x08CC2048u /* u32: 0x707 (29m59s) -> 0x57E3F (99h59m59s) */
+#define VP_ADDR_OSD_MOVIE_REC        0x0B3939D8u /* u8: [反汇编][实机] 1=actively recording movie (0x0B392E90+0xB48) */
+#define VP_ADDR_LIVE_UI_MENU         0x08A6836Cu
+#define VP_ADDR_DRAM_NTSC_MOV_TPL    0x08A68B6Cu
+#define VP_ADDR_DRAM_PAL_MOV_TPL     0x08A68C84u
+
+/* Exact disassembly-verified capacity of 0x08A6836C..0x08A68653 (next stock table starts @ 0x08A68654!) */
+#define VP_MENU_BUF_MAX_ENTRIES      92u
+#define VP_NTSC_STOCK_CNT            34u
+#define VP_PAL_STOCK_CNT             22u
+
+#define VP_ENC_MODE_FIRST            0x1054u
+#define VP_ENC_MODE_COUNT            6u   /* 0x1054..0x1059 */
+#define VP_BOOST_LEVELS              2u   /* idx 1=250M, idx 2=265M */
+#define VP_IMMUTABLE_SLOTS           (VP_ENC_MODE_COUNT * VP_BOOST_LEVELS) /* 12 permanent slots */
+
+/* Core-owned persistent RAM @ 0x07201000..0x07201FFF (upper 4 KiB of S5_APP_STATE_ADDR 0x07200000..
+ * 0x07201FFF; S5HeapPersistRec uses only +0x0000..+0x0013). Zeroed at DevKit build, outside plugin
+ * arenas and managed heap, NEVER zeroed by s5_plugin_unload() or s5_heap_free_owner(). Guarantees
+ * any pointer returned by rcp_prof()/rcp_rc12() (e.g. consumer 0x06547C56 -> [r5,#0x48] @ 0x06547C8C)
+ * remains forever valid & non-zero even if v_patch.s5p is hot-unloaded or hot-reloaded mid-use! */
+#define VP_PERSIST_TBL_VA            0x07201000u
+#define VP_PERSIST_TBL_MAGIC         0x54505653u /* "SVPT" */
+#define VP_PERSIST_TBL_VERSION       1u
+#define VP_PERSIST_CFG_SIG           ((250u << 16u) | 265u)
+
+/* Binary-verified HEVCRateCtrl secondary VBV2 refill rate (struct_74C[+0x654]) */
+#define VP_S74C_VBV2_STOCK           182400u
+#define VP_S74C_VBV2_MAX_SAFE        300000u
+#define VP_S74C_VBV2_KIB_PER_MBPS    977u
+
+#define VP_BR_200M                   0
+#define VP_BR_250M                   1
+#define VP_BR_265M                   2
+#define VP_BR_COUNT                  3u
+
+#define VP_LIVE_SKIP                 0u
+#define VP_LIVE_NTSC                 1u
+#define VP_LIVE_PAL                  2u
+
+#define VP_INIT_OK                   0u
+#define VP_INIT_ERR_ANCHOR           1u
+#define VP_INIT_ERR_PREFILL          2u
+#define VP_INIT_ERR_HOOK             3u
 
 typedef struct {
     uint32_t addr;
-    uint16_t allowed0;
-    uint16_t allowed1; /* Same as allowed0 when only one value is permitted */
-} VpAnchor;
-
-typedef struct {
-    uint32_t addr;
-    uint16_t unlock_val;
-    uint16_t stock_val;
-} VpPatch;
+    uint16_t expected;
+} VpAnchor16;
 
 typedef struct {
     uint32_t addr;
     uint32_t unlock_val;
     uint32_t stock_val;
-} VpPatch32;
+    uint8_t  is_alli; /* 1 = gated by s_alli_en, 0 = extra MOV mode (always on when s_enabled) */
+} VpFmtPatch32;
 
-/* Core 11/13 MC801 V2.9 signature anchors in 03_program.bin (Low-VA of 0x86../0x87..) */
-static const VpAnchor k_core_anchors[] = {
-    { 0x066B493Au, 0x2801u, 0x2801u },
-    { 0x066B493Eu, 0xB2E0u, 0xB2E0u },
-    { 0x066B4952u, 0x486Bu, 0x486Bu },
-    { 0x066B4956u, 0xBD10u, 0xBD10u },
-    { 0x06F15E8Cu, 0x00CEu, 0x00CEu },
-    { 0x06F15E98u, 0xFFFFu, 0xFFFFu },
-    { 0x07089604u, 0x00CEu, 0x00CEu },
-    { 0x07089634u, 0xFFFFu, 0xFFFFu },
-    { 0x068261B4u, 0x460Du, 0x460Du },
-    { 0x068261B6u, 0x4628u, 0x2000u },
-    { 0x068261B8u, 0xE8BDu, 0xE8BDu },
+/* 11 core MC801 V2.90 03_program.bin signature anchors (0x068261B6 stays stock 0x4628) */
+static const VpAnchor16 k_core_anchors[] = {
+    { 0x066B493Au, 0x2801u },
+    { 0x066B493Eu, 0xB2E0u },
+    { 0x066B4952u, 0x486Bu },
+    { 0x066B4956u, 0xBD10u },
+    { 0x06F15E8Cu, 0x00CEu },
+    { 0x06F15E98u, 0xFFFFu },
+    { 0x07089604u, 0x00CEu },
+    { 0x07089634u, 0xFFFFu },
+    { 0x068261B4u, 0x460Du },
+    { 0x068261B6u, 0x4628u },
+    { 0x068261B8u, 0xE8BDu },
 };
 
-/* Group 1: NTSC validator whitelist in-place (0x06F15E30, 8 pairs = 16 halfwords) */
-static const VpPatch k_g1_wl[] = {
-    { 0x06F15E5Cu, 0x0090u, 0x0095u }, /* C4K  29.97p 400M ALL-I */
-    { 0x06F15E5Eu, 0x8090u, 0x8095u },
-    { 0x06F15E64u, 0x0098u, 0x0097u }, /* C4K  23.98p 400M ALL-I */
-    { 0x06F15E66u, 0x8098u, 0x8097u },
-    { 0x06F15E68u, 0x00B5u, 0x009Fu }, /* 4K-A 29.97p 400M ALL-I */
-    { 0x06F15E6Au, 0x80B5u, 0x809Fu },
-    { 0x06F15E6Cu, 0x00A3u, 0x00A5u }, /* 4K   29.97p 400M ALL-I */
-    { 0x06F15E6Eu, 0x80A3u, 0x80A5u },
-    { 0x06F15E70u, 0x00A9u, 0x00A7u }, /* 4K   23.98p 400M ALL-I */
-    { 0x06F15E72u, 0x80A9u, 0x80A7u },
-    { 0x06F15E84u, 0x00B8u, 0x00C0u }, /* 4K-A 23.98p 400M ALL-I */
-    { 0x06F15E86u, 0x80B8u, 0x80C0u },
-    { 0x06F15E90u, 0x00F1u, 0x00D1u }, /* 5.9K 23.98p 200M HEVC  */
-    { 0x06F15E92u, 0x80F1u, 0x80D1u },
-    { 0x06F15E94u, 0x00EDu, 0x00D2u }, /* 6KOG 23.98p 200M HEVC  */
-    { 0x06F15E96u, 0x80EDu, 0x80D2u },
+/* 13 aligned uint32_t MOV format jump-table entries @ 0x067E6DD8 + (qid-2)*4 (0x03FA -> 0x03FC)
+ * Zero-hook atomic data patch (0x067E6DA4 remains untouched stock!).
+ * (6K/5.4K/5.9K 0x00ED/EF/F0/F1/F3/F4 and 0x008B/8C are already 0x03FC in stock firmware.) */
+static const VpFmtPatch32 k_fmt_tbl[] = {
+    { 0x067E7010u, 0x000003FCu, 0x000003FAu, 1u }, /* 0x0090 C4K  29.97p 400M ALL-I */
+    { 0x067E7030u, 0x000003FCu, 0x000003FAu, 1u }, /* 0x0098 C4K  23.98p 400M ALL-I */
+    { 0x067E705Cu, 0x000003FCu, 0x000003FAu, 1u }, /* 0x00A3 4K   29.97p 400M ALL-I */
+    { 0x067E7074u, 0x000003FCu, 0x000003FAu, 1u }, /* 0x00A9 4K   23.98p 400M ALL-I */
+    { 0x067E70A4u, 0x000003FCu, 0x000003FAu, 1u }, /* 0x00B5 4K-A 29.97p 400M ALL-I */
+    { 0x067E70B0u, 0x000003FCu, 0x000003FAu, 1u }, /* 0x00B8 4K-A 23.98p 400M ALL-I */
+    { 0x067E70C0u, 0x000003FCu, 0x000003FAu, 1u }, /* 0x00BC FHD  59.94p 200M ALL-I */
+    { 0x067E70F8u, 0x000003FCu, 0x000003FAu, 1u }, /* 0x00CA FHD  29.97p 200M ALL-I */
+    { 0x067E7110u, 0x000003FCu, 0x000003FAu, 1u }, /* 0x00D0 FHD  23.98p 200M ALL-I */
+    { 0x067E7088u, 0x000003FCu, 0x000003FAu, 0u }, /* 0x00AE 4K-A 59.94p 200M */
+    { 0x067E708Cu, 0x000003FCu, 0x000003FAu, 0u }, /* 0x00AF 4K-A 50.00p 200M PAL */
+    { 0x067E70A0u, 0x000003FCu, 0x000003FAu, 0u }, /* 0x00B4 4K-A 29.97p 150M 10-bit */
+    { 0x067E70ACu, 0x000003FCu, 0x000003FAu, 0u }, /* 0x00B7 4K-A 23.98p 150M 10-bit */
 };
 
-/* Group 2: Master ROM-in-RAM MOV template in-place (0x07089524, 8 pairs = 16 halfwords) */
-static const VpPatch k_g2_rom_tpl[] = {
-    { 0x07089544u, 0x0090u, 0x0095u },
-    { 0x0708954Cu, 0x8090u, 0x8095u },
-    { 0x07089564u, 0x0098u, 0x0097u },
-    { 0x0708956Cu, 0x8098u, 0x8097u },
-    { 0x07089584u, 0x00B5u, 0x009Fu },
-    { 0x0708958Cu, 0x80B5u, 0x809Fu },
-    { 0x070895A4u, 0x00A3u, 0x00A5u },
-    { 0x070895ACu, 0x80A3u, 0x80A5u },
-    { 0x070895C4u, 0x00A9u, 0x00A7u },
-    { 0x070895CCu, 0x80A9u, 0x80A7u },
-    { 0x070895E4u, 0x00B8u, 0x00C0u },
-    { 0x070895ECu, 0x80B8u, 0x80C0u },
-    { 0x07089614u, 0x00F1u, 0x00D1u },
-    { 0x0708961Cu, 0x80F1u, 0x80D1u },
-    { 0x07089624u, 0x00EDu, 0x00D2u },
-    { 0x0708962Cu, 0x80EDu, 0x80D2u },
+static const uint32_t VP_S74C_VBV2_ADDR[VP_ENC_MODE_COUNT] = {
+    0x069C0FC4u, /* 0x1054: 5.4K OpenGate 29.97p (w[0]=83 MiB) */
+    0x069C1710u, /* 0x1055: 5.4K OpenGate 25.00p (w[0]=89 MiB) */
+    0x069C1E5Cu, /* 0x1056: 5.9K 29.97p          (w[0]=83 MiB) */
+    0x069C25A8u, /* 0x1057: 5.9K 25.00p          (w[0]=89 MiB) */
+    0x069C2CF4u, /* 0x1058: 5.9K 24.00p          (w[0]=91 MiB redline -> always stock 182400) */
+    0x069C3440u, /* 0x1059: 5.9K 23.98p          (w[0]=91 MiB redline -> always stock 182400) */
 };
 
-/* Group 3: Active NTSC MOV source template in-place (0x08A68B6C, 8 pairs = 16 halfwords) */
-static const VpPatch k_g3_ram_tpl[] = {
-    { 0x08A68B8Cu, 0x0090u, 0x0095u },
-    { 0x08A68B94u, 0x8090u, 0x8095u },
-    { 0x08A68BACu, 0x0098u, 0x0097u },
-    { 0x08A68BB4u, 0x8098u, 0x8097u },
-    { 0x08A68BCCu, 0x00B5u, 0x009Fu },
-    { 0x08A68BD4u, 0x80B5u, 0x809Fu },
-    { 0x08A68BECu, 0x00A3u, 0x00A5u },
-    { 0x08A68BF4u, 0x80A3u, 0x80A5u },
-    { 0x08A68C0Cu, 0x00A9u, 0x00A7u },
-    { 0x08A68C14u, 0x80A9u, 0x80A7u },
-    { 0x08A68C2Cu, 0x00B8u, 0x00C0u },
-    { 0x08A68C34u, 0x80B8u, 0x80C0u },
-    { 0x08A68C5Cu, 0x00F1u, 0x00D1u },
-    { 0x08A68C64u, 0x80F1u, 0x80D1u },
-    { 0x08A68C6Cu, 0x00EDu, 0x00D2u },
-    { 0x08A68C74u, 0x80EDu, 0x80D2u },
+static const uint32_t VP_BITRATE_MBPS[VP_BR_COUNT] = { 200u, 250u, 265u };
+static const char *const VP_BR_LABELS[VP_BR_COUNT] = {
+    "200M (原厂)", "250M (稳态)", "265M (满血安全)",
+};
+static const char *const VP_ON_TOASTS[VP_BR_COUNT] = {
+    "已开启视频解锁 (200M原厂)",
+    "已开启视频解锁 (250M稳态)",
+    "已开启视频解锁 (265M满血)",
 };
 
-/* Group 4: Live UI menu table in-place (0x08A6836C, 8 pairs = 24 halfwords, visibility=0x0104) */
-static const VpPatch k_g4_live_ui[] = {
-    { 0x08A6838Cu, 0x0090u, 0x0095u },
-    { 0x08A6838Eu, 0x0104u, 0x0104u },
-    { 0x08A68394u, 0x8090u, 0x8095u },
-    { 0x08A683ACu, 0x0098u, 0x0097u },
-    { 0x08A683AEu, 0x0104u, 0x0104u },
-    { 0x08A683B4u, 0x8098u, 0x8097u },
-    { 0x08A683CCu, 0x00B5u, 0x009Fu },
-    { 0x08A683CEu, 0x0104u, 0x0104u },
-    { 0x08A683D4u, 0x80B5u, 0x809Fu },
-    { 0x08A683ECu, 0x00A3u, 0x00A5u },
-    { 0x08A683EEu, 0x0104u, 0x0104u },
-    { 0x08A683F4u, 0x80A3u, 0x80A5u },
-    { 0x08A6840Cu, 0x00A9u, 0x00A7u },
-    { 0x08A6840Eu, 0x0104u, 0x0104u },
-    { 0x08A68414u, 0x80A9u, 0x80A7u },
-    { 0x08A6842Cu, 0x00B8u, 0x00C0u },
-    { 0x08A6842Eu, 0x0104u, 0x0104u },
-    { 0x08A68434u, 0x80B8u, 0x80C0u },
-    { 0x08A6845Cu, 0x00F1u, 0x00D1u },
-    { 0x08A6845Eu, 0x0104u, 0x0104u },
-    { 0x08A68464u, 0x80F1u, 0x80D1u },
-    { 0x08A6846Cu, 0x00EDu, 0x00D2u },
-    { 0x08A6846Eu, 0x0104u, 0x0104u },
-    { 0x08A68474u, 0x80EDu, 0x80D2u },
+static const uint16_t VP_QIDS_OG_NTSC[]    = { 0x00F0u, 0x00EDu }; /* 5.4K OG 29.97p + 6K OG 23.98p (stock 200M) */
+static const uint16_t VP_QIDS_OG_PAL[]     = { 0x00EFu };          /* 5.4K OG 25.00p (up to 210M) */
+static const uint16_t VP_QIDS_59K_NTSC[]   = { 0x00F4u, 0x00F1u }; /* 5.9K 29.97p + 5.9K 23.98p (stock 200M) */
+static const uint16_t VP_QIDS_59K_PAL[]    = { 0x00F3u };          /* 5.9K 25.00p (up to 210M) */
+static const uint16_t VP_QIDS_ALLI_NTSC[]  = {
+    0x0090u, 0x0098u, /* C4K  29.97p / 23.98p 400M ALL-I */
+    0x00A3u, 0x00A9u, /* 4K   29.97p / 23.98p 400M ALL-I */
+    0x00B5u, 0x00B8u, /* 4K-A 29.97p / 23.98p 400M ALL-I */
+    0x00BCu, 0x00CAu, 0x00D0u, /* FHD 59.94p / 29.97p / 23.98p 200M ALL-I */
 };
+static const uint16_t VP_QIDS_EXTRA_NTSC[] = { 0x008Bu, 0x00AEu, 0x00B4u, 0x00B7u };
+static const uint16_t VP_QIDS_EXTRA_PAL[]  = { 0x008Cu, 0x00AFu };
 
-/* Group 5: Unlimited recording in every limited mode (0x06826102 returns 0) */
-static const VpPatch k_g5_rec_limit[] = {
-    { VA_REC_LIMIT_PATCH, 0x2000u, 0x4628u },
-};
+#define VP_ARR_LEN(a) ((uint32_t)(sizeof(a) / sizeof((a)[0])))
 
-/* Group 6: Hidden MOV format jump table @ 0x067E6DD8 + (qid-2)*4 for the 6 ALL-I QIDs
- * (stock value 0x03FA -> fmt=0 reverts to 1080p 100M; 0x03FC -> fmt=6 MOV commits cleanly). */
-static const VpPatch32 k_g6_fmt_tbl[] = {
-    { 0x067E7010u, 0x000003FCu, 0x000003FAu }, /* 0x0090 C4K  29.97p 400M ALL-I */
-    { 0x067E7030u, 0x000003FCu, 0x000003FAu }, /* 0x0098 C4K  23.98p 400M ALL-I */
-    { 0x067E705Cu, 0x000003FCu, 0x000003FAu }, /* 0x00A3 4K   29.97p 400M ALL-I */
-    { 0x067E7074u, 0x000003FCu, 0x000003FAu }, /* 0x00A9 4K   23.98p 400M ALL-I */
-    { 0x067E70A4u, 0x000003FCu, 0x000003FAu }, /* 0x00B5 4K-A 29.97p 400M ALL-I */
-    { 0x067E70B0u, 0x000003FCu, 0x000003FAu }, /* 0x00B8 4K-A 23.98p 400M ALL-I */
-};
+typedef const uint32_t *(*vp_qid_desc_fn)(uint32_t base_qid);
+typedef int             (*vp_qid_supports_crop_fn)(uint32_t qid);
+typedef int             (*vp_u8_pred_fn)(uint8_t arg);
+typedef int             (*vp_u16_pred_fn)(uint16_t arg);
+typedef int             (*vp_void_pred_fn)(void);
+typedef uint32_t        (*orig_rec_limit_fn)(void);
+typedef int             (*orig_qid_allow_fn)(uint32_t qid);
+typedef void            (*orig_menu_copy_fn)(uint16_t *dst, const uint16_t *src);
+typedef const uint32_t *(*orig_rcp_prof_fn)(uint32_t enc_mode);
+typedef const uint32_t *(*orig_rcp_rc12_fn)(uint32_t enc_mode);
+typedef uint32_t        (*orig_rec_bps_fn)(uint32_t rec_mode);
 
-static const S5CoreApi *s_api = 0;
-static S5HookId         s_hk_power_off = S5_HOOK_INVALID_ID;
-static void           (*s_next_power_off)(void) = 0;
+/* Dedicated 64B-isolated spinlock and callback-quiescence counter (zero false sharing) */
+static volatile uint32_t s_vp_lock     __attribute__((aligned(64))) = 0u;
+static volatile uint32_t s_active_cbs  __attribute__((aligned(64))) = 0u;
 
-static int32_t s_enabled      = 1;  /* Default ON; persisted via S5_UI_FLAG_PERSIST */
-static uint8_t s_anchors_ok   = 0u;
-static uint8_t s_words_ok     = 0u;
-static uint8_t s_applied_core = 0u; /* Groups 1, 2, 5 */
-static uint8_t s_applied_g3   = 0u; /* Group 3 (active NTSC MOV source template) */
-static uint8_t s_applied_g4   = 0u; /* Group 4 (live UI menu table) */
-static uint8_t s_applied_g6   = 0u; /* Group 6 (0x067E6DD8 ALL-I MOV format jump table) */
+/* Permanent write-once immutable tables residing in Core-owned persistent RAM @ VP_PERSIST_TBL_VA
+ * (0x07201000..0x0720193F, 2,368 B). Prefilled ONCE on first cold boot and NEVER mutated or zeroed
+ * on hot-unload / hot-reload / dram_sleep — eliminates post-return dangling pointers in 0x06547C56..C8C. */
+typedef struct __attribute__((aligned(64))) {
+    uint32_t magic;                            /* +0x000: VP_PERSIST_TBL_MAGIC ("SVPT") */
+    uint32_t version;                          /* +0x004: VP_PERSIST_TBL_VERSION */
+    uint32_t cfg_sig;                          /* +0x008: VP_PERSIST_CFG_SIG */
+    uint32_t crc32;                            /* +0x00C: IEEE CRC32 over prof_ready..rc12_tbl */
+    uint8_t  prof_ready[VP_IMMUTABLE_SLOTS];   /* +0x010..+0x01B (12 B) */
+    uint8_t  rc12_ready[VP_IMMUTABLE_SLOTS];   /* +0x01C..+0x027 (12 B) */
+    uint32_t reserved[6];                      /* +0x028..+0x03F (24 B -> exact 64 B header) */
+    uint32_t prof_tbl[VP_IMMUTABLE_SLOTS][32]; /* +0x040..+0x63F (1,536 B, 64B-aligned) */
+    uint32_t rc12_tbl[VP_IMMUTABLE_SLOTS][16]; /* +0x640..+0x93F (  768 B, 64B-aligned) */
+} VpPersistTables;
 
-static inline void dmb_sy(void) {
-    __asm__ volatile("dmb sy" ::: "memory");
+_Static_assert(offsetof(VpPersistTables, prof_tbl) == 64u, "VpPersistTables prof_tbl must be 64B-aligned");
+_Static_assert(sizeof(VpPersistTables) <= 0x1000u, "VpPersistTables must fit inside 0x07201000..0x07201FFF");
+
+static char             s_log_buf[240];
+
+static const S5CoreApi *s_api              = 0;
+static int32_t          s_enabled          = 1;
+static int32_t          s_br_idx           = VP_BR_200M; /* Conservative stock 200M default */
+static int32_t          s_og_en            = 1;
+static int32_t          s_alli_en          = 1;
+
+/* Active bitrate tier latched strictly outside recording (invariant during recording!) */
+static volatile uint32_t s_latched_br_idx  = VP_BR_200M;
+
+static volatile uint8_t s_deinited         = 0u;
+static volatile uint8_t s_committed        = 0u; /* Set ONLY after ALL anchors + prefill + 6/6 hooks succeed */
+static uint8_t          s_anchors_ok       = 0u;
+static uint8_t          s_core_valid       = 0u;
+static uint8_t          s_init_err         = VP_INIT_OK;
+static uint8_t          s_fmt_applied      = 0u;
+static uint8_t          s_hooks_ok         = 0u;
+static uint8_t          s_live_kind        = VP_LIVE_SKIP;
+static uint8_t          s_live_entries     = 0u;
+static volatile uint8_t s_rec_max_upgraded = 0u;
+
+static S5HookId         s_hk_limit         = S5_HOOK_INVALID_ID;
+static S5HookId         s_hk_allow         = S5_HOOK_INVALID_ID;
+static S5HookId         s_hk_menu          = S5_HOOK_INVALID_ID;
+static S5HookId         s_hk_prof          = S5_HOOK_INVALID_ID;
+static S5HookId         s_hk_rc12          = S5_HOOK_INVALID_ID;
+static S5HookId         s_hk_bps           = S5_HOOK_INVALID_ID;
+
+static orig_rec_limit_fn s_next_limit      = 0;
+static orig_qid_allow_fn s_next_allow      = 0;
+static orig_menu_copy_fn s_next_menu       = 0;
+static orig_rcp_prof_fn  s_next_prof       = 0;
+static orig_rcp_rc12_fn  s_next_rc12       = 0;
+static orig_rec_bps_fn   s_next_bps        = 0;
+
+static inline uint8_t vp_rd8(uint32_t va) {
+    return *(const volatile uint8_t *)(uintptr_t)va;
 }
 
-static inline uint16_t read_u16(uint32_t va) {
-    return *(const volatile uint16_t *)(uintptr_t)va;
-}
-
-static inline uint32_t read_u32(uint32_t va) {
-    return *(const volatile uint32_t *)(uintptr_t)va;
-}
-
-static int write_u16_verified(uint32_t va, uint16_t val, int is_code) {
-    volatile uint16_t *p = (volatile uint16_t *)(uintptr_t)va;
-    *p = val;
-    dmb_sy();
-    s_api->dcache_clean_inv(va, 2u);
-    if (is_code) {
-        s_api->icache_sync_smp(va & ~3u, 8u);
+/* Bounded ARMv7 LDREX/STREX spinlock (guaranteed Rd != Rt && Rd != Rn via earlyclobber) */
+static __attribute__((noinline)) int vp_spin_lock(volatile uint32_t *lock, uint32_t max_tries) {
+    for (uint32_t tries = 0u; tries < max_tries; ++tries) {
+        uint32_t cur, st;
+        uint32_t one = 1u;
+        __asm__ volatile(
+            "ldrex %0, [%3]\n\t"
+            "cmp   %0, #0\n\t"
+            "bne   1f\n\t"
+            "strex %1, %2, [%3]\n\t"
+            "b     2f\n\t"
+            "1:\n\t"
+            "clrex\n\t"
+            "mov   %1, #1\n\t"
+            "2:\n\t"
+            : "=&r"(cur), "=&r"(st)
+            : "r"(one), "r"(lock)
+            : "cc", "memory"
+        );
+        if (cur == 0u && st == 0u) {
+            __asm__ volatile("dmb ish" ::: "memory");
+            return 1;
+        }
     }
-    return (*p == val) ? 1 : 0;
+    return 0;
 }
 
-static int write_u32_verified(uint32_t va, uint32_t val, int is_code) {
+static inline void vp_spin_unlock(volatile uint32_t *lock) {
+    __asm__ volatile("dmb ish" ::: "memory");
+    *lock = 0u;
+    __asm__ volatile("dsb ish" ::: "memory");
+}
+
+static inline void vp_cb_enter(void) {
+    (void)s5_atomic_fetch_add_u32(&s_active_cbs, 1u);
+    s5_dmb_sy();
+}
+
+static inline void vp_cb_leave(void) {
+    s5_dmb_sy();
+    (void)s5_atomic_fetch_add_u32(&s_active_cbs, 0xFFFFFFFFu);
+}
+
+static int vp_is_recording(void) {
+    return (vp_rd8(VP_ADDR_OSD_MOVIE_REC) != 0u) ? 1 : 0;
+}
+
+static int vp_is_active(void) {
+    return (!s_deinited && s_committed && s_core_valid && s_enabled) ? 1 : 0;
+}
+
+static void vp_update_latched_br(void) {
+    if (vp_is_recording())
+        return;
+    uint32_t eff = (vp_is_active() && s_br_idx >= 0 && s_br_idx < (int32_t)VP_BR_COUNT)
+                   ? (uint32_t)s_br_idx : (uint32_t)VP_BR_200M;
+    s_latched_br_idx = eff;
+    s5_dmb_sy();
+}
+
+static uint32_t vp_eff_br_idx(void) {
+    if (s_deinited || !s_committed || !s_core_valid)
+        return (uint32_t)VP_BR_200M;
+    if (vp_is_recording()) {
+        uint32_t l = s_latched_br_idx;
+        return (l < VP_BR_COUNT) ? l : (uint32_t)VP_BR_200M;
+    }
+    if (!s_enabled)
+        return (uint32_t)VP_BR_200M;
+    int32_t idx = s_br_idx;
+    if (idx < 0 || idx >= (int32_t)VP_BR_COUNT)
+        return (uint32_t)VP_BR_200M;
+    return (uint32_t)idx;
+}
+
+static uint32_t vp_scale_from_200m(uint32_t val, uint32_t eff_mbps) {
+    uint32_t q = val / 200u;
+    uint32_t r = val % 200u;
+    return q * eff_mbps + (r * eff_mbps) / 200u;
+}
+
+static uint32_t vp_enc_mode_max_mbps(uint32_t enc_mode) {
+    switch (enc_mode) {
+    case 0x1054u:
+    case 0x1056u:
+        return 265u; /* stock w[0] = 83 MiB -> 88.90 MiB @ 265M (< 91 MiB redline) */
+    case 0x1055u:
+    case 0x1057u:
+        return 210u; /* stock w[0] = 89 MiB -> 88.60 MiB @ 210M (< 91 MiB redline) */
+    case 0x1058u:
+    case 0x1059u:
+        return 200u; /* stock w[0] = 91 MiB ALREADY AT REDLINE -> 100% stock passthrough */
+    default:
+        return 200u;
+    }
+}
+
+static uint32_t vp_clamp_enc_mbps(uint32_t enc_mode, uint32_t target_mbps) {
+    uint32_t cap = vp_enc_mode_max_mbps(enc_mode);
+    return (target_mbps > cap) ? cap : target_mbps;
+}
+
+static uint32_t vp_rec_mode_max_mbps(uint32_t rec_mode) {
+    if (rec_mode == 0x02ABu || rec_mode == 0x02ACu) {
+        uint32_t is_pal = (vp_rd8(VP_ADDR_SYS_FREQ_PAL) == 1u) ? 1u : 0u;
+        return is_pal ? 210u : 265u;
+    }
+    return 200u;
+}
+
+static int vp_list_has_u16(const uint16_t *arr, uint32_t n, uint16_t v) {
+    for (uint32_t i = 0u; i < n; ++i)
+        if (arr[i] == v) return 1;
+    return 0;
+}
+
+static int vp_is_qid_unlocked(uint16_t base_qid, int is_pal) {
+    if (!vp_is_active())
+        return 0;
+    if (is_pal) {
+        if (s_og_en && vp_list_has_u16(VP_QIDS_OG_PAL, VP_ARR_LEN(VP_QIDS_OG_PAL), base_qid))
+            return 1;
+        if (vp_list_has_u16(VP_QIDS_59K_PAL, VP_ARR_LEN(VP_QIDS_59K_PAL), base_qid))
+            return 1;
+        if (vp_list_has_u16(VP_QIDS_EXTRA_PAL, VP_ARR_LEN(VP_QIDS_EXTRA_PAL), base_qid))
+            return 1;
+    } else {
+        if (s_og_en && vp_list_has_u16(VP_QIDS_OG_NTSC, VP_ARR_LEN(VP_QIDS_OG_NTSC), base_qid))
+            return 1;
+        if (vp_list_has_u16(VP_QIDS_59K_NTSC, VP_ARR_LEN(VP_QIDS_59K_NTSC), base_qid))
+            return 1;
+        if (s_alli_en && vp_list_has_u16(VP_QIDS_ALLI_NTSC, VP_ARR_LEN(VP_QIDS_ALLI_NTSC), base_qid))
+            return 1;
+        if (vp_list_has_u16(VP_QIDS_EXTRA_NTSC, VP_ARR_LEN(VP_QIDS_EXTRA_NTSC), base_qid))
+            return 1;
+    }
+    return 0;
+}
+
+static int vp_is_boosted_enc_mode(uint32_t enc_mode) {
+    return (enc_mode >= VP_ENC_MODE_FIRST &&
+            enc_mode < VP_ENC_MODE_FIRST + VP_ENC_MODE_COUNT) ? 1 : 0;
+}
+
+static int vp_is_boosted_rec_mode(uint32_t rec_mode) {
+    return (rec_mode >= 0x02ABu && rec_mode <= 0x02AEu) ? 1 : 0;
+}
+
+/* ========================= Stock Hardware/Mode Safety Guards (0x0646287E..0x06462968) ========================= */
+
+/* Faithfully enforces ALL 6 pre-whitelist stock hardware/mode guards in 03_program @ 0x06462892..0x06462960
+ * plus the HDMI RAW whitelist gate @ 0x06462962 by invoking the exact stock helper routines.
+ * Returns 1 ONLY when stock control flow would reach the normal NTSC/PAL whitelist lookup. */
+static int vp_passes_stock_hw_guards(uint32_t qid) {
+    uint16_t q16 = (uint16_t)qid;
+    const uint32_t *desc = ((vp_qid_desc_fn)(uintptr_t)VP_FN_QID_DESC)(qid & 0x7FFFu);
+    if (!desc)
+        return 0;
+
+    uint8_t rec_dial = vp_rd8(VP_ADDR_REC_DIAL_MODE);
+
+    /* Guard 1 (0x06462892..0x064628AC): 10-bit mode (desc[+0x24]==1) excluded in mode-7 */
+    if (desc[9] == 1u) {
+        if (((vp_u8_pred_fn)(uintptr_t)VP_FN_GUARD_MODE_A)(rec_dial) != 0 &&
+            vp_rd8(VP_ADDR_GUARD_MODE7) == 7u)
+            return 0;
+    }
+
+    /* Guard 2 (0x064628AE..0x064628D0): 4K/C4K/4K-A (res_cls 5/6/8) without cap excluded in mode-7 */
+    if (((vp_u16_pred_fn)(uintptr_t)VP_FN_IS_HIRES_QID)(q16) != 0 &&
+        ((vp_void_pred_fn)(uintptr_t)VP_FN_HAS_HIGH_CAP)() == 0 &&
+        ((vp_u8_pred_fn)(uintptr_t)VP_FN_GUARD_MODE_A)(rec_dial) != 0 &&
+        vp_rd8(VP_ADDR_GUARD_MODE7) == 7u)
+        return 0;
+
+    /* Guard 3 (0x064628D2..0x064628DF): APS-C / Ex-Tele crop lock blocks full-frame 5.4K/5.9K/6K */
+    if (((vp_void_pred_fn)(uintptr_t)VP_FN_IS_CROP_LOCKED)() != 0 &&
+        ((vp_u16_pred_fn)(uintptr_t)VP_FN_IS_5K_6K_QID)(q16) != 0)
+        return 0;
+
+    /* Guard 4 (0x064628E0..0x06462908): Special mode (0x08CC0DCC==1) blocks restricted QIDs */
+    if (((vp_void_pred_fn)(uintptr_t)VP_FN_IS_SPECIAL_MODE)() != 0) {
+        if (qid == 0x0Du || qid == 0x0Fu || qid == 0x2Bu || qid == 0x6Bu ||
+            qid == 0x6Cu || qid == 0x800Du || qid == 0x800Fu)
+            return 0;
+    }
+
+    /* Guard 5 (0x0646290A..0x06462942): Live Cropping strictly restricts QIDs to {7,8,0x8007} / {0x8008,0x802C,0x8086} */
+    if (((vp_u8_pred_fn)(uintptr_t)VP_FN_IS_LIVE_CROP)(rec_dial) != 0) {
+        if (qid == 0x0007u || qid == 0x0008u || qid == 0x8007u) {
+            /* allowed */
+        } else if (qid == 0x8008u || qid == 0x802Cu || qid == 0x8086u) {
+            if (((vp_u8_pred_fn)(uintptr_t)VP_FN_LIVE_CROP_SUB)(vp_rd8(VP_ADDR_LIVE_CROP_TYPE)) == 0)
+                return 0;
+        } else {
+            return 0;
+        }
+    }
+
+    /* Guard 6 (0x06462944..0x06462960): VFR / S&Q blocks 0x00F9..0x00FD and (crop_locked && FHD res_cls==4) */
+    if (((vp_void_pred_fn)(uintptr_t)VP_FN_IS_VFR_SQ)() != 0) {
+        if (((vp_u16_pred_fn)(uintptr_t)VP_FN_IS_VFR_BANNED_QID)(q16) != 0)
+            return 0;
+        if (((vp_void_pred_fn)(uintptr_t)VP_FN_IS_CROP_LOCKED)() != 0 && desc[2] == 4u)
+            return 0;
+    }
+
+    /* Post-guard HDMI RAW gate (0x06462962..0x06462968): HDMI RAW allows ONLY stock RAW whitelists */
+    if (vp_rd8(VP_ADDR_HDMI_RAW_EN) == 1u)
+        return 0;
+
+    return 1;
+}
+
+/* ========================= Anchor Verification, Prefill & Data-Table Patches ========================= */
+
+static int vp_write_u32_verified(uint32_t va, uint32_t val, int sync_icache) {
     volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)va;
     *p = val;
-    dmb_sy();
-    s_api->dcache_clean_inv(va, 4u);
-    if (is_code) {
+    s5_dmb_sy();
+    if (s_api && s_api->dcache_clean_inv)
+        s_api->dcache_clean_inv(va, 4u);
+    if (sync_icache && s_api && s_api->icache_sync_smp)
         s_api->icache_sync_smp(va & ~3u, 8u);
-    }
     return (*p == val) ? 1 : 0;
 }
 
-static uint8_t apply_group(const VpPatch *tbl, uint32_t count, int enable, int is_code) {
+static int vp_verify_core_anchors(void) {
+    uint32_t n = VP_ARR_LEN(k_core_anchors);
     uint8_t ok = 0u;
-    for (uint32_t i = 0u; i < count; ++i) {
-        uint16_t target = enable ? tbl[i].unlock_val : tbl[i].stock_val;
-        if (write_u16_verified(tbl[i].addr, target, is_code))
+
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (s5_mmio_rd16(k_core_anchors[i].addr) == k_core_anchors[i].expected)
             ok++;
     }
-    return ok;
-}
+    s_anchors_ok = ok;
 
-static uint8_t apply_group32(const VpPatch32 *tbl, uint32_t count, int enable, int is_code) {
-    uint8_t ok = 0u;
-    for (uint32_t i = 0u; i < count; ++i) {
-        uint32_t target = enable ? tbl[i].unlock_val : tbl[i].stock_val;
-        if (write_u32_verified(tbl[i].addr, target, is_code))
-            ok++;
-    }
-    return ok;
-}
-
-static void vp_apply_all(void) {
-    uint32_t core_count = (uint32_t)(sizeof(k_core_anchors) / sizeof(k_core_anchors[0]));
-    uint32_t g1_count   = (uint32_t)(sizeof(k_g1_wl)        / sizeof(k_g1_wl[0]));
-    uint32_t g2_count   = (uint32_t)(sizeof(k_g2_rom_tpl)   / sizeof(k_g2_rom_tpl[0]));
-    uint32_t g3_count   = (uint32_t)(sizeof(k_g3_ram_tpl)   / sizeof(k_g3_ram_tpl[0]));
-    uint32_t g4_count   = (uint32_t)(sizeof(k_g4_live_ui)   / sizeof(k_g4_live_ui[0]));
-    uint32_t g6_count   = (uint32_t)(sizeof(k_g6_fmt_tbl)   / sizeof(k_g6_fmt_tbl[0]));
-    uint8_t  core_ok    = 0u;
-
-    for (uint32_t i = 0u; i < core_count; ++i) {
-        uint16_t cur = read_u16(k_core_anchors[i].addr);
-        if (cur == k_core_anchors[i].allowed0 || cur == k_core_anchors[i].allowed1)
-            core_ok++;
-    }
-
-    uint8_t g3_anchor = (read_u16(VA_ANCHOR_G3_ACTIVE_TPL) == 0x00CEu) ? 1u : 0u;
-    uint8_t g4_anchor = (read_u16(VA_ANCHOR_G4_LIVE_MENU)  == 0x00CEu) ? 1u : 0u;
-
-    s_anchors_ok   = (uint8_t)(core_ok + g3_anchor + g4_anchor);
-    s_words_ok     = 0u;
-    s_applied_core = 0u;
-    s_applied_g3   = 0u;
-    s_applied_g4   = 0u;
-    s_applied_g6   = 0u;
-
-    /* Refuse all writes unless all 11 core MC801 V2.9 03_program anchors match */
-    if (core_ok != core_count)
-        return;
-
-    /* Group 6: verify all 6 ALL-I format-table entries are stock 0x03FA (or already 0x03FC) */
-    uint8_t g6_ok = 1u;
-    for (uint32_t i = 0u; i < g6_count; ++i) {
-        uint32_t cur = read_u32(k_g6_fmt_tbl[i].addr);
-        if (cur != k_g6_fmt_tbl[i].stock_val && cur != k_g6_fmt_tbl[i].unlock_val) {
-            g6_ok = 0u;
+    /* Aggregate validation: ALL 11 core anchors + ALL 13 0x067E6DD8 format entries + ALL 6 VBV2 slots
+     * MUST validate before ANY prefill, hook install, or RAM write occurs. */
+    int fmt_valid = 1;
+    uint32_t fmt_n = VP_ARR_LEN(k_fmt_tbl);
+    for (uint32_t i = 0u; i < fmt_n; ++i) {
+        uint32_t cur = s5_mmio_rd32(k_fmt_tbl[i].addr);
+        if (cur != k_fmt_tbl[i].stock_val && cur != k_fmt_tbl[i].unlock_val) {
+            fmt_valid = 0;
             break;
         }
     }
-    if (g6_ok) {
-        s_words_ok = (uint8_t)(s_words_ok + apply_group32(k_g6_fmt_tbl, g6_count, 1, 1));
-        s_applied_g6 = 1u;
-    }
 
-    s_words_ok = (uint8_t)(s_words_ok + apply_group(k_g1_wl,        g1_count, 1, 0));
-    s_words_ok = (uint8_t)(s_words_ok + apply_group(k_g2_rom_tpl,   g2_count, 1, 0));
-    s_words_ok = (uint8_t)(s_words_ok + apply_group(k_g5_rec_limit, 1u,       1, 1));
-    s_applied_core = 1u;
-
-    /* Group 3: active NTSC MOV source template (0x08A68B6C) */
-    if (g3_anchor) {
-        s_words_ok = (uint8_t)(s_words_ok + apply_group(k_g3_ram_tpl, g3_count, 1, 0));
-        s_applied_g3 = 1u;
-    }
-
-    /* Group 4: live UI menu table (0x08A6836C), only when currently holding NTSC MOV */
-    if (g4_anchor) {
-        s_words_ok = (uint8_t)(s_words_ok + apply_group(k_g4_live_ui, g4_count, 1, 0));
-        s_applied_g4 = 1u;
-    }
-}
-
-static void vp_restore_all(void) {
-    uint32_t g1_count = (uint32_t)(sizeof(k_g1_wl)      / sizeof(k_g1_wl[0]));
-    uint32_t g2_count = (uint32_t)(sizeof(k_g2_rom_tpl) / sizeof(k_g2_rom_tpl[0]));
-    uint32_t g3_count = (uint32_t)(sizeof(k_g3_ram_tpl) / sizeof(k_g3_ram_tpl[0]));
-    uint32_t g4_count = (uint32_t)(sizeof(k_g4_live_ui) / sizeof(k_g4_live_ui[0]));
-    uint32_t g6_count = (uint32_t)(sizeof(k_g6_fmt_tbl) / sizeof(k_g6_fmt_tbl[0]));
-
-    /* Re-verify live UI menu anchor before restoring Group 4 in case user switched to MP4/PAL */
-    if (s_applied_g4) {
-        if (read_u16(VA_ANCHOR_G4_LIVE_MENU) == 0x00CEu)
-            (void)apply_group(k_g4_live_ui, g4_count, 0, 0);
-        s_applied_g4 = 0u;
-    }
-    if (s_applied_g3) {
-        if (read_u16(VA_ANCHOR_G3_ACTIVE_TPL) == 0x00CEu)
-            (void)apply_group(k_g3_ram_tpl, g3_count, 0, 0);
-        s_applied_g3 = 0u;
-    }
-    if (s_applied_core) {
-        (void)apply_group(k_g2_rom_tpl,   g2_count, 0, 0);
-        (void)apply_group(k_g1_wl,        g1_count, 0, 0);
-        (void)apply_group(k_g5_rec_limit, 1u,       0, 1);
-        s_applied_core = 0u;
-    }
-    if (s_applied_g6) {
-        (void)apply_group32(k_g6_fmt_tbl, g6_count, 0, 1);
-        s_applied_g6 = 0u;
-    }
-}
-
-static void log_str(char *buf, uint32_t *pos, uint32_t cap, const char *s) {
-    while (*s && *pos + 1u < cap) buf[(*pos)++] = *s++;
-    buf[*pos] = '\0';
-}
-
-static void log_u8_dec(char *buf, uint32_t *pos, uint32_t cap, uint8_t v) {
-    if (v >= 10u && *pos + 1u < cap)
-        buf[(*pos)++] = (char)('0' + (v / 10u));
-    if (*pos + 1u < cap)
-        buf[(*pos)++] = (char)('0' + (v % 10u));
-    buf[*pos] = '\0';
-}
-
-static void log_hex4(char *buf, uint32_t *pos, uint32_t cap, uint16_t v) {
-    static const char HEX[] = "0123456789ABCDEF";
-    for (int i = 3; i >= 0 && *pos + 1u < cap; --i)
-        buf[(*pos)++] = HEX[(v >> (i * 4)) & 0xFu];
-    buf[*pos] = '\0';
-}
-
-static void vp_write_boot_log(void) {
-    static char s_log[192];
-    uint32_t pos = 0u;
-
-    log_str(s_log, &pos, sizeof(s_log), "VPAT_OG anc=");
-    log_u8_dec(s_log, &pos, sizeof(s_log), s_anchors_ok);
-    log_str(s_log, &pos, sizeof(s_log), "/13 wr=");
-    log_u8_dec(s_log, &pos, sizeof(s_log), s_words_ok);
-    log_str(s_log, &pos, sizeof(s_log), "/79 g=");
-    log_u8_dec(s_log, &pos, sizeof(s_log), s_applied_core);
-    log_u8_dec(s_log, &pos, sizeof(s_log), s_applied_core);
-    log_u8_dec(s_log, &pos, sizeof(s_log), s_applied_g3);
-    log_u8_dec(s_log, &pos, sizeof(s_log), s_applied_g4);
-    log_u8_dec(s_log, &pos, sizeof(s_log), s_applied_core);
-    log_u8_dec(s_log, &pos, sizeof(s_log), s_applied_g6);
-
-    log_str(s_log, &pos, sizeof(s_log), "\nlim=");
-    log_hex4(s_log, &pos, sizeof(s_log), read_u16(VA_REC_LIMIT_PATCH));
-    log_str(s_log, &pos, sizeof(s_log), " wl=");
-    log_hex4(s_log, &pos, sizeof(s_log), read_u16(0x06F15E94u));
-    log_str(s_log, &pos, sizeof(s_log), " rom=");
-    log_hex4(s_log, &pos, sizeof(s_log), read_u16(0x07089624u));
-    log_str(s_log, &pos, sizeof(s_log), " ram=");
-    log_hex4(s_log, &pos, sizeof(s_log), read_u16(0x08A68C6Cu));
-    log_str(s_log, &pos, sizeof(s_log), " ui=");
-    log_hex4(s_log, &pos, sizeof(s_log), read_u16(0x08A6846Cu));
-    log_str(s_log, &pos, sizeof(s_log), " ai=");
-    log_hex4(s_log, &pos, sizeof(s_log), read_u16(0x06F15E70u));
-    log_str(s_log, &pos, sizeof(s_log), " fmt=");
-    log_hex4(s_log, &pos, sizeof(s_log), (uint16_t)read_u32(0x067E7074u));
-    log_str(s_log, &pos, sizeof(s_log), "\n");
-
-    if (s_api->file_write_all("A:\\VPAT.LOG", s_log, pos) != 0)
-        (void)s_api->file_write_all("B:\\VPAT.LOG", s_log, pos);
-}
-
-/* Chained BEFORE core_hook_power_off on 0x0644F9BE so warm-reboot / LIST.TXT removal
- * always leaves 03_program and .data 100% stock without requiring a battery pull. */
-static void vp_hook_power_off(void) {
-    void (*next_fn)(void) = s_next_power_off;
-    vp_restore_all();
-    if (next_fn) next_fn();
-}
-
-/* ========================= LUMINOL UI MENU CALLBACKS ========================= */
-
-static int32_t vp_get_enabled(void *ctx) {
-    (void)ctx;
-    return s_enabled;
-}
-
-static void vp_set_enabled(void *ctx, int32_t new_val) {
-    (void)ctx;
-    int want = (new_val != 0) ? 1 : 0;
-    int prev = (s_enabled != 0) ? 1 : 0;
-    s_enabled = want;
-
-    if (want) {
-        if (!prev || !s_applied_core || !s_applied_g4)
-            vp_apply_all();
-        if (s_api && s_api->ui_is_open()) {
-            if (s_applied_core)
-                s_api->ui_toast("已开启 6K/400M/不限时", 1500u);
-            else
-                s_api->ui_toast("锚点不匹配，已中止写入", 1500u);
+    int vbv_valid = 1;
+    for (uint32_t i = 0u; i < VP_ENC_MODE_COUNT; ++i) {
+        uint32_t cur = s5_mmio_rd32(VP_S74C_VBV2_ADDR[i]);
+        if (cur < VP_S74C_VBV2_STOCK || cur > VP_S74C_VBV2_MAX_SAFE) {
+            vbv_valid = 0;
+            break;
         }
-    } else {
-        vp_restore_all();
-        if (s_api && s_api->ui_is_open())
-            s_api->ui_toast("已恢复原厂视频规格", 1500u);
+    }
+
+    s_core_valid = (ok == (uint8_t)n && fmt_valid && vbv_valid) ? 1u : 0u;
+    if (!s_core_valid)
+        s_init_err = VP_INIT_ERR_ANCHOR;
+    return (int)s_core_valid;
+}
+
+static uint32_t vp_persist_crc(const VpPersistTables *tbl) {
+    const uint8_t *p = (const uint8_t *)&tbl->prof_ready[0];
+    uint32_t len = (uint32_t)(sizeof(VpPersistTables) - offsetof(VpPersistTables, prof_ready));
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint32_t i = 0u; i < len; ++i) {
+        crc ^= (uint32_t)p[i];
+        for (uint32_t b = 0u; b < 8u; ++b)
+            crc = (crc >> 1u) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+static int vp_persist_is_valid(const VpPersistTables *tbl) {
+    if (tbl->magic != VP_PERSIST_TBL_MAGIC ||
+        tbl->version != VP_PERSIST_TBL_VERSION ||
+        tbl->cfg_sig != VP_PERSIST_CFG_SIG)
+        return 0;
+    for (uint32_t i = 0u; i < VP_IMMUTABLE_SLOTS; ++i) {
+        if (tbl->prof_ready[i] != 1u || tbl->rc12_ready[i] != 1u)
+            return 0;
+    }
+    return (vp_persist_crc(tbl) == tbl->crc32) ? 1 : 0;
+}
+
+/* Prefill ALL 12 immutable profile & rc12 slots ONCE into Core-owned persistent RAM (0x07201000)
+ * during s5_plugin_init() (before hooks install).
+ *   - Eliminates lazy runtime population & lock-timeout tear across consecutive rcp_prof() calls
+ *     in stock 0x06547C48 / 0x06547F5C (which uses call #2 w[18] as divisor).
+ *   - Survives s5_plugin_unload() arena zeroing (s5_plugin_mgr.c:562) & hot-reload with ZERO bytes
+ *     rewritten once valid, protecting post-return pointers held in stock 0x06547C56..0x06547C8C. */
+static int vp_prefill_immutable_tables(void) {
+    VpPersistTables *tbl = (VpPersistTables *)(uintptr_t)VP_PERSIST_TBL_VA;
+    if (vp_persist_is_valid(tbl))
+        return 1;
+
+    /* Mark invalid while populating on cold boot so no partial table can ever be observed */
+    tbl->magic = 0u;
+    s5_dmb_sy();
+    for (uint32_t i = 0u; i < VP_IMMUTABLE_SLOTS; ++i) {
+        tbl->prof_ready[i] = 0u;
+        tbl->rc12_ready[i] = 0u;
+    }
+    for (uint32_t i = 0u; i < 6u; ++i)
+        tbl->reserved[i] = 0u;
+
+    orig_rcp_prof_fn stock_prof_fn = (orig_rcp_prof_fn)(uintptr_t)(VA_VP_RCP_PROF | 1u);
+    orig_rcp_rc12_fn stock_rc12_fn = (orig_rcp_rc12_fn)(uintptr_t)(VA_VP_RCP_RC12 | 1u);
+
+    for (uint32_t m = 0u; m < VP_ENC_MODE_COUNT; ++m) {
+        uint32_t enc_mode = VP_ENC_MODE_FIRST + m;
+        const uint32_t *stock_p = stock_prof_fn(enc_mode);
+        const uint32_t *stock_r = stock_rc12_fn(enc_mode);
+        if (!stock_p || !stock_r)
+            return 0;
+
+        for (uint32_t lvl = 0u; lvl < VP_BOOST_LEVELS; ++lvl) {
+            uint32_t slot = m * VP_BOOST_LEVELS + lvl;
+            uint32_t eff_mbps = vp_clamp_enc_mbps(enc_mode, VP_BITRATE_MBPS[lvl + 1u]);
+            uint32_t *out_p = tbl->prof_tbl[slot];
+            uint32_t *out_r = tbl->rc12_tbl[slot];
+
+            for (uint32_t i = 0u; i < 29u; ++i)
+                out_p[i] = stock_p[i];
+            for (uint32_t i = 29u; i < 32u; ++i)
+                out_p[i] = 0u;
+
+            if (eff_mbps > 200u) {
+                /* Only boost modes strictly below 91 MiB DDR redline (0x1054..0x1057). */
+                uint32_t eff_bps = eff_mbps * 1000000u;
+                out_p[6]  = eff_bps;
+                out_p[7]  = eff_bps;
+                out_p[18] = eff_bps;
+                out_p[17] = 0u;
+                out_r[0]  = vp_scale_from_200m(stock_r[0], eff_mbps);
+                out_r[1]  = vp_scale_from_200m(stock_r[1], eff_mbps);
+                out_r[2]  = stock_r[2];
+                out_r[3]  = 0u;
+            } else {
+                /* 0x1058/0x1059 (5.9K 24p/23.98p, stock w[0] == 91 MiB): keep 100% stock untouched! */
+                out_r[0]  = stock_r[0];
+                out_r[1]  = stock_r[1];
+                out_r[2]  = stock_r[2];
+                out_r[3]  = 0u;
+            }
+            for (uint32_t i = 4u; i < 16u; ++i)
+                out_r[i] = 0u;
+
+            tbl->prof_ready[slot] = 1u;
+            tbl->rc12_ready[slot] = 1u;
+        }
+    }
+
+    tbl->version = VP_PERSIST_TBL_VERSION;
+    tbl->cfg_sig = VP_PERSIST_CFG_SIG;
+    tbl->crc32   = vp_persist_crc(tbl);
+    s5_dmb_sy();
+    tbl->magic   = VP_PERSIST_TBL_MAGIC;
+    s5_dmb_sy();
+    if (s_api && s_api->dcache_clean)
+        s_api->dcache_clean(VP_PERSIST_TBL_VA, (uint32_t)sizeof(VpPersistTables));
+    s5_dmb_sy();
+    return 1;
+}
+
+static void vp_sync_fmt_table(int force_stock) {
+    if (!s_core_valid)
+        return;
+    if (force_stock < 2 && vp_is_recording())
+        return;
+
+    uint32_t n = VP_ARR_LEN(k_fmt_tbl);
+    for (uint32_t i = 0u; i < n; ++i) {
+        uint32_t cur = s5_mmio_rd32(k_fmt_tbl[i].addr);
+        if (cur != k_fmt_tbl[i].stock_val && cur != k_fmt_tbl[i].unlock_val)
+            return;
+    }
+
+    int active = (!force_stock && vp_is_active()) ? 1 : 0;
+    uint8_t unlocked = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        int want_unlock = active && (!k_fmt_tbl[i].is_alli || s_alli_en);
+        uint32_t target = want_unlock ? k_fmt_tbl[i].unlock_val : k_fmt_tbl[i].stock_val;
+        uint32_t cur = s5_mmio_rd32(k_fmt_tbl[i].addr);
+        if (cur == target || vp_write_u32_verified(k_fmt_tbl[i].addr, target, 1)) {
+            if (want_unlock)
+                unlocked++;
+        }
+    }
+    s_fmt_applied = unlocked;
+}
+
+/* force_teardown=1 allows unconditional stock restore on dram_sleep/hot-unload. */
+static uint32_t vp_sync_s74c_vbv2_one(uint32_t enc_mode, uint32_t eff_mbps, int boosted, int force_teardown) {
+    if (!s_core_valid || !vp_is_boosted_enc_mode(enc_mode))
+        return 0u;
+    uint32_t va = VP_S74C_VBV2_ADDR[enc_mode - VP_ENC_MODE_FIRST];
+    volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)va;
+    uint32_t cur = *p;
+    if (!force_teardown && vp_is_recording())
+        return cur;
+    if (cur < VP_S74C_VBV2_STOCK || cur > VP_S74C_VBV2_MAX_SAFE)
+        return cur;
+
+    /* 91 MiB redline: whenever eff_mbps <= 200u (including 0x1058/0x1059 even under 250M/265M),
+     * VBV2 MUST remain 100% stock 182400 (NEVER raised to 195400)! */
+    uint32_t want = (boosted && eff_mbps > 200u)
+                    ? (eff_mbps * VP_S74C_VBV2_KIB_PER_MBPS)
+                    : VP_S74C_VBV2_STOCK;
+    if (want < VP_S74C_VBV2_STOCK || want > VP_S74C_VBV2_MAX_SAFE)
+        want = VP_S74C_VBV2_STOCK;
+    if (cur == want)
+        return cur;
+
+    if (vp_spin_lock(&s_vp_lock, 4096u)) {
+        cur = *p;
+        if ((force_teardown || !vp_is_recording()) &&
+            cur >= VP_S74C_VBV2_STOCK && cur <= VP_S74C_VBV2_MAX_SAFE && cur != want) {
+            *p = want;
+            __asm__ volatile("dmb ish" ::: "memory");
+            if (s_api && s_api->dcache_clean_inv)
+                s_api->dcache_clean_inv(va, 4u);
+            cur = want;
+        }
+        vp_spin_unlock(&s_vp_lock);
+    }
+    return cur;
+}
+
+/* force_stock: 0 = sync to active tier, 1 = restore stock (standby), 2 = unconditional teardown restore */
+static void vp_sync_s74c_vbv2_all(int force_stock) {
+    if (!s_core_valid)
+        return;
+    int force_teardown = (force_stock >= 2) ? 1 : 0;
+    if (!force_teardown && vp_is_recording())
+        return;
+    uint32_t b_idx = force_stock ? (uint32_t)VP_BR_200M : vp_eff_br_idx();
+    int boosted = (b_idx != (uint32_t)VP_BR_200M) ? 1 : 0;
+    uint32_t mbps = VP_BITRATE_MBPS[b_idx];
+    for (uint32_t i = 0u; i < VP_ENC_MODE_COUNT; ++i) {
+        uint32_t mode = VP_ENC_MODE_FIRST + i;
+        uint32_t eff = boosted ? vp_clamp_enc_mbps(mode, mbps) : 200u;
+        (void)vp_sync_s74c_vbv2_one(mode, eff, boosted, force_teardown);
     }
 }
 
-static void vp_fmt_status(void *ctx, char *buf, uint32_t max_len) {
+/* ========================= Menu Append & Instant Live UI Table Sync ========================= */
+
+static uint16_t vp_entry_vis(uint16_t qid, int vis_evaluated, int crop_en, int can_crop) {
+    if (!vis_evaluated)
+        return 0x0101u;
+    if (!vp_passes_stock_hw_guards(qid))
+        return 0x0102u;
+    int is_hi = ((qid & 0x8000u) != 0u) ? 1 : 0;
+    if (crop_en && can_crop)
+        return is_hi ? 0x0104u : 0x0102u;
+    return is_hi ? 0x0102u : 0x0104u;
+}
+
+static void vp_menu_append_qid_pair(uint16_t *buf, uint32_t *io_count, uint16_t qid,
+                                    int vis_evaluated, int crop_en) {
+    uint32_t cnt = *io_count;
+    int exists_lo = 0, exists_hi = 0;
+
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        uint16_t cur = buf[i * 4u];
+        if (cur == qid) exists_lo = 1;
+        if (cur == (uint16_t)(qid | 0x8000u)) exists_hi = 1;
+    }
+
+    int can_crop = ((vp_qid_supports_crop_fn)(uintptr_t)VP_FN_QID_SUPPORTS_CROP)(qid);
+
+    /* Reserve both entries of a crop-capable pair atomically so a pair is never truncated */
+    uint32_t need = (exists_lo ? 0u : 1u) + ((can_crop && !exists_hi) ? 1u : 0u);
+    if (need == 0u || cnt + need > VP_MENU_BUF_MAX_ENTRIES)
+        return;
+
+    if (!exists_lo) {
+        uint16_t *e = &buf[cnt * 4u];
+        e[0] = qid;
+        e[1] = vp_entry_vis(qid, vis_evaluated, crop_en, can_crop);
+        e[2] = 0u;
+        e[3] = 0u;
+        cnt++;
+    }
+
+    if (can_crop && !exists_hi) {
+        uint16_t q_hi = (uint16_t)(qid | 0x8000u);
+        uint16_t *e = &buf[cnt * 4u];
+        e[0] = q_hi;
+        e[1] = vp_entry_vis(q_hi, vis_evaluated, crop_en, can_crop);
+        e[2] = 0u;
+        e[3] = 0u;
+        cnt++;
+    }
+    *io_count = cnt;
+}
+
+static void vp_menu_append_group(uint16_t *buf, uint32_t *io_count,
+                                 const uint16_t *qids, uint32_t n,
+                                 int vis_evaluated, int crop_en) {
+    for (uint32_t i = 0u; i < n; ++i)
+        vp_menu_append_qid_pair(buf, io_count, qids[i], vis_evaluated, crop_en);
+}
+
+static void vp_menu_append_all(uint16_t *buf, uint32_t *io_count, int is_pal,
+                               int vis_evaluated, int crop_en) {
+    if (!is_pal) {
+        if (s_og_en)
+            vp_menu_append_group(buf, io_count, VP_QIDS_OG_NTSC, VP_ARR_LEN(VP_QIDS_OG_NTSC),
+                                 vis_evaluated, crop_en);
+        vp_menu_append_group(buf, io_count, VP_QIDS_59K_NTSC, VP_ARR_LEN(VP_QIDS_59K_NTSC),
+                             vis_evaluated, crop_en);
+        if (s_alli_en)
+            vp_menu_append_group(buf, io_count, VP_QIDS_ALLI_NTSC, VP_ARR_LEN(VP_QIDS_ALLI_NTSC),
+                                 vis_evaluated, crop_en);
+        vp_menu_append_group(buf, io_count, VP_QIDS_EXTRA_NTSC, VP_ARR_LEN(VP_QIDS_EXTRA_NTSC),
+                             vis_evaluated, crop_en);
+    } else {
+        if (s_og_en)
+            vp_menu_append_group(buf, io_count, VP_QIDS_OG_PAL, VP_ARR_LEN(VP_QIDS_OG_PAL),
+                                 vis_evaluated, crop_en);
+        vp_menu_append_group(buf, io_count, VP_QIDS_59K_PAL, VP_ARR_LEN(VP_QIDS_59K_PAL),
+                             vis_evaluated, crop_en);
+        vp_menu_append_group(buf, io_count, VP_QIDS_EXTRA_PAL, VP_ARR_LEN(VP_QIDS_EXTRA_PAL),
+                             vis_evaluated, crop_en);
+    }
+}
+
+/* Verifies whether live 0x08A6836C currently holds exact stock NTSC MOV (34) or PAL MOV (22) prefix.
+ * Returns VP_LIVE_SKIP if MP4, AVCHD, uninitialized, or unrecognized — zero risk of MP4 corruption! */
+static uint8_t vp_detect_live_menu_kind(void) {
+    const volatile uint16_t *live = (const volatile uint16_t *)(uintptr_t)VP_ADDR_LIVE_UI_MENU;
+    const volatile uint16_t *ntsc = (const volatile uint16_t *)(uintptr_t)VP_ADDR_DRAM_NTSC_MOV_TPL;
+    const volatile uint16_t *pal  = (const volatile uint16_t *)(uintptr_t)VP_ADDR_DRAM_PAL_MOV_TPL;
+
+    if (live[0] == 0x0092u && live[28u * 4u] == 0x00CEu && live[33u * 4u] == 0x80D2u &&
+        ntsc[0] == 0x0092u && ntsc[28u * 4u] == 0x00CEu && ntsc[33u * 4u] == 0x80D2u) {
+        int match = 1;
+        for (uint32_t i = 0u; i < VP_NTSC_STOCK_CNT; ++i) {
+            if (live[i * 4u] != ntsc[i * 4u]) {
+                match = 0;
+                break;
+            }
+        }
+        if (match)
+            return VP_LIVE_NTSC;
+    }
+
+    if (live[0] == 0x0093u && live[21u * 4u] == 0x80CFu &&
+        pal[0] == 0x0093u && pal[21u * 4u] == 0x80CFu) {
+        int match = 1;
+        for (uint32_t i = 0u; i < VP_PAL_STOCK_CNT; ++i) {
+            if (live[i * 4u] != pal[i * 4u]) {
+                match = 0;
+                break;
+            }
+        }
+        if (match)
+            return VP_LIVE_PAL;
+    }
+
+    return VP_LIVE_SKIP;
+}
+
+static void vp_sync_live_menu(int force_stock) {
+    if (!s_core_valid)
+        return;
+    if (force_stock < 2 && vp_is_recording())
+        return;
+
+    uint8_t kind = vp_detect_live_menu_kind();
+    s_live_kind = kind;
+    if (kind == VP_LIVE_SKIP) {
+        s_live_entries = 0u;
+        return;
+    }
+
+    if (!vp_spin_lock(&s_vp_lock, 4096u))
+        return;
+
+    /* Re-verify prefix under lock */
+    kind = vp_detect_live_menu_kind();
+    if (kind == VP_LIVE_SKIP) {
+        vp_spin_unlock(&s_vp_lock);
+        s_live_kind = VP_LIVE_SKIP;
+        s_live_entries = 0u;
+        return;
+    }
+
+    uint16_t *live = (uint16_t *)(uintptr_t)VP_ADDR_LIVE_UI_MENU;
+    uint32_t stock_cnt = (kind == VP_LIVE_NTSC) ? VP_NTSC_STOCK_CNT : VP_PAL_STOCK_CNT;
+    int is_pal = (kind == VP_LIVE_PAL) ? 1 : 0;
+
+    /* Find existing length before our update so removed tail slots are cleanly zeroed */
+    uint32_t old_cnt = stock_cnt;
+    while (old_cnt < VP_MENU_BUF_MAX_ENTRIES && live[old_cnt * 4u] != 0xFFFFu)
+        old_cnt++;
+
+    uint32_t cnt = stock_cnt;
+    int active = (!force_stock && vp_is_active()) ? 1 : 0;
+    if (active) {
+        /* Guard against writing NTSC entries into a PAL table or vice versa */
+        int sys_pal = (vp_rd8(VP_ADDR_SYS_FREQ_PAL) == 1u) ? 1 : 0;
+        if (sys_pal == is_pal) {
+            int vis_eval = ((live[1] & 0xFFu) != 0x01u) ? 1 : 0;
+            int crop_en  = (vp_rd8(VP_ADDR_CROP_MODE_0646) == 1u) ? 1 : 0;
+            vp_menu_append_all(live, &cnt, is_pal, vis_eval, crop_en);
+        }
+    }
+
+    /* Write 0xFFFF terminator at [cnt] and zero any shrunk tail slots strictly within 92-entry cap */
+    uint16_t *end = &live[cnt * 4u];
+    end[0] = 0xFFFFu; end[1] = 0u; end[2] = 0u; end[3] = 0u;
+    for (uint32_t i = cnt + 1u; i <= old_cnt && i <= VP_MENU_BUF_MAX_ENTRIES; ++i) {
+        uint16_t *z = &live[i * 4u];
+        z[0] = 0u; z[1] = 0u; z[2] = 0u; z[3] = 0u;
+    }
+
+    s5_dmb_sy();
+    if (s_api && s_api->dcache_clean_inv)
+        s_api->dcache_clean_inv(VP_ADDR_LIVE_UI_MENU, (VP_MENU_BUF_MAX_ENTRIES + 1u) * 8u);
+
+    vp_spin_unlock(&s_vp_lock);
+    s_live_kind = kind;
+    s_live_entries = (uint8_t)cnt;
+}
+
+static void vp_restore_rec_max_sec(void) {
+    if (!s_rec_max_upgraded)
+        return;
+    volatile uint32_t *max_sec = (volatile uint32_t *)(uintptr_t)VP_ADDR_REC_MAX_SEC_STATE;
+    if (*max_sec == 0x00057E3Fu)
+        *max_sec = 0x707u;
+    s_rec_max_upgraded = 0u;
+    s5_dmb_sy();
+}
+
+static void vp_sync_all_ram_state(int force_stock) {
+    vp_sync_fmt_table(force_stock);
+    vp_sync_s74c_vbv2_all(force_stock);
+    vp_sync_live_menu(force_stock);
+    if (force_stock || !vp_is_active())
+        vp_restore_rec_max_sec();
+}
+
+/* ========================= Diagnostic Readback Log (A:\VPAT.LOG) ========================= */
+
+static void vp_write_log(void) {
+    if (!s_api || !s_api->file_write_all)
+        return;
+    uint32_t pos = 0u;
+    s_log_buf[0] = '\0';
+
+    s5_str_append(s_log_buf, &pos, sizeof(s_log_buf), "VPAT anc=");
+    s5_str_append_u32(s_log_buf, &pos, sizeof(s_log_buf), s_anchors_ok);
+    s5_str_append(s_log_buf, &pos, sizeof(s_log_buf), "/11 hk=");
+    s5_str_append_u32(s_log_buf, &pos, sizeof(s_log_buf), s_hooks_ok);
+    s5_str_append(s_log_buf, &pos, sizeof(s_log_buf), "/6 fmt=");
+    s5_str_append_u32(s_log_buf, &pos, sizeof(s_log_buf), s_fmt_applied);
+    s5_str_append(s_log_buf, &pos, sizeof(s_log_buf), "/13");
+    if (s_init_err == VP_INIT_ERR_ANCHOR)
+        s5_str_append(s_log_buf, &pos, sizeof(s_log_buf), " err=ANCHOR");
+    else if (s_init_err == VP_INIT_ERR_PREFILL)
+        s5_str_append(s_log_buf, &pos, sizeof(s_log_buf), " err=PREFILL");
+    else if (s_init_err == VP_INIT_ERR_HOOK)
+        s5_str_append(s_log_buf, &pos, sizeof(s_log_buf), " err=HOOK");
+
+    s5_str_append(s_log_buf, &pos, sizeof(s_log_buf), "\nlive=");
+    s5_str_append(s_log_buf, &pos, sizeof(s_log_buf),
+                  (s_live_kind == VP_LIVE_NTSC) ? "NTSC" :
+                  (s_live_kind == VP_LIVE_PAL)  ? "PAL"  : "SKIP");
+    s5_str_append(s_log_buf, &pos, sizeof(s_log_buf), "(");
+    s5_str_append_u32(s_log_buf, &pos, sizeof(s_log_buf), s_live_entries);
+    s5_str_append(s_log_buf, &pos, sizeof(s_log_buf), ") br=");
+    s5_str_append_u32(s_log_buf, &pos, sizeof(s_log_buf), VP_BITRATE_MBPS[vp_eff_br_idx()]);
+    s5_str_append(s_log_buf, &pos, sizeof(s_log_buf), "M vbv2=");
+    s5_str_append_u32(s_log_buf, &pos, sizeof(s_log_buf), s5_mmio_rd32(VP_S74C_VBV2_ADDR[0]));
+    s5_str_append(s_log_buf, &pos, sizeof(s_log_buf), " fmtA9=");
+    s5_str_append_hex16(s_log_buf, &pos, sizeof(s_log_buf), (uint16_t)s5_mmio_rd32(0x067E7074u));
+    s5_str_append(s_log_buf, &pos, sizeof(s_log_buf), " og=");
+    s5_str_append_u32(s_log_buf, &pos, sizeof(s_log_buf), s_og_en ? 1u : 0u);
+    s5_str_append(s_log_buf, &pos, sizeof(s_log_buf), " ai=");
+    s5_str_append_u32(s_log_buf, &pos, sizeof(s_log_buf), s_alli_en ? 1u : 0u);
+    s5_str_append(s_log_buf, &pos, sizeof(s_log_buf), "\n");
+
+    if (s_api->file_write_all("A:\\VPAT.LOG", s_log_buf, pos) != 0)
+        (void)s_api->file_write_all("B:\\VPAT.LOG", s_log_buf, pos);
+}
+
+/* ========================= 6 Chained Dynamic Hook Callbacks ========================= */
+
+static uint32_t vp_hook_rec_limit(void) {
+    vp_cb_enter();
+    orig_rec_limit_fn next_fn = s_next_limit;
+    uint32_t stock_lim = next_fn ? next_fn() : 0u;
+    uint32_t out = stock_lim;
+    if (vp_is_active()) {
+        volatile uint32_t *max_sec = (volatile uint32_t *)(uintptr_t)VP_ADDR_REC_MAX_SEC_STATE;
+        if (*max_sec == 0x707u) {
+            *max_sec = 0x00057E3Fu;
+            s_rec_max_upgraded = 1u;
+            s5_dmb_sy();
+        }
+        out = 0u;
+    }
+    vp_cb_leave();
+    return out;
+}
+
+static int vp_hook_qid_allow(uint32_t qid) {
+    vp_cb_enter();
+    orig_qid_allow_fn next_fn = s_next_allow;
+    int ok = next_fn ? next_fn(qid) : 0;
+    if (ok == 0 && vp_is_active()) {
+        uint16_t base_qid = (uint16_t)(qid & 0x7FFFu);
+        int is_pal = (vp_rd8(VP_ADDR_SYS_FREQ_PAL) == 1u) ? 1 : 0;
+        if (vp_is_qid_unlocked(base_qid, is_pal) &&
+            vp_passes_stock_hw_guards(qid)) {
+            if ((qid & 0x8000u) == 0u ||
+                ((vp_qid_supports_crop_fn)(uintptr_t)VP_FN_QID_SUPPORTS_CROP)(base_qid)) {
+                ok = 1;
+            }
+        }
+    }
+    vp_cb_leave();
+    return ok;
+}
+
+static void vp_hook_menu_copy(uint16_t *dst, const uint16_t *src) {
+    vp_cb_enter();
+    orig_menu_copy_fn next_fn = s_next_menu;
+    if (next_fn)
+        next_fn(dst, src);
+    if (dst && vp_is_active()) {
+        uint32_t src_va = (uint32_t)(uintptr_t)src;
+        int is_pal = -1;
+        if (src_va == VP_ADDR_DRAM_NTSC_MOV_TPL)     is_pal = 0;
+        else if (src_va == VP_ADDR_DRAM_PAL_MOV_TPL) is_pal = 1;
+
+        if (is_pal >= 0) {
+            if (vp_spin_lock(&s_vp_lock, 4096u)) {
+                uint32_t cnt = 0u;
+                while (cnt < VP_MENU_BUF_MAX_ENTRIES && dst[cnt * 4u] != 0xFFFFu)
+                    cnt++;
+
+                vp_menu_append_all(dst, &cnt, is_pal, 0, 0);
+
+                uint16_t *end = &dst[cnt * 4u];
+                end[0] = 0xFFFFu; end[1] = 0x0000u; end[2] = 0x0000u; end[3] = 0x0000u;
+                s5_dmb_sy();
+                if (s_api && s_api->dcache_clean_inv)
+                    s_api->dcache_clean_inv((uint32_t)(uintptr_t)dst, (cnt + 1u) * 8u);
+
+                if ((uint32_t)(uintptr_t)dst == VP_ADDR_LIVE_UI_MENU) {
+                    s_live_kind = is_pal ? VP_LIVE_PAL : VP_LIVE_NTSC;
+                    s_live_entries = (uint8_t)cnt;
+                }
+                vp_spin_unlock(&s_vp_lock);
+            }
+
+            /* Strictly outside s_vp_lock (zero nested locking; no-op while recording) */
+            vp_sync_s74c_vbv2_all(0);
+        }
+    }
+    vp_cb_leave();
+}
+
+static const uint32_t *vp_hook_rcp_prof(uint32_t enc_mode) {
+    vp_cb_enter();
+    orig_rcp_prof_fn next_fn = s_next_prof;
+    const uint32_t *stock = next_fn ? next_fn(enc_mode) : 0;
+    const uint32_t *res = stock;
+    if (stock && vp_is_boosted_enc_mode(enc_mode)) {
+        uint32_t b_idx = vp_eff_br_idx();
+        uint32_t eff_mbps = (b_idx != (uint32_t)VP_BR_200M)
+                            ? vp_clamp_enc_mbps(enc_mode, VP_BITRATE_MBPS[b_idx])
+                            : 200u;
+        int boosted = 0;
+
+        /* Lock-free O(1) lookup into Core-owned persistent write-once tables @ VP_PERSIST_TBL_VA;
+         * 100% stock passthrough for <= 200M (default 200M tier AND 0x1058/0x1059 91 MiB redline!). */
+        if (b_idx != (uint32_t)VP_BR_200M && eff_mbps > 200u) {
+            uint32_t slot = (enc_mode - VP_ENC_MODE_FIRST) * VP_BOOST_LEVELS + (b_idx - 1u);
+            const VpPersistTables *pt = (const VpPersistTables *)(uintptr_t)VP_PERSIST_TBL_VA;
+            if (pt->magic == VP_PERSIST_TBL_MAGIC && pt->prof_ready[slot]) {
+                __asm__ volatile("dmb ish" ::: "memory");
+                res = pt->prof_tbl[slot];
+                boosted = 1;
+            }
+        }
+
+        /* Never modify VBV2 while recording; keeps 0x1058/0x1059 at stock 182400 */
+        (void)vp_sync_s74c_vbv2_one(enc_mode, eff_mbps, boosted, 0);
+    }
+    vp_cb_leave();
+    return res;
+}
+
+static const uint32_t *vp_hook_rcp_rc12(uint32_t enc_mode) {
+    vp_cb_enter();
+    orig_rcp_rc12_fn next_fn = s_next_rc12;
+    const uint32_t *stock = next_fn ? next_fn(enc_mode) : 0;
+    const uint32_t *res = stock;
+    if (stock && vp_is_boosted_enc_mode(enc_mode)) {
+        uint32_t b_idx = vp_eff_br_idx();
+        uint32_t eff_mbps = (b_idx != (uint32_t)VP_BR_200M)
+                            ? vp_clamp_enc_mbps(enc_mode, VP_BITRATE_MBPS[b_idx])
+                            : 200u;
+        int boosted = 0;
+
+        if (b_idx != (uint32_t)VP_BR_200M && eff_mbps > 200u) {
+            uint32_t slot = (enc_mode - VP_ENC_MODE_FIRST) * VP_BOOST_LEVELS + (b_idx - 1u);
+            const VpPersistTables *pt = (const VpPersistTables *)(uintptr_t)VP_PERSIST_TBL_VA;
+            if (pt->magic == VP_PERSIST_TBL_MAGIC && pt->rc12_ready[slot]) {
+                __asm__ volatile("dmb ish" ::: "memory");
+                res = pt->rc12_tbl[slot];
+                boosted = 1;
+            }
+        }
+
+        (void)vp_sync_s74c_vbv2_one(enc_mode, eff_mbps, boosted, 0);
+    }
+    vp_cb_leave();
+    return res;
+}
+
+static uint32_t vp_hook_rec_bps(uint32_t rec_mode) {
+    vp_cb_enter();
+    orig_rec_bps_fn next_fn = s_next_bps;
+    uint32_t stock_bps = next_fn ? next_fn(rec_mode) : 0u;
+    uint32_t out = stock_bps;
+    uint32_t b_idx = vp_eff_br_idx();
+    if (b_idx != (uint32_t)VP_BR_200M && vp_is_boosted_rec_mode(rec_mode)) {
+        uint32_t cap = vp_rec_mode_max_mbps(rec_mode);
+        uint32_t mbps = VP_BITRATE_MBPS[b_idx];
+        uint32_t eff = (mbps > cap) ? cap : mbps;
+        if (eff > 200u)
+            out = eff * 1000000u;
+    }
+    vp_cb_leave();
+    return out;
+}
+
+/* ========================= Pure-RAM Lifecycle Teardown (Zero SD I/O!) ========================= */
+
+static void vp_unhook_id(S5HookId *id) {
+    if (s_api && *id != S5_HOOK_INVALID_ID) {
+        (void)s_api->hook_remove(*id);
+        *id = S5_HOOK_INVALID_ID;
+    }
+}
+
+static void vp_on_deinit(void) {
+    /* 1. Stop new work immediately */
+    s_committed      = 0u;
+    s_deinited       = 1u;
+    s_latched_br_idx = (uint32_t)VP_BR_200M;
+    s5_dmb_sy();
+
+    /* 2. Remove all 6 hooks FIRST (keep s_next_* valid while draining any in-flight callbacks) */
+    vp_unhook_id(&s_hk_limit);
+    vp_unhook_id(&s_hk_allow);
+    vp_unhook_id(&s_hk_menu);
+    vp_unhook_id(&s_hk_prof);
+    vp_unhook_id(&s_hk_rc12);
+    vp_unhook_id(&s_hk_bps);
+    s_hooks_ok = 0u;
+
+    /* 3. Bounded RTOS-yielding quiescence drain of in-flight hook callbacks: yield CPU to μITRON
+     *    via api->yield_ms(2) (dly_tsk) so any preempted lower-priority stock video task gets
+     *    scheduled and exits vp_cb_leave() cleanly before Core zeroes plugin code (s5_plugin_mgr.c:563). */
+    for (uint32_t wait_ms = 0u; s_active_cbs != 0u && wait_ms < 2000u; wait_ms += 2u) {
+        if (s_api && s_api->yield_ms)
+            s_api->yield_ms(2u);
+        else
+            s5_cpu_yield();
+        s5_dmb_sy();
+    }
+
+    /* 4. Restore touched firmware RAM state back to 100% stock ONLY when anchors & commit were valid
+     *    AND in-flight callbacks drained cleanly (on partial hook install rollback, caller clears
+     *    s_core_valid = 0 BEFORE vp_on_deinit!). */
+    if (s_core_valid && s_active_cbs == 0u) {
+        vp_sync_s74c_vbv2_all(2);
+        vp_sync_fmt_table(2);
+        vp_sync_live_menu(2);
+        vp_restore_rec_max_sec();
+    }
+
+    /* 5. Clear trampoline pointers only once drained */
+    if (s_active_cbs == 0u) {
+        s_next_limit = 0;
+        s_next_allow = 0;
+        s_next_menu  = 0;
+        s_next_prof  = 0;
+        s_next_rc12  = 0;
+        s_next_bps   = 0;
+    }
+}
+
+/* ========================= Luminol Declarative UI Callbacks ========================= */
+
+static const char *vp_init_err_toast(void) {
+    if (s_init_err == VP_INIT_ERR_HOOK)
+        return "Hook挂接失败，已安全回滚";
+    if (s_init_err == VP_INIT_ERR_PREFILL)
+        return "码控表预填失败，已中止";
+    return "锚点不匹配，已中止写入";
+}
+
+static int32_t vp_get_i32(void *ctx) {
+    return *(int32_t *)ctx;
+}
+
+static void vp_set_enabled(void *ctx, int32_t v) {
+    if (vp_is_recording()) {
+        if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
+            if (s_api->ui_toast)
+                s_api->ui_toast("录制中禁止切换视频解锁，请先停止录制", 1800u);
+            s_api->ui_invalidate();
+        }
+        return;
+    }
+    *(int32_t *)ctx = v ? 1 : 0;
+    vp_update_latched_br();
+    vp_sync_all_ram_state(v ? 0 : 1);
+    if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
+        if (!s_core_valid) {
+            s_api->ui_toast(vp_init_err_toast(), 1500u);
+        } else if (v) {
+            uint32_t idx = (s_br_idx >= 0 && s_br_idx < (int32_t)VP_BR_COUNT)
+                           ? (uint32_t)s_br_idx : (uint32_t)VP_BR_200M;
+            s_api->ui_toast(VP_ON_TOASTS[idx], 1500u);
+        } else {
+            s_api->ui_toast("已恢复原厂视频规格与码率", 1500u);
+        }
+        s_api->ui_invalidate();
+    }
+}
+
+static void vp_set_bitrate(void *ctx, int32_t v) {
+    if (vp_is_recording()) {
+        if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
+            if (s_api->ui_toast)
+                s_api->ui_toast("录制中禁止切换码率，请先停止录制", 1800u);
+            s_api->ui_invalidate();
+        }
+        return;
+    }
+    if (v < 0) v = 0;
+    if (v >= (int32_t)VP_BR_COUNT) v = (int32_t)(VP_BR_COUNT - 1u);
+    *(int32_t *)ctx = v;
+    vp_update_latched_br();
+    vp_sync_s74c_vbv2_all(0);
+    if (s_api && s_api->ui_is_open && s_api->ui_is_open())
+        s_api->ui_invalidate();
+}
+
+static void vp_set_og_en(void *ctx, int32_t v) {
+    if (vp_is_recording()) {
+        if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
+            if (s_api->ui_toast)
+                s_api->ui_toast("录制中禁止修改视频设置，请先停止录制", 1800u);
+            s_api->ui_invalidate();
+        }
+        return;
+    }
+    *(int32_t *)ctx = v ? 1 : 0;
+    vp_sync_live_menu(0);
+    if (s_api && s_api->ui_is_open && s_api->ui_is_open())
+        s_api->ui_invalidate();
+}
+
+static void vp_set_alli_en(void *ctx, int32_t v) {
+    if (vp_is_recording()) {
+        if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
+            if (s_api->ui_toast)
+                s_api->ui_toast("录制中禁止修改视频设置，请先停止录制", 1800u);
+            s_api->ui_invalidate();
+        }
+        return;
+    }
+    *(int32_t *)ctx = v ? 1 : 0;
+    vp_sync_fmt_table(0);
+    vp_sync_live_menu(0);
+    if (s_api && s_api->ui_is_open && s_api->ui_is_open())
+        s_api->ui_invalidate();
+}
+
+static void vp_fmt_caps(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     uint32_t pos = 0u;
-    if (!buf || max_len == 0u) return;
+    if (!buf || cap < 8u) return;
     buf[0] = '\0';
-    if (!s_enabled) {
-        log_str(buf, &pos, max_len, "已关闭(原厂)");
+    if (!vp_is_active()) {
+        s5_str_append(buf, &pos, cap, "已关闭(原厂 200M)");
         return;
     }
-    if (!s_applied_core) {
-        log_str(buf, &pos, max_len, "锚点异常 ");
-        log_u8_dec(buf, &pos, max_len, s_anchors_ok);
-        log_str(buf, &pos, max_len, "/13");
+    uint32_t b_idx = vp_eff_br_idx();
+    if (b_idx == (uint32_t)VP_BR_200M) {
+        s5_str_append(buf, &pos, cap, "HEVC原厂200M | ALL-I 400M");
         return;
     }
-    log_str(buf, &pos, max_len, "锚点");
-    log_u8_dec(buf, &pos, max_len, s_anchors_ok);
-    log_str(buf, &pos, max_len, "/13 写入");
-    log_u8_dec(buf, &pos, max_len, s_words_ok);
-    log_str(buf, &pos, max_len, "/79");
+    uint32_t m29 = vp_clamp_enc_mbps(0x1056u, VP_BITRATE_MBPS[b_idx]);
+    uint32_t m25 = vp_clamp_enc_mbps(0x1057u, VP_BITRATE_MBPS[b_idx]);
+    s5_str_append(buf, &pos, cap, "30p:");
+    s5_str_append_u32(buf, &pos, cap, m29);
+    s5_str_append(buf, &pos, cap, "M 25p:");
+    s5_str_append_u32(buf, &pos, cap, m25);
+    s5_str_append(buf, &pos, cap, "M 24p/6K:原厂");
+}
+
+static void vp_fmt_status(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    uint32_t pos = 0u;
+    if (!buf || cap < 8u) return;
+    buf[0] = '\0';
+    if (s_init_err == VP_INIT_ERR_HOOK) {
+        s5_str_append(buf, &pos, cap, "Hook挂接失败(已回滚)");
+        return;
+    }
+    if (s_init_err == VP_INIT_ERR_PREFILL) {
+        s5_str_append(buf, &pos, cap, "码控表预填失败");
+        return;
+    }
+    if (!s_core_valid) {
+        if (s_anchors_ok == (uint8_t)VP_ARR_LEN(k_core_anchors)) {
+            s5_str_append(buf, &pos, cap, "格式/VBV锚点异常");
+        } else {
+            s5_str_append(buf, &pos, cap, "锚点异常 ");
+            s5_str_append_u32(buf, &pos, cap, s_anchors_ok);
+            s5_str_append(buf, &pos, cap, "/11");
+        }
+        return;
+    }
+    s5_str_append(buf, &pos, cap, "锚");
+    s5_str_append_u32(buf, &pos, cap, s_anchors_ok);
+    s5_str_append(buf, &pos, cap, "/11 H");
+    s5_str_append_u32(buf, &pos, cap, s_hooks_ok);
+    s5_str_append(buf, &pos, cap, "/6 F");
+    s5_str_append_u32(buf, &pos, cap, s_fmt_applied);
+    s5_str_append(buf, &pos, cap, " V");
+    s5_str_append_u32(buf, &pos, cap, s5_mmio_rd32(VP_S74C_VBV2_ADDR[0]));
 }
 
 static void vp_act_refresh(void *ctx) {
     (void)ctx;
-    if (!s_enabled) {
-        if (s_api) s_api->ui_toast("请先开启视频解锁开关", 1500u);
+    if (vp_is_recording()) {
+        if (s_api && s_api->ui_toast)
+            s_api->ui_toast("录制中禁止刷新，请先停止录制", 1800u);
         return;
     }
-    vp_apply_all();
-    vp_write_boot_log();
+    if (!s_core_valid) {
+        vp_write_log();
+        if (s_api && s_api->ui_toast)
+            s_api->ui_toast(vp_init_err_toast(), 1500u);
+        return;
+    }
+    if (!s_enabled) {
+        if (s_api && s_api->ui_toast)
+            s_api->ui_toast("请先开启视频解锁总开关", 1500u);
+        return;
+    }
+    vp_update_latched_br();
+    vp_sync_all_ram_state(0);
+    vp_write_log();
     if (s_api) {
-        if (!s_applied_core)
-            s_api->ui_toast("锚点校验失败，未写入", 1500u);
-        else if (s_applied_g4)
-            s_api->ui_toast("刷新成功: 79/79 已生效", 1500u);
+        if (s_live_kind != VP_LIVE_SKIP)
+            s_api->ui_toast("刷新成功: 实时菜单与码率已同步", 1500u);
         else
-            s_api->ui_toast("已生效(请切至NTSC MOV)", 1500u);
+            s_api->ui_toast("已生效(切至MOV即可见解锁规格)", 1500u);
+        s_api->ui_invalidate();
     }
 }
+
+static void vp_preload_persisted_cfg(void) {
+    if (!s_api || !s_api->kv_open_self || !s_api->kv_get_i32)
+        return;
+    S5KvHandle h = s_api->kv_open_self();
+    if (h == S5_KV_INVALID_HANDLE)
+        return;
+    int32_t v = 0;
+    if (s_api->kv_get_i32(h, "_ui.1", &v) == S5_KV_OK)
+        s_enabled = v ? 1 : 0;
+    if (s_api->kv_get_i32(h, "_ui.2", &v) == S5_KV_OK) {
+        if (v < 0) v = 0;
+        if (v >= (int32_t)VP_BR_COUNT) v = (int32_t)(VP_BR_COUNT - 1u);
+        s_br_idx = v;
+    }
+    if (s_api->kv_get_i32(h, "_ui.3", &v) == S5_KV_OK)
+        s_og_en = v ? 1 : 0;
+    if (s_api->kv_get_i32(h, "_ui.4", &v) == S5_KV_OK)
+        s_alli_en = v ? 1 : 0;
+}
+
+/* ========================= Plugin Entrypoint ========================= */
 
 __attribute__((section(".text.s5_plugin_init")))
 int s5_plugin_init(const S5CoreApi *api) {
     if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
         return -1;
-    s_api = api;
-    s_enabled = 1;
+    s_api              = api;
+    s_enabled          = 1;
+    s_br_idx           = VP_BR_200M; /* Conservative stock 200M default */
+    s_og_en            = 1;
+    s_alli_en          = 1;
+    s_latched_br_idx   = (uint32_t)VP_BR_200M;
+    s_deinited         = 0u;
+    s_committed        = 0u;
+    s_anchors_ok       = 0u;
+    s_core_valid       = 0u;
+    s_init_err         = VP_INIT_OK;
+    s_fmt_applied      = 0u;
+    s_hooks_ok         = 0u;
+    s_live_kind        = VP_LIVE_SKIP;
+    s_live_entries     = 0u;
+    s_rec_max_upgraded = 0u;
+    s_vp_lock          = 0u;
+    s_active_cbs       = 0u;
+    s_hk_limit         = S5_HOOK_INVALID_ID;
+    s_hk_allow         = S5_HOOK_INVALID_ID;
+    s_hk_menu          = S5_HOOK_INVALID_ID;
+    s_hk_prof          = S5_HOOK_INVALID_ID;
+    s_hk_rc12          = S5_HOOK_INVALID_ID;
+    s_hk_bps           = S5_HOOK_INVALID_ID;
+    s_next_limit       = 0;
+    s_next_allow       = 0;
+    s_next_menu        = 0;
+    s_next_prof        = 0;
+    s_next_rc12        = 0;
+    s_next_bps         = 0;
 
-    vp_apply_all();
-    vp_write_boot_log();
-
-    /* Single teardown hook on dram_sleep power-off + DevLink hot-unload deinit callback */
-    (void)s_api->hook_inline(VA_POWER_OFF_DRAM_SLEEP, (void *)vp_hook_power_off,
-                             &s_hk_power_off, (void **)&s_next_power_off);
-    if (s_api->register_deinit)
-        (void)s_api->register_deinit(vp_restore_all);
-
-    /* Register compact Luminol L1 tab ("视频解锁") for live ON/OFF toggle & status inspection */
-    S5UiHandle l1 = api->ui_add_l1_tab("视频解锁", FOURCC_VPAT);
-    if (l1 >= 0) {
-        static const S5UiItemSpec items[3] = {
-            {
-                .plugin_fourcc = FOURCC_VPAT, .item_id = 1u, .kind = S5_UI_TOGGLE,
-                .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-                .label = "视频规格与时长解锁",
-                .get_val = vp_get_enabled, .set_val = vp_set_enabled,
-            },
-            {
-                .plugin_fourcc = FOURCC_VPAT, .item_id = 2u, .kind = S5_UI_INFO,
-                .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-                .label = "当前状态与锚点",
-                .get_val = vp_get_enabled, .format_val = vp_fmt_status,
-            },
-            {
-                .plugin_fourcc = FOURCC_VPAT, .item_id = 3u, .kind = S5_UI_ACTION,
-                .label = "重新校验并应用",
-                .on_action = vp_act_refresh,
-            },
-        };
-        for (uint32_t i = 0u; i < 3u; ++i)
-            (void)api->ui_register_item(l1, &items[i]);
+    /* Teardown registration is MANDATORY before mutating any firmware RAM or hooks */
+    if (api->struct_size < (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) ||
+        !api->register_deinit ||
+        api->register_deinit(vp_on_deinit) != 0) {
+        return -2;
     }
 
-    s_api->trace_push('V');
-    s_api->log_str("[v_patch] opengate + 4K/C4K/4K-A 400M ALL-I direct RAM patch + UI toggle ready\n");
+    /* Pre-load persisted KV settings before activating (compatible with "v_patch" KV namespace) */
+    vp_preload_persisted_cfg();
+
+    if (vp_verify_core_anchors()) {
+        /* Prefill ALL 12 immutable profile & rc12 slots ONCE before installing hooks */
+        if (!vp_prefill_immutable_tables()) {
+            s_init_err = VP_INIT_ERR_PREFILL;
+            s_core_valid = 0u;
+            s5_dmb_sy();
+        } else {
+            /* Callbacks stay 100% inert (s_committed == 0) until all 6 hooks succeed atomically */
+            if (api->hook_inline(VA_VP_REC_LIMIT, (void *)vp_hook_rec_limit, &s_hk_limit, (void **)&s_next_limit) == S5_HOOK_OK)
+                s_hooks_ok++;
+            if (api->hook_inline(VA_VP_QID_ALLOW, (void *)vp_hook_qid_allow, &s_hk_allow, (void **)&s_next_allow) == S5_HOOK_OK)
+                s_hooks_ok++;
+            if (api->hook_bl(VA_VP_MENU_COPY_BL,  (void *)vp_hook_menu_copy, &s_hk_menu,  (void **)&s_next_menu)  == S5_HOOK_OK)
+                s_hooks_ok++;
+            if (api->hook_inline(VA_VP_RCP_PROF,  (void *)vp_hook_rcp_prof,  &s_hk_prof,  (void **)&s_next_prof)  == S5_HOOK_OK)
+                s_hooks_ok++;
+            if (api->hook_inline(VA_VP_RCP_RC12,  (void *)vp_hook_rcp_rc12,  &s_hk_rc12,  (void **)&s_next_rc12)  == S5_HOOK_OK)
+                s_hooks_ok++;
+            if (api->hook_inline(VA_VP_REC_BPS,   (void *)vp_hook_rec_bps,   &s_hk_bps,   (void **)&s_next_bps)   == S5_HOOK_OK)
+                s_hooks_ok++;
+
+            if (s_hooks_ok == 6u) {
+                s_committed = 1u;
+                s5_dmb_sy();
+                vp_update_latched_br();
+                vp_sync_all_ram_state(s_enabled ? 0 : 1);
+            } else {
+                /* All-or-nothing rollback: clear s_core_valid BEFORE vp_on_deinit() so zero RAM
+                 * writes occur and UI accurately reports hook failure instead of anchor mismatch! */
+                s_init_err = VP_INIT_ERR_HOOK;
+                s_core_valid = 0u;
+                s5_dmb_sy();
+                vp_on_deinit();
+            }
+        }
+    }
+
+    vp_write_log();
+
+    S5UiHandle l1 = api->ui_add_l1_tab("视频解锁", FOURCC_VPAT);
+    if (l1 < 0) {
+        vp_on_deinit();
+        return -10;
+    }
+
+    static const S5UiItemSpec items[7] = {
+        {
+            .plugin_fourcc = FOURCC_VPAT, .item_id = 1u, .kind = S5_UI_TOGGLE,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "视频规格与时长解锁",
+            .ctx = &s_enabled, .get_val = vp_get_i32, .set_val = vp_set_enabled,
+        },
+        {
+            .plugin_fourcc = FOURCC_VPAT, .item_id = 2u, .kind = S5_UI_ENUM,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "5.9K/OG 码率上限",
+            .enum_labels = VP_BR_LABELS, .enum_count = VP_BR_COUNT,
+            .ctx = &s_br_idx, .get_val = vp_get_i32, .set_val = vp_set_bitrate,
+        },
+        {
+            .plugin_fourcc = FOURCC_VPAT, .item_id = 3u, .kind = S5_UI_TOGGLE,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "解锁 6K/5.4K OpenGate",
+            .ctx = &s_og_en, .get_val = vp_get_i32, .set_val = vp_set_og_en,
+        },
+        {
+            .plugin_fourcc = FOURCC_VPAT, .item_id = 4u, .kind = S5_UI_TOGGLE,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "解锁 4K 400M ALL-I",
+            .ctx = &s_alli_en, .get_val = vp_get_i32, .set_val = vp_set_alli_en,
+        },
+        {
+            .plugin_fourcc = FOURCC_VPAT, .item_id = 5u, .kind = S5_UI_INFO,
+            .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "各帧率安全上限",
+            .format_val = vp_fmt_caps,
+        },
+        {
+            .plugin_fourcc = FOURCC_VPAT, .item_id = 6u, .kind = S5_UI_INFO,
+            .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
+            .refresh_ms = 500u,
+            .label = "锚点与VBV2状态",
+            .format_val = vp_fmt_status,
+        },
+        {
+            .plugin_fourcc = FOURCC_VPAT, .item_id = 7u, .kind = S5_UI_ACTION,
+            .label = "重新校验并刷新菜单",
+            .on_action = vp_act_refresh,
+        },
+    };
+    for (uint32_t i = 0u; i < 7u; ++i) {
+        if (api->ui_register_item(l1, &items[i]) < 0) {
+            vp_on_deinit();
+            return -11;
+        }
+    }
+
+    api->trace_push('V');
+    api->log_str("[v_patch] unified video unlock + opt-in 5.9K/OG 250M/265M VBV2 plugin ready (default 200M)\n");
     return 0;
 }

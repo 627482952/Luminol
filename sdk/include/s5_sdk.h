@@ -24,6 +24,7 @@ typedef enum {
 
 void s5_dcache_clean(uint32_t addr, uint32_t bytes);
 void s5_dcache_clean_inv(uint32_t addr, uint32_t bytes);
+void s5_dcache_inval(uint32_t addr, uint32_t bytes);
 void s5_icache_sync_smp(uint32_t addr, uint32_t bytes);
 void s5_yield_ms(uint32_t ms);
 

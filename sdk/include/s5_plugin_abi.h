@@ -7,6 +7,7 @@
 #include "s5_kv_abi.h"
 #include "s5_heap_abi.h"
 #include "s5_photo_abi.h"
+#include "s5_key_abi.h"
 #include "s5_fs_abi.h"
 #include "s5_net_abi.h"
 #include "s5_bt_abi.h"
@@ -161,6 +162,22 @@ typedef struct {
     void          (*file_close)(uint32_t fd);
     /* Native Directory Enumeration (FAT32 + exFAT streaming via 0x065D3C72/0x065D3D62) */
     int           (*dir_list)(const char *dir_path, s5_dir_cb cb, void *ctx);
+    /* Unified Core Physical Key Hook Service (all DC-S5 buttons/dials/joysticks + 4-way anti-leak + screen state) */
+    S5KeyHandle      (*key_register)(const S5KeyHookSpec *spec);
+    int              (*key_unregister)(S5KeyHandle h);
+    int              (*key_set_active)(S5KeyHandle h, int active);
+    uint32_t         (*key_get_screen_state)(S5ScreenState *out_state);
+    const S5KeyDesc *(*key_get_desc)(uint32_t key_id);
+    uint32_t         (*key_desc_count)(void);
+    int              (*is_live_shooting_view)(void);
+    /* Global Rebindable Action Registry, Key Learn & Spy Capture (v2 extension) */
+    S5KeyHandle      (*key_register_action)(const S5KeyActionSpec *spec);
+    int              (*key_unregister_action)(S5KeyHandle action_h);
+    int              (*key_action_set_binding)(S5KeyHandle action_h, uint32_t key_id, uint32_t hold_key_id);
+    int              (*key_action_get_binding)(S5KeyHandle action_h, S5KeyBindingInfo *out_info);
+    int              (*key_learn_start)(s5_key_learn_cb_fn cb, void *ctx);
+    void             (*key_learn_cancel)(void);
+    int              (*key_get_last_capture)(S5KeyCaptureInfo *out_cap);
     /* FAT32-8.3 Validator + Native SHA-256 + Hardware Cold Reboot */
     int           (*file_validate_83)(const char *path);
     void          (*fw_sha256)(const void *data, uint32_t len, uint8_t *out32);
