@@ -58,8 +58,8 @@ VA_SOUND_TABLE    = 0x06E35100
 VA_AUDIO_PLAY     = 0x06479B38
 VA_POWER_OFF      = 0x0644F9BE
 SFX_SILENCE_BYTES = 32 * 1024
-# Managed DRAM heap PB3 fallback range (0x079FC000..0x07EE6FFF = 4.92 MiB) used in -M none QEMU
-HEAP_PB3_LO       = 0x079FC000
+# Managed DRAM heap PB3 fallback range (0x07A60000..0x07EE6FFF = 4.53 MiB, clears s5_net 384K SHM) used in -M none QEMU
+HEAP_PB3_LO       = 0x07A60000
 HEAP_PB3_HI       = 0x07EE7000
 ARENA_SEGMENTS    = (
     (0x07205000, 0x07267000),  # Arena 0: 392 KiB primary
