@@ -8,7 +8,7 @@
  *
  * Luminol Submenu ("关机快门帘") — Minimal Single-Option Design (ZERO SD I/O):
  *   - 关机关闭快门帘 : 关 (Off, default) / 仅下一次关机 (Once — RAM-only one-shot)
- *   - 当前运行状态   : Armed status (未启用 (原厂常开) / 待命 (仅下一次关机), highlights when armed)
+ *   - 当前运行状态   : Armed status (未启用 (常开) / 待命 (仅下一次关机), highlights when armed)
  *   - 硬件安全检测   : Read-only battery voltage, calibration & MSHUT health snapshot
  *
  * Disassembly-Verified MC801 V2.90 Addresses (03_program.bin, outside all 49 redlines):
@@ -45,11 +45,14 @@
  *     - 0x0657A54E (Thumb): MSHUT Stage 1 (12B arg; cb_thumb=0 -> ZERO plugin pointers in FW RAM).
  *                           Stores unique ctx to 0x08AB0EB4+0x28 and enqueues 5 workers via
  *                           0x067AFA3C (sets slot.active=1 synchronously before waking worker):
- *                           W2 (0x067B013D, motor coast + ev=1), W3 (0x067B020B, emits ev=3 then
- *                           immediately exits when skip_bounce=1), W4 (0x067B0319, blocks on Stage 2
- *                           flag 0x10000, emits ev=5, turns PI OFF).
- *     - 0x0657A618 (Thumb): MSHUT Stage 2 (24B arg; invoked synchronously once W3 is done AND
- *                           W2 has retired, so W2 can never emit ev=1 after Stage 2 to overwrite ev=5!).
+ *                           W2 (0x067B013D, motor brake/coast + ev=1), W3 (0x067B020B, drops MG0
+ *                           when efcs_pre=1, emits ev=3, exits when skip_bounce=1), W4 (0x067B0319,
+ *                           waits SW0 falling flag 0x10000 from front-curtain drop -> emits ev=5
+ *                           and turns PI OFF during Stage 1).
+ *     - 0x0657A618 (Thumb): MSHUT Stage 2 (24B arg; invoked synchronously once W3 & W2 have retired).
+ *                           Programs Timer 4 (t1_us) & Timer 6 (t2_us) and enqueues S2W1 (0x067B03CF,
+ *                           waits t1 -> MG0 OFF -> waits independent t2 -> MG1 OFF -> sets flag 0x8
+ *                           with zero 0x0657A516 event calls) + S2W2 (0x067B0433 = bx lr).
  *     - 0x067B0A18 (Thumb): Stock MSHUT emergency stop -> MG_ALL_OFF + 0x067B7246 (timer4 off,
  *                           motor emergency off, SW0/1/2 IRQs off, PI OFF, rail 0x7F081C08 OFF)
  *                           + latches lockout=1 at 0x08AB0F8F.
@@ -64,8 +67,10 @@
  *
  * Mechanical & Electrical Safety Guarantees:
  *   1. ZERO plugin callbacks in firmware RAM (cb_thumb = 0); Stage 2 waits until BOTH Worker 3
- *      is complete (ev==3 OR slot retirement/early-exit) AND Worker 2 (0x067B013D) is idle so
- *      ev=5 after Stage 2 cannot be overwritten by a late ev=1.
+ *      is complete (ev==3 OR slot retirement/early-exit) AND Worker 2 (0x067B013D) has retired so
+ *      charge motor braking finishes cleanly and W2 cannot emit a late ev=1 after Stage 2; completion
+ *      requires Stage 2 accepted (stage>=2), all MSHUT workers retired, zero ev=8/lockout through
+ *      post-settle, AND physical photo-interrupter confirmation (SW0=0, SW1=0, SW2=0, is_open=0).
  *   2. Runtime MC801 V2.90 prologue fingerprints verified before init; UI registered BEFORE hooks
  *      so UI failure never publishes a hook; hook_poff_s4/s6 forward r0..r3 via zero-frame Thumb
  *      tail-calls (`bx ip`) reading `*next_slot` AFTER close; deinit never calls hook_remove()
@@ -178,12 +183,17 @@
 #define SHTO_MIN_VBATT_10MV         680u        /* 6.80 V minimum safe actuation threshold */
 #define SHTO_MAX_VBATT_10MV         1200u       /* 12.00 V telemetry plausibility max */
 
-/* Calibrated timing bounds (microseconds) */
+/* Calibrated timing bounds (microseconds):
+ *   Stock S2W1 (0x067B0404..0x067B041A) and Timer 4/6 arm (0x067B730E) use t1_us and t2_us as
+ *   INDEPENDENT positive delay intervals (delay t1 -> MG0 OFF -> delay t2 -> MG1 OFF).
+ *   Real DC-S5 factory EEPROM (e.g. eep_live[0x062EA002]=-906, eep_fix[0x0630AE82]=148) yields
+ *   0x0657A3D8() = -893 -> t2 = 512 + 768 + 100 - 893 = 487 us (< t1 = 512 us), so t2 MUST be
+ *   validated as an independent positive duration in [100, 10000] us, NOT t2 >= t1 + margin! */
 #define SHTO_T1_MIN_US              100u
 #define SHTO_T1_MAX_US              5000u
 #define SHTO_DT_MIN_US              100u
 #define SHTO_DT_MAX_US              5000u
-#define SHTO_T2_MIN_MARGIN_US       200         /* Require t2 >= t1 + 200 us */
+#define SHTO_T2_MIN_US              100
 #define SHTO_T2_MAX_US              10000
 
 /* Bounded timing constants (milliseconds) */
@@ -436,7 +446,7 @@ static int mshut_read_validated_timing(uint32_t *out_t1, uint32_t *out_t2) {
         return 0;
 
     int32_t t2 = (int32_t)t1 + (int32_t)dt + 100 + off;
-    if (t2 < (int32_t)t1 + SHTO_T2_MIN_MARGIN_US || t2 > SHTO_T2_MAX_US)
+    if (t2 < SHTO_T2_MIN_US || t2 > SHTO_T2_MAX_US)
         return 0;
 
     if (out_t1) *out_t1 = (uint32_t)t1;
@@ -727,12 +737,15 @@ static void shto_run_power_off_close(void) {
 
     /* Synchronous bounded polling loop:
      *   - Latches Stage 1 readiness via ev==3 OR Worker 3 retirement (including early retirement!)
-     *   - Waits until Worker 2 (0x067B013D, motor coast + ev=1) is ALSO idle before Stage 2 so
-     *     W2 can never emit a late ev=1 after Stage 2 to overwrite Worker 4's ev=5!
-     *   - Revalidates live reason/switch/battery/DEINIT right before Stage 2.
-     *   - Requires >= 1 poll step post-Stage-2 AND post_s2_mask bit-5 (ev==5) AND all slots idle. */
+     *   - Waits until Worker 2 (0x067B013D, motor brake/coast + ev=1) is ALSO idle before Stage 2
+     *     so motor braking completes cleanly and W2 cannot overwrite a post-Stage-2 ev=8.
+     *   - Revalidates DEINIT & driver health right before Stage 2.
+     *   - Note on ev==5 (stock 0x067B0318 W4 + 0x0657A94E SW0 ISR): with efcs_pre=1, W3 drops front
+     *     curtain MG0 during Stage 1 (0x067B0298), so SW0 falls and W4 emits ev=5 BEFORE Stage 2;
+     *     Stage 2 S2W1 (0x067B03CF) drops rear curtain MG1 with zero 0x0657A516 calls. Completion
+     *     therefore requires >= 1 poll step post-Stage-2 AND all MSHUT worker slots idle (confirming
+     *     W1..W4 and S2W1 have all retired), followed by settle + physical SW0/SW1/SW2 verification. */
     uint32_t ev_mask       = 0u;
-    uint32_t post_s2_mask  = 0u;
     uint32_t post_s2_polls = 0u;
     uint32_t cas_retries   = 0u;
     uint16_t mshut_err     = 0u;
@@ -755,11 +768,8 @@ static void shto_run_power_off_close(void) {
 
         __asm__ volatile("dmb sy" ::: "memory");
         uint32_t ev = rd_u32(VA_MSHUT_EV_TYPE_U32);
-        if (ev < 16u) {
+        if (ev < 16u)
             ev_mask |= (1u << ev);
-            if (stage2_issued)
-                post_s2_mask |= (1u << ev);
-        }
 
         if (ev == 8u || !mshut_driver_healthy()) {
             if (ev == 8u)
@@ -827,7 +837,6 @@ static void shto_run_power_off_close(void) {
                     break;
                 }
                 stage2_issued = 1;
-                post_s2_mask  = 0u;
                 post_s2_polls = 0u;
 
                 /* Always yield at least one poll interval before testing completion */
@@ -837,9 +846,7 @@ static void shto_run_power_off_close(void) {
             }
         } else {
             post_s2_polls++;
-            if (post_s2_polls >= 1u &&
-                (post_s2_mask & (1u << 5u)) != 0u &&
-                mshut_workers_idle()) {
+            if (post_s2_polls >= 1u && mshut_workers_idle()) {
                 done = 1;
                 break;
             }
@@ -1057,7 +1064,7 @@ static void shto_fmt_armed_state(void *ctx, char *buf, uint32_t max_len) {
     if (s_state == SHTO_ST_ARMED)
         s5_str_append(buf, &pos, max_len, "待命 (仅下一次关机)");
     else
-        s5_str_append(buf, &pos, max_len, "未启用 (原厂常开)");
+        s5_str_append(buf, &pos, max_len, "未启用 (常开)");
 }
 
 /* Pure RAM hardware snapshot (zero firmware function calls during UI hash/render!) */

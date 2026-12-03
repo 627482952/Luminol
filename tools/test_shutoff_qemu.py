@@ -7,12 +7,14 @@ MSHUT driver code (0x0657A54E Stage 1, 0x0657A618 Stage 2, 0x067B0366 timer setu
 0x0657A516 event emitter, 0x0657A3D8 t2 offset, 0x067B0A18 -> 0x067B7246 emergency stop,
 0x067B0A06/0x067B0A30/0x067B0AAA/0x067B0AF8, 0x0653EFEA):
 
-  1. Boot Default OFF, Single-Option 2-State UI, OpenVG Render, Zero FS I/O, r0..r3 Pass-Through.
+  1. Boot Default OFF, Single-Option 2-State UI ("未启用 (常开)"), OpenVG Render, Zero FS I/O, r0..r3 Pass-Through.
   2. One-Shot Close & Concurrency Races:
-     - 2A: Normal close (cb=0, exact timer (2,0,512,1394), single ev=5 while worker still active ->
-           only completes once idle, r0..r3 intact, stage=2 -> SKIP_BUSY, zero FS I/O).
-     - 2B: Worker-2 ev=1 overwrites Worker-3 ev=3 + W2 retires 1 poll later -> waits for W2 idle,
-           fires Stage 2 via W3 fallback, closes OK.
+     - 2A: Real DC-S5 factory EEPROM close (live[0x062EA002]=-906 -> stock 0x0657A3D8()=-893 ->
+           exact timer (2,0,512,487) with t2 < t1; cb=0; real efcs_pre=1 worker timing where W4 emits
+           ev=5 during Stage 1 and Stage 2 S2W1 emits ZERO 0x0657A516 events; waits for S2W1 idle,
+           r0..r3 intact, stage=2 -> SKIP_BUSY, zero FS I/O).
+     - 2B: Alternate 0x0657A3D8() EEPROM branch (t2=1394) + Worker-2 ev=1 overwrites Worker-3 ev=3 +
+           W2 retires 1 poll later -> waits for W2 idle, fires Stage 2 via W3 fallback, closes OK.
      - 2C: Worker-3 retires BEFORE Stage 1 even returns (slot cleared/reused early) + ev=1 overwrite
            -> early-retirement detection fires Stage 2 and closes OK.
      - 2D: Next-boot reset -> boots OFF (0 MSHUT calls).
@@ -26,7 +28,7 @@ MSHUT driver code (0x0657A54E Stage 1, 0x0657A618 Stage 2, 0x067B0366 timer setu
      - Lockout, Already-Closed, Jammed Pre-Check, Early ev=8 (zero PI-on pulse after fault),
        Genuine Settle-Window Late ev=8 (zero PI-on pulse after fault),
        Delayed Worker Write After Initial 0x067B0A18 -> post-drain lockout-independent leaf cutoff,
-       Workers Idle Without ev=5 (must NOT report CLOSED_OK!), Timeout, Still-Open.
+       Stage 2 Worker Stall (S2W1 stuck active -> timeout + lockout=1), Stage 1 Timeout, Still-Open.
   6. DevLink Hot-Unload (Idle + Mid-Close DEINIT + Real Unload + Zero FS I/O) + `dram_sleep` +
      Init Fingerprint Fail-Closed Rejection.
 """
@@ -191,7 +193,7 @@ def make_mshut_env(g: vq.GDB, base_h: dict, fs_counts: dict) -> tuple[dict, dict
         "overwrite_ev3_with_ev1": False,
         "delay_w2_retire": False,
         "w3_retire_on_enqueue": False,
-        "suppress_ev5": False,
+        "stall_s2_worker": False,
         "stall_ev3": False,
         "force_still_open": False,
         "short_pi_delay": False,
@@ -211,10 +213,11 @@ def make_mshut_env(g: vq.GDB, base_h: dict, fs_counts: dict) -> tuple[dict, dict
                     sw0: int = 0, sw1: int = 0, sw2: int | None = None,
                     low_batt_flag: int = 0, lockout: int = 0, mshut_invalid: int = 0, sim: int = 0,
                     eep_flags: int = 0x0003, eep_t1: int = 512, eep_dt: int = 768,
-                    eep_off: int = 148, t2_helper_val: int = 0,
+                    eep_off: int = 148, live_ea02: int = -906, live_ea04: int = 0,
+                    t2_helper_val: int = 0,
                     inject_err: int = 0, inject_settle_err: int = 0,
                     overwrite_ev3_with_ev1: bool = False, delay_w2_retire: bool = False,
-                    w3_retire_on_enqueue: bool = False, suppress_ev5: bool = False,
+                    w3_retire_on_enqueue: bool = False, stall_s2_worker: bool = False,
                     stall_ev3: bool = False, force_still_open: bool = False,
                     short_pi_delay: bool = False, flip_sw_on_warmup: bool = False,
                     delayed_worker_reassert: bool = False, on_mid_close_yield=None,
@@ -244,7 +247,7 @@ def make_mshut_env(g: vq.GDB, base_h: dict, fs_counts: dict) -> tuple[dict, dict
         st["overwrite_ev3_with_ev1"] = overwrite_ev3_with_ev1
         st["delay_w2_retire"] = delay_w2_retire
         st["w3_retire_on_enqueue"] = w3_retire_on_enqueue
-        st["suppress_ev5"] = suppress_ev5
+        st["stall_s2_worker"] = stall_s2_worker
         st["stall_ev3"] = stall_ev3
         st["force_still_open"] = force_still_open
         st["short_pi_delay"] = short_pi_delay
@@ -266,8 +269,8 @@ def make_mshut_env(g: vq.GDB, base_h: dict, fs_counts: dict) -> tuple[dict, dict
         g.wmem(VA_EEP_T1, struct.pack("<HH", eep_t1, eep_dt))
         g.wmem(VA_EEP_SIM, struct.pack("<H", sim))
         g.wmem(VA_EEP_FLAGS, struct.pack("<H", eep_flags))
-        g.wmem(VA_EEP_OFF, struct.pack("<H", eep_off))
-        g.wmem(0x062EA000, struct.pack("<HHH", 0, 1, 0xFFFF))
+        g.wmem(VA_EEP_OFF, struct.pack("<H", eep_off & 0xFFFF))
+        g.wmem(0x062EA000, struct.pack("<HHH", 0, live_ea02 & 0xFFFF, live_ea04 & 0xFFFF))
         if not preserve_mshut_state:
             state_buf = bytearray(0x40)
             state_buf[1] = mshut_invalid
@@ -445,21 +448,23 @@ def make_mshut_env(g: vq.GDB, base_h: dict, fs_counts: dict) -> tuple[dict, dict
                         if not st["delay_w2_retire"]:
                             clear_worker_slot_by_fn(VA_MSHUT_W2_FN)
                     else:
+                        # Real stock efcs_pre=1 timing: W3 drops MG0 -> SW0 falls (0x0657A94E) ->
+                        # W4 emits ev=5 during Stage 1, and W3 emits ev=3 and retires.
+                        if not st["ev5_emitted"]:
+                            st["ev5_emitted"] = True
+                            emit_stock_ev(5, 0)
                         emit_stock_ev(3, 0)
                         clear_worker_slot_by_fn(VA_MSHUT_W3_FN)
                         clear_worker_slot_by_fn(VA_MSHUT_W2_FN)
                 elif st["yield_step"] == 2 and st["delay_w2_retire"]:
                     clear_worker_slot_by_fn(VA_MSHUT_W2_FN)
             else:
-                # Stage 2 enqueued (len >= 7): emit ev=5 ONCE (never repeatedly!), keep workers
-                # active on post_s2_step == 1 to prove ev=5 alone does not finish before idle!
+                # Stage 2 enqueued (len >= 7): real stock S2W1 (0x067B03CF) delays t1/t2, drops MG1,
+                # and exits with ZERO 0x0657A516 event calls! Keep S2W1 active on post_s2_step == 1
+                # to prove completion waits for worker retirement.
                 st["post_s2_step"] += 1
-                if st["post_s2_step"] == 1:
-                    if not st["suppress_ev5"] and not st["ev5_emitted"]:
-                        st["ev5_emitted"] = True
-                        emit_stock_ev(5, 0)
-                elif st["post_s2_step"] == 2:
-                    if not st["force_still_open"] and not st["suppress_ev5"]:
+                if st["post_s2_step"] == 2 and not st["stall_s2_worker"]:
+                    if not st["force_still_open"]:
                         st["is_open"] = 0
                         st["sw0"] = 0
                         st["sw1"] = 0
@@ -570,11 +575,12 @@ def main() -> None:
     shutoff_bin = args.mods_dir / "shutoff.s5p"
     shutoff_bytes = shutoff_bin.read_bytes()
 
-    for forbidden in ("已武装", "自动休眠", "最近动作", "本次开机无记录", "尚无触发记录"):
+    for forbidden in ("已武装", "自动休眠", "最近动作", "本次开机无记录", "尚无触发记录", "原厂常开"):
         assert forbidden.encode("utf-8") not in shutoff_bytes, \
             f"Removed string '{forbidden}' still present in shutoff.s5p!"
     assert "仅下一次关机".encode("utf-8") in shutoff_bytes
     assert "待命 (仅下一次关机)".encode("utf-8") in shutoff_bytes
+    assert "未启用 (常开)".encode("utf-8") in shutoff_bytes
 
     mod_man = json.loads(args.mod_manifest.read_text(encoding="utf-8"))
     exp = mod_man["exported_symbols"]
@@ -677,10 +683,11 @@ def main() -> None:
             mshut_stage  = struct.unpack("<i", g.rmem(VA_MSHUT_STATE + 0x0C, 4))[0]
             assert cb_in_fw == 0 and d["rc"] == SHTO_RC_CLOSED_OK and d["ok_count"] == 1
             assert d["sw_before"] == 0x14 and d["sw_after"] == 0x00
-            assert (d["ev_mask"] & ((1 << 3) | (1 << 5))) == ((1 << 3) | (1 << 5))
-            assert st["post_s2_step"] >= 2, f"Completed prematurely before workers retired! step={st['post_s2_step']}"
+            assert (d["ev_mask"] & (1 << 3)) != 0
+            assert st["post_s2_step"] >= 2, f"Completed prematurely before S2W1 retired! step={st['post_s2_step']}"
             assert shtcnt_after == 101 and mshut_stage == 2 and len(st["enqueued"]) == 7
-            assert st["timer_cfgs"] == [(2, 0, 512, 1394)]
+            # Real DC-S5 EEPROM (live[0x062EA002]=-906, eep_off=148) -> 0x0657A3D8()=-893 -> t2=487 us < t1=512 us!
+            assert st["timer_cfgs"] == [(2, 0, 512, 487)], f"Unexpected timer_cfgs: {st['timer_cfgs']}"
             assert st["mg_off_cnt"] >= 1 and st["motor_off_cnt"] >= 1 and st["motor_v_zero_cnt"] >= 1
             assert st["pi_on"] == 0 and st["pi_off_cnt"] >= 2
             assert st["save_regs"] == [(8, 0x11223344, 0x55667788, 0x99AABBCC)]
@@ -691,20 +698,21 @@ def main() -> None:
             st["init_hw_ram"](reason=0x01, phys_sw=0, vbatt=780, is_open=1, preserve_mshut_state=True)
             fire_poff_site(g, h, VA_POFF_S4_BL)
             assert read_diag(g, diag_va)["rc"] == SHTO_RC_SKIP_BUSY and len(st["enqueued"]) == 0
-            print("[PASS] QEMU Test 2A (Null-CB Stock Close + Single ev=5/Idle Gate + Zero FS): "
-                  "cb=0, timer=(2,0,512,1394), SW 0x14->0x00, stage=2->SKIP_BUSY")
+            print("[PASS] QEMU Test 2A (Real DC-S5 EEPROM t2=487 + Stock efcs_pre=1 S2W1 + Zero FS): "
+                  "cb=0, timer=(2,0,512,487), SW 0x14->0x00, stage=2->SKIP_BUSY")
 
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_2b_ev1_w2delay") as qb:
             g, h, st, _rec, diag_va, _vg = boot_box(qb, dict(sd_main), ledger_addr, diag_off)
             arm_once_in_ui(g, h, close_menu=True)
             st["init_hw_ram"](reason=0x01, phys_sw=0, vbatt=780, is_open=1,
+                              live_ea02=1, live_ea04=0xFFFF,
                               overwrite_ev3_with_ev1=True, delay_w2_retire=True)
             fire_poff_site(g, h, VA_POFF_S4_BL)
             d_race = read_diag(g, diag_va)
             assert d_race["rc"] == SHTO_RC_CLOSED_OK and d_race["ok_count"] == 1
             assert (d_race["diag_flags"] & SHTO_DF_S1_W3_FALLBACK) != 0
             assert st["timer_cfgs"] == [(2, 0, 512, 1394)] and st["pi_on"] == 0
-            print("[PASS] QEMU Test 2B (Worker-2 ev=1 Overwrite + W2 Drain Before Stage 2): closed OK")
+            print("[PASS] QEMU Test 2B (Alt EEPROM t2=1394 + W2 ev=1 Overwrite + W2 Drain): closed OK")
 
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_2c_w3_early") as qb:
             g, h, st, _rec, diag_va, _vg = boot_box(qb, dict(sd_main), ledger_addr, diag_off)
@@ -714,7 +722,7 @@ def main() -> None:
             d_early = read_diag(g, diag_va)
             assert d_early["rc"] == SHTO_RC_CLOSED_OK and d_early["ok_count"] == 1
             assert (d_early["diag_flags"] & SHTO_DF_S1_W3_FALLBACK) != 0
-            assert st["timer_cfgs"] == [(2, 0, 512, 1394)] and st["pi_on"] == 0
+            assert st["timer_cfgs"] == [(2, 0, 512, 487)] and st["pi_on"] == 0
             print("[PASS] QEMU Test 2C (W3 Retired & Slot Reused Before Stage 1 Returned): closed OK")
 
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_2d_reboot") as qb:
@@ -779,7 +787,8 @@ def main() -> None:
         assert d["rc"] == SHTO_RC_SKIP_HW_SIM and len(st["enqueued"]) == 0
         d, st, _ = run_guard_case("bad_flags", reason=0x01, phys_sw=0, vbatt=780, eep_flags=0x0001)
         assert d["rc"] == SHTO_RC_SKIP_HW_FAULT and len(st["enqueued"]) == 0
-        d, st, _ = run_guard_case("bad_cal", reason=0x01, phys_sw=0, vbatt=780, eep_off=(-766 & 0xFFFF))
+        # Corrupt calibration producing t2 = 512 + 768 + 100 + (-400 - 906 - 135) = -61 < 100 us -> rejected!
+        d, st, _ = run_guard_case("bad_cal", reason=0x01, phys_sw=0, vbatt=780, eep_off=(-400 & 0xFFFF))
         assert d["rc"] == SHTO_RC_SKIP_HW_FAULT and len(st["enqueued"]) == 0
         # MEDIUM 3: MSHUT state byte +1 invalid (independent of +6 and +9!)
         d, st, _ = run_guard_case("mshut_inv1", reason=0x01, phys_sw=0, vbatt=780, mshut_invalid=1)
@@ -816,9 +825,11 @@ def main() -> None:
         assert st["pi_on_cnt"] == st["pi_on_at_fault"], "Forbidden PI-on edge after settle ev=8!"
         assert st["rail_off_cnt"] >= 2 and st["pi_on"] == 0
 
-        # MEDIUM 2: All workers retire after Stage 2 WITHOUT emitting ev=5 -> must time out, NEVER CLOSED_OK!
-        d, st, lo = run_guard_case("idle_no_ev5", reason=0x01, phys_sw=0, vbatt=780, is_open=1, suppress_ev5=True)
+        # Stage 2 worker S2W1 stalls active -> must time out, engage emergency lockout, and flag active workers!
+        d, st, lo = run_guard_case("s2_worker_stall", reason=0x01, phys_sw=0, vbatt=780, is_open=1, stall_s2_worker=True)
         assert d["rc"] == SHTO_RC_ERR_TIMEOUT and lo == 1 and d["ok_count"] == 0
+        assert (d["diag_flags"] & (SHTO_DF_EMERG_STOP | SHTO_DF_WORKERS_ACTIVE_EXIT)) == \
+               (SHTO_DF_EMERG_STOP | SHTO_DF_WORKERS_ACTIVE_EXIT) and st["pi_on"] == 0
 
         d, st, lo = run_guard_case("timeout", reason=0x01, phys_sw=0, vbatt=780, is_open=1, stall_ev3=True)
         assert d["rc"] == SHTO_RC_ERR_TIMEOUT and len(st["timer_cfgs"]) == 0 and lo == 1
@@ -827,7 +838,7 @@ def main() -> None:
 
         d, st, lo = run_guard_case("still_open", reason=0x01, phys_sw=0, vbatt=780, is_open=1, force_still_open=True)
         assert d["rc"] == SHTO_RC_ERR_STILL_OPEN and d["sw_after"] == 0x14 and st["pi_on"] == 0 and lo == 0
-        print("[PASS] QEMU Test 5 (Faults, Zero Post-Fault PI-On, Lockout-Free Cutoff, No-ev5 Gate): 9/9 verified")
+        print("[PASS] QEMU Test 5 (Faults, Zero Post-Fault PI-On, Lockout-Free Cutoff, S2 Stall): 9/9 verified")
 
         # ------------------------------------------------------------------
         # Test 6: Idle Hot-Unload + Mid-Close DEINIT & Real Unload + `dram_sleep` + Bad Fingerprint
