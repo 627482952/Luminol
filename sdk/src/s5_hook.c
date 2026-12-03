@@ -302,11 +302,16 @@ static int site_retarget_head(S5HookSite *s, void *head_fn) {
         s5_icache_sync_smp(s->tramp_addr, 8u);
     }
 
-    volatile uint16_t *dst = (volatile uint16_t *)(uintptr_t)target_va;
-    dst[0] = hw1;
-    dst[1] = hw2;
-    if (s->kind == S5_HOOK_KIND_INLINE && s->patch_len == 6u)
-        dst[2] = 0xBF00u;
+    if (s->patch_len == 4u && (target_va & 3u) == 0u) {
+        /* Single-copy atomic 32-bit aligned Thumb-2 branch write on Cortex-A7 (zero torn halfwords) */
+        *(volatile uint32_t *)(uintptr_t)target_va = ((uint32_t)hw2 << 16) | (uint32_t)hw1;
+    } else {
+        volatile uint16_t *dst = (volatile uint16_t *)(uintptr_t)target_va;
+        dst[0] = hw1;
+        dst[1] = hw2;
+        if (s->kind == S5_HOOK_KIND_INLINE && s->patch_len == 6u)
+            dst[2] = 0xBF00u;
+    }
     s5_icache_sync_smp(target_va, s->patch_len);
     return S5_HOOK_OK;
 #endif
@@ -590,10 +595,19 @@ static int hook_remove_unlocked(S5HookId id) {
     /* If chain is now completely empty, atomically restore original stock bytes & free trampoline! */
     if (s->head_node < 0) {
 #ifndef S5_HOST_TEST
-        volatile uint16_t *dst = (volatile uint16_t *)(uintptr_t)s->target_addr;
-        uint32_t hw_n = (uint32_t)s->patch_len / 2u;
-        for (uint32_t i = 0u; i < hw_n; ++i)
-            dst[i] = (uint16_t)s->orig_bytes[i * 2u] | ((uint16_t)s->orig_bytes[i * 2u + 1u] << 8);
+        if (s->patch_len == 4u && (s->target_addr & 3u) == 0u) {
+            /* Single-copy atomic 32-bit aligned restore on Cortex-A7 (zero torn halfwords) */
+            uint32_t orig_w = (uint32_t)s->orig_bytes[0]
+                            | ((uint32_t)s->orig_bytes[1] << 8)
+                            | ((uint32_t)s->orig_bytes[2] << 16)
+                            | ((uint32_t)s->orig_bytes[3] << 24);
+            *(volatile uint32_t *)(uintptr_t)s->target_addr = orig_w;
+        } else {
+            volatile uint16_t *dst = (volatile uint16_t *)(uintptr_t)s->target_addr;
+            uint32_t hw_n = (uint32_t)s->patch_len / 2u;
+            for (uint32_t i = 0u; i < hw_n; ++i)
+                dst[i] = (uint16_t)s->orig_bytes[i * 2u] | ((uint16_t)s->orig_bytes[i * 2u + 1u] << 8);
+        }
         s5_icache_sync_smp(s->target_addr, s->patch_len);
 #endif
         free_tramp_slot(s->pool_domain, s->tramp_idx);

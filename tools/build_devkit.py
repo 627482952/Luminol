@@ -351,10 +351,11 @@ def main() -> None:
         action="store_true",
         help="Also compile and run Gate 2 host unit tests with ASan + UBSan",
     )
+    plugin_test_suites = ["fdl_cjk", "neon", "vpatch", "lut17", "sfx", "shutoff", "wfm", "custom"]
     ap.add_argument(
         "--with-plugin-tests",
         action="store_true",
-        help="Also run standalone L2 plugin QEMU E2E suites (fdl_cjk, neon, vpatch, lut17, sfx, wfm, custom) via run_qemu_suite.py",
+        help=f"Also run standalone L2 plugin QEMU E2E suites ({', '.join(plugin_test_suites)}) via run_qemu_suite.py",
     )
     ap.add_argument(
         "--with-pvc03v",
@@ -547,6 +548,7 @@ def main() -> None:
             "# sfx.s5p\n"
             "# menu_bg.s5p\n"
             "# flash.s5p\n"
+            "# shutoff.s5p\n"
             "# Beta plugins (opt-in; spktr.s5p is mutually exclusive with lut17.s5p and needs A:\\SPK\\):\n"
             "# spktr.s5p\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
@@ -672,12 +674,12 @@ def main() -> None:
     extra_suites: list[str] = []
     if args.all_tests:
         extra_suites.extend([
-            "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash",
+            "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff",
             "menubg", "wfm", "custom", "lidareye", "devlink", "pvc03v", "deploy",
         ])
     else:
         if args.with_plugin_tests:
-            extra_suites.extend(["fdl_cjk", "neon", "vpatch", "lut17", "sfx", "wfm", "custom"])
+            extra_suites.extend(plugin_test_suites)
         if args.with_pvc03v:
             extra_suites.extend(["pvc03v", "deploy"])
     if extra_suites:
