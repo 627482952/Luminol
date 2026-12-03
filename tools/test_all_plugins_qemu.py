@@ -39,7 +39,10 @@ import verify_qemu as vq  # noqa: E402
 DEVKIT_ROOT = Path(__file__).resolve().parent.parent
 RET_TRAP = 0x0A002FF0
 TRIGGER = 0x0A003000
-ARENA_TOTAL_BYTES = 392 * 1024 + 768 * 1024 + 108 * 1024  # 1,268 KiB across 3 segments
+ARENA_TOTAL_BYTES = 392 * 1024 + 512 * 1024 + 108 * 1024  # 1,012 KiB across 3 segments (0x071C0000..0x07200000 is devlink_stage)
+UI_MAX_PAGES = 40
+UI_MAX_ITEMS = 192
+UI_MAX_HUDS = 16
 
 # Built-in plugin set shipped in plugins/*.c (order = LIST.TXT order used here).
 ALL_PLUGINS = [
@@ -60,6 +63,7 @@ def main() -> None:
     manifest = json.loads(args.mod_manifest.read_text(encoding="utf-8"))
     syms = manifest["exported_symbols"]
     ledger_addr = int(syms["g_plugin_ledger"], 16)
+    ui_state_addr = int(syms["g_ui_state"], 16)
 
     plugins = [p for p in ALL_PLUGINS if (args.mods_dir / p).is_file()]
     missing = [p for p in ALL_PLUGINS if p not in plugins]
@@ -102,10 +106,12 @@ def main() -> None:
             vq.run_thumb(g, 0x064759C6, RET_TRAP, {0x064759CA}, h, r0=TRIGGER)
 
             led = vq.read_ledger(g, ledger_addr)
+            ui = vq.read_ui_state(g, ui_state_addr)
 
     names = [r["name"] for r in led["records"]]
     print(f"[INFO] loaded={led['loaded_count']} failed={led['failed_count']} "
-          f"arena_used={led.get('arena_used')} trace={led.get('trace')!r}")
+          f"arena_used={led.get('arena_used')} trace={led.get('trace')!r} "
+          f"ui=({ui['page_count']}/{UI_MAX_PAGES} pages, {ui['item_count']}/{UI_MAX_ITEMS} items, {ui['hud_count']}/{UI_MAX_HUDS} huds)")
     for r in led["records"]:
         print(f"       {r['name']:<14} status={r['status']:<3} rc={r.get('init_rc')}")
 
@@ -118,9 +124,12 @@ def main() -> None:
 
     arena_used = int(led.get("arena_used") or 0)
     assert arena_used <= ARENA_TOTAL_BYTES, f"Arena overflow: {arena_used} > {ARENA_TOTAL_BYTES}"
+    assert 0 < ui["page_count"] <= UI_MAX_PAGES, f"UI page_count out of range: {ui['page_count']}/{UI_MAX_PAGES}"
+    assert 0 < ui["item_count"] <= UI_MAX_ITEMS, f"UI item_count out of range: {ui['item_count']}/{UI_MAX_ITEMS}"
+    assert ui["hud_count"] <= UI_MAX_HUDS, f"UI hud_count out of range: {ui['hud_count']}/{UI_MAX_HUDS}"
 
     print(f"[PASS] All-plugins co-load: {len(plugins)} plugins, arena_used={arena_used}/{ARENA_TOTAL_BYTES} B, "
-          f"UI tables within S5_UI_MAX_PAGES/ITEMS/HUDS")
+          f"UI={ui['page_count']}/{UI_MAX_PAGES} pages, {ui['item_count']}/{UI_MAX_ITEMS} items, {ui['hud_count']}/{UI_MAX_HUDS} huds")
 
 
 if __name__ == "__main__":

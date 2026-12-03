@@ -392,7 +392,8 @@ def main() -> None:
             sfx_sz = recs["sfx.s5p"]["payload_size"] + recs["sfx.s5p"]["bss_size"]
             assert lut17_sz < 80_000, f"lut17.s5p did not shrink after s5_heap migration: {lut17_sz} B!"
             assert sfx_sz < 15_000, f"sfx.s5p arena regressed: {sfx_sz} B!"
-            # Best-Fit placement across three segments (392K Arena 0 + 768K Arena 1 + 108K Arena 2):
+            # Best-Fit placement across three segments (392K Arena 0 + 512K Arena 1 + 108K Arena 2 = 1,012 KiB;
+            # 0x071C0000..0x07200000 is the 256 KiB DevLink staging buffer):
             #   - pad400k (406K) MUST land in Arena 1 (only segment >= 406K).
             #   - The four compact plugins pack into Arena 2 while their combined footprint fits its
             #     108 KiB; once lut17 / v_patch grow (fused v_patch, photo-pipeline lut17) the allocator
@@ -400,7 +401,7 @@ def main() -> None:
             #     "inside SOME plugin arena", and the capacity contract as "total <= arena budget".
             ARENAS = (
                 (0x070DD000, 0x070F8000),  # Arena 2 (108 KiB)
-                (0x07140000, 0x071FFFFF),  # Arena 1 (768 KiB)
+                (0x07140000, 0x071C0000),  # Arena 1 (512 KiB; devlink_stage starts at 0x071C0000)
                 (0x07205000, 0x07267000),  # Arena 0 (392 KiB)
             )
             compact_total = sum(recs[n]["payload_size"] + recs[n]["bss_size"]
@@ -409,7 +410,7 @@ def main() -> None:
             for nm in ("lut17.s5p", "v_patch.s5p", "sfx.s5p", "neontst.s5p"):
                 base = recs[nm]["load_base"]
                 assert any(lo <= base < hi for lo, hi in ARENAS), f"{nm} not inside any plugin arena: {recs[nm]}"
-            assert 0x07140000 <= recs["pad400k.s5p"]["load_base"] < 0x07200000, f"pad400k not in 768K Arena 1: {recs['pad400k.s5p']}"
+            assert 0x07140000 <= recs["pad400k.s5p"]["load_base"] < 0x071C0000, f"pad400k not in 512K Arena 1: {recs['pad400k.s5p']}"
             assert g.rmem(0x070F8000, 64) == gate_before, "Safe-Updater v2.1 gate @ 0x070F8000 was touched!"
 
             # Open UI, navigate L1 down twice to "提示音" (tab 0 = lut17, tab 1 = v_patch, tab 2 = sfx),
