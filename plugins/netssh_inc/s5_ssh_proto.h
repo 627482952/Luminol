@@ -182,7 +182,7 @@ static uint32_t ssh_fmt_u32(char *dst, uint32_t v) {
 }
 
 static uint32_t ssh_fmt_hex8(char *dst, uint32_t v) {
-    static const char H[16] = "0123456789ABCDEF";
+    static const char H[] = "0123456789ABCDEF";
     for (int i = 0; i < 8; ++i) dst[i] = H[(v >> (28 - i * 4)) & 0xFu];
     return 8u;
 }

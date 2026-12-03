@@ -149,7 +149,7 @@ static void sb_u32_pad2(char *buf, uint32_t *pos, uint32_t cap, uint32_t v) {
 }
 
 static void sb_hex2(char *buf, uint32_t *pos, uint32_t cap, uint8_t v) {
-    static const char H[16] = "0123456789ABCDEF";
+    static const char H[] = "0123456789ABCDEF";
     sb_ch(buf, pos, cap, H[(v >> 4) & 0xFu]);
     sb_ch(buf, pos, cap, H[v & 0xFu]);
 }
