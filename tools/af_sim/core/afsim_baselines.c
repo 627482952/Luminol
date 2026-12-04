@@ -84,9 +84,20 @@ static void stock_step(S5Controller *self, const S5AfObs *obs, const S5WorldFram
         return;
     }
 
-    int z = obs->active_zone < AFSIM_NUM_ZONES ? obs->active_zone : 24;
-    float hf = (float)obs->zones[z].hf;
-    float lf = (float)obs->zones[z].lf;
+    float hf = 0.0f, lf = 0.0f;
+    if (obs->hw_strict) {
+        int nw = obs->active_zone_cnt > 0 && obs->active_zone_cnt <= 6 ? obs->active_zone_cnt : 6;
+        for (int zi = 0; zi < nw; zi++) {
+            hf += (float)obs->zones[zi].hf;
+            lf += (float)obs->zones[zi].lf;
+        }
+        hf /= (float)nw;
+        lf /= (float)nw;
+    } else {
+        int z = obs->active_zone < AFSIM_NUM_ZONES ? obs->active_zone : 24;
+        hf = (float)obs->zones[z].hf;
+        lf = (float)obs->zones[z].lf;
+    }
     float c_now = hf + 0.35f * lf;
 
     if (!c->has_prev) {
@@ -169,7 +180,8 @@ static void stock_step(S5Controller *self, const S5AfObs *obs, const S5WorldFram
         int esc_dir = 0;
         if (nf >= 5 && nb == 0) esc_dir = +1;
         else if (nb >= 5 && nf == 0) esc_dir = -1;
-        else if (c->s2_ticks >= 10 && sharp_ratio < 0.78f && obs->dfd_valid && obs->dfd_conf >= 70 &&
+        else if (c->s2_ticks >= 10 && sharp_ratio < 0.78f && obs->dfd_valid &&
+                 (!obs->hw_strict || obs->dfd_fresh) && obs->dfd_conf >= 70 &&
                  abs(obs->dfd_delta_est) > (int)(2.4f * dof_st)) {
             esc_dir = (obs->dfd_delta_est >= 0) ? +1 : -1;
         }
@@ -182,7 +194,7 @@ static void stock_step(S5Controller *self, const S5AfObs *obs, const S5WorldFram
             c->s3_peak_pos = obs->encoder_pos;
             c->s3_falling = 0;
             c->s3_reversals = 0;
-            if (obs->dfd_valid && !c->dfd_done) {
+            if (obs->dfd_valid && (!obs->hw_strict || obs->dfd_fresh) && !c->dfd_done) {
                 c->s3_target = clamp_enc(obs, obs->dfd_tgt_pos);
                 c->s3_dir = (c->s3_target >= obs->encoder_pos) ? +1 : -1;
                 c->dfd_done = 1;

@@ -303,6 +303,8 @@ def main():
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--seeds", type=int, default=1)
     ap.add_argument("--plugin-so", default=None)
+    ap.add_argument("--hw-strict", action="store_true",
+                    help="Real DC-S5 hardware fidelity: 1.5f optical lag, z=0..5 live sub-windows, stale-latched DFD")
     ap.add_argument("--plot", action="store_true")
     args = ap.parse_args()
 
@@ -332,6 +334,8 @@ def main():
                 "--jobs", str(args.jobs), "--seeds", str(args.seeds),
                 "--lens", args.lens, "--scenario", args.scenario, "--out-json", out_json,
             ]
+            if args.hw_strict:
+                cmd += ["--hw-strict"]
             if args.plugin_so:
                 cmd += ["--plugin-so", args.plugin_so]
             subprocess.run(cmd, check=True)

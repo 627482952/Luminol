@@ -29,6 +29,7 @@ void afsim_run_episode(S5Controller *ctrl,
                        const S5LensProfile *lens,
                        const S5ScenarioSpec *sc,
                        S5OpticsMode opt_mode,
+                       int hw_strict,
                        const char *suite_tag,
                        uint32_t seed_offset,
                        S5EpisodeMetrics *out_m,
@@ -49,6 +50,7 @@ void afsim_run_episode(S5Controller *ctrl,
     afsim_make_public_cam_info(lens, sc, &pub_cam);
     afsim_motor_init(&motor, lens, sc->init_focus_z_m, ep_seed ^ 0x1111u);
     afsim_sensor_init(&sensor, opt_mode, ep_seed ^ 0x2222u);
+    sensor.hw_strict = hw_strict;
 
     /* Hard ABI isolation: non-privileged controllers NEVER receive priv_lens! */
     ctrl->reset(ctrl, &pub_cam, ctrl->privileged ? lens : NULL, ep_seed ^ 0x3333u);
@@ -101,6 +103,9 @@ void afsim_run_episode(S5Controller *ctrl,
         wf.true_diopter = 1.0f / (wf.subject_z_m > 0.10f ? wf.subject_z_m : 0.10f);
         wf.true_target_pos = afsim_diopter_to_step(lens, wf.true_diopter);
         wf.lens_diopter = afsim_step_to_diopter(lens, (float)motor.pos);
+        /* 1.5-frame real DC-S5 sensor exposure + rolling-readout lag (pos_hist[0..1]) */
+        double exp_pos_d = hw_strict ? (0.65 * motor.pos_hist[0] + 0.35 * motor.pos_hist[1]) : motor.pos;
+        wf.obs_lens_diopter = afsim_step_to_diopter(lens, (float)exp_pos_d);
         wf.coc_mm = afsim_signed_coc_mm(lens, wf.true_diopter, wf.lens_diopter);
         wf.err_dof = wf.coc_mm / AFSIM_COC_1DOF_MM;
 
@@ -271,6 +276,7 @@ typedef struct {
     int                 next_job;
     pthread_mutex_t     mu;
     S5OpticsMode        opt_mode;
+    int                 hw_strict;
     S5EpisodeMetrics   *results;
     S5CandidateCreateFn cand_fn;
 } WorkerPool;
@@ -308,11 +314,11 @@ static void *worker_main(void *arg) {
         if (j.is_ood) {
             S5OodEpisode ood;
             afsim_ood_build_episode(j.sc_idx, &ood);
-            afsim_run_episode(&ctrl, &ood.lens, &ood.sc, pool->opt_mode, "ood",
+            afsim_run_episode(&ctrl, &ood.lens, &ood.sc, pool->opt_mode, pool->hw_strict, "ood",
                               j.seed_off, &pool->results[j.result_idx], NULL, NULL);
         } else {
             afsim_run_episode(&ctrl, afsim_get_lens(j.lens_idx), afsim_get_scenario(j.sc_idx),
-                              pool->opt_mode, "dev", j.seed_off, &pool->results[j.result_idx], NULL, NULL);
+                              pool->opt_mode, pool->hw_strict, "dev", j.seed_off, &pool->results[j.result_idx], NULL, NULL);
         }
         if (ctrl.destroy) ctrl.destroy(&ctrl);
     }
@@ -381,10 +387,13 @@ int main(int argc, char **argv) {
     const char *sample_y_path = NULL;
     const char *plugin_so = NULL;
     int include_oracle = 1;
+    int hw_strict = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
             mode = (strcmp(argv[++i], "2d") == 0) ? OPTICS_MODE_2D : OPTICS_MODE_FAST;
+        } else if (strcmp(argv[i], "--hw-strict") == 0) {
+            hw_strict = 1;
         } else if (strcmp(argv[i], "--suite") == 0 && i + 1 < argc) {
             suite = argv[++i];
         } else if (strcmp(argv[i], "--jobs") == 0 && i + 1 < argc) {
@@ -442,7 +451,7 @@ int main(int argc, char **argv) {
         S5EpisodeMetrics m;
         S5FrameTraceRow *tr = (S5FrameTraceRow *)calloc(sp->num_frames, sizeof(S5FrameTraceRow));
         uint8_t *sy = sample_y_path ? (uint8_t *)calloc(AFSIM_Y_BYTES, 1) : NULL;
-        afsim_run_episode(&ctrl, lp, sp, mode, "dev", 0, &m, tr, sy);
+        afsim_run_episode(&ctrl, lp, sp, mode, hw_strict, "dev", 0, &m, tr, sy);
         write_trace_csv(trace_csv, tr, sp->num_frames);
         if (sy && sample_y_path) {
             FILE *fy = fopen(sample_y_path, "wb");
@@ -519,6 +528,7 @@ int main(int argc, char **argv) {
     pool.jobs = jobs;
     pool.n_jobs = n_jobs;
     pool.opt_mode = mode;
+    pool.hw_strict = hw_strict;
     pool.results = results;
     pool.cand_fn = cand_fn;
     pthread_mutex_init(&pool.mu, NULL);
@@ -536,8 +546,8 @@ int main(int argc, char **argv) {
 
     uint64_t total_frames = 0;
     for (int i = 0; i < n_jobs; i++) total_frames += results[i].num_frames;
-    printf("[afsim] suite=%s mode=%s threads=%d episodes=%d frames=%llu elapsed=%.3fs (%.0f sim-fps)\n",
-           suite, mode == OPTICS_MODE_2D ? "2d" : "fast", threads, n_jobs,
+    printf("[afsim] suite=%s mode=%s%s threads=%d episodes=%d frames=%llu elapsed=%.3fs (%.0f sim-fps)\n",
+           suite, mode == OPTICS_MODE_2D ? "2d" : "fast", hw_strict ? "+hw_strict" : "", threads, n_jobs,
            (unsigned long long)total_frames, elapsed,
            elapsed > 1e-6 ? (double)total_frames / elapsed : 0.0);
 

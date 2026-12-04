@@ -329,6 +329,9 @@ void afsim_motor_init(S5MotorPlant *m, const S5LensProfile *lens, float init_z_m
     memset(m, 0, sizeof(*m));
     float d0 = (init_z_m > 0.05f) ? (1.0f / init_z_m) : 0.0f;
     m->pos = (double)afsim_diopter_to_step(lens, d0);
+    m->pos_frame_avg = m->pos;
+    for (int i = 0; i < 4; i++) m->pos_hist[i] = m->pos;
+    m->pos_hist_n = 0u;
     m->wobble_center = m->pos;
     m->rng = seed ? seed : 0x12345678u;
 }
@@ -388,6 +391,7 @@ void afsim_motor_step_frame(S5MotorPlant *m, const S5LensProfile *lens, float dt
     double v_phys = (double)lens->v_max_sps;
     double half_bl = 0.5 * (double)lens->backlash_steps;
 
+    double pos_sum = 0.0;
     for (int k = 0; k < substeps; k++) {
         m->sim_time_s += h;
         /* Dequeue commands whose bus latency has elapsed */
@@ -448,7 +452,14 @@ void afsim_motor_step_frame(S5MotorPlant *m, const S5LensProfile *lens, float dt
         if (m->pos == prev_p && fabs(dx) > 0.5) {
             m->vel = 0.0; /* hit hard end-stop */
         }
+        pos_sum += m->pos;
     }
+    m->pos_frame_avg = pos_sum / (double)substeps;
+    m->pos_hist[3] = m->pos_hist[2];
+    m->pos_hist[2] = m->pos_hist[1];
+    m->pos_hist[1] = m->pos_hist[0];
+    m->pos_hist[0] = m->pos_frame_avg;
+    m->pos_hist_n++;
 }
 
 int32_t afsim_motor_read_encoder(S5MotorPlant *m, const S5LensProfile *lens) {

@@ -160,13 +160,14 @@ static void update_cdnn_model(S5SensorPlant *s, const S5LensProfile *lens,
  * Never inspects `wf->true_target_pos`!
  */
 static void estimate_realistic_dfd(S5SensorPlant *s, const S5LensProfile *lens,
-                                   const S5AfObs *obs, int32_t cur_enc,
-                                   uint8_t *out_valid, uint8_t *out_conf,
-                                   int16_t *out_delta, int32_t *out_tgt) {
+                                   const S5AfObs *obs, int32_t exp_enc,
+                                   uint8_t *out_valid, uint8_t *out_fresh,
+                                   uint8_t *out_conf, int16_t *out_delta, int32_t *out_tgt) {
     *out_valid = 0;
+    *out_fresh = 0;
     *out_conf = 0;
     *out_delta = 0;
-    *out_tgt = cur_enc;
+    *out_tgt = obs->encoder_pos;
 
     if (lens->dfd_class == DFD_CLASS_NONE || obs->blackout || !s->has_prev) {
         return;
@@ -178,43 +179,51 @@ static void estimate_realistic_dfd(S5SensorPlant *s, const S5LensProfile *lens,
     float hf0 = s->prev_hf[z];
     float lf0 = s->prev_lf[z];
 
-    /* Physical step delta between consecutive frames */
-    float ds = (float)(cur_enc - s->prev_enc);
+    /* Physical step delta between the two EXPOSED frames */
+    int32_t ref_prev = s->hw_strict ? s->prev_exp_enc : s->prev_enc;
+    float ds = (float)(exp_enc - ref_prev);
     float d_hf = hf1 - hf0;
     float d_lf = lf1 - lf0;
 
-    /* Normalized sharpness ratio (0..1.4) indicates approximate defocus magnitude */
     float ratio = hf1 / (lf1 + 120.0f);
     float blur_mag = clampf((1.22f - ratio) * 4.2f, 0.0f, 12.0f);
-
-    /* Polarity sign of encoder (near - far) */
     float pol = (lens->near_lim >= lens->far_lim) ? 1.0f : -1.0f;
-    float dof_st = afsim_dof_steps_at(lens, afsim_step_to_diopter(lens, (float)cur_enc));
+    float dof_st = afsim_dof_steps_at(lens, afsim_step_to_diopter(lens, (float)exp_enc));
 
-    /*
-     * Real DFD needs BOTH measurable contrast energy AND differential baseline (|ds| >= 8 steps).
-     * Notice: if the SUBJECT moved while lens stayed still (or moved slightly), d_hf/ds has
-     * genuine motion-induced bias/error — just like real Lumix S5 DFD!
-     */
     float energy = hf1 + lf1;
-    if (energy < 650.0f) return; /* low-texture / dark scene DFD failure */
+    float min_ds = s->hw_strict ? 16.0f : 6.0f;
+
+    /* In hw_strict mode: DFD is STALE-LATCHED when |ds| < min_ds (just like real DC-S5
+     * 0x08B25CAC+0x708 & 0x08B26450+0x220!). Never invents a fresh DFD while lens is still! */
+    if (s->hw_strict && (fabsf(ds) < min_ds || energy < 650.0f)) {
+        if (s->dfd_latched_valid) {
+            int32_t dclip = s->dfd_latched_tgt - obs->encoder_pos;
+            if (dclip > 32767) dclip = 32767;
+            if (dclip < -32768) dclip = -32768;
+            *out_valid = 1;
+            *out_fresh = 0; /* STALE LATCHED VALUE! */
+            *out_conf  = s->dfd_latched_conf;
+            *out_delta = (int16_t)dclip;
+            *out_tgt   = s->dfd_latched_tgt;
+        }
+        return;
+    }
+
+    if (energy < 650.0f) return;
 
     float grad_signal = 0.0f;
-    if (fabsf(ds) >= 6.0f) {
-        /* 2-frame differential contrast slope: positive slope means moving in +ds improves focus */
+    if (fabsf(ds) >= min_ds) {
         grad_signal = (d_hf + 0.45f * d_lf) / (fabsf(ds) + 18.0f);
     }
 
-    /* SA-asymmetry differential cue: (d(HF/LF)/ds) carries weak single-pair direction cue */
     float r0 = hf0 / (lf0 + 120.0f);
     float dr = ratio - r0;
     float dir_score = 0.0f;
-    if (fabsf(ds) >= 6.0f) {
+    if (fabsf(ds) >= min_ds) {
         float ds_sgn = (ds > 0.0f) ? 1.0f : -1.0f;
         dir_score = ds_sgn * (0.012f * grad_signal + 4.5f * dr);
     }
 
-    /* Noise floor increases with ISO and coarse 3rd-party DFD */
     float iso_n = 1.0f + 0.45f * (float)obs->iso_tier;
     float noise_sig = 0.28f * lens->dfd_noise_scale * iso_n;
     if (lens->dfd_class == DFD_CLASS_COARSE) noise_sig *= 2.1f;
@@ -222,41 +231,55 @@ static void estimate_realistic_dfd(S5SensorPlant *s, const S5LensProfile *lens,
     float noisy_dir = dir_score + noise_sig * afsim_rng_gauss(&s->rng);
     float conf_f = clampf((fabsf(noisy_dir) / (noise_sig + 0.15f)) * 42.0f, 0.0f, 98.0f);
 
-    if (fabsf(ds) < 6.0f && blur_mag < 1.2f) {
-        /* Near focus with no wobble delta -> DFD holds current pos */
+    if (!s->hw_strict && fabsf(ds) < 6.0f && blur_mag < 1.2f) {
         *out_valid = 1;
+        *out_fresh = 1;
         *out_conf = 65;
         *out_delta = 0;
-        *out_tgt = cur_enc;
+        *out_tgt = exp_enc;
         return;
     }
 
-    if (conf_f < 18.0f) return; /* ambiguous DFD -> invalid */
+    if (conf_f < 18.0f) {
+        if (s->hw_strict && s->dfd_latched_valid) {
+            int32_t dclip = s->dfd_latched_tgt - obs->encoder_pos;
+            if (dclip > 32767) dclip = 32767;
+            if (dclip < -32768) dclip = -32768;
+            *out_valid = 1;
+            *out_fresh = 0;
+            *out_conf  = s->dfd_latched_conf;
+            *out_delta = (int16_t)dclip;
+            *out_tgt   = s->dfd_latched_tgt;
+        }
+        return;
+    }
 
-    /* Estimate step magnitude from blur_mag * dof_steps, with real estimation noise */
     float est_dir = (noisy_dir >= 0.0f) ? 1.0f : -1.0f;
-    /* Coarse / far blur has larger distance calibration error */
     float mag_err = 1.0f + (0.22f * lens->dfd_noise_scale * iso_n) * afsim_rng_gauss(&s->rng);
     mag_err = clampf(mag_err, 0.25f, 2.2f);
     float est_steps = est_dir * blur_mag * dof_st * 0.92f * mag_err;
-    /* Unused pol kept for future polarity diagnostics */
     (void)pol;
 
-    /* Clamp to lens stroke limits */
     int32_t lo = lens->far_lim < lens->near_lim ? lens->far_lim : lens->near_lim;
     int32_t hi = lens->far_lim > lens->near_lim ? lens->far_lim : lens->near_lim;
-    int32_t tgt = cur_enc + (int32_t)lroundf(est_steps);
+    int32_t tgt = exp_enc + (int32_t)lroundf(est_steps);
     if (tgt < lo) tgt = lo;
     if (tgt > hi) tgt = hi;
 
-    int32_t dclip = tgt - cur_enc;
+    int32_t dclip = tgt - obs->encoder_pos;
     if (dclip > 32767) dclip = 32767;
     if (dclip < -32768) dclip = -32768;
 
     *out_valid = 1;
+    *out_fresh = 1;
     *out_conf = (uint8_t)lroundf(conf_f);
     *out_delta = (int16_t)dclip;
     *out_tgt = tgt;
+
+    s->dfd_latched_tgt   = tgt;
+    s->dfd_latched_conf  = *out_conf;
+    s->dfd_latched_valid = 1;
+    s->dfd_seq++;
 }
 
 void afsim_sensor_init(S5SensorPlant *s, S5OpticsMode mode, uint32_t seed) {
@@ -301,6 +324,7 @@ void afsim_sensor_observe(S5SensorPlant *s,
     obs->motor_vmax_sps = (uint32_t)lroundf(lens->v_max_sps);
     obs->video_spd_idx  = 0;
     obs->motor_moving   = (fabs(motor->vel) > 50.0) ? 1u : 0u;
+    obs->hw_strict      = (uint8_t)(s->hw_strict ? 1u : 0u);
     obs->prev_pos       = s->has_prev ? s->prev_enc : (int32_t)llround(motor->pos);
 
     /* ISO tier mapping */
@@ -350,13 +374,14 @@ void afsim_sensor_observe(S5SensorPlant *s,
         float sx1, sy1, sx2, sy2;
         project_subject_box(lens, wf, &sx1, &sy1, &sx2, &sy2);
 
-        float e_sub = wf->err_dof;
-        float e_bg  = afsim_signed_err_dof(lens, 1.0f / (wf->bg_z_m > 0.2f ? wf->bg_z_m : 0.2f), wf->lens_diopter);
+        float obs_diop = s->hw_strict ? wf->obs_lens_diopter : wf->lens_diopter;
+        float e_sub = afsim_signed_err_dof(lens, wf->true_diopter, obs_diop);
+        float e_bg  = afsim_signed_err_dof(lens, 1.0f / (wf->bg_z_m > 0.2f ? wf->bg_z_m : 0.2f), obs_diop);
         float e_occ = wf->occ_active
-            ? afsim_signed_err_dof(lens, 1.0f / (wf->occ_z_m > 0.15f ? wf->occ_z_m : 0.15f), wf->lens_diopter)
+            ? afsim_signed_err_dof(lens, 1.0f / (wf->occ_z_m > 0.15f ? wf->occ_z_m : 0.15f), obs_diop)
             : 0.0f;
         float e_dist = wf->dist_active
-            ? afsim_signed_err_dof(lens, 1.0f / (wf->dist_z_m > 0.2f ? wf->dist_z_m : 0.2f), wf->lens_diopter)
+            ? afsim_signed_err_dof(lens, 1.0f / (wf->dist_z_m > 0.2f ? wf->dist_z_m : 0.2f), obs_diop)
             : 0.0f;
 
         float hf_sub, lf_sub, hf_bg, lf_bg, hf_occ = 0, lf_occ = 0, hf_dist = 0, lf_dist = 0;
@@ -372,51 +397,129 @@ void afsim_sensor_observe(S5SensorPlant *s,
         float motion_blur = 1.0f / (1.0f + 0.08f * fabsf(wf->subject_vz_mps) + 0.0025f * wf->pan_speed_px_s);
         float bg_pan_blur = 1.0f / (1.0f + 0.006f * wf->pan_speed_px_s);
 
-        uint32_t luma_sum = 0;
-        for (int zy = 0; zy < AFSIM_ZONES_Y; zy++) {
-            float zy1 = (float)zy / (float)AFSIM_ZONES_Y;
-            float zy2 = (float)(zy + 1) / (float)AFSIM_ZONES_Y;
-            for (int zx = 0; zx < AFSIM_ZONES_X; zx++) {
-                float zx1 = (float)zx / (float)AFSIM_ZONES_X;
-                float zx2 = (float)(zx + 1) / (float)AFSIM_ZONES_X;
-
-                float w_occ = wf->occ_active ? box_zone_overlap(zx1, zy1, zx2, zy2,
-                    wf->occ_x_norm - 0.5f * wf->occ_w_norm, wf->occ_y_norm - 0.5f * wf->occ_h_norm,
-                    wf->occ_x_norm + 0.5f * wf->occ_w_norm, wf->occ_y_norm + 0.5f * wf->occ_h_norm) : 0.0f;
-                float rem = 1.0f - w_occ;
-                float w_sub = rem * box_zone_overlap(zx1, zy1, zx2, zy2, sx1, sy1, sx2, sy2);
-                rem -= w_sub;
-                float w_dist = (wf->dist_active && rem > 0.0f) ? rem * box_zone_overlap(zx1, zy1, zx2, zy2,
-                    wf->dist_x_norm - 0.5f * wf->dist_w_norm, wf->dist_y_norm - 0.5f * wf->dist_h_norm,
-                    wf->dist_x_norm + 0.5f * wf->dist_w_norm, wf->dist_y_norm + 0.5f * wf->dist_h_norm) : 0.0f;
-                float w_bg = 1.0f - w_occ - w_sub - w_dist;
-                if (w_bg < 0.0f) w_bg = 0.0f;
-
-                float hf = (w_occ * hf_occ + w_sub * hf_sub * motion_blur + w_dist * hf_dist + w_bg * hf_bg * bg_pan_blur) * flick;
-                float lf = (w_occ * lf_occ + w_sub * lf_sub + w_dist * lf_dist + w_bg * lf_bg) * flick;
-
-                /* Shot + read noise */
-                hf += (noise_std + 0.012f * hf) * afsim_rng_gauss(&s->rng);
-                lf += (0.75f * noise_std + 0.008f * lf) * afsim_rng_gauss(&s->rng);
-                hf = clampf(hf, 10.0f, 65000.0f);
-                lf = clampf(lf, 10.0f, 65000.0f);
-
-                int idx = zy * AFSIM_ZONES_X + zx;
-                obs->zones[idx].hf = (uint16_t)lroundf(hf);
-                obs->zones[idx].lf = (uint16_t)lroundf(lf);
-                obs->zones[idx].sharpness = (uint16_t)clampf((hf * 1000.0f) / (lf + 200.0f), 0.0f, 65000.0f);
-                uint16_t lm = (uint16_t)clampf((115.0f + 20.0f * w_sub - 25.0f * w_occ) * flick, 8.0f, 250.0f);
-                obs->zones[idx].mean_luma = lm;
-                luma_sum += lm;
+        if (s->hw_strict) {
+            /* REAL DC-S5 0x08B26450 LAYOUT:
+             *   z = 0..5: 6 live 3x2 sub-windows tiled INSIDE the active AF ROI box!
+             *   When CDNN is valid, ROI tracks the lagged CDNN box; when CDNN is absent/blinks,
+             *   the user/camera 1-Area/Tracking-AF box stays aimed around the subject region
+             *   (with +/-0.12 width so busy BG corners & occluders still intrude realistically!).
+             *   z = 6..48: FROZEN static stale memory (NO free 7x7 corners or full-frame sweep!).
+             *   mean_luma: constant 128 (unverified per-zone luma removed).
+             *   + real +/-5.5% wobble-coupled contrast noise matching live AFNT v4 traces! */
+            float roi_cx = clampf(wf->subject_x_norm, 0.10f, 0.90f);
+            float roi_cy = clampf(wf->subject_y_norm, 0.12f, 0.88f);
+            float roi_hw = 0.12f, roi_hh = 0.12f;
+            if (obs->cdnn.valid) {
+                roi_cx = 0.5f * (float)(obs->cdnn.x1 + obs->cdnn.x2) / (float)AFSIM_CDNN_W;
+                roi_cy = 0.5f * (float)(obs->cdnn.y1 + obs->cdnn.y2) / (float)AFSIM_CDNN_H;
+                roi_hw = clampf(0.45f * (float)(obs->cdnn.x2 - obs->cdnn.x1) / (float)AFSIM_CDNN_W, 0.06f, 0.22f);
+                roi_hh = clampf(0.45f * (float)(obs->cdnn.y2 - obs->cdnn.y1) / (float)AFSIM_CDNN_H, 0.06f, 0.22f);
             }
+            float rx1 = clampf(roi_cx - roi_hw, 0.0f, 0.90f);
+            float rx2 = clampf(roi_cx + roi_hw, rx1 + 0.08f, 1.0f);
+            float ry1 = clampf(roi_cy - roi_hh, 0.0f, 0.90f);
+            float ry2 = clampf(roi_cy + roi_hh, ry1 + 0.08f, 1.0f);
+
+            if (!s->frozen_inited) {
+                for (int i = 0; i < AFSIM_NUM_ZONES; i++) {
+                    s->frozen_zones[i].hf = (uint16_t)(120 + (i * 19) % 450);
+                    s->frozen_zones[i].lf = (uint16_t)(150 + (i * 23) % 500);
+                    s->frozen_zones[i].sharpness = 500;
+                    s->frozen_zones[i].mean_luma = 128;
+                }
+                s->frozen_inited = 1;
+            }
+            for (int i = 6; i < AFSIM_NUM_ZONES; i++) {
+                obs->zones[i] = s->frozen_zones[i];
+            }
+            float wob_jit = (motor->wobble_active ? 0.055f : 0.025f);
+            for (int r = 0; r < 2; r++) {
+                for (int col = 0; col < 3; col++) {
+                    int idx = r * 3 + col;
+                    float zx1 = rx1 + (rx2 - rx1) * ((float)col / 3.0f);
+                    float zx2 = rx1 + (rx2 - rx1) * ((float)(col + 1) / 3.0f);
+                    float zy1 = ry1 + (ry2 - ry1) * ((float)r / 2.0f);
+                    float zy2 = ry1 + (ry2 - ry1) * ((float)(r + 1) / 2.0f);
+
+                    float w_occ = wf->occ_active ? box_zone_overlap(zx1, zy1, zx2, zy2,
+                        wf->occ_x_norm - 0.5f * wf->occ_w_norm, wf->occ_y_norm - 0.5f * wf->occ_h_norm,
+                        wf->occ_x_norm + 0.5f * wf->occ_w_norm, wf->occ_y_norm + 0.5f * wf->occ_h_norm) : 0.0f;
+                    float rem = 1.0f - w_occ;
+                    float w_sub = rem * box_zone_overlap(zx1, zy1, zx2, zy2, sx1, sy1, sx2, sy2);
+                    rem -= w_sub;
+                    float w_dist = (wf->dist_active && rem > 0.0f) ? rem * box_zone_overlap(zx1, zy1, zx2, zy2,
+                        wf->dist_x_norm - 0.5f * wf->dist_w_norm, wf->dist_y_norm - 0.5f * wf->dist_h_norm,
+                        wf->dist_x_norm + 0.5f * wf->dist_w_norm, wf->dist_y_norm + 0.5f * wf->dist_h_norm) : 0.0f;
+                    float w_bg = 1.0f - w_occ - w_sub - w_dist;
+                    if (w_bg < 0.0f) w_bg = 0.0f;
+
+                    float hf = (w_occ * hf_occ + w_sub * hf_sub * motion_blur + w_dist * hf_dist + w_bg * hf_bg * bg_pan_blur) * flick;
+                    float lf = (w_occ * lf_occ + w_sub * lf_sub + w_dist * lf_dist + w_bg * lf_bg) * flick;
+                    hf += (noise_std + wob_jit * hf) * afsim_rng_gauss(&s->rng);
+                    lf += (0.75f * noise_std + 0.7f * wob_jit * lf) * afsim_rng_gauss(&s->rng);
+                    hf = clampf(hf, 10.0f, 65000.0f);
+                    lf = clampf(lf, 10.0f, 65000.0f);
+
+                    obs->zones[idx].hf = (uint16_t)lroundf(hf);
+                    obs->zones[idx].lf = (uint16_t)lroundf(lf);
+                    obs->zones[idx].sharpness = (uint16_t)clampf((hf * 1000.0f) / (lf + 200.0f), 0.0f, 65000.0f);
+                    obs->zones[idx].mean_luma = 128;
+                }
+            }
+            obs->active_zone = 0;
+            obs->active_zone_cnt = 6;
+            obs->global_luma = 128;
+            obs->y_plane = NULL;
+        } else {
+            uint32_t luma_sum = 0;
+            for (int zy = 0; zy < AFSIM_ZONES_Y; zy++) {
+                float zy1 = (float)zy / (float)AFSIM_ZONES_Y;
+                float zy2 = (float)(zy + 1) / (float)AFSIM_ZONES_Y;
+                for (int zx = 0; zx < AFSIM_ZONES_X; zx++) {
+                    float zx1 = (float)zx / (float)AFSIM_ZONES_X;
+                    float zx2 = (float)(zx + 1) / (float)AFSIM_ZONES_X;
+
+                    float w_occ = wf->occ_active ? box_zone_overlap(zx1, zy1, zx2, zy2,
+                        wf->occ_x_norm - 0.5f * wf->occ_w_norm, wf->occ_y_norm - 0.5f * wf->occ_h_norm,
+                        wf->occ_x_norm + 0.5f * wf->occ_w_norm, wf->occ_y_norm + 0.5f * wf->occ_h_norm) : 0.0f;
+                    float rem = 1.0f - w_occ;
+                    float w_sub = rem * box_zone_overlap(zx1, zy1, zx2, zy2, sx1, sy1, sx2, sy2);
+                    rem -= w_sub;
+                    float w_dist = (wf->dist_active && rem > 0.0f) ? rem * box_zone_overlap(zx1, zy1, zx2, zy2,
+                        wf->dist_x_norm - 0.5f * wf->dist_w_norm, wf->dist_y_norm - 0.5f * wf->dist_h_norm,
+                        wf->dist_x_norm + 0.5f * wf->dist_w_norm, wf->dist_y_norm + 0.5f * wf->dist_h_norm) : 0.0f;
+                    float w_bg = 1.0f - w_occ - w_sub - w_dist;
+                    if (w_bg < 0.0f) w_bg = 0.0f;
+
+                    float hf = (w_occ * hf_occ + w_sub * hf_sub * motion_blur + w_dist * hf_dist + w_bg * hf_bg * bg_pan_blur) * flick;
+                    float lf = (w_occ * lf_occ + w_sub * lf_sub + w_dist * lf_dist + w_bg * lf_bg) * flick;
+
+                    /* Shot + read noise */
+                    hf += (noise_std + 0.012f * hf) * afsim_rng_gauss(&s->rng);
+                    lf += (0.75f * noise_std + 0.008f * lf) * afsim_rng_gauss(&s->rng);
+                    hf = clampf(hf, 10.0f, 65000.0f);
+                    lf = clampf(lf, 10.0f, 65000.0f);
+
+                    int idx = zy * AFSIM_ZONES_X + zx;
+                    obs->zones[idx].hf = (uint16_t)lroundf(hf);
+                    obs->zones[idx].lf = (uint16_t)lroundf(lf);
+                    obs->zones[idx].sharpness = (uint16_t)clampf((hf * 1000.0f) / (lf + 200.0f), 0.0f, 65000.0f);
+                    uint16_t lm = (uint16_t)clampf((115.0f + 20.0f * w_sub - 25.0f * w_occ) * flick, 8.0f, 250.0f);
+                    obs->zones[idx].mean_luma = lm;
+                    luma_sum += lm;
+                }
+            }
+            obs->global_luma = (uint16_t)(luma_sum / AFSIM_NUM_ZONES);
+            obs->y_plane = NULL;
         }
-        obs->global_luma = (uint16_t)(luma_sum / AFSIM_NUM_ZONES);
-        obs->y_plane = NULL;
     }
 
-    /* Realistic zero-cheat DFD estimator */
-    estimate_realistic_dfd(s, lens, obs, obs->encoder_pos,
-                           &obs->dfd_valid, &obs->dfd_conf,
+    /* Realistic zero-cheat DFD estimator (uses lagged exposure encoder in hw_strict!) */
+    int32_t exp_enc = s->hw_strict
+        ? (int32_t)llround(0.65 * motor->pos_hist[0] + 0.35 * motor->pos_hist[1])
+        : obs->encoder_pos;
+    estimate_realistic_dfd(s, lens, obs, exp_enc,
+                           &obs->dfd_valid, &obs->dfd_fresh, &obs->dfd_conf,
                            &obs->dfd_delta_est, &obs->dfd_tgt_pos);
 
     /* Save frame history for next frame's 2-frame DFD */
@@ -426,6 +529,7 @@ void afsim_sensor_observe(S5SensorPlant *s,
             s->prev_lf[i] = (float)obs->zones[i].lf;
         }
         s->prev_enc = obs->encoder_pos;
+        s->prev_exp_enc = exp_enc;
         s->has_prev = 1;
     }
 }

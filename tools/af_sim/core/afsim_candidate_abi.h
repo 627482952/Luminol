@@ -126,7 +126,8 @@ typedef struct {
     uint32_t motor_vmax_sps;  /* advertised motor max speed (steps/s) */
     int8_t   video_spd_idx;   /* -5..+5 (0 = default) */
     uint8_t  motor_moving;    /* 1 if lens currently slewing */
-    uint16_t reserved_lens;
+    uint8_t  dfd_fresh;       /* 1 ONLY on frame DFD actually updated after |ds|>=16; 0 when stale-latched! */
+    uint8_t  hw_strict;       /* 1 = real DC-S5 HW fidelity (z=0..5 live sub-windows, 1.5f opt lag, stale DFD) */
 
     /* 49-zone hardware contrast array (0x08B26450) */
     S5ZoneStat zones[AFSIM_NUM_ZONES];

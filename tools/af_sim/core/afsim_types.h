@@ -67,7 +67,8 @@ typedef struct {
     /* Derived ground truth in lens coordinates (computed by plant) */
     float    true_diopter;        /* 1 / subject_z_m */
     int32_t  true_target_pos;     /* exact focus encoder pos for subject_z_m */
-    float    lens_diopter;        /* current true optical focus diopter */
+    float    lens_diopter;        /* current true optical focus diopter (for GT scoring) */
+    float    obs_lens_diopter;    /* lagged exposure-window focus diopter (for ISP contrast in hw_strict!) */
     float    coc_mm;              /* signed CoC on sensor (mm); + = subject closer than focus */
     float    err_dof;             /* signed defocus in DoF multiples (coc_mm / 0.030) */
     uint8_t  is_step_event;       /* 1 on frame of abrupt target jump / sudden entry */
@@ -185,6 +186,9 @@ float   afsim_dof_steps_at(const S5LensProfile *lens, float focus_diopter);
 typedef struct {
     double   pos;
     double   vel;
+    double   pos_frame_avg;   /* mean lens position during this frame's exposure */
+    double   pos_hist[4];     /* ring of recent frame-average positions for 1.5f optical lag */
+    uint32_t pos_hist_n;
     double   backlash_state;
     int8_t   last_dir;
     double   wobble_center;
@@ -210,11 +214,21 @@ void afsim_motor_step_frame(S5MotorPlant *m, const S5LensProfile *lens, float dt
 /* ---- Optical / DFD / CDNN sensor plant (afsim_optics.c & afsim_scene2d.c) ---- */
 typedef struct {
     S5OpticsMode mode;
+    int      hw_strict;       /* 1 = real DC-S5 hardware fidelity (z=0..5 live, 1.5f opt lag, stale DFD) */
     uint32_t rng;
     float    prev_hf[AFSIM_NUM_ZONES];
     float    prev_lf[AFSIM_NUM_ZONES];
     int32_t  prev_enc;
+    int32_t  prev_exp_enc;    /* previous exposure-window lens position for realistic 2-frame DFD */
     int      has_prev;
+
+    /* Stale-latched DFD state matching real DC-S5 0x08B25CAC+0x708 / 0x08B26450+0x220 */
+    int32_t  dfd_latched_tgt;
+    uint8_t  dfd_latched_conf;
+    uint8_t  dfd_latched_valid;
+    uint32_t dfd_seq;
+    S5ZoneStat frozen_zones[AFSIM_NUM_ZONES];
+    int      frozen_inited;
 
     S5CdnnBox cdnn_pending;
     S5CdnnBox cdnn_latched;
@@ -312,6 +326,7 @@ void afsim_run_episode(S5Controller *ctrl,
                        const S5LensProfile *lens,
                        const S5ScenarioSpec *sc,
                        S5OpticsMode opt_mode,
+                       int hw_strict,
                        const char *suite_tag,
                        uint32_t seed_offset,
                        S5EpisodeMetrics *out_metrics,

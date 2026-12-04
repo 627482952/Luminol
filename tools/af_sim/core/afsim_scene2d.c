@@ -65,11 +65,12 @@ static void bake_natural_textures(S5SensorPlant *s, uint32_t seed) {
     uint32_t s_sub = afsim_rng_u32(&rng);
     uint32_t s_occ = afsim_rng_u32(&rng);
 
-    /* 5-octave 1/f pink noise (natural image power spectrum) */
-    static const float amps[5]   = { 38.0f, 24.0f, 16.0f, 11.0f, 7.5f };
-    static const float scales[5] = { 1.0f/48.0f, 1.0f/24.0f, 1.0f/12.0f, 1.0f/6.0f, 1.0f/3.0f };
-    static const int   p_x[5]    = { 9, 17, 34, 68, 136 };
-    static const int   p_y[5]    = { 6, 12, 23, 45, 90 };
+    /* 6-octave 1/f natural image texture with realistic micro-edge contrast (hair, fabric, eyes)
+     * so 406x270 AF FIR bands match real DC-S5 0x08B26450 20:1 sharp-to-blur contrast ratio! */
+    static const float amps[6]   = { 44.0f, 36.0f, 30.0f, 26.0f, 24.0f, 22.0f };
+    static const float scales[6] = { 1.0f/48.0f, 1.0f/24.0f, 1.0f/12.0f, 1.0f/6.0f, 1.0f/3.0f, 1.0f/1.6f };
+    static const int   p_x[6]    = { 9, 17, 34, 68, 136, 272 };
+    static const int   p_y[6]    = { 6, 12, 23, 45, 90, 180 };
 
     for (int y = 0; y < H; y++) {
         float ny = ((float)y / (float)H) - 0.5f;
@@ -77,7 +78,7 @@ static void bake_natural_textures(S5SensorPlant *s, uint32_t seed) {
             float nx = ((float)x / (float)W) - 0.5f;
             float grad = s->light_grad_x * nx + s->light_grad_y * ny;
             float v_bg = 0.0f, v_sub = 0.0f, v_occ = 0.0f;
-            for (int o = 0; o < 5; o++) {
+            for (int o = 0; o < 6; o++) {
                 float sx = (float)x * scales[o];
                 float sy = (float)y * scales[o];
                 v_bg  += amps[o] * smooth_value_noise(sx, sy, p_x[o], p_y[o], s_bg + (uint32_t)o * 97u);
@@ -166,12 +167,64 @@ static void box_blur_v(const float *src, float *dst, int W, int H, int r) {
     }
 }
 
-static int dof_to_px_radius(const S5LensProfile *lens, float e_dof) {
+static float dof_to_px_radius_f(const S5LensProfile *lens, float e_dof) {
     float sgn = (e_dof >= 0.0f) ? 1.0f : -1.0f;
-    float r_f = fabsf(e_dof) * 0.48f * clampf(1.0f + 0.65f * lens->sa_asymmetry * sgn, 0.55f, 1.45f);
-    int r = (int)lroundf(r_f);
+    float r_f = fabsf(e_dof) * 0.65f * clampf(1.0f + 0.65f * lens->sa_asymmetry * sgn, 0.55f, 1.45f);
+    if (r_f > 24.0f) r_f = 24.0f;
+    return r_f;
+}
+
+static int dof_to_px_radius(const S5LensProfile *lens, float e_dof) {
+    int r = (int)lroundf(dof_to_px_radius_f(lens, e_dof));
     if (r > 24) r = 24;
     return r;
+}
+
+static void blur_rect_inplace(float *img, float *tmp, int W, int H,
+                              int x1, int y1, int x2, int y2, int r);
+
+/* Continuous fractional-radius blur (eliminates integer-rounding deadzone for |e_dof| < 1 DoF!) */
+static void blur_rect_fractional(float *img, float *tmp, int W, int H,
+                                 int x1, int y1, int x2, int y2, float r_f) {
+    if (r_f <= 0.02f) return;
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x2 > W) x2 = W;
+    if (y2 > H) y2 = H;
+    if (x2 <= x1 + 2 || y2 <= y1 + 2) return;
+    int r_i = (int)floorf(r_f);
+    float frac = r_f - (float)r_i;
+    if (r_i > 0) {
+        int r1 = (r_i + 1) / 2;
+        int r2 = r_i - r1;
+        if (r1 > 0) blur_rect_inplace(img, tmp, W, H, x1, y1, x2, y2, r1);
+        if (r2 > 0) blur_rect_inplace(img, tmp, W, H, x1, y1, x2, y2, r2);
+    }
+    if (frac > 0.02f) {
+        float a = clampf(frac, 0.0f, 1.0f);
+        for (int y = y1; y < y2; y++) {
+            const float *row = img + y * W;
+            float *out = tmp + y * W;
+            for (int x = x1; x < x2; x++) {
+                float xm = row[x > x1 ? x - 1 : x];
+                float xp = row[x + 1 < x2 ? x + 1 : x];
+                float avg = 0.25f * xm + 0.50f * row[x] + 0.25f * xp;
+                out[x] = row[x] * (1.0f - a) + avg * a;
+            }
+        }
+        for (int y = y1; y < y2; y++) {
+            int ym = y > y1 ? y - 1 : y;
+            int yp = y + 1 < y2 ? y + 1 : y;
+            const float *rm = tmp + ym * W;
+            const float *r0 = tmp + y * W;
+            const float *rp = tmp + yp * W;
+            float *out = img + y * W;
+            for (int x = x1; x < x2; x++) {
+                float avg = 0.25f * rm[x] + 0.50f * r0[x] + 0.25f * rp[x];
+                out[x] = r0[x] * (1.0f - a) + avg * a;
+            }
+        }
+    }
 }
 
 static void blur_rect_inplace(float *img, float *tmp, int W, int H,
@@ -268,7 +321,7 @@ static void paint_natural_subject(float *img, const float *tex_sub, float base_l
             if (in_head) {
                 /* Natural 3D Lambertian spherical shading on head + subtle facial features */
                 float shade = clampf(1.05f - 0.35f * d2_head - 0.18f * dx_h, 0.55f, 1.20f);
-                base_v = (base_luma + 14.0f) * shade + (trow[tx] - base_luma) * (0.45f * tex_scale);
+                base_v = (base_luma + 14.0f) * shade + (trow[tx] - base_luma) * (0.80f * tex_scale);
                 float eye_y = dy_h + 0.10f;
                 float eye_l = dx_h + 0.34f;
                 float eye_r = dx_h - 0.34f;
@@ -296,7 +349,9 @@ void afsim_scene2d_render_and_measure(S5SensorPlant *s,
     float *tmp = s->work_tmp;
 
     /* 1. Render background with global camera pan/tilt scrolling & background CoC blur */
-    float e_bg = afsim_signed_err_dof(lens, 1.0f / (wf->bg_z_m > 0.2f ? wf->bg_z_m : 0.2f), wf->lens_diopter);
+    float obs_diop = s->hw_strict ? wf->obs_lens_diopter : wf->lens_diopter;
+    float obs_err_sub = afsim_signed_err_dof(lens, wf->true_diopter, obs_diop);
+    float e_bg = afsim_signed_err_dof(lens, 1.0f / (wf->bg_z_m > 0.2f ? wf->bg_z_m : 0.2f), obs_diop);
     int r_bg = dof_to_px_radius(lens, e_bg);
     int pan_ix = (int)lroundf(wf->pan_x_px);
     int pan_iy = (int)lroundf(wf->pan_y_px);
@@ -321,12 +376,12 @@ void afsim_scene2d_render_and_measure(S5SensorPlant *s,
         int dx2 = (int)((wf->dist_x_norm + 0.5f * wf->dist_w_norm) * W);
         int dy2 = (int)((wf->dist_y_norm + 0.5f * wf->dist_h_norm) * H);
         paint_natural_subject(img, s->tex_occ, 95.0f, W, H, dx1, dy1, dx2, dy2, wf->dist_tex, 0.22f, dx1, dy1);
-        float e_d = afsim_signed_err_dof(lens, 1.0f / (wf->dist_z_m > 0.2f ? wf->dist_z_m : 0.2f), wf->lens_diopter);
+        float e_d = afsim_signed_err_dof(lens, 1.0f / (wf->dist_z_m > 0.2f ? wf->dist_z_m : 0.2f), obs_diop);
         blur_rect_inplace(img, tmp, W, H, dx1 - 4, dy1 - 4, dx2 + 4, dy2 + 4, dof_to_px_radius(lens, e_d));
     }
 
     /* 3. Composite primary subject at projected size (with lens breathing!) */
-    float f_eff = afsim_effective_focal_mm(lens, wf->lens_diopter);
+    float f_eff = afsim_effective_focal_mm(lens, obs_diop);
     float z = wf->subject_z_m > 0.15f ? wf->subject_z_m : 0.15f;
     float sw_n = clampf((wf->subject_w_m * f_eff) / (z * 36.0f), 0.03f, 1.2f);
     float sh_n = clampf((wf->subject_h_m * f_eff) / (z * 24.0f), 0.04f, 1.2f);
@@ -336,12 +391,10 @@ void afsim_scene2d_render_and_measure(S5SensorPlant *s,
     int sy2 = (int)((wf->subject_y_norm + 0.5f * sh_n) * H);
     paint_natural_subject(img, s->tex_sub, s->sub_luma_bias, W, H, sx1, sy1, sx2, sy2,
                           wf->subject_tex, wf->subject_face_frac, sx1, sy1);
-    int r_sub = dof_to_px_radius(lens, wf->err_dof);
-    if (r_sub > 0) {
-        int r1 = (r_sub + 1) / 2;
-        int r2 = r_sub - r1;
-        blur_rect_inplace(img, tmp, W, H, sx1 - r_sub, sy1 - r_sub, sx2 + r_sub, sy2 + r_sub, r1);
-        if (r2 > 0) blur_rect_inplace(img, tmp, W, H, sx1 - r_sub, sy1 - r_sub, sx2 + r_sub, sy2 + r_sub, r2);
+    float r_sub_f = dof_to_px_radius_f(lens, obs_err_sub);
+    int pad_sub = (int)ceilf(r_sub_f) + 2;
+    if (r_sub_f > 0.02f) {
+        blur_rect_fractional(img, tmp, W, H, sx1 - pad_sub, sy1 - pad_sub, sx2 + pad_sub, sy2 + pad_sub, r_sub_f);
     }
 
     /* 4. Composite foreground occluder (feathered edges) */
@@ -359,7 +412,7 @@ void afsim_scene2d_render_and_measure(S5SensorPlant *s,
                 img[y * W + x] = img[y * W + x] * (1.0f - ex) + v * ex;
             }
         }
-        float e_o = afsim_signed_err_dof(lens, 1.0f / (wf->occ_z_m > 0.15f ? wf->occ_z_m : 0.15f), wf->lens_diopter);
+        float e_o = afsim_signed_err_dof(lens, 1.0f / (wf->occ_z_m > 0.15f ? wf->occ_z_m : 0.15f), obs_diop);
         blur_rect_inplace(img, tmp, W, H, ox1 - 6, oy1 - 6, ox2 + 6, oy2 + 6, dof_to_px_radius(lens, e_o));
     }
 
@@ -387,37 +440,106 @@ void afsim_scene2d_render_and_measure(S5SensorPlant *s,
     obs->y_seq = s->y_seq;
     obs->global_luma = (uint16_t)(luma_total / (uint64_t)(W * H));
 
-    /* 6. Hardware-matched 49-zone HF & LF bandpass FIR measured DIRECTLY from rendered pixels */
-    const int zw = W / AFSIM_ZONES_X;
-    const int zh = H / AFSIM_ZONES_Y;
-    for (int zy = 0; zy < AFSIM_ZONES_Y; zy++) {
-        int y0 = zy * zh + 2;
-        int y1 = (zy + 1) * zh - 2;
-        for (int zx = 0; zx < AFSIM_ZONES_X; zx++) {
-            int x0 = zx * zw + 4;
-            int x1 = (zx + 1) * zw - 4;
-            uint64_t hf_acc = 0, lf_acc = 0, lm_acc = 0;
-            uint32_t cnt = 0;
-            for (int y = y0; y < y1; y += 2) {
-                const uint8_t *r = s->y_buf + y * AFSIM_Y_STRIDE;
-                for (int x = x0; x < x1; x++) {
-                    int g_hf = abs(2 * (int)r[x] - (int)r[x - 1] - (int)r[x + 1]);
-                    int g_lf = abs(((int)r[x] + (int)r[x + 1]) * 2
-                                 - ((int)r[x - 2] + (int)r[x - 1] + (int)r[x + 2] + (int)r[x + 3]));
-                    hf_acc += (uint64_t)g_hf;
-                    lf_acc += (uint64_t)g_lf;
-                    lm_acc += (uint64_t)r[x];
-                    cnt++;
-                }
+    /* 6. Hardware-matched HF & LF bandpass FIR with Venus Engine noise coring measured DIRECTLY from pixels */
+    int core_hf = (int)lroundf(px_noise * 4.2f) + 4;
+    int core_lf = (int)lroundf(px_noise * 5.0f) + 5;
+    if (s->hw_strict) {
+        float roi_cx = clampf(wf->subject_x_norm, 0.10f, 0.90f);
+        float roi_cy = clampf(wf->subject_y_norm, 0.12f, 0.88f);
+        float roi_hw = 0.12f, roi_hh = 0.12f;
+        if (obs->cdnn.valid) {
+            roi_cx = 0.5f * (float)(obs->cdnn.x1 + obs->cdnn.x2) / (float)AFSIM_CDNN_W;
+            roi_cy = 0.5f * (float)(obs->cdnn.y1 + obs->cdnn.y2) / (float)AFSIM_CDNN_H;
+            roi_hw = clampf(0.45f * (float)(obs->cdnn.x2 - obs->cdnn.x1) / (float)AFSIM_CDNN_W, 0.06f, 0.22f);
+            roi_hh = clampf(0.45f * (float)(obs->cdnn.y2 - obs->cdnn.y1) / (float)AFSIM_CDNN_H, 0.06f, 0.22f);
+        }
+        float rx1 = clampf(roi_cx - roi_hw, 0.0f, 0.90f);
+        float rx2 = clampf(roi_cx + roi_hw, rx1 + 0.08f, 1.0f);
+        float ry1 = clampf(roi_cy - roi_hh, 0.0f, 0.90f);
+        float ry2 = clampf(roi_cy + roi_hh, ry1 + 0.08f, 1.0f);
+
+        if (!s->frozen_inited) {
+            for (int i = 0; i < AFSIM_NUM_ZONES; i++) {
+                s->frozen_zones[i].hf = (uint16_t)(120 + (i * 19) % 450);
+                s->frozen_zones[i].lf = (uint16_t)(150 + (i * 23) % 500);
+                s->frozen_zones[i].sharpness = 500;
+                s->frozen_zones[i].mean_luma = 128;
             }
-            if (cnt == 0) cnt = 1;
-            float hf_val = clampf(((float)hf_acc / (float)cnt) * 420.0f, 10.0f, 65000.0f);
-            float lf_val = clampf(((float)lf_acc / (float)cnt) * 145.0f, 10.0f, 65000.0f);
-            int idx = zy * AFSIM_ZONES_X + zx;
-            obs->zones[idx].hf = (uint16_t)lroundf(hf_val);
-            obs->zones[idx].lf = (uint16_t)lroundf(lf_val);
-            obs->zones[idx].sharpness = (uint16_t)clampf((hf_val * 1000.0f) / (lf_val + 200.0f), 0.0f, 65000.0f);
-            obs->zones[idx].mean_luma = (uint16_t)(lm_acc / cnt);
+            s->frozen_inited = 1;
+        }
+        for (int i = 6; i < AFSIM_NUM_ZONES; i++) {
+            obs->zones[i] = s->frozen_zones[i];
+        }
+        for (int r = 0; r < 2; r++) {
+            for (int col = 0; col < 3; col++) {
+                int idx = r * 3 + col;
+                float zx1 = rx1 + (rx2 - rx1) * ((float)col / 3.0f);
+                float zx2 = rx1 + (rx2 - rx1) * ((float)(col + 1) / 3.0f);
+                float zy1 = ry1 + (ry2 - ry1) * ((float)r / 2.0f);
+                float zy2 = ry1 + (ry2 - ry1) * ((float)(r + 1) / 2.0f);
+                int x0 = (int)(zx1 * W); if (x0 < 4) x0 = 4;
+                int x1 = (int)(zx2 * W); if (x1 > W - 4) x1 = W - 4;
+                int y0 = (int)(zy1 * H); if (y0 < 2) y0 = 2;
+                int y1 = (int)(zy2 * H); if (y1 > H - 2) y1 = H - 2;
+                if (x1 <= x0) x1 = x0 + 1;
+                if (y1 <= y0) y1 = y0 + 1;
+                uint64_t hf_acc = 0, lf_acc = 0;
+                uint32_t cnt = 0;
+                for (int y = y0; y < y1; y++) {
+                    const uint8_t *row = s->y_buf + y * AFSIM_Y_STRIDE;
+                    for (int x = x0; x < x1; x++) {
+                        int g_hf = abs(((int)row[x] + (int)row[x + 1]) - ((int)row[x - 1] + (int)row[x + 2])) - core_hf;
+                        int g_lf = abs(((int)row[x] + (int)row[x + 1]) * 2
+                                     - ((int)row[x - 2] + (int)row[x - 1] + (int)row[x + 2] + (int)row[x + 3])) - core_lf;
+                        if (g_hf > 0) hf_acc += (uint64_t)g_hf;
+                        if (g_lf > 0) lf_acc += (uint64_t)g_lf;
+                        cnt++;
+                    }
+                }
+                if (cnt == 0) cnt = 1;
+                float hf_val = clampf(((float)hf_acc / (float)cnt) * 950.0f + 180.0f, 10.0f, 65000.0f);
+                float lf_val = clampf(((float)lf_acc / (float)cnt) * 340.0f + 240.0f, 10.0f, 65000.0f);
+                obs->zones[idx].hf = (uint16_t)lroundf(hf_val);
+                obs->zones[idx].lf = (uint16_t)lroundf(lf_val);
+                obs->zones[idx].sharpness = (uint16_t)clampf((hf_val * 1000.0f) / (lf_val + 200.0f), 0.0f, 65000.0f);
+                obs->zones[idx].mean_luma = 128;
+            }
+        }
+        obs->active_zone = 0;
+        obs->active_zone_cnt = 6;
+        obs->global_luma = 128;
+    } else {
+        const int zw = W / AFSIM_ZONES_X;
+        const int zh = H / AFSIM_ZONES_Y;
+        for (int zy = 0; zy < AFSIM_ZONES_Y; zy++) {
+            int y0 = zy * zh + 2;
+            int y1 = (zy + 1) * zh - 2;
+            for (int zx = 0; zx < AFSIM_ZONES_X; zx++) {
+                int x0 = zx * zw + 4;
+                int x1 = (zx + 1) * zw - 4;
+                uint64_t hf_acc = 0, lf_acc = 0, lm_acc = 0;
+                uint32_t cnt = 0;
+                for (int y = y0; y < y1; y += 2) {
+                    const uint8_t *r = s->y_buf + y * AFSIM_Y_STRIDE;
+                    for (int x = x0; x < x1; x++) {
+                        int g_hf = abs(((int)r[x] + (int)r[x + 1]) - ((int)r[x - 1] + (int)r[x + 2])) - core_hf;
+                        int g_lf = abs(((int)r[x] + (int)r[x + 1]) * 2
+                                     - ((int)r[x - 2] + (int)r[x - 1] + (int)r[x + 2] + (int)r[x + 3])) - core_lf;
+                        if (g_hf > 0) hf_acc += (uint64_t)g_hf;
+                        if (g_lf > 0) lf_acc += (uint64_t)g_lf;
+                        lm_acc += (uint64_t)r[x];
+                        cnt++;
+                    }
+                }
+                if (cnt == 0) cnt = 1;
+                float hf_val = clampf(((float)hf_acc / (float)cnt) * 950.0f + 180.0f, 10.0f, 65000.0f);
+                float lf_val = clampf(((float)lf_acc / (float)cnt) * 340.0f + 240.0f, 10.0f, 65000.0f);
+                int idx = zy * AFSIM_ZONES_X + zx;
+                obs->zones[idx].hf = (uint16_t)lroundf(hf_val);
+                obs->zones[idx].lf = (uint16_t)lroundf(lf_val);
+                obs->zones[idx].sharpness = (uint16_t)clampf((hf_val * 1000.0f) / (lf_val + 200.0f), 0.0f, 65000.0f);
+                obs->zones[idx].mean_luma = (uint16_t)(lm_acc / cnt);
+            }
         }
     }
 }
