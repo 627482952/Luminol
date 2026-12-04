@@ -1,942 +1,905 @@
-/*
- * afnx_core.h — Arch-S (v10): Single-Source Zero-FPU Smith-Predictor & Peak-Memory AF-C Core
+/* afnx_core.h — Single-Source-of-Truth Zero-FPU Arch-H AF-C Control Core (v11)
  *
- * Algorithmic replacement for the heuristic-patched v6..v9 gain-multiplier controller:
- *   1. Hardware-True Active-Zone Pooling (0x08B26450): z=0..1 primary, ignores inactive
- *      zeroed zones (z=3..5==0 -> 0% false bg_guard, full SNR!).
- *   2. 3-Frame Smith Predictor (`s_commit = enc_pos + in_flight_steps`) + Exposure Alignment
- *      (`s_exp` @ 1.5f lag): explicitly accounts for real DC-S5 2-3f bus+motor latency so
- *      the controller stops adding push BEFORE crossing the focus summit — ZERO overshoot!
- *   3. Optical Peak Memory (`pk_s, pk_c, pk_bracketed`): remembers bracketed 3-point
- *      parabolic summit in `s_exp` space across recent frames.
- *   4. HARD NON-DEGRADATION INVARIANTS (guarantee we can NEVER feel slower than stock!):
- *      - In S2 (0x1E): ZERO `< 1.0x` shift braking and ZERO `wamp` attenuation during active
- *        shifts! Near/past peak -> pure 1.0x stock pass-through so stock locks M2->M4 instantly!
- *      - In S3 (0x1D): `out_spd >= raw_spd` ALWAYS! Fast DoF-paced blind sprint -> coast at
- *        `>= raw_spd` on mountain skirt -> high-speed `>= max(raw_spd, 28k)` parabolic PK! snap!
- *   5. 100% Dimensionless Cross-Lens Scaling (`dof_st` calibrated online from stock `raw_amp`).
+ * Cooperative DFD-Kalman Velocity Predictor + Lag-Compensated Parabolic-ESC Controller
+ *
+ * Strict constraints:
+ *   - 100% Zero-FPU (integer-only C11, NO float/double, NO libc, NO heap)
+ *   - Compact stack (< 384 B worst-case, well below S5 1024 B RTOS limit)
+ *   - Lens-agnostic: reads live dof_st (from 0x0661329A), vid_vmax, [lo, hi],
+ *     and hardware DFD capability bit at runtime; works identically for native
+ *     DFD lenses and 3rd-party No-DFD / inverted-encoder lenses.
+ *   - Automatic DFD-blackout fallback: if hardware DFD stops updating for > 6 frames,
+ *     seamlessly drops into pure optical Parabolic-ESC + Nyquist online peak-abort scan.
  */
 #ifndef AFNX_CORE_H
 #define AFNX_CORE_H
 
 #include <stdint.h>
 
-/* req_type values consumed by real MC801 V2.90 0x0661143E */
-#define AF_REQ_HOLD        0u
-#define AF_REQ_ABS_1C      1u
-#define AF_REQ_SPEED_1D    2u
-#define AF_REQ_WOBBLE_1E   4u
-#define AF_REQ_STOP_22     6u
+#define AFNX_CORE_VERSION     11u
 
-/* Tracking style presets */
-#define AFNX_STYLE_STD     0
-#define AFNX_STYLE_SPORT   1
-#define AFNX_STYLE_CINE    2
+/* User style presets */
+#define AFNX_STYLE_STD        0  /* Balanced high-speed tracking (default) */
+#define AFNX_STYLE_SPORT      1  /* Aggressive speed / rapid lock */
+#define AFNX_STYLE_CINE       2  /* Cinematic damped rack speed (0.60x vid_vmax) */
 
-/* Observable controller actions */
-#define AFNX_ACT_PASS      0u /* Pure stock pass-through */
-#define AFNX_ACT_LOCK      1u /* Stock locked (main_st=4, pass-through) */
-#define AFNX_ACT_S2_DAMP   2u /* S2 pure-static (raw_shf==0) anti-breathing amp damp */
-#define AFNX_ACT_S2_BOOST  3u /* S2 Smith-bounded unbracketed far-pull glide */
-#define AFNX_ACT_S3_BOOST  4u /* S3 DoF-paced speed unlock */
-#define AFNX_ACT_S3_CATCH  5u /* S3 high-speed lag-aligned parabolic peak snap */
-#define AFNX_ACT_S2_BRAKE  6u /* (Unused in Arch-S: zero <1.0x S2 braking!) */
-#define AFNX_ACT_S2_MHE    7u /* S2 Smith-Predictor bracketed peak deadbeat snap */
-#define AFNX_ACT_S3_BRAKE  8u /* S3 mountain-skirt coast (>= raw_spd!) */
+/* Internal Arch-H states */
+#define AFNX_ST_PROBE         0u /* 2..6f bidirectional micro-probe (DFD baseline + OLS gradient) */
+#define AFNX_ST_JUMP          1u /* High-speed 0x1C ballistic hop */
+#define AFNX_ST_SCAN          2u /* Nyquist-optimal 0x1D online peak-abort scan */
+#define AFNX_ST_TRACK         3u /* Kalman + Parabolic-ESC predictive servo */
+#define AFNX_ST_LOCK          4u /* Zero-hunt anti-breathing lock */
 
-#define AFNX_MHE_WIN       8u
-#define AFNX_CORE_VERSION  10u
+/* IPC command emitted via native 0x0661143E */
+#define AFNX_CMD_PASSTHRU     0u /* Do not touch stock command */
+#define AFNX_CMD_NONE         1u /* stock_req=0 (idle / hold) */
+#define AFNX_CMD_ABS          2u /* stock_req=1 (0x1C high-speed absolute move) */
+#define AFNX_CMD_SCAN         3u /* stock_req=2 (0x1D speed-controlled scan) */
 
-/* Compact Zero-FPU Arch-S State */
+/* Telemetry / HUD action codes */
+#define AFNX_ACT_PASS         0u
+#define AFNX_ACT_PROBE        1u
+#define AFNX_ACT_JUMP         2u
+#define AFNX_ACT_SCAN         3u
+#define AFNX_ACT_TRACK_DFD    4u
+#define AFNX_ACT_TRACK_ESC    5u
+#define AFNX_ACT_LOCK         6u
+
+#define AFNX_RING_SAMPLES     20u
+#define AFNX_CDAF_HIST_LEN    8u
+
 typedef struct {
-    uint8_t  inited;
-    uint8_t  prev_main_st;
-    uint8_t  enc_n;
-    uint8_t  h_n;
+    int32_t  pos;   /* exposure-integrated focus position (steps) */
+    uint16_t hf;
+    uint16_t lf;
+} AfnxSample;
 
-    int8_t   s2_dir;
-    uint8_t  s2_dir_streak;
-    uint8_t  s2_rise_streak;   /* consecutive frames with strictly rising contrast in s2_dir */
-    uint8_t  s2_static_streak;
-    uint8_t  s2_rev_count;     /* kept for retro_cores.h ABI compatibility */
-    uint8_t  s2_drop_streak;
-    uint8_t  s3_drop_streak;
-    uint8_t  s3_caught;
-    uint8_t  lck_log_cnt;
-    uint8_t  mhe_conf;         /* 1 when optical peak/Smith observer is locked */
-    uint8_t  s3_have_next;
-    uint8_t  pk_bracketed;     /* 1 when lower contrast observed on BOTH sides of pk_s */
+typedef struct {
+    uint32_t frame;
+    int32_t  pos;
+} AfnxCdafPt;
 
-    /* 4-frame encoder history (exposure alignment) + 3-frame in-flight Smith FIFO */
-    int32_t  enc_hist[4];
-    int32_t  u_pipe[3];        /* previous 3 frames' half-cycle shift commands (real DC-S5 3f lag!) */
-
-    /* 8-frame lag-aligned sliding observation ring (newest at index 0) */
-    uint32_t h_tick[AFNX_MHE_WIN];
-    int32_t  h_s[AFNX_MHE_WIN];
-    uint16_t h_hf[AFNX_MHE_WIN];
-    uint16_t h_lf[AFNX_MHE_WIN];
-    uint16_t h_rat[AFNX_MHE_WIN];
-
-    /* Kinematic & Peak-Memory Observer state */
-    int32_t  s_hat;            /* estimated optical peak position (for telemetry & Smith snap) */
-    int32_t  v_hat;            /* estimated subject velocity (steps/frame) */
-    int32_t  prev_pos;
-    int32_t  prev_exp;
-    int32_t  dof_est;          /* online lens-calibrated steps/DoF from stock raw_amp */
-
-    /* Optical peak memory in S2 */
-    int32_t  pk_s;
-    uint32_t pk_c;
-    uint32_t pk_tick;
-    uint32_t pk_left_min;      /* lowest contrast seen on s < pk_s */
-    uint32_t pk_right_min;     /* lowest contrast seen on s > pk_s */
-    int32_t  pk_prev_s;
-    uint32_t pk_prev_c;
-    int32_t  pk_next_s;
-    uint32_t pk_next_c;
-    uint8_t  pk_have_next;
-    uint8_t  s3_landed_guard;
-    uint8_t  pad0[2];
-
-    /* Contrast & ratio anchors */
-    uint32_t c_ema;
-    uint32_t hf_ema;
-    uint32_t lf_ema;
-    uint32_t r_ema;
-    uint32_t prev_c;
-
-    /* Legacy fields kept for retro_cores.h struct compatibility */
-    int32_t  s2_dir_start_pos;
-    uint32_t s2_run_peak;
-    uint32_t s2_run_peak_r;
-    int32_t  s2_run_peak_s;
-    uint32_t s2_last_rev_tick;
-
-    /* S3 Bang-Coast-Snap state */
-    int32_t  s3_last_raw_tgt;
-    uint32_t s3_start_c;
-    uint32_t s3_start_hf;
-    uint32_t s3_start_lf;
-    uint32_t s3_peak_c;
-    int32_t  s3_peak_s;
-    uint32_t s3_peak_prev_c;
-    int32_t  s3_peak_prev_s;
-    uint32_t s3_peak_next_c;
-    int32_t  s3_peak_next_s;
-    int32_t  s3_catch_tgt;
-    int32_t  s3_catch_dir;
-    uint8_t  s3_catch_ticks;   /* hard cap so PK! can NEVER stall > 12 frames! */
-    uint8_t  pad1[3];
-} AfnxState;
-
-/* Per-frame public inputs read from DC-S5 RAM (or AF-Sim v2 plant) */
 typedef struct {
     uint32_t tick;
     int32_t  style;
     uint8_t  main_st;
     uint8_t  stock_req;
-    uint8_t  pad[2];
+    uint8_t  has_dfd;
+    uint8_t  dfd_valid;
+    uint8_t  motor_busy;
+    uint8_t  pad[3];
     int32_t  lo;
     int32_t  hi;
     int32_t  enc_pos;
-    int32_t  raw_tgt;
-    uint32_t raw_spd;
-    uint32_t hw_vmax;
-    uint16_t raw_amp;
-    int16_t  raw_shf;
-    uint16_t z_hf[6];
-    uint16_t z_lf[6];
+    int32_t  exp_pos;
+    int32_t  dfd_pos;
+    int32_t  dof_st;      /* optical steps per 1.0 DoF (>= 40) */
+    uint32_t vid_vmax;    /* video max motor speed (steps/sec) */
+    uint16_t hf;
+    uint16_t lf;
 } AfnxTickIn;
 
-/* Per-frame cooperative override outputs + diagnostics */
 typedef struct {
-    uint8_t  action;
-    uint8_t  mod_wob;
-    uint8_t  mod_spd;
-    uint8_t  mod_tgt;
-    uint8_t  persist_tgt;      /* 1 = keep VA_AF_CTX+0x564 after 0x0661143E */
-    uint8_t  nwin;
-    uint8_t  bg_guard;
-    uint8_t  mhe_conf;
+    uint8_t  cmd_kind;    /* AFNX_CMD_* */
+    uint8_t  action;      /* AFNX_ACT_* */
+    uint8_t  want_main_st;/* 2 (active) or 4 (locked) */
+    uint8_t  dfd_live;    /* 1 if DFD fusion active, 0 if optical ESC fallback */
     int32_t  out_tgt;
     uint32_t out_spd;
-    uint16_t out_amp;
-    int16_t  out_shf;
-    int32_t  s_exp;
-    uint32_t hf_live;
-    uint32_t lf_live;
-    uint32_t c_live;
-    uint32_t r_q10;
 } AfnxTickOut;
 
-/* ============================================================================
- * Pure Integer Math Helpers (Zero-FPU, Stack-Safe)
- * ============================================================================ */
-static inline int32_t afnx_i32_abs(int32_t x) {
-    return (x < 0) ? -x : x;
-}
+typedef struct {
+    uint8_t    inited;
+    uint8_t    st;
+    uint8_t    jump_started;
+    uint8_t    scan_reversed;
+    uint8_t    dither_phase;
+    uint8_t    calm_frames;
+    uint8_t    esc_dir_streak;
+    int8_t     esc_last_dir;
+    uint8_t    dfd_track_cnt;
+    uint8_t    frames_since_dfd;
+    uint8_t    lock_settle;
+    uint8_t    drop_mild_cnt;
+    uint8_t    drop_cliff_cnt;
+    uint8_t    rise_cnt;
+    uint8_t    scan_drop_cnt;
+    uint8_t    lck_log_cnt;
 
+    uint32_t   frame_cnt;
+    uint32_t   st_f;
+    uint32_t   last_cmd_f;
+
+    /* Kalman / Alpha-Beta state in Q8 (steps * 256) for sub-step accuracy */
+    int32_t    p_hat_q8;
+    int32_t    v_hat_q8;  /* steps/frame * 256 */
+    int32_t    jump_tgt;
+
+    /* Ring buffer of recent (exp_pos, hf, lf) */
+    AfnxSample ring[AFNX_RING_SAMPLES];
+    uint8_t    ring_head;
+    uint8_t    ring_cnt;
+    uint16_t   hf_pk;
+    int32_t    p_pk;
+
+    /* Nyquist scan state (No-DFD / DFD blackout) */
+    int8_t     scan_dir;
+    uint8_t    scan_pts_cnt;
+    uint16_t   scan_start_hf;
+    uint16_t   scan_pk_hf;
+    int32_t    scan_pk_p;
+    AfnxSample scan_pts[12];
+
+    /* Pure optical measurement peak history for self-excitation-free No-DFD velocity */
+    AfnxCdafPt cdaf_hist[AFNX_CDAF_HIST_LEN];
+    uint8_t    cdaf_cnt;
+    uint8_t    pad2[3];
+
+    /* Lock anti-breathing baseline */
+    uint16_t   lock_entry_hf;
+    uint16_t   hf_ref;
+    uint16_t   lf_ref;
+    uint16_t   lock_hfs[4];
+    uint16_t   lock_lfs[4];
+
+    /* Read-only DFD freshness tracker (used by platform shell) */
+    int32_t    prev_raw_dfd;
+    int32_t    prev_enc_pos;
+    uint8_t    dfd_same_cnt;
+    uint8_t    pad3[3];
+} AfnxState;
+
+/* ---- Integer helpers (100% Zero-FPU, Zero-libgcc: no __aeabi_ldivmod!) ---- */
+static inline int32_t afnx_i32_abs(int32_t x) { return (x < 0) ? -x : x; }
+static inline int64_t afnx_i64_abs(int64_t x) { return (x < 0) ? -x : x; }
 static inline int32_t afnx_i32_clamp(int32_t x, int32_t lo, int32_t hi) {
     if (x < lo) return lo;
     if (x > hi) return hi;
     return x;
 }
-
 static inline uint32_t afnx_u32_clamp(uint32_t x, uint32_t lo, uint32_t hi) {
     if (x < lo) return lo;
     if (x > hi) return hi;
     return x;
 }
 
-static inline void afnx_core_reset(AfnxState *st) {
-    uint8_t *p = (uint8_t *)st;
-    for (uint32_t i = 0u; i < (uint32_t)sizeof(*st); i++) p[i] = 0u;
-}
-
-/* ============================================================================
- * Hardware-True Active-Zone Spatial Pooling (0x08B26450 z=0..5)
- * ============================================================================ */
-static void afnx_core_pool_zones(const uint16_t z_hf[6], const uint16_t z_lf[6],
-                                 uint32_t *out_hf, uint32_t *out_lf,
-                                 uint8_t *out_nwin, uint8_t *out_bg_guard) {
-    uint32_t pri_h = 0u, pri_l = 0u, pri_n = 0u;
-    uint32_t sur_h = 0u, sur_l = 0u, sur_n = 0u;
-    uint8_t used = 0u;
-
-    for (uint8_t z = 0u; z < 6u; z++) {
-        uint32_t bh = (uint32_t)z_hf[z];
-        uint32_t bl = (uint32_t)z_lf[z];
-        if (bh == 0u && bl == 0u) continue;
-        used++;
-        if (z <= 1u) {
-            pri_h += bh; pri_l += bl; pri_n++;
-        } else {
-            sur_h += bh; sur_l += bl; sur_n++;
+/* Pure shift-subtract 64-bit signed division (no libgcc __aeabi_ldivmod needed!) */
+static int64_t afnx_sdiv64(int64_t num, int64_t den) {
+    if (den == 0) return 0;
+    int neg = 0;
+    uint64_t un, ud;
+    if (num < 0) { neg ^= 1; un = (uint64_t)(-(num + 1)) + 1u; } else { un = (uint64_t)num; }
+    if (den < 0) { neg ^= 1; ud = (uint64_t)(-(den + 1)) + 1u; } else { ud = (uint64_t)den; }
+    if (un < ud) return 0;
+    /* Fast path: fits in 32-bit hardware UDIV! */
+    if ((un >> 32) == 0u && (ud >> 32) == 0u) {
+        uint32_t q32 = (uint32_t)un / (uint32_t)ud;
+        return neg ? -(int64_t)q32 : (int64_t)q32;
+    }
+    uint64_t q = 0u, r = 0u;
+    int shift = 63 - __builtin_clzll(un);
+    for (int i = shift; i >= 0; --i) {
+        r = (r << 1) | ((un >> i) & 1u);
+        if (r >= ud) {
+            r -= ud;
+            q |= (1ull << i);
         }
     }
-    if (out_nwin) *out_nwin = used;
-    if (out_bg_guard) *out_bg_guard = 0u;
-
-    if (used == 0u) {
-        *out_hf = 0u; *out_lf = 0u;
-        return;
-    }
-    if (pri_n == 0u) {
-        *out_hf = sur_h / sur_n;
-        *out_lf = sur_l / sur_n;
-        return;
-    }
-
-    uint32_t ph = pri_h / pri_n;
-    uint32_t pl = pri_l / pri_n;
-    if (sur_n == 0u) {
-        *out_hf = ph; *out_lf = pl;
-        return;
-    }
-
-    uint32_t sh = sur_h / sur_n;
-    uint32_t sl = sur_l / sur_n;
-
-    int bg_hot = (sur_n >= 4u) && (sh * 100u > ph * 145u + 3500u);
-    uint32_t w_pri = bg_hot ? 90u : 70u;
-    uint32_t w_sur = 100u - w_pri;
-    if (out_bg_guard && bg_hot) *out_bg_guard = 1u;
-
-    uint32_t hf_p = (w_pri * ph + w_sur * sh) / 100u;
-    uint32_t lf_p = (w_pri * pl + w_sur * sl) / 100u;
-    *out_hf = (hf_p > 65535u) ? 65535u : hf_p;
-    *out_lf = (lf_p > 65535u) ? 65535u : lf_p;
+    return neg ? -(int64_t)q : (int64_t)q;
 }
 
-/* ============================================================================
- * Pure 32-Bit Hardware-SDIV 3-Point Parabolic Vertex (Zero libgcc / Zero FPU)
- * ============================================================================ */
-static int32_t afnx_parabolic_vertex_i32(int32_t x1, uint32_t y1,
-                                         int32_t x0, uint32_t y0,
-                                         int32_t x2, uint32_t y2) {
-    int32_t d1 = (x1 - x0) / 16;
-    int32_t d2 = (x2 - x0) / 16;
-    if (d1 == 0 || d2 == 0 || d1 == d2) return x0;
-    if (d1 > 512) d1 = 512; else if (d1 < -512) d1 = -512;
-    if (d2 > 512) d2 = 512; else if (d2 < -512) d2 = -512;
-
-    int32_t dy1 = ((int32_t)y1 - (int32_t)y0) / 16;
-    int32_t dy2 = ((int32_t)y2 - (int32_t)y0) / 16;
-    if (dy1 > 1024) dy1 = 1024; else if (dy1 < -1024) dy1 = -1024;
-    if (dy2 > 1024) dy2 = 1024; else if (dy2 < -1024) dy2 = -1024;
-
-    int32_t den = 2 * (d1 * dy2 - d2 * dy1);
-    if (den == 0) return x0;
-    int32_t num = d1 * d1 * dy2 - d2 * d2 * dy1;
-    int32_t vx  = x0 + (num / den) * 16;
-    int32_t lo_x = (x1 < x2) ? x1 : x2;
-    int32_t hi_x = (x1 > x2) ? x1 : x2;
-    if (vx < lo_x || vx > hi_x) return x0;
-    return vx;
+static inline void afnx_core_reset(AfnxState *s) {
+    uint8_t *p = (uint8_t *)s;
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(AfnxState); ++i) p[i] = 0u;
+    s->frames_since_dfd = 99u;
 }
 
-/* Legacy VP-MHE helpers retained ONLY so tools/af_sim/v2/retro_cores.h compiles v6/v7/v8 unchanged */
-#ifdef AFSIM_INCLUDE_LEGACY_VPMHE
-static uint32_t afnx_basis_hf_q10(int32_t err_st, int32_t dof_st) {
-    int32_t ae = afnx_i32_abs(err_st);
-    int32_t d = (dof_st > 32) ? dof_st : 32;
-    if (ae > d * 14) return 4u;
-    uint32_t u = ((uint32_t)ae * 301u) / (uint32_t)d;
-    uint32_t u2 = (u * u) >> 8;
-    return (1024u * 256u) / (256u + u2);
+static inline void afnx_ring_push(AfnxState *s, int32_t pos, uint16_t hf, uint16_t lf) {
+    s->ring[s->ring_head].pos = pos;
+    s->ring[s->ring_head].hf  = hf;
+    s->ring[s->ring_head].lf  = lf;
+    s->ring_head = (uint8_t)((s->ring_head + 1u) % AFNX_RING_SAMPLES);
+    if (s->ring_cnt < AFNX_RING_SAMPLES) s->ring_cnt++;
 }
-static uint32_t afnx_basis_lf_q10(int32_t err_st, int32_t dof_st) {
-    int32_t ae = afnx_i32_abs(err_st);
-    int32_t d = (dof_st > 32) ? dof_st : 32;
-    if (ae > d * 28) return 8u;
-    uint32_t u = ((uint32_t)ae * 94u) / (uint32_t)d;
-    uint32_t u2 = (u * u) >> 8;
-    return (1024u * 256u) / (256u + u2);
+
+/* idx_from_oldest: 0 = oldest in current ring (or last_n window), ring_cnt-1 = newest */
+static inline const AfnxSample *afnx_ring_at(const AfnxState *s, uint32_t idx_from_oldest) {
+    uint32_t start = (s->ring_head + AFNX_RING_SAMPLES - s->ring_cnt) % AFNX_RING_SAMPLES;
+    return &s->ring[(start + idx_from_oldest) % AFNX_RING_SAMPLES];
 }
-static uint32_t afnx_eval_vpmhe_q10(const AfnxState *st, int32_t s_now, int32_t v_spf,
-                                    int32_t s_prior, int32_t v_prior, int32_t dof_st,
-                                    uint32_t norm_h, uint32_t norm_l, uint32_t norm_r) {
-    uint32_t ph[AFNX_MHE_WIN], pl[AFNX_MHE_WIN], pr[AFNX_MHE_WIN];
-    uint32_t ph_y = 0u, ph_ph = 1u, pl_y = 0u, pl_pl = 1u, pr_y = 0u, pr_pr = 1u;
-    uint32_t t0 = st->h_tick[0];
-    uint8_t n = st->h_n;
-    for (uint8_t k = 0u; k < n; k++) {
-        uint32_t df = t0 - st->h_tick[k];
-        if (df > 14u) { n = k; break; }
-        int32_t err = st->h_s[k] - (s_now - v_spf * (int32_t)df);
-        uint32_t bh = afnx_basis_hf_q10(err, dof_st);
-        uint32_t bl = afnx_basis_lf_q10(err, dof_st);
-        uint32_t br = (bh * 1024u) / (bl + 96u);
-        ph[k] = bh; pl[k] = bl; pr[k] = br;
-        ph_y += ((uint32_t)st->h_hf[k] * bh) >> 6;  ph_ph += (bh * bh) >> 6;
-        pl_y += ((uint32_t)st->h_lf[k] * bl) >> 6;  pl_pl += (bl * bl) >> 6;
-        pr_y += ((uint32_t)st->h_rat[k] * br) >> 6; pr_pr += (br * br) >> 6;
+
+static inline void afnx_enter_state(AfnxState *s, uint8_t new_st, int32_t pos) {
+    s->st   = new_st;
+    s->st_f = 0u;
+    if (new_st == AFNX_ST_PROBE) {
+        s->ring_head = 0u;
+        s->ring_cnt  = 0u;
+        s->hf_pk     = 0u;
+        s->p_pk      = pos;
+        s->p_hat_q8  = pos << 8;
+        s->v_hat_q8  = 0;
+    } else if (new_st == AFNX_ST_JUMP) {
+        s->jump_started = 0u;
+        s->ring_head    = 0u;
+        s->ring_cnt     = 0u;
+    } else if (new_st == AFNX_ST_SCAN) {
+        uint16_t cur_hf = (s->ring_cnt > 0u) ? afnx_ring_at(s, (uint32_t)(s->ring_cnt - 1u))->hf : 0u;
+        s->scan_start_hf = cur_hf;
+        s->scan_pk_hf    = cur_hf;
+        s->scan_pk_p     = pos;
+        s->scan_drop_cnt = 0u;
+        s->scan_reversed = 0u;
+        s->scan_pts_cnt  = 0u;
+    } else if (new_st == AFNX_ST_TRACK) {
+        s->dither_phase   = 0u;
+        s->calm_frames    = 0u;
+        s->dfd_track_cnt  = 0u;
+        s->esc_dir_streak = 0u;
+        s->esc_last_dir   = 0;
+        s->ring_head      = 0u;
+        s->ring_cnt       = 0u;
+        s->cdaf_cnt       = 0u;
+        s->hf_pk          = 0u;
+        s->p_pk           = s->p_hat_q8 >> 8;
+    } else if (new_st == AFNX_ST_LOCK) {
+        s->lock_settle    = 0u;
+        s->lock_entry_hf  = s->hf_pk;
+        s->hf_ref         = 0u;
+        s->lf_ref         = 0u;
+        s->drop_mild_cnt  = 0u;
+        s->drop_cliff_cnt = 0u;
+        s->rise_cnt       = 0u;
+        s->lck_log_cnt    = 0u;
     }
-    uint32_t a_hf = ph_y / ph_ph, a_lf = pl_y / pl_pl, a_rat = pr_y / pr_pr;
-    if (a_hf > 65535u) a_hf = 65535u;
-    if (a_lf > 65535u) a_lf = 65535u;
-    if (a_rat > 8192u) a_rat = 8192u;
-    uint32_t cost = 0u;
-    for (uint8_t k = 0u; k < n; k++) {
-        uint32_t arh = ((uint32_t)afnx_i32_abs((int32_t)st->h_hf[k]  - (int32_t)((a_hf * ph[k]) >> 10)) * 64u) / norm_h;
-        uint32_t arl = ((uint32_t)afnx_i32_abs((int32_t)st->h_lf[k]  - (int32_t)((a_lf * pl[k]) >> 10)) * 64u) / norm_l;
-        uint32_t arr = ((uint32_t)afnx_i32_abs((int32_t)st->h_rat[k] - (int32_t)((a_rat * pr[k]) >> 10)) * 64u) / norm_r;
-        if (arh > 64u) arh = 64u;
-        if (arl > 64u) arl = 64u;
-        if (arr > 64u) arr = 64u;
-        cost += (arh * arh) + ((arl * arl * 3u) >> 2) + ((arr * arr) >> 1);
-    }
-    int32_t d = (dof_st > 32) ? dof_st : 32;
-    uint32_t ds = (uint32_t)afnx_i32_abs(s_now - s_prior) * 16u / (uint32_t)d;
-    uint32_t dv = (uint32_t)afnx_i32_abs(v_spf - v_prior) * 16u / (uint32_t)d;
-    if (ds > 24u) ds = 24u;
-    if (dv > 48u) dv = 48u;
-    return cost + ((ds * ds) >> 3) + ((dv * dv * 3u) >> 1);
 }
-static void afnx_solve_vpmhe_step(AfnxState *st, int32_t s_exp, int32_t lo, int32_t hi,
-                                  int32_t dof_st, int32_t vmax_spf) {
-    if (st->h_n < 4u) { st->mhe_conf = 0u; return; }
-    if (afnx_i32_abs(st->s_hat - s_exp) > dof_st * 3) { st->s_hat = s_exp; st->v_hat = 0; }
-    int32_t smin = st->h_s[0], smax = st->h_s[0];
-    uint32_t pkh = st->h_hf[0], pkl = st->h_lf[0], pkr = st->h_rat[0];
-    for (uint8_t k = 1u; k < st->h_n; k++) {
-        if (st->h_s[k] < smin) smin = st->h_s[k];
-        if (st->h_s[k] > smax) smax = st->h_s[k];
-        if (st->h_hf[k] > pkh) pkh = st->h_hf[k];
-        if (st->h_lf[k] > pkl) pkl = st->h_lf[k];
-        if (st->h_rat[k] > pkr) pkr = st->h_rat[k];
-    }
-    if ((smax - smin) < ((dof_st * 7) / 20) || pkh < 24u) {
-        st->mhe_conf = 0u; st->v_hat = (st->v_hat * 7) / 8; return;
-    }
-    uint32_t nh = pkh + 16u, nl = pkl + 16u, nr = pkr + 64u;
-    int32_t vp = (st->v_hat * 7) / 8, sp = afnx_i32_clamp(st->s_hat + vp, lo, hi);
-    int32_t bs = sp, bv = vp;
-    uint32_t bc = afnx_eval_vpmhe_q10(st, bs, bv, sp, vp, dof_st, nh, nl, nr);
-    static const int8_t dsq[5] = { -5, -2, 0, 2, 5 };
-    int32_t vs = dof_st >> 1; if (vs < 40) vs = 40;
-    for (int i = 0; i < 5; i++) {
-        int32_t sc = afnx_i32_clamp(sp + ((int32_t)dsq[i] * dof_st) / 2, lo, hi);
-        for (int j = -1; j <= 1; j++) {
-            int32_t vc = afnx_i32_clamp(vp + j * vs, -vmax_spf, vmax_spf);
-            uint32_t cc = afnx_eval_vpmhe_q10(st, sc, vc, sp, vp, dof_st, nh, nl, nr);
-            if (cc < bc) { bc = cc; bs = sc; bv = vc; }
+
+/* Zero-FPU Weighted Quadratic Peak Vertex (int64 Q6 Cramer's Rule + centroid fallback) */
+static int32_t afnx_weighted_parabolic_vertex(
+    const AfnxSample *pts, uint32_t n, int32_t dof_st, int32_t fallback
+) {
+    if (n == 0u || dof_st < 10) return fallback;
+    uint32_t pk_i = 0u;
+    uint16_t h_pk = pts[0].hf;
+    for (uint32_t i = 1u; i < n; ++i) {
+        if (pts[i].hf > h_pk) {
+            h_pk = pts[i].hf;
+            pk_i = i;
         }
     }
-    int32_t dsu = afnx_i32_clamp(bs - sp, -dof_st * 3, dof_st * 3);
-    st->s_hat = afnx_i32_clamp(sp + (dsu * 7) / 10, lo, hi);
-    st->v_hat = afnx_i32_clamp(st->v_hat + (bv - st->v_hat) / 3, -vmax_spf, vmax_spf);
-    st->mhe_conf = 1u;
-}
-#endif
+    int32_t p_pk = pts[pk_i].pos;
 
-/* ============================================================================
- * Optical Peak Memory Update (Lag-Aligned s_exp Space)
- * ============================================================================ */
-static void afnx_peak_mem_reset(AfnxState *st, int32_t s_exp, uint32_t c_live, uint32_t tick) {
-    st->pk_s         = s_exp;
-    st->pk_c         = c_live;
-    st->pk_tick      = tick;
-    st->pk_left_min  = 0xFFFFFFFFu;
-    st->pk_right_min = 0xFFFFFFFFu;
-    st->pk_prev_s    = s_exp;
-    st->pk_prev_c    = c_live;
-    st->pk_next_s    = s_exp;
-    st->pk_next_c    = c_live;
-    st->pk_have_next = 0u;
-    st->pk_bracketed = 0u;
-}
+    /* Pass 1: find min HF among samples within +-1.0 DoF of p_pk */
+    uint32_t near_cnt = 0u;
+    uint16_t h_min = h_pk;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (afnx_i32_abs(pts[i].pos - p_pk) <= dof_st) {
+            near_cnt++;
+            if (pts[i].hf < h_min) h_min = pts[i].hf;
+        }
+    }
+    if (near_cnt < 3u) return p_pk;
 
-static void afnx_peak_mem_update(AfnxState *st, int32_t s_exp, uint32_t c_live,
-                                 uint32_t tick, int32_t dof_st, int32_t lo, int32_t hi) {
-    /* Expire stale peak memory (> 18 frames old) or scene-change collapse near old peak */
-    if ((tick - st->pk_tick) > 18u ||
-        (st->pk_c >= 40u && c_live * 100u < st->pk_c * 58u &&
-         afnx_i32_abs(s_exp - st->pk_s) <= dof_st)) {
-        afnx_peak_mem_reset(st, s_exp, c_live, tick);
-        return;
+    int32_t h_span = (int32_t)h_pk - (int32_t)h_min;
+    if (h_span < 1) h_span = 1;
+
+    /* Pass 2: 3x3 normal equations in homogeneous Q6 normalized DoF (ALL s0..s4, sy0..sy2 scaled by 64!) */
+    int64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0;
+    int64_t sy0 = 0, sy1 = 0, sy2 = 0;
+    int64_t c_num = 0, c_den = 0;
+
+    for (uint32_t i = 0u; i < n; ++i) {
+        int32_t dp = pts[i].pos - p_pk;
+        if (afnx_i32_abs(dp) > dof_st) continue;
+        int32_t x = (dp * 64) / dof_st; /* 64 * u, u in [-1, +1] */
+        int32_t dh = (int32_t)pts[i].hf - (int32_t)h_min;
+        if (dh < 0) dh = 0;
+        int64_t w = 4 + (int64_t)((dh * 4) / h_span); /* [4, 8] -> 45x int64 headroom */
+        int64_t x2 = ((int64_t)x * (int64_t)x) >> 6; /* 64 * u^2 */
+        int64_t x3 = (x2 * (int64_t)x) >> 6;         /* 64 * u^3 */
+        int64_t x4 = (x2 * x2) >> 6;                 /* 64 * u^4 */
+        int64_t y  = (int64_t)pts[i].hf;
+
+        s0  += w << 6;
+        s1  += w * (int64_t)x;
+        s2  += w * x2;
+        s3  += w * x3;
+        s4  += w * x4;
+        sy0 += (w * y) << 6;
+        sy1 += w * (int64_t)x * y;
+        sy2 += w * x2 * y;
+
+        int64_t w2 = (int64_t)dh * (int64_t)dh;
+        c_num += (int64_t)dp * w2;
+        c_den += w2;
     }
 
-    if (c_live >= st->pk_c) {
-        if (c_live > st->pk_c) {
-            int32_t old_s = st->pk_s;
-            uint32_t old_c = st->pk_c;
-            st->pk_prev_s    = old_s;
-            st->pk_prev_c    = old_c;
-            st->pk_have_next = 0u;
-            if (s_exp < old_s) {
-                if (old_c < st->pk_right_min) st->pk_right_min = old_c;
-                st->pk_left_min  = 0xFFFFFFFFu;
-                st->pk_bracketed = 0u;
-            } else if (s_exp > old_s) {
-                if (old_c < st->pk_left_min) st->pk_left_min = old_c;
-                st->pk_right_min = 0xFFFFFFFFu;
-                st->pk_bracketed = 0u;
+    int64_t m00 = s2 * s0 - s1 * s1;
+    int64_t m01 = s3 * s0 - s1 * s2;
+    int64_t m02 = s3 * s1 - s2 * s2;
+    int64_t det = s4 * m00 - s3 * m01 + s2 * m02;
+
+    if (afnx_i64_abs(det) > 256) {
+        int64_t num_a = sy2 * m00 - s3 * (sy1 * s0 - s1 * sy0) + s2 * (sy1 * s1 - s2 * sy0);
+        int64_t num_b = s4 * (sy1 * s0 - s1 * sy0) - sy2 * m01 + s2 * (s3 * sy0 - sy1 * s2);
+
+        /* Because ALL s_k and sy_k share exact factor 64, a_dof = num_a/det and b_dof = num_b/det!
+         * Concave peak check: a_dof < -0.02 * h_pk => opp signs & |num_a|*50 > h_pk*|det| */
+        int concave = ((num_a < 0 && det > 0) || (num_a > 0 && det < 0)) &&
+                      (afnx_i64_abs(num_a) * 50 > (int64_t)h_pk * afnx_i64_abs(det));
+        if (concave && num_a != 0) {
+            /* u* = -b_dof / (2 * a_dof) => x_star_q8 = 256 * u* = -(128 * num_b) / num_a */
+            int64_t x_star_q8 = afnx_sdiv64(-(num_b * 128), num_a);
+            if (afnx_i64_abs(x_star_q8) <= 166) { /* <= 0.65 DoF */
+                return p_pk + (int32_t)(((int32_t)x_star_q8 * dof_st) / 256);
             }
         }
-        st->pk_s    = s_exp;
-        st->pk_c    = c_live;
-        st->pk_tick = tick;
-    } else {
-        if (!st->pk_have_next && afnx_i32_abs(s_exp - st->pk_s) >= (dof_st >> 3)) {
-            st->pk_next_s    = s_exp;
-            st->pk_next_c    = c_live;
-            st->pk_have_next = 1u;
-        }
-        if (s_exp < st->pk_s - (dof_st >> 3)) {
-            if (c_live < st->pk_left_min) st->pk_left_min = c_live;
-        } else if (s_exp > st->pk_s + (dof_st >> 3)) {
-            if (c_live < st->pk_right_min) st->pk_right_min = c_live;
-        }
     }
 
-    /* Confirm genuine 2-sided optical bracket around pk_s (BOTH sides actually visited!) */
-    if (st->pk_c >= 36u &&
-        st->pk_left_min  != 0xFFFFFFFFu &&
-        st->pk_right_min != 0xFFFFFFFFu &&
-        st->pk_left_min  * 100u < st->pk_c * 90u &&
-        st->pk_right_min * 100u < st->pk_c * 90u) {
-        int32_t refined = st->pk_s;
-        if (st->pk_have_next) {
-            refined = afnx_parabolic_vertex_i32(st->pk_prev_s, st->pk_prev_c,
-                                                st->pk_s,      st->pk_c,
-                                                st->pk_next_s, st->pk_next_c);
-        }
-        st->s_hat        = afnx_i32_clamp(refined, lo + 16, hi - 16);
-        st->pk_bracketed = 1u;
-        st->mhe_conf     = 1u;
-    } else {
-        st->s_hat = st->pk_s;
-        st->mhe_conf = (st->pk_c >= 24u) ? 1u : 0u;
+    if (c_den > 0) {
+        return p_pk + (int32_t)afnx_sdiv64(c_num, c_den);
     }
+    return p_pk;
+}
+
+/* Zero-FPU Normalized Multi-Band OLS Slope (returns rel_slope_per_dof * 1024) */
+static int32_t afnx_ols_slope_q10(const AfnxSample *pts, uint32_t n, int32_t dof_st) {
+    if (n < 4u || dof_st < 10) return 0;
+    int32_t p_min = pts[0].pos, p_max = pts[0].pos;
+    int32_t sum_x = 0, sum_h = 0, sum_l = 0;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (pts[i].pos < p_min) p_min = pts[i].pos;
+        if (pts[i].pos > p_max) p_max = pts[i].pos;
+        sum_x += pts[i].pos;
+        sum_h += (int32_t)pts[i].hf;
+        sum_l += (int32_t)pts[i].lf;
+    }
+    /* Require >= 0.16 DoF baseline span */
+    if ((p_max - p_min) * 100 < dof_st * 16) return 0;
+
+    int32_t ni = (int32_t)n;
+    int32_t xm = sum_x / ni;
+    int32_t hm = sum_h / ni;
+    int32_t lm = sum_l / ni;
+    if (hm < 15) hm = 15;
+    if (lm < 15) lm = 15;
+
+    int32_t ys[AFNX_RING_SAMPLES];
+    int32_t sum_y = 0;
+    for (uint32_t i = 0u; i < n; ++i) {
+        int32_t y = ((int32_t)pts[i].hf * 1024) / hm + ((int32_t)pts[i].lf * 512) / lm;
+        ys[i] = y;
+        sum_y += y;
+    }
+    int32_t ym = sum_y / ni;
+
+    int64_t sxx = 0, sxy = 0;
+    for (uint32_t i = 0u; i < n; ++i) {
+        int64_t dx = (int64_t)(pts[i].pos - xm);
+        int64_t dy = (int64_t)(ys[i] - ym);
+        sxx += dx * dx;
+        sxy += dx * dy;
+    }
+    if (sxx < 16) return 0;
+    return (int32_t)afnx_sdiv64(sxy * (int64_t)dof_st, sxx);
+}
+
+static inline uint16_t afnx_median4_u16(const uint16_t a[4]) {
+    uint16_t v[4] = { a[0], a[1], a[2], a[3] };
+    for (int i = 0; i < 3; ++i) {
+        for (int j = i + 1; j < 4; ++j) {
+            if (v[j] < v[i]) { uint16_t t = v[i]; v[i] = v[j]; v[j] = t; }
+        }
+    }
+    return (uint16_t)(((uint32_t)v[1] + (uint32_t)v[2]) >> 1);
+}
+
+static inline uint32_t afnx_eff_vmax(uint32_t vid_vmax, int32_t style) {
+    uint32_t v = (vid_vmax < 12000u) ? 48000u : vid_vmax;
+    if (style == AFNX_STYLE_CINE) {
+        v = (v * 60u) / 100u;
+        if (v < 16000u) v = 16000u;
+    }
+    return v;
+}
+
+static inline uint32_t afnx_nyquist_spd(int32_t dof_st, uint32_t eff_vmax, int32_t style) {
+    uint32_t mul_q8 = (style == AFNX_STYLE_SPORT) ? 384u : 346u; /* 1.50 or 1.35 DoF/f */
+    uint32_t nyq = (uint32_t)(((uint64_t)(uint32_t)dof_st * (uint64_t)mul_q8 * 60u) >> 8);
+    return afnx_u32_clamp(nyq, 12000u, eff_vmax);
 }
 
 /* ============================================================================
- * Main Single-Source Arch-S Cooperative AF-C Step (v10)
+ * Main 60Hz Arch-H Step Function
  * ============================================================================ */
-static void afnx_core_step(AfnxState *st, const AfnxTickIn *in, AfnxTickOut *out) {
-    /* 1. Exposure-midpoint alignment (s_exp @ 1.5f lag) */
-    st->enc_hist[3] = st->enc_hist[2];
-    st->enc_hist[2] = st->enc_hist[1];
-    st->enc_hist[1] = st->enc_hist[0];
-    st->enc_hist[0] = in->enc_pos;
-    if (st->enc_n < 4u) st->enc_n++;
+static void afnx_core_step(AfnxState *s, const AfnxTickIn *in, AfnxTickOut *out) {
+    int32_t dof = (in->dof_st < 40) ? 40 : in->dof_st;
+    int32_t lo = in->lo;
+    int32_t hi = in->hi;
+    uint32_t vmax = afnx_eff_vmax(in->vid_vmax, in->style);
+    int32_t enc = in->enc_pos;
+    int32_t exp_p = in->exp_pos;
+    uint16_t hf = in->hf;
+    uint16_t lf = in->lf;
 
-    int32_t s_exp;
-    if (st->enc_n >= 3u) {
-        int32_t base = st->enc_hist[1];
-        s_exp = base + ((333 * (st->enc_hist[0] - base) + 179 * (st->enc_hist[2] - base) + 512) >> 10);
-    } else if (st->enc_n == 2u) {
-        s_exp = (st->enc_hist[0] + st->enc_hist[1]) >> 1;
-    } else {
-        s_exp = in->enc_pos;
+    if (!s->inited) {
+        afnx_core_reset(s);
+        s->inited = 1u;
+        s->p_hat_q8 = enc << 8;
+        s->p_pk = enc;
+        s->last_cmd_f = 0u;
+        afnx_enter_state(s, (in->main_st == 4u) ? AFNX_ST_LOCK : AFNX_ST_PROBE, enc);
     }
 
-    /* 2. Hardware-true active-zone spatial pooling (z=0..1 primary, ignores dead z=3..5==0) */
-    uint32_t hf_live = 0u, lf_live = 0u;
-    uint8_t  nwin = 0u, bg_guard = 0u;
-    afnx_core_pool_zones(in->z_hf, in->z_lf, &hf_live, &lf_live, &nwin, &bg_guard);
-    int      blank_c = (hf_live == 0u && lf_live == 0u);
-    uint32_t c_live  = hf_live + (lf_live >> 1);
-    uint32_t r_q10   = (hf_live * 1024u) / (lf_live + 16u);
-    if (r_q10 > 65535u) r_q10 = 65535u;
+    s->frame_cnt++;
+    s->st_f++;
 
-    int32_t  lo      = in->lo;
-    int32_t  hi      = in->hi;
-    uint32_t hw_vmax = in->hw_vmax;
-    if (hw_vmax < 20000u || hw_vmax > 250000u) hw_vmax = 86000u;
-
-    /* Online lens-calibrated steps/DoF from stock's own raw_amp (dimensionless cross-lens!) */
-    int32_t span_dof_fb = afnx_i32_clamp((hi - lo) / 85, 64, 1200);
-    if (in->main_st == 2u && in->stock_req == AF_REQ_WOBBLE_1E && in->raw_amp >= 24u) {
-        int32_t amp_dof = afnx_i32_clamp(((int32_t)in->raw_amp * 7) / 2, 64, 1600);
-        st->dof_est = (st->dof_est > 0) ? ((st->dof_est * 3 + amp_dof) >> 2) : amp_dof;
-    } else if (st->dof_est <= 0) {
-        st->dof_est = span_dof_fb;
+    if (in->has_dfd && in->dfd_valid) {
+        s->frames_since_dfd = 0u;
+    } else if (s->frames_since_dfd < 99u) {
+        s->frames_since_dfd++;
     }
-    int32_t dof_st = st->dof_est;
+    uint8_t dfd_live = (in->has_dfd && s->frames_since_dfd <= 6u) ? 1u : 0u;
 
-    /* Style parameters (3-frame-lag optimal S3 & Smith-Predictor S2) */
-    uint32_t style_vmax   = 68000u;
-    uint32_t s3_dof_fps   = 135u;  /* ~2.25 DoF/frame blind sprint */
-    uint32_t s3_raw_mul10 = 22u;   /* <= 2.2x stock raw_spd (auto-respects lens inertia!) */
-    uint32_t s3_coast_fps = 48u;   /* ~0.80 DoF/frame early skirt deceleration for 3f lag */
-    int32_t  s2_boost10   = 18;    /* 1.8x Smith-bounded glide */
-    uint32_t damp_pct     = 50u;   /* pure-static anti-breathing amp damp */
-    if (in->style == AFNX_STYLE_SPORT) {
-        style_vmax   = 86000u;
-        s3_dof_fps   = 170u;
-        s3_raw_mul10 = 28u;
-        s3_coast_fps = 62u;
-        s2_boost10   = 22;
-        damp_pct     = 60u;
-    } else if (in->style == AFNX_STYLE_CINE) {
-        style_vmax   = 42000u;
-        s3_dof_fps   = 98u;
-        s3_raw_mul10 = 16u;
-        s3_coast_fps = 40u;
-        s2_boost10   = 15;
-        damp_pct     = 40u;
-    }
-    uint32_t vmax_cap = (hw_vmax < style_vmax) ? hw_vmax : style_vmax;
-
-    if (!st->inited) {
-        st->inited   = 1u;
-        st->s_hat    = s_exp;
-        st->v_hat    = 0;
-        st->prev_pos = in->enc_pos;
-        st->prev_exp = s_exp;
-        st->c_ema    = c_live;
-        st->hf_ema   = hf_live;
-        st->lf_ema   = lf_live;
-        st->r_ema    = r_q10;
-        st->prev_c   = c_live;
-        afnx_peak_mem_reset(st, s_exp, c_live, in->tick);
-    } else if (!blank_c) {
-        st->c_ema  = (st->c_ema  * 3u + c_live)  >> 2;
-        st->hf_ema = (st->hf_ema * 3u + hf_live) >> 2;
-        st->lf_ema = (st->lf_ema * 3u + lf_live) >> 2;
-        st->r_ema  = (st->r_ema  * 7u + r_q10)   >> 3;
+    afnx_ring_push(s, exp_p, hf, lf);
+    if (hf > s->hf_pk) {
+        s->hf_pk = hf;
+        s->p_pk  = exp_p;
     }
 
-    /* Update 8-frame history ring + online velocity estimate */
-    if (!blank_c) {
-        for (uint8_t k = AFNX_MHE_WIN - 1u; k > 0u; k--) {
-            st->h_tick[k] = st->h_tick[k - 1u];
-            st->h_s[k]    = st->h_s[k - 1u];
-            st->h_hf[k]   = st->h_hf[k - 1u];
-            st->h_lf[k]   = st->h_lf[k - 1u];
-            st->h_rat[k]  = st->h_rat[k - 1u];
-        }
-        st->h_tick[0] = in->tick;
-        st->h_s[0]    = s_exp;
-        st->h_hf[0]   = (uint16_t)hf_live;
-        st->h_lf[0]   = (uint16_t)lf_live;
-        st->h_rat[0]  = (uint16_t)r_q10;
-        if (st->h_n < AFNX_MHE_WIN) st->h_n++;
-    }
+    int is_far_bokeh = (lf >= 150u) && ((uint32_t)hf * 100u < (uint32_t)lf * 50u) && (hf < 1800u);
 
-    /* 3-Frame Smith Predictor with 30Hz Wobble Notch Filter:
-     *   (enc_hist[0] + enc_hist[1]) / 2 cancels the alternating +/-wamp carrier completely,
-     *   so e_smith is 100% smooth and NEVER chatters at 30Hz around the optical summit! */
-    int32_t s_center = (st->enc_n >= 2u) ? ((st->enc_hist[0] + st->enc_hist[1]) >> 1) : in->enc_pos;
-    int32_t s_commit = afnx_i32_clamp(s_center + st->u_pipe[0] + st->u_pipe[1] + st->u_pipe[2], lo, hi);
+    out->cmd_kind     = AFNX_CMD_NONE;
+    out->action       = AFNX_ACT_PASS;
+    out->want_main_st = (s->st == AFNX_ST_LOCK) ? 4u : 2u;
+    out->dfd_live     = dfd_live;
+    out->out_tgt      = enc;
+    out->out_spd      = vmax;
 
-    uint8_t  action      = AFNX_ACT_PASS;
-    int32_t  out_tgt     = in->raw_tgt;
-    uint32_t out_spd     = in->raw_spd;
-    uint16_t out_amp     = in->raw_amp;
-    int16_t  out_shf     = in->raw_shf;
-    uint8_t  mod_wob     = 0u;
-    uint8_t  mod_spd     = 0u;
-    uint8_t  mod_tgt     = 0u;
-    uint8_t  persist_tgt = 1u;
-
-    if (in->main_st == 4u) {
-        action                = AFNX_ACT_LOCK;
-        st->s2_dir            = 0;
-        st->s2_dir_streak     = 0u;
-        st->s2_rise_streak    = 0u;
-        st->s2_static_streak  = 0u;
-        st->s3_landed_guard   = 0u;
-        st->s3_drop_streak    = 0u;
-        st->s3_caught         = 0u;
-        st->u_pipe[0]         = 0;
-        st->u_pipe[1]         = 0;
-        st->u_pipe[2]         = 0;
-        st->v_hat             = 0;
-        if (!blank_c) afnx_peak_mem_reset(st, s_exp, c_live, in->tick);
-        st->s_hat             = s_exp;
-        st->mhe_conf          = 0u;
-    } else if (in->main_st == 2u && in->stock_req == AF_REQ_WOBBLE_1E) {
-        /* ====================================================================
-         * M2 (0x1E): Arch-S Smith-Predictor Non-Degrading Cooperative Servo
-         *   HARD RULE: ZERO <1.0x shift braking, ZERO active-shift amp shrinking!
-         * ==================================================================== */
-        st->s3_drop_streak = 0u;
-        st->lck_log_cnt    = 0u;
-
-        if (st->prev_main_st == 3u) {
-            st->u_pipe[0] = 0;
-            st->u_pipe[1] = 0;
-            st->u_pipe[2] = 0;
-            st->s2_dir = 0;
-            st->s2_dir_streak = 0u;
-            st->s2_rise_streak = 0u;
-            if (st->s3_caught) {
-                /* Seed optical peak memory directly from S3's caught summit! */
-                afnx_peak_mem_reset(st, st->s3_catch_tgt, st->s3_peak_c, in->tick);
-                st->pk_bracketed    = 1u;
-                st->s3_landed_guard = 8u;
+    /* ---------------- STATE 4: LOCKED (zero-hunt M4) ---------------- */
+    if (s->st == AFNX_ST_LOCK) {
+        out->action = AFNX_ACT_LOCK;
+        if (s->lock_settle < 4u) {
+            /* Guard against target jump during the 4-frame lock settle window */
+            if (s->lock_entry_hf >= 500u && (uint32_t)hf * 100u < (uint32_t)s->lock_entry_hf * 70u) {
+                s->drop_cliff_cnt++;
+                if (s->drop_cliff_cnt >= 2u) {
+                    afnx_enter_state(s, AFNX_ST_PROBE, enc);
+                    out->cmd_kind     = AFNX_CMD_ABS;
+                    out->action       = AFNX_ACT_PROBE;
+                    out->want_main_st = 2u;
+                    out->out_tgt      = afnx_i32_clamp(enc + (dof * 28) / 100, lo, hi);
+                    out->out_spd      = vmax;
+                    return;
+                }
             } else {
-                afnx_peak_mem_reset(st, s_exp, c_live, in->tick);
-                st->s3_landed_guard = 0u;
+                s->drop_cliff_cnt = 0u;
             }
-            st->s3_caught = 0u;
-        } else {
-            st->s3_caught = 0u;
-            if (st->s3_landed_guard > 0u) st->s3_landed_guard--;
+            if (!in->motor_busy) {
+                s->lock_hfs[s->lock_settle] = hf;
+                s->lock_lfs[s->lock_settle] = lf;
+                s->lock_settle++;
+                if (s->lock_settle == 4u) {
+                    uint16_t mh = afnx_median4_u16(s->lock_hfs);
+                    uint16_t ml = afnx_median4_u16(s->lock_lfs);
+                    s->hf_ref = (mh < 20u) ? 20u : mh;
+                    s->lf_ref = (ml < 20u) ? 20u : ml;
+                }
+            }
+            return;
         }
 
-        if (!blank_c) {
-            int32_t old_pk = st->pk_s;
-            afnx_peak_mem_update(st, s_exp, c_live, in->tick, dof_st, lo, hi);
-            int32_t dpk = afnx_i32_clamp(st->pk_s - old_pk, -(dof_st >> 1), (dof_st >> 1));
-            st->v_hat = (st->v_hat * 3 + dpk) >> 2;
+        int32_t drop_h_pct = ((int32_t)s->hf_ref - (int32_t)hf) * 100 / (int32_t)s->hf_ref;
+        int32_t drop_l_pct = ((int32_t)s->lf_ref - (int32_t)lf) * 100 / (int32_t)s->lf_ref;
+        int32_t rise_h_pct = ((int32_t)hf - (int32_t)s->hf_ref) * 100 / (int32_t)s->hf_ref;
+
+        /* 2f cliff wake (>=24% HF or >=28% LF) */
+        if (drop_h_pct >= 24 || drop_l_pct >= 28) s->drop_cliff_cnt++;
+        else s->drop_cliff_cnt = 0u;
+        /* 3f monotonic mild defocus wake (>=11% HF) */
+        if (drop_h_pct >= 11) s->drop_mild_cnt++;
+        else s->drop_mild_cnt = 0u;
+        /* 5f large positive scene shift (>=42% HF) */
+        if (rise_h_pct >= 42) s->rise_cnt++;
+        else s->rise_cnt = 0u;
+
+        if (s->drop_cliff_cnt >= 2u || s->drop_mild_cnt >= 3u || s->rise_cnt >= 5u) {
+            afnx_enter_state(s, AFNX_ST_PROBE, enc);
+            out->cmd_kind     = AFNX_CMD_ABS;
+            out->action       = AFNX_ACT_PROBE;
+            out->want_main_st = 2u;
+            out->out_tgt      = afnx_i32_clamp(enc + (dof * 25) / 100, lo, hi);
+            out->out_spd      = vmax;
+        }
+        return;
+    }
+
+    /* ---------------- STATE 0: ACQUIRE_PROBE (2..6 frames) ---------------- */
+    if (s->st == AFNX_ST_PROBE) {
+        out->action = AFNX_ACT_PROBE;
+        if (in->has_dfd && in->dfd_valid) {
+            int32_t est = afnx_i32_clamp(in->dfd_pos, lo, hi);
+            s->p_hat_q8 = est << 8;
+            s->v_hat_q8 = 0;
+            if (afnx_i32_abs(est - enc) * 10 >= dof * 18) { /* >= 1.8 DoF -> ballistic hop */
+                s->jump_tgt = est;
+                afnx_enter_state(s, AFNX_ST_JUMP, enc);
+                out->cmd_kind = AFNX_CMD_ABS;
+                out->action   = AFNX_ACT_JUMP;
+                out->out_tgt  = est;
+                out->out_spd  = vmax;
+                return;
+            } else {
+                afnx_enter_state(s, AFNX_ST_TRACK, enc);
+                s->p_hat_q8   = est << 8;
+                out->cmd_kind = AFNX_CMD_ABS;
+                out->action   = AFNX_ACT_TRACK_DFD;
+                out->out_tgt  = est;
+                out->out_spd  = vmax;
+                return;
+            }
         }
 
-        int32_t arshf   = afnx_i32_abs((int32_t)in->raw_shf);
-        int32_t amp_i   = (int32_t)((in->raw_amp > 24u) ? in->raw_amp : 24u);
-        int32_t dir_thr = (amp_i > 40) ? (amp_i >> 2) : 12;
-        int8_t  cur_dir = 0;
-        if (in->raw_shf > dir_thr)       cur_dir = 1;
-        else if (in->raw_shf < -dir_thr) cur_dir = -1;
+        if (s->st_f == 1u) {
+            out->cmd_kind = AFNX_CMD_ABS;
+            out->out_tgt  = afnx_i32_clamp(enc + (dof * 32) / 100, lo, hi);
+            return;
+        }
+        if (s->st_f == 3u) {
+            out->cmd_kind = AFNX_CMD_ABS;
+            out->out_tgt  = afnx_i32_clamp(enc - (dof * 32) / 100, lo, hi);
+            return;
+        }
+        if (s->st_f == 5u) {
+            out->cmd_kind = AFNX_CMD_ABS;
+            out->out_tgt  = afnx_i32_clamp(enc + (dof * 16) / 100, lo, hi);
+            return;
+        }
+        if (s->st_f >= 6u && (!in->has_dfd || s->st_f >= 8u)) {
+            AfnxSample tmp[AFNX_RING_SAMPLES];
+            uint32_t rn = s->ring_cnt;
+            for (uint32_t i = 0u; i < rn; ++i) tmp[i] = *afnx_ring_at(s, i);
+            int32_t slope_q10 = afnx_ols_slope_q10(tmp, rn, dof);
 
-        int ratio_drop    = (!blank_c) && (st->r_ema > 80u) && (r_q10 * 100u < st->r_ema * 85u);
-        int contrast_drop = (!blank_c) && (st->c_ema > 30u) &&
-                            ((c_live * 100u < st->c_ema * 82u && ratio_drop) ||
-                             (c_live * 100u < st->c_ema * 58u));
-
-        if (cur_dir != 0) {
-            st->s2_static_streak = 0u;
-            if (cur_dir == st->s2_dir) {
-                if (st->s2_dir_streak < 64u) st->s2_dir_streak++;
-                /* Count consecutive frames where contrast is genuinely climbing in cur_dir */
-                if (!blank_c && c_live * 100u >= st->prev_c * 99u) {
-                    if (st->s2_rise_streak < 32u) st->s2_rise_streak++;
+            if (is_far_bokeh) {
+                int8_t dir = (slope_q10 >= 0) ? 1 : -1;
+                if (afnx_i32_abs(slope_q10) < 26) { /* < 0.025 -> scan toward farther limit */
+                    dir = ((hi - enc) >= (enc - lo)) ? 1 : -1;
+                }
+                s->scan_dir = dir;
+                afnx_enter_state(s, AFNX_ST_SCAN, enc);
+                out->cmd_kind = AFNX_CMD_SCAN;
+                out->action   = AFNX_ACT_SCAN;
+                out->out_tgt  = (dir > 0) ? hi : lo;
+                out->out_spd  = afnx_nyquist_spd(dof, vmax, in->style);
+                return;
+            } else {
+                int32_t p_est;
+                if (afnx_i32_abs(slope_q10) > 82) { /* > 0.08 */
+                    int32_t sdir = (slope_q10 > 0) ? 1 : -1;
+                    p_est = enc + sdir * ((dof * 85) / 100);
                 } else {
-                    st->s2_rise_streak = 0u;
+                    p_est = afnx_weighted_parabolic_vertex(tmp, rn, dof, enc);
                 }
-            } else {
-                st->s2_dir         = cur_dir;
-                st->s2_dir_streak  = 1u;
-                st->s2_rise_streak = (!blank_c && c_live > st->prev_c) ? 1u : 0u;
+                p_est = afnx_i32_clamp(p_est, lo, hi);
+                afnx_enter_state(s, AFNX_ST_TRACK, enc);
+                s->p_hat_q8   = p_est << 8;
+                out->cmd_kind = AFNX_CMD_ABS;
+                out->action   = AFNX_ACT_TRACK_ESC;
+                out->out_tgt  = p_est;
+                out->out_spd  = vmax;
+                return;
             }
+        }
+        return;
+    }
 
-            /* Arch-S 3-Frame Smith Predictor with Explicit Lookahead Budget (Phase-Margin Control):
-             *   Total DC-S5 loop delay is ~4.5 frames (3f bus+motor + 1.5f exposure). Stock's 60Hz
-             *   M2 shift blindly piles up >1.5 DoF of unverified displacement before the sensor sees
-             *   summit crossing! Arch-S bounds unverified lead `|s_commit - s_hat|`:
-             *   1. When s_commit is already ahead of confirmed peak `s_hat` in `cur_dir` (`opp_sign`)
-             *      beyond the Smith lookahead budget (`0.25 DoF` bracketed/past-peak, `0.30 DoF`
-             *      normal climb, `0.55 DoF` steep far climb):
-             *      -> Insert a zero-sign-flip verification wobble (`out_shf = 0, out_amp = raw_amp`)
-             *         so exposure catches up before pushing further! ZERO chatter, ZERO overshoot!
-             *   2. When stock pushes TOWARD `s_hat` (`same_sign`): NEVER brake <1.0x!
-             *   3. When unbracketed & steeply climbing with spare pipeline budget: smooth glide! */
-            int is_coarse_pull = (arshf * 10 >= amp_i * 13);
-            int32_t e_smith    = st->s_hat - s_commit;
-            int     same_sign  = (e_smith > 0 && cur_dir > 0) || (e_smith < 0 && cur_dir < 0);
-            int     opp_sign   = (e_smith < 0 && cur_dir > 0) || (e_smith > 0 && cur_dir < 0);
-            int32_t abs_e      = afnx_i32_abs(e_smith);
-            int     past_peak  = st->pk_bracketed ||
-                                 (!blank_c && st->pk_c >= 36u && c_live * 100u < st->pk_c * 94u);
-            int     steep_rise = (!past_peak) && (!blank_c) &&
-                                 (st->s2_rise_streak >= 2u) && (c_live * 100u >= st->prev_c * 112u);
+    /* ---------------- STATE 1: BALLISTIC_JUMP (high-speed 0x1C hop) ---------------- */
+    if (s->st == AFNX_ST_JUMP) {
+        out->action = AFNX_ACT_JUMP;
+        if (in->motor_busy) s->jump_started = 1u;
 
-            int32_t smith_budget = past_peak ? (dof_st >> 2)
-                                 : (steep_rise ? ((dof_st * 17) / 20) : ((dof_st * 3) / 10));
-
-            if (opp_sign && st->mhe_conf && abs_e >= smith_budget) {
-                /* Zero-Sign-Flip Smith Move-and-Verify Pause (100% raw_amp intact!) */
-                out_shf = 0;
-                out_amp = in->raw_amp;
-                action  = AFNX_ACT_S2_MHE;
-                mod_wob = 1u;
-            } else if (st->pk_bracketed && same_sign && st->s3_landed_guard == 0u &&
-                       is_coarse_pull && abs_e > (arshf >> 1) + (dof_st >> 1)) {
-                int32_t want_shf = e_smith;
-                int32_t max_shf  = (arshf * s2_boost10) / 10;
-                int32_t dof_cap  = dof_st;
-                if (max_shf > dof_cap) max_shf = dof_cap;
-                if (max_shf < arshf)   max_shf = arshf;
-                want_shf = afnx_i32_clamp(want_shf, -max_shf, max_shf);
-                int32_t mp = (hi - 32) - in->enc_pos;
-                int32_t mn = (lo + 32) - in->enc_pos;
-                if (want_shf > mp) want_shf = (mp > 0) ? mp : 0;
-                if (want_shf < mn) want_shf = (mn < 0) ? mn : 0;
-                if (afnx_i32_abs(want_shf) > arshf) {
-                    out_shf = (int16_t)want_shf;
-                    out_amp = in->raw_amp;
-                    action  = AFNX_ACT_S2_MHE;
-                    mod_wob = 1u;
-                }
-            } else if (steep_rise && st->s3_landed_guard == 0u && is_coarse_pull &&
-                       st->s2_dir_streak >= 2u) {
-                /* Mode M2-B: Unbracketed Steep Monotonic Far-Pull Glide bounded by Smith Budget */
-                int32_t in_flight = afnx_i32_abs(st->u_pipe[0] + st->u_pipe[1] + st->u_pipe[2]);
-                if (in_flight < (dof_st >> 1) + (dof_st >> 2)) {
-                    int32_t want_shf = ((int32_t)in->raw_shf * s2_boost10) / 10;
-                    int32_t dof_cap  = dof_st;
-                    if (dof_cap < arshf) dof_cap = arshf;
-                    want_shf = afnx_i32_clamp(want_shf, -dof_cap, dof_cap);
-
-                    int32_t mp = (hi - 32) - in->enc_pos;
-                    int32_t mn = (lo + 32) - in->enc_pos;
-                    if (want_shf > mp) want_shf = (mp > 0) ? mp : 0;
-                    if (want_shf < mn) want_shf = (mn < 0) ? mn : 0;
-
-                    if (afnx_i32_abs(want_shf) > arshf) {
-                        out_shf = (int16_t)want_shf;
-                        out_amp = in->raw_amp;
-                        action  = AFNX_ACT_S2_BOOST;
-                        mod_wob = 1u;
-                    }
-                }
+        /* Mid-flight DFD refinement on long jumps */
+        if (in->has_dfd && in->dfd_valid && s->st_f >= 3u) {
+            int32_t d_err = afnx_i32_abs(in->dfd_pos - s->jump_tgt);
+            if (d_err * 10 > dof * 12 && d_err * 10 < dof * 45) {
+                s->jump_tgt   = afnx_i32_clamp((s->jump_tgt + in->dfd_pos) >> 1, lo, hi);
+                out->cmd_kind = AFNX_CMD_ABS;
+                out->out_tgt  = s->jump_tgt;
+                out->out_spd  = vmax;
+                return;
             }
-            /* Otherwise: pure 1.0x stock PAS! ZERO braking, ZERO lock delay! */
+        }
+        if ((s->jump_started && !in->motor_busy) ||
+            (s->st_f >= 3u && afnx_i32_abs(enc - s->jump_tgt) * 100 <= dof * 35) ||
+            s->st_f >= 18u) {
+            int32_t tgt_p = s->jump_tgt;
+            afnx_enter_state(s, AFNX_ST_TRACK, enc);
+            s->p_hat_q8   = tgt_p << 8;
+            out->cmd_kind = AFNX_CMD_ABS;
+            out->action   = dfd_live ? AFNX_ACT_TRACK_DFD : AFNX_ACT_TRACK_ESC;
+            out->out_tgt  = afnx_i32_clamp(tgt_p + (dof * 18) / 100, lo, hi);
+            out->out_spd  = vmax;
+        }
+        return;
+    }
+
+    /* ---------------- STATE 2: NYQUIST_SCAN (No-DFD online peak-abort) ---------------- */
+    if (s->st == AFNX_ST_SCAN) {
+        out->action = AFNX_ACT_SCAN;
+        if (s->scan_pts_cnt < 12u) {
+            s->scan_pts[s->scan_pts_cnt].pos = exp_p;
+            s->scan_pts[s->scan_pts_cnt].hf  = hf;
+            s->scan_pts[s->scan_pts_cnt].lf  = lf;
+            s->scan_pts_cnt++;
         } else {
-            /* Pure static (raw_shf == 0): gentle anti-breathing amp damp ONLY when truly still */
-            st->s2_dir_streak  = 0u;
-            st->s2_rise_streak = 0u;
-            if (!contrast_drop && afnx_i32_abs(in->enc_pos - st->prev_pos) <= (dof_st >> 2)) {
-                if (st->s2_static_streak < 64u) st->s2_static_streak++;
+            for (uint32_t i = 0u; i < 11u; ++i) s->scan_pts[i] = s->scan_pts[i + 1u];
+            s->scan_pts[11].pos = exp_p;
+            s->scan_pts[11].hf  = hf;
+            s->scan_pts[11].lf  = lf;
+        }
+
+        if (hf > s->scan_pk_hf) {
+            s->scan_pk_hf    = hf;
+            s->scan_pk_p     = exp_p;
+            s->scan_drop_cnt = 0u;
+        } else {
+            uint32_t rise_thr = ((uint32_t)s->scan_start_hf * 112u) / 100u;
+            uint32_t rise_add = (uint32_t)s->scan_start_hf + 120u;
+            if (rise_add > rise_thr) rise_thr = rise_add;
+            int rose_ok   = ((uint32_t)s->scan_pk_hf >= rise_thr) && (s->scan_pk_hf >= 450u);
+            int tall_drop = ((uint32_t)s->scan_pk_hf * 100u >= (uint32_t)s->scan_start_hf * 104u) &&
+                            (s->scan_pk_hf >= 800u) &&
+                            ((uint32_t)hf * 100u <= (uint32_t)s->scan_pk_hf * 75u);
+            if ((rose_ok && (uint32_t)hf * 100u <= (uint32_t)s->scan_pk_hf * 88u) || tall_drop) {
+                s->scan_drop_cnt++;
             } else {
-                st->s2_static_streak = 0u;
-            }
-            if (st->s2_static_streak >= 6u && in->raw_amp > 32u) {
-                uint16_t damp = (uint16_t)((uint32_t)in->raw_amp * damp_pct / 100u);
-                if (damp < 28u) damp = 28u;
-                out_amp = damp;
-                action  = AFNX_ACT_S2_DAMP;
-                mod_wob = 1u;
+                s->scan_drop_cnt = 0u;
             }
         }
 
-        /* Push actual executed half-cycle shift into 3-frame Smith Predictor FIFO */
-        st->u_pipe[2] = st->u_pipe[1];
-        st->u_pipe[1] = st->u_pipe[0];
-        st->u_pipe[0] = (int32_t)(out_shf / 2);
-    } else if (in->main_st == 3u) {
-        /* ====================================================================
-         * M3 (0x1D): Never-Slower-Than-Stock Bang-Coast-Snap Pull
-         * ==================================================================== */
-        st->s2_dir           = 0;
-        st->s2_dir_streak    = 0u;
-        st->s2_rise_streak   = 0u;
-        st->s2_static_streak = 0u;
-        st->s3_landed_guard  = 0u;
-        st->lck_log_cnt      = 0u;
-        st->u_pipe[0]        = 0;
-        st->u_pipe[1]        = 0;
-        st->u_pipe[2]        = 0;
+        if (s->scan_drop_cnt >= 2u) {
+            int32_t p_star = afnx_weighted_parabolic_vertex(s->scan_pts, s->scan_pts_cnt, dof, s->scan_pk_p);
+            p_star = afnx_i32_clamp(p_star, lo, hi);
+            s->p_hat_q8 = p_star << 8;
+            s->v_hat_q8 = 0;
+            s->jump_tgt = p_star;
+            afnx_enter_state(s, AFNX_ST_JUMP, enc);
+            out->cmd_kind = AFNX_CMD_ABS;
+            out->action   = AFNX_ACT_JUMP;
+            out->out_tgt  = p_star;
+            out->out_spd  = vmax;
+            return;
+        }
 
-        int new_s3_leg = (st->prev_main_st != 3u) ||
-                         (in->stock_req == AF_REQ_ABS_1C) ||
-                         (in->stock_req == AF_REQ_SPEED_1D &&
-                          afnx_i32_abs(in->raw_tgt - st->s3_last_raw_tgt) > dof_st * 2);
-        if (new_s3_leg) {
-            st->s3_last_raw_tgt = in->raw_tgt;
-            st->s3_start_c      = blank_c ? 1u : c_live;
-            st->s3_start_hf     = hf_live;
-            st->s3_start_lf     = lf_live;
-            st->s3_peak_c       = c_live;
-            st->s3_peak_s       = s_exp;
-            st->s3_peak_prev_c  = c_live;
-            st->s3_peak_prev_s  = s_exp;
-            st->s3_peak_next_c  = c_live;
-            st->s3_peak_next_s  = s_exp;
-            st->s3_have_next    = 0u;
-            st->s3_drop_streak  = 0u;
-            st->s3_caught       = 0u;
-            st->s3_catch_ticks  = 0u;
-            st->s3_catch_tgt    = in->raw_tgt;
-            st->s3_catch_dir    = (in->raw_tgt >= in->enc_pos) ? 1 : -1;
-        } else if (!blank_c) {
-            if (in->stock_req == AF_REQ_SPEED_1D) st->s3_last_raw_tgt = in->raw_tgt;
-            /* Track running valley floor before any mountain rise */
-            if (!st->s3_caught) {
-                if (c_live < st->s3_start_c)   st->s3_start_c  = c_live;
-                if (hf_live < st->s3_start_hf) st->s3_start_hf = hf_live;
-                if (lf_live < st->s3_start_lf) st->s3_start_lf = lf_live;
-                if (st->s3_peak_s == st->s3_peak_prev_s && c_live * 2u < st->s3_peak_c) {
-                    st->s3_peak_c = c_live; st->s3_peak_s = s_exp;
-                    st->s3_peak_prev_c = c_live; st->s3_peak_prev_s = s_exp;
-                }
-            }
-            if (c_live > st->s3_peak_c) {
-                st->s3_peak_prev_c = st->s3_peak_c;
-                st->s3_peak_prev_s = st->s3_peak_s;
-                st->s3_peak_c      = c_live;
-                st->s3_peak_s      = s_exp;
-                st->s3_have_next   = 0u;
-                st->s3_drop_streak = 0u;
-            } else {
-                if (!st->s3_have_next) {
-                    st->s3_peak_next_c = c_live;
-                    st->s3_peak_next_s = s_exp;
-                    st->s3_have_next   = 1u;
-                }
-                uint32_t s3_base = (st->s3_start_c > 8u) ? st->s3_start_c : 8u;
-                int dim_mtn  = (st->s3_peak_c >= 24u) &&
-                               (st->s3_peak_c >= st->s3_start_c + 16u) &&
-                               (st->s3_peak_c * 100u >= s3_base * 260u);
-                int std_mtn  = (st->s3_peak_c >= 45u) &&
-                               (st->s3_peak_c * 100u >= s3_base * 140u);
-                if ((dim_mtn || std_mtn) && c_live * 100u < st->s3_peak_c * 86u) {
-                    if (st->s3_drop_streak < 16u) st->s3_drop_streak++;
-                    if (st->s3_peak_c >= 60u && c_live * 100u < st->s3_peak_c * 72u) {
-                        st->s3_drop_streak = 2u;
-                    }
-                } else if (c_live * 100u >= st->s3_peak_c * 94u) {
-                    st->s3_drop_streak = 0u;
-                }
+        if (!s->scan_reversed && s->st_f >= 5u) {
+            int near_end  = (s->scan_dir > 0 && enc >= hi - (dof >> 1)) ||
+                            (s->scan_dir < 0 && enc <= lo + (dof >> 1));
+            int wrong_way = ((uint32_t)s->scan_pk_hf * 100u <= (uint32_t)s->scan_start_hf * 106u) &&
+                            ((uint32_t)hf * 100u < (uint32_t)s->scan_start_hf * 82u);
+            if (near_end || wrong_way) {
+                s->scan_dir      = (int8_t)(-s->scan_dir);
+                s->scan_reversed = 1u;
+                s->scan_start_hf = hf;
+                s->scan_pk_hf    = hf;
+                s->scan_pk_p     = exp_p;
+                s->scan_pts_cnt  = 0u;
+                out->cmd_kind    = AFNX_CMD_SCAN;
+                out->out_tgt     = (s->scan_dir > 0) ? hi : lo;
+                out->out_spd     = afnx_nyquist_spd(dof, vmax, in->style);
+                return;
             }
         }
 
-        if (in->stock_req == AF_REQ_SPEED_1D) {
-            int32_t  safe_raw_tgt = afnx_i32_clamp(in->raw_tgt, lo + 16, hi - 16);
-            int32_t  rem          = afnx_i32_abs(safe_raw_tgt - in->enc_pos);
-            int      to_endstop   = (in->raw_tgt <= lo + (dof_st >> 1) || in->raw_tgt >= hi - (dof_st >> 1));
-            uint32_t dof_u        = (uint32_t)((dof_st > 64) ? dof_st : 64);
-            int32_t  v_meas       = in->enc_pos - st->prev_pos; /* measured motor velocity (st/frame) */
+        if (s->st_f >= 28u || (s->scan_reversed && !in->motor_busy && s->st_f >= 8u)) {
+            int32_t p_star = afnx_weighted_parabolic_vertex(s->scan_pts, s->scan_pts_cnt, dof, s->scan_pk_p);
+            p_star = afnx_i32_clamp(p_star, lo, hi);
+            s->p_hat_q8 = p_star << 8;
+            s->v_hat_q8 = 0;
+            s->jump_tgt = p_star;
+            afnx_enter_state(s, AFNX_ST_JUMP, enc);
+            out->cmd_kind = AFNX_CMD_ABS;
+            out->action   = AFNX_ACT_JUMP;
+            out->out_tgt  = p_star;
+            out->out_spd  = vmax;
+        }
+        return;
+    }
 
-            /* Cross-lens inertia-aware S3 sprint ceiling: respects BOTH dof_st AND lens raw_spd! */
-            uint32_t spd_by_raw = (in->raw_spd * s3_raw_mul10) / 10u;
-            uint32_t spd_by_dof = dof_u * s3_dof_fps;
-            uint32_t sprint_cap = (spd_by_raw < spd_by_dof) ? spd_by_raw : spd_by_dof;
-            uint32_t sprint_spd = afnx_u32_clamp(sprint_cap, in->raw_spd, vmax_cap);
-            uint32_t coast_spd  = afnx_u32_clamp(dof_u * s3_coast_fps, in->raw_spd, sprint_spd);
-            uint32_t catch_max  = afnx_u32_clamp(sprint_spd, 20000u, vmax_cap);
+    /* ---------------- STATE 3: FINE_CONVERGE_AND_TRACK ---------------- */
+    out->action = dfd_live ? AFNX_ACT_TRACK_DFD : AFNX_ACT_TRACK_ESC;
 
-            if (st->s3_caught) {
-                /* Only count stall ticks when lens stops making progress (never aborts active return!) */
-                if (afnx_i32_abs(v_meas) < 8) {
-                    if (st->s3_catch_ticks < 64u) st->s3_catch_ticks++;
-                } else {
-                    st->s3_catch_ticks = 0u;
+    /* Detect sudden target jump during tracking (e.g. med_pull f57) */
+    if (s->ring_cnt >= 5u) {
+        uint16_t pk5 = 0u;
+        for (uint32_t k = 2u; k <= 5u; ++k) {
+            uint16_t h_prev = afnx_ring_at(s, (uint32_t)(s->ring_cnt - k))->hf;
+            if (h_prev > pk5) pk5 = h_prev;
+        }
+        if (pk5 >= 600u && (uint32_t)hf * 100u < (uint32_t)pk5 * 62u) {
+            afnx_enter_state(s, AFNX_ST_PROBE, enc);
+            out->cmd_kind = AFNX_CMD_ABS;
+            out->action   = AFNX_ACT_PROBE;
+            out->out_tgt  = afnx_i32_clamp(enc + (dof * 25) / 100, lo, hi);
+            out->out_spd  = vmax;
+            return;
+        }
+    }
+
+    /* 1) DFD-fused Alpha-Beta velocity observer (when hardware DFD is valid) */
+    int32_t v_lim_dfd = (dof * 51) ; /* 0.20 DoF/f in Q8 (~0.20*256 = 51.2) */
+    int32_t v_lim_esc = (dof * 46) ; /* 0.18 DoF/f in Q8 */
+
+    if (in->has_dfd && in->dfd_valid) {
+        int32_t p_pred_m2_q8 = s->p_hat_q8 - 2 * s->v_hat_q8;
+        int32_t innov_q8     = (in->dfd_pos << 8) - p_pred_m2_q8;
+        int32_t abs_innov    = afnx_i32_abs(innov_q8) >> 8;
+
+        /* Face-background safety veto: ignore >2.5 DoF outlier while optical HF is sharp! */
+        int far_outlier = (abs_innov * 10 > dof * 25) &&
+                          (s->hf_pk >= 500u && (uint32_t)hf * 100u >= (uint32_t)s->hf_pk * 78u);
+        if (!far_outlier) {
+            if (abs_innov * 10 > dof * 32 &&
+                (uint32_t)hf * 100u < (uint32_t)(s->hf_pk > 0u ? s->hf_pk : 1u) * 75u) {
+                int32_t tgt = afnx_i32_clamp(in->dfd_pos, lo, hi);
+                s->jump_tgt = tgt;
+                s->p_hat_q8 = tgt << 8;
+                s->v_hat_q8 = 0;
+                afnx_enter_state(s, AFNX_ST_JUMP, enc);
+                out->cmd_kind = AFNX_CMD_ABS;
+                out->action   = AFNX_ACT_JUMP;
+                out->out_tgt  = tgt;
+                out->out_spd  = vmax;
+                return;
+            }
+            if (s->dfd_track_cnt < 250u) s->dfd_track_cnt++;
+            int32_t alpha_q8 = (s->dfd_track_cnt >= 3u) ? 102 : 141; /* 0.40 or 0.55 */
+            int32_t beta_q10 = (s->dfd_track_cnt >= 3u) ? 67  : 31;  /* 0.065 or 0.030 */
+            s->p_hat_q8 = s->p_hat_q8 + s->v_hat_q8 + (int32_t)(((int64_t)innov_q8 * alpha_q8) >> 8);
+            s->v_hat_q8 = afnx_i32_clamp(
+                s->v_hat_q8 + (int32_t)(((int64_t)innov_q8 * beta_q10) >> 10),
+                -v_lim_dfd, v_lim_dfd
+            );
+            if (abs_innov * 100 < dof * 25 && afnx_i32_abs(s->v_hat_q8) < (dof * 4)) {
+                s->v_hat_q8 = (s->v_hat_q8 * 80) / 100;
+            }
+        }
+    } else {
+        s->p_hat_q8 += s->v_hat_q8;
+    }
+
+    /* 2) Optical CDAF Parabolic Anchor (runs on BOTH DFD and No-DFD — cancels SA & DFD bias!) */
+    if (s->ring_cnt >= 6u && (s->st_f & 1u) == 0u) {
+        uint32_t wn = (s->ring_cnt > 10u) ? 10u : (uint32_t)s->ring_cnt;
+        AfnxSample win[10];
+        int32_t p_min = 0, p_max = 0, p_at_max = 0;
+        uint16_t h_max = 0u;
+        for (uint32_t i = 0u; i < wn; ++i) {
+            win[i] = *afnx_ring_at(s, (uint32_t)s->ring_cnt - wn + i);
+            if (i == 0u || win[i].pos < p_min) p_min = win[i].pos;
+            if (i == 0u || win[i].pos > p_max) p_max = win[i].pos;
+            if (win[i].hf > h_max) { h_max = win[i].hf; p_at_max = win[i].pos; }
+        }
+        int32_t span = p_max - p_min;
+        if (span * 100 >= dof * 22 && h_max >= 350u) {
+            int32_t p_hat_now = s->p_hat_q8 >> 8;
+            int32_t p_cdaf = afnx_weighted_parabolic_vertex(win, wn, dof, p_hat_now);
+            int32_t margin = (dof * (dfd_live ? 6 : 12)) / 100;
+            int is_interior = (p_at_max > p_min + margin) && (p_at_max < p_max - margin);
+
+            if (is_interior) {
+                int32_t err_c_q8 = (p_cdaf << 8) - (s->p_hat_q8 - ((s->v_hat_q8 * 3) >> 1));
+                if ((afnx_i32_abs(err_c_q8) >> 8) * 10 <= dof * 12) {
+                    int32_t w_c = dfd_live ? 45 : 65;
+                    s->p_hat_q8 += (int32_t)afnx_sdiv64((int64_t)err_c_q8 * w_c, 100);
                 }
-                int32_t back = afnx_i32_abs(st->s3_catch_tgt - in->enc_pos);
-                if (st->s3_catch_ticks <= 8u && back > (dof_st >> 2)) {
-                    /* Smith-Momentum Lookahead for 3-frame-lagged PK! return:
-                     * Predict where motor will be 2 frames from now (`s_pred = enc + 2*v_meas`)!
-                     * Drive briskly (>= raw_spd) while far, decelerate smoothly 2f BEFORE arrival! */
-                    int32_t s_pred   = in->enc_pos + v_meas * 2;
-                    int32_t e_pred   = st->s3_catch_tgt - s_pred;
-                    int32_t e_now    = st->s3_catch_tgt - in->enc_pos;
-                    int     same_way = (e_pred > 0 && e_now > 0) || (e_pred < 0 && e_now < 0);
-                    out_tgt = st->s3_catch_tgt;
-                    if (same_way && afnx_i32_abs(e_pred) > (dof_st >> 1)) {
-                        uint32_t flr = in->raw_spd;
-                        if (flr < 14000u) flr = 14000u;
-                        out_spd = afnx_u32_clamp((uint32_t)afnx_i32_abs(e_pred) * 20u, flr, catch_max);
+                if (!dfd_live) {
+                    /* Pure optical measurement velocity (ZERO self-excitation loop!) */
+                    if (s->cdaf_cnt < AFNX_CDAF_HIST_LEN) {
+                        s->cdaf_hist[s->cdaf_cnt].frame = s->frame_cnt;
+                        s->cdaf_hist[s->cdaf_cnt].pos   = p_cdaf;
+                        s->cdaf_cnt++;
                     } else {
-                        /* Momentum is already carrying lens onto s3_catch_tgt -> soft land! */
-                        out_spd = afnx_u32_clamp((uint32_t)back * 12u, 6000u, (in->raw_spd > 12000u) ? in->raw_spd : 12000u);
+                        for (uint32_t i = 0u; i < AFNX_CDAF_HIST_LEN - 1u; ++i) {
+                            s->cdaf_hist[i] = s->cdaf_hist[i + 1u];
+                        }
+                        s->cdaf_hist[AFNX_CDAF_HIST_LEN - 1u].frame = s->frame_cnt;
+                        s->cdaf_hist[AFNX_CDAF_HIST_LEN - 1u].pos   = p_cdaf;
                     }
-                    action  = AFNX_ACT_S3_CATCH;
-                    mod_tgt = 1u;
-                    mod_spd = 1u;
-                }
-            } else if ((to_endstop || rem > dof_st * 2) &&
-                       st->s3_drop_streak >= 2u &&
-                       afnx_i32_abs(in->enc_pos - st->s3_peak_s) >= (dof_st >> 2)) {
-                int32_t s_vtx = st->s3_peak_s;
-                if (st->s3_have_next) {
-                    s_vtx = afnx_parabolic_vertex_i32(st->s3_peak_prev_s, st->s3_peak_prev_c,
-                                                      st->s3_peak_s,      st->s3_peak_c,
-                                                      st->s3_peak_next_s, st->s3_peak_next_c);
-                }
-                st->s3_caught       = 1u;
-                st->s3_catch_ticks  = 0u;
-                st->s3_catch_tgt    = afnx_i32_clamp(s_vtx, lo + 16, hi - 16);
-                st->s3_last_raw_tgt = st->s3_catch_tgt;
-                out_tgt             = st->s3_catch_tgt;
-                int32_t back        = afnx_i32_abs(out_tgt - in->enc_pos);
-                uint32_t flr        = (in->raw_spd > 18000u) ? in->raw_spd : 18000u;
-                out_spd             = afnx_u32_clamp((uint32_t)back * 20u, flr, catch_max);
-                action  = AFNX_ACT_S3_CATCH;
-                mod_tgt = 1u;
-                mod_spd = 1u;
-            } else if (rem > dof_st) {
-                uint32_t hf_base = (st->s3_start_hf > 12u) ? st->s3_start_hf : 12u;
-                uint32_t lf_base = (st->s3_start_lf > 12u) ? st->s3_start_lf : 12u;
-                int climbing = (!blank_c) && (to_endstop || rem > dof_st * 2) &&
-                               ((hf_live >= 28u && hf_live * 100u >= hf_base * 125u) ||
-                                (lf_live >= 28u && lf_live * 100u >= lf_base * 120u));
-                if (climbing) {
-                    if (coast_spd != in->raw_spd) {
-                        out_spd = coast_spd;
-                        action  = AFNX_ACT_S3_BRAKE;
-                        mod_spd = 1u;
+                    int found_old = 0;
+                    for (uint32_t i = 0u; i < s->cdaf_cnt; ++i) {
+                        uint32_t dt = s->frame_cnt - s->cdaf_hist[i].frame;
+                        if (dt >= 6u) {
+                            int32_t v_meas_q8 = ((p_cdaf - s->cdaf_hist[i].pos) << 8) / (int32_t)dt;
+                            s->v_hat_q8 = afnx_i32_clamp((s->v_hat_q8 + v_meas_q8) >> 1, -v_lim_esc, v_lim_esc);
+                            found_old = 1;
+                            break;
+                        }
                     }
-                } else {
-                    uint32_t want_spd = afnx_u32_clamp((uint32_t)rem * 28u, in->raw_spd, sprint_spd);
-                    if (want_spd > in->raw_spd) {
-                        out_spd = want_spd;
-                        action  = AFNX_ACT_S3_BOOST;
-                        mod_spd = 1u;
+                    if (!found_old) s->v_hat_q8 = (s->v_hat_q8 * 75) / 100;
+                    s->esc_dir_streak = 0u;
+                }
+            } else if (!dfd_live) {
+                int32_t slope_q10 = afnx_ols_slope_q10(win, wn, dof);
+                if (afnx_i32_abs(slope_q10) > 61) { /* > 0.06 */
+                    int8_t sdir = (slope_q10 > 0) ? 1 : -1;
+                    if (sdir == s->esc_last_dir) {
+                        if (s->esc_dir_streak < 250u) s->esc_dir_streak++;
+                    } else {
+                        s->esc_last_dir   = sdir;
+                        s->esc_dir_streak = 1u;
+                    }
+                    int32_t step_pct = (s->esc_dir_streak >= 2u) ? 40 : 25;
+                    s->p_hat_q8 += (int32_t)sdir * (((dof * step_pct) << 8) / 100);
+                    /* Gentle uphill velocity nudge: 0.70*v + 0.30*(sdir*0.045*dof) */
+                    int32_t v_nudge_q8 = (int32_t)sdir * ((dof * 115) / 10); /* ~0.045*256 = 11.52 */
+                    s->v_hat_q8 = afnx_i32_clamp(
+                        (s->v_hat_q8 * 70 + v_nudge_q8 * 30) / 100,
+                        -v_lim_esc, v_lim_esc
+                    );
+                    if (is_far_bokeh && s->esc_dir_streak >= 3u) {
+                        s->scan_dir = sdir;
+                        afnx_enter_state(s, AFNX_ST_SCAN, enc);
+                        out->cmd_kind = AFNX_CMD_SCAN;
+                        out->action   = AFNX_ACT_SCAN;
+                        out->out_tgt  = (sdir > 0) ? hi : lo;
+                        out->out_spd  = afnx_nyquist_spd(dof, vmax, in->style);
+                        return;
                     }
                 }
             }
         }
-    } else {
-        st->lck_log_cnt = 0u;
     }
 
-    st->prev_main_st = in->main_st;
-    st->prev_pos     = in->enc_pos;
-    st->prev_exp     = s_exp;
-    if (!blank_c) st->prev_c = c_live;
+    /* Clamp p_hat_q8 safely inside lens limits */
+    s->p_hat_q8 = afnx_i32_clamp(s->p_hat_q8, lo << 8, hi << 8);
 
-    out->action      = action;
-    out->mod_wob     = mod_wob;
-    out->mod_spd     = mod_spd;
-    out->mod_tgt     = mod_tgt;
-    out->persist_tgt = persist_tgt;
-    out->nwin        = nwin;
-    out->bg_guard    = bg_guard;
-    out->mhe_conf    = st->mhe_conf;
-    out->out_tgt     = out_tgt;
-    out->out_spd     = out_spd;
-    out->out_amp     = out_amp;
-    out->out_shf     = out_shf;
-    out->s_exp       = s_exp;
-    out->hf_live     = hf_live;
-    out->lf_live     = lf_live;
-    out->c_live      = c_live;
-    out->r_q10       = r_q10;
+    /* 3) Stationary vs Moving Lock Decision */
+    int32_t p_hat_st = s->p_hat_q8 >> 8;
+    int32_t v_abs_q8 = afnx_i32_abs(s->v_hat_q8);
+    int32_t v_thr_q8 = (dof * 56) / 10; /* 0.022 DoF/f * 256 = 5.63 */
+    uint32_t min_tr_f = dfd_live ? 8u : 10u;
+    uint8_t need_calm = dfd_live ? 5u : 6u;
+    if (in->style == AFNX_STYLE_SPORT && need_calm > 4u) need_calm--;
+
+    if (s->st_f >= min_tr_f &&
+        v_abs_q8 < v_thr_q8 &&
+        afnx_i32_abs(p_hat_st - enc) * 100 <= dof * 45 &&
+        (uint32_t)hf * 100u >= (uint32_t)(s->hf_pk > 0u ? s->hf_pk : 1u) * 88u) {
+        if (s->calm_frames < 250u) s->calm_frames++;
+    } else {
+        s->calm_frames = 0u;
+    }
+
+    if (s->calm_frames >= need_calm && s->ring_cnt >= 8u) {
+        uint32_t wn = (s->ring_cnt > 10u) ? 10u : (uint32_t)s->ring_cnt;
+        AfnxSample win[10];
+        for (uint32_t i = 0u; i < wn; ++i) win[i] = *afnx_ring_at(s, (uint32_t)s->ring_cnt - wn + i);
+        int32_t p_final = afnx_weighted_parabolic_vertex(win, wn, dof, p_hat_st);
+        if (afnx_i32_abs(p_final - p_hat_st) * 100 > dof * 55) {
+            p_final = (p_final + p_hat_st) >> 1;
+        }
+        p_final = afnx_i32_clamp(p_final, lo, hi);
+        afnx_enter_state(s, AFNX_ST_LOCK, p_final);
+        out->cmd_kind     = AFNX_CMD_ABS;
+        out->action       = AFNX_ACT_LOCK;
+        out->want_main_st = 4u;
+        out->out_tgt      = p_final;
+        out->out_spd      = vmax;
+        return;
+    }
+
+    /* 4) 30Hz (every 2 frames) smooth lag-compensated 0x1C command + minimal micro-dither */
+    if ((s->frame_cnt - s->last_cmd_f) >= 2u) {
+        s->last_cmd_f   = s->frame_cnt;
+        s->dither_phase = (uint8_t)(1u - s->dither_phase);
+        int32_t amp_pct = dfd_live ? 16 : 24;
+        int32_t dith    = (s->dither_phase ? amp_pct : -amp_pct) * dof / 100;
+        /* Lag lead: 3.0f (DFD) or 2.5f (No-DFD) */
+        int32_t lead_st = dfd_live ? ((s->v_hat_q8 * 3) >> 8) : ((s->v_hat_q8 * 5) >> 9);
+        out->cmd_kind   = AFNX_CMD_ABS;
+        out->out_tgt    = afnx_i32_clamp(p_hat_st + lead_st + dith, lo, hi);
+        out->out_spd    = vmax;
+    }
 }
 
 #endif /* AFNX_CORE_H */
