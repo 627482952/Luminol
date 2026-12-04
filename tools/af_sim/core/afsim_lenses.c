@@ -62,7 +62,7 @@ static const S5LensProfile k_lenses[] = {
         .dfd_class       = DFD_CLASS_NATIVE_FULL,
         .dfd_noise_scale = 1.05f
     },
-    /* 3. LUMIX S 20-60mm f/3.5-5.6 @ 60mm (Dark f/5.6, STM motor) */
+    /* 3. LUMIX S 20-60mm f/3.5-5.6 @ 60mm (Dark f/5.6, near-zero SA stopped down, STM) */
     {
         .id              = "lumix_20_60_t",
         .name            = "LUMIX S 20-60mm @ 60mm F5.6",
@@ -71,7 +71,7 @@ static const S5LensProfile k_lenses[] = {
         .f_num_work      = 5.6f,
         .mfd_m           = 0.40f,
         .breathing_pct   = 0.07f,
-        .sa_asymmetry    = 0.16f,
+        .sa_asymmetry    = 0.03f,      /* Stopped down -> near-zero SA! */
         .mtf_peak        = 0.87f,
         .far_lim         = 5100,
         .near_lim        = 34500,
@@ -137,16 +137,16 @@ static const S5LensProfile k_lenses[] = {
         .dfd_class       = DFD_CLASS_NATIVE_FULL,
         .dfd_noise_scale = 1.0f
     },
-    /* 6. Sigma 24-70mm f/2.8 DG DN Art @ 70mm (3rd-party workhorse, coarse DFD) */
+    /* 6. Sigma 24-70mm f/2.8 DG DN Art @ 70mm (3rd-party, NEGATIVE SA sign, coarse DFD) */
     {
         .id              = "sigma_24_70_28",
-        .name            = "Sigma 24-70mm F2.8 @ 70mm (Coarse-DFD)",
+        .name            = "Sigma 24-70mm F2.8 @ 70mm (Neg-SA Coarse)",
         .focal_mm        = 70.0f,
         .f_num_open      = 2.8f,
         .f_num_work      = 2.8f,
         .mfd_m           = 0.38f,
         .breathing_pct   = 0.09f,
-        .sa_asymmetry    = 0.14f,
+        .sa_asymmetry    = -0.16f,     /* OPPOSITE SA sign (over-corrected bokeh)! */
         .mtf_peak        = 0.93f,
         .far_lim         = 5500,
         .near_lim        = 44000,
@@ -229,6 +229,21 @@ const S5LensProfile *afsim_find_lens(const char *id) {
         if (strcmp(k_lenses[i].id, id) == 0) return &k_lenses[i];
     }
     return NULL;
+}
+
+void afsim_make_public_cam_info(const S5LensProfile *lens, const S5ScenarioSpec *sc, S5PublicCameraInfo *out) {
+    memset(out, 0, sizeof(*out));
+    out->far_lim        = lens->far_lim;
+    out->near_lim       = lens->near_lim;
+    out->focal_mm       = (uint16_t)lroundf(lens->focal_mm);
+    out->av_x100        = (uint16_t)lroundf(lens->f_num_work * 100.0f);
+    out->wobble_min     = lens->wobble_min;
+    out->wobble_max     = lens->wobble_max;
+    out->motor_vmax_sps = (uint32_t)lroundf(lens->v_max_sps);
+    out->vid_vmax_sps   = (uint32_t)lroundf(lens->vid_vmax_sps);
+    out->dfd_class      = (uint8_t)lens->dfd_class;
+    out->op_mode        = (uint8_t)sc->op_mode;
+    out->fps            = sc->fps;
 }
 
 static inline float clampf(float x, float lo, float hi) {
@@ -318,13 +333,15 @@ void afsim_motor_init(S5MotorPlant *m, const S5LensProfile *lens, float init_z_m
     m->rng = seed ? seed : 0x12345678u;
 }
 
-void afsim_motor_enqueue(S5MotorPlant *m, const S5LensProfile *lens, const S5LensCmd *cmd) {
+void afsim_motor_enqueue_delayed(S5MotorPlant *m, const S5LensProfile *lens,
+                                 const S5LensCmd *cmd, float extra_delay_ms) {
     int next_tail = (m->q_tail + 1) % AFSIM_CMD_QUEUE_CAP;
     if (next_tail == m->q_head) {
         /* Drop oldest queued command if overflow */
         m->q_head = (m->q_head + 1) % AFSIM_CMD_QUEUE_CAP;
     }
-    m->q[m->q_tail].exec_time_s = m->sim_time_s + (double)lens->cmd_latency_ms * 0.001;
+    double total_ms = (double)lens->cmd_latency_ms + (extra_delay_ms > 0.0f ? (double)extra_delay_ms : 0.0);
+    m->q[m->q_tail].exec_time_s = m->sim_time_s + total_ms * 0.001;
     m->q[m->q_tail].cmd = *cmd;
     m->q[m->q_tail].valid = 1;
     m->q_tail = next_tail;

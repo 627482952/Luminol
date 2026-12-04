@@ -29,28 +29,30 @@ static float box_zone_overlap(float zx1, float zy1, float zx2, float zy2,
     return ((ix2 - ix1) * (iy2 - iy1)) / (z_area > 1e-6f ? z_area : 1e-6f);
 }
 
-/* Compute physical HF & LF MTF response for a given signed defocus e_dof */
-static void layer_mtf_hf_lf(const S5LensProfile *lens, float e_dof, float tex,
+/* Compute physical HF & LF MTF response for a given signed defocus e_dof + native spectral slope */
+static void layer_mtf_hf_lf(const S5LensProfile *lens, float e_dof, float tex, float spec_slope,
                             float *out_hf, float *out_lf) {
     /*
-     * Real lenses have slight front/back spherical aberration asymmetry (sa_asymmetry).
-     * This makes front-defocus vs back-defocus have slightly different HF/LF slope ratios,
-     * which is the physical signal DFD tries to exploit — and which degrades under noise!
+     * Real lenses have signed front/back spherical aberration asymmetry (sa_asymmetry in [-0.30..+0.30]).
+     * Real subjects have widely varying native spatial-frequency spectra (spec_slope in [0.45..2.2]):
+     *   - Smooth skin/sky: low spec_slope (~0.55) -> low HF/LF even at 0 DoF!
+     *   - Crisp foliage/bricks: high spec_slope (~1.9) -> high HF/LF even when slightly defocused!
+     * This prevents any algorithm from cheating via a hardcoded universal HF/LF threshold!
      */
     float sgn = (e_dof >= 0.0f) ? 1.0f : -1.0f;
     float ae = fabsf(e_dof);
     float sa = lens->sa_asymmetry;
 
-    float r_hf = ae * (1.0f + sa * sgn);
-    float r_lf = ae * 0.42f * (1.0f - 0.55f * sa * sgn);
+    float r_hf = ae * clampf(1.0f + sa * sgn, 0.55f, 1.45f);
+    float r_lf = ae * 0.42f * clampf(1.0f - 0.55f * sa * sgn, 0.65f, 1.35f);
 
     float mtf_hf = 1.0f / powf(1.0f + (r_hf / 0.85f) * (r_hf / 0.85f), 1.15f);
     float mtf_lf = 1.0f / powf(1.0f + (r_lf / 1.15f) * (r_lf / 1.15f), 0.85f);
 
+    float sl = (spec_slope > 0.25f) ? spec_slope : 1.0f;
     float gain = lens->mtf_peak * tex;
-    /* Scale calibrated to real S5 0x08B26450 range (~500..9000) */
-    *out_hf = 180.0f + 7800.0f * gain * mtf_hf;
-    *out_lf = 240.0f + 5600.0f * gain * mtf_lf;
+    *out_hf = 180.0f + 7800.0f * gain * sl * mtf_hf;
+    *out_lf = 240.0f + 5600.0f * gain * (1.0f / sqrtf(sl)) * mtf_lf;
 }
 
 /* Project 3D subject to normalized [0..1] sensor bbox (36x24mm full-frame sensor) */
@@ -358,15 +360,17 @@ void afsim_sensor_observe(S5SensorPlant *s,
             : 0.0f;
 
         float hf_sub, lf_sub, hf_bg, lf_bg, hf_occ = 0, lf_occ = 0, hf_dist = 0, lf_dist = 0;
-        layer_mtf_hf_lf(lens, e_sub, wf->subject_tex, &hf_sub, &lf_sub);
-        layer_mtf_hf_lf(lens, e_bg, wf->bg_tex, &hf_bg, &lf_bg);
-        if (wf->occ_active)  layer_mtf_hf_lf(lens, e_occ, wf->occ_tex, &hf_occ, &lf_occ);
-        if (wf->dist_active) layer_mtf_hf_lf(lens, e_dist, wf->dist_tex, &hf_dist, &lf_dist);
+        layer_mtf_hf_lf(lens, e_sub, wf->subject_tex, wf->subject_spec_slope, &hf_sub, &lf_sub);
+        layer_mtf_hf_lf(lens, e_bg, wf->bg_tex, wf->bg_spec_slope, &hf_bg, &lf_bg);
+        if (wf->occ_active)  layer_mtf_hf_lf(lens, e_occ, wf->occ_tex, wf->occ_spec_slope, &hf_occ, &lf_occ);
+        if (wf->dist_active) layer_mtf_hf_lf(lens, e_dist, wf->dist_tex, wf->dist_spec_slope, &hf_dist, &lf_dist);
 
-        /* LED flicker & ISO noise */
-        float flick = 1.0f + wf->flicker_amp * sinf(6.2831853f * wf->flicker_hz * t_s);
+        /* LED flicker, AE exposure gain step/drift, global pan motion blur & ISO noise */
+        float ae_g = (wf->ae_gain > 0.2f) ? wf->ae_gain : 1.0f;
+        float flick = ae_g * (1.0f + wf->flicker_amp * sinf(6.2831853f * wf->flicker_hz * t_s));
         float noise_std = 32.0f * sqrtf(wf->iso / 100.0f) * (lens->f_num_work / 1.8f);
-        float motion_blur = 1.0f / (1.0f + 0.08f * fabsf(wf->subject_vz_mps));
+        float motion_blur = 1.0f / (1.0f + 0.08f * fabsf(wf->subject_vz_mps) + 0.0025f * wf->pan_speed_px_s);
+        float bg_pan_blur = 1.0f / (1.0f + 0.006f * wf->pan_speed_px_s);
 
         uint32_t luma_sum = 0;
         for (int zy = 0; zy < AFSIM_ZONES_Y; zy++) {
@@ -388,7 +392,7 @@ void afsim_sensor_observe(S5SensorPlant *s,
                 float w_bg = 1.0f - w_occ - w_sub - w_dist;
                 if (w_bg < 0.0f) w_bg = 0.0f;
 
-                float hf = (w_occ * hf_occ + w_sub * hf_sub * motion_blur + w_dist * hf_dist + w_bg * hf_bg) * flick;
+                float hf = (w_occ * hf_occ + w_sub * hf_sub * motion_blur + w_dist * hf_dist + w_bg * hf_bg * bg_pan_blur) * flick;
                 float lf = (w_occ * lf_occ + w_sub * lf_sub + w_dist * lf_dist + w_bg * lf_bg) * flick;
 
                 /* Shot + read noise */

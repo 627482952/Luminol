@@ -10,7 +10,7 @@
  *      `03_program.bin @ 0x0661143E` (lens drive staging -> `0x0661139A` -> `0x0664F5BA`),
  *      recording both `S5LensCmd` AND the staged real S5 bus RAM (`0x090C60C0..D6`)!
  */
-#include "../core/afsim_types.h"
+#include "../core/afsim_candidate_abi.h"
 #include <stdint.h>
 
 /* Compact fixed-point observation record for zero-padding Host <-> ARMv7 ABI parity */
