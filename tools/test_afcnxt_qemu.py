@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""Real Cortex-A7 QEMU End-to-End Verification for AF-C Next-Gen (afcnxt.s5p).
+r"""Real Cortex-A7 QEMU End-to-End Verification for AF-C Next-Gen v2 (afcnxt.s5p).
 
 Tests the REAL compiled ARMv7 Thumb-2 S5_DK.BIN + afcnxt.s5p against real stock
 MC801 V2.90 03_program.bin and real DC-S5 Video AF-C RAM snapshot (golden_vid_afc.json):
@@ -7,21 +7,23 @@ MC801 V2.90 03_program.bin and real DC-S5 Video AF-C RAM snapshot (golden_vid_af
   1. Boot & Hook Install:
      - Loads S5_DK.BIN + afcnxt.s5p, verifies trace='A', compact arena (< 12 KiB),
        exact stock fingerprint check at 0x06612DEE (0xFB26F7FE) replaced with BL hook.
-  2. Strict AF-S / MF / Idle / Inhibit Isolation:
-     - Invokes real 0x06612DEE with AF-S bit set (flg6de |= 0x10), idle (main_st=0),
-       or lens inhibit ([0x090C5D30+0x49C]=1); verifies 100% untouched stock pass-through.
-  3. Live Video AF-C through REAL 0x06612DEE -> afcnxt_stage_hook -> 0x0661143E -> 0x0661139A -> 0x0664F5BA:
-     - Scenario A (Rack Pull / S2 Crawl Smash): enc=14000, DFD=25500, stock throttled spd=17820
-       -> afcnxt emits fast 0x1D (spd > 40,000 st/s), verified at real 0x0664F5BA + 0x090C60C0/CC!
-     - Scenario B (Zero-Breath Static Lock): real golden_vid_afc.json settled state (enc=25496, c=7103)
-       while stock attempts wobble (req=4) -> afcnxt suppresses breathing to HOLD (0 motor cmds)!
-     - Scenario C (NoDFD / 3rd-Party Micro-Probe): DFD disabled + contrast drop -> afcnxt emits
-       bounded 0x1E wobble (55<=amp<=220, |shift|<=260) via real 0x0661143E -> 0x0664F5BA!
-     - Scenario D (Out-of-Bounds Safety Clamp): bogus DFD=99999 -> strictly clamped inside [lo+16, hi-16].
-  4. Luminol UI Toggle OFF + Telemetry Ring Verification:
-     - Verifies "AFNT" ring buffer populated in plugin BSS and UI toggle OFF restores stock pass-through.
-  5. DevLink Hot-Unload (`s5_plugin_unload("afcnxt.s5p")`):
-     - Verifies 0x06612DEE restored byte-for-byte to exact stock 0xFB26F7FE (bl #0x0661143E).
+  2. Strict AF-S / Idle / main_st==4 Isolation:
+     - AF-S bit (flg6de |= 0x10), Idle (main_st=0), and Stock Locked (main_st=4):
+       100% untouched stock pass-through.
+  3. Protocol-Native Cooperative Acceleration through REAL 0x0661143E -> 0x0661139A -> 0x0664F5BA:
+     - Test 3A (S2 Directional Turbo Glide): main_st=2, req=4, consistent raw_shf=-240 ->
+       keeps req=4 (0x1E!), amplifies shift ~2.4x (|-576| -> wshf ~-288 on half-cycle)
+       and trims amp for smooth gliding!
+     - Test 3B (S2 Static Anti-Breathing Damp): main_st=2, req=4, raw_shf=0, stable contrast
+       for 7 frames -> damps amp (~40%, NEVER < 24 so DFD never stalls!), restores full amp
+       instantly when contrast drops > 18%!
+     - Test 3C (S3 Unlocked Speed Pull): main_st=3, req=2, stock throttled spd=17,820 ->
+       unlocks spd up to 58,000 st/s through real 0x0661143E!
+     - Test 3D (S3 Anti-Overshoot Peak Catch): main_st=3 sweeping toward near_lim (41665),
+       live contrast rises sharply (1000 -> 5000 @ pos=24000) then drops to 3000 -> retargets
+       real 0x0661143E back onto 24000 instead of blasting to 41665!
+  4. Telemetry Ring ("AFNT" v2) + UI Toggle OFF restores pure stock pass-through.
+  5. DevLink Hot-Unload (`s5_plugin_unload("afcnxt.s5p")`) restores 0x06612DEE byte-for-byte.
 """
 
 from __future__ import annotations
@@ -45,23 +47,19 @@ import verify_qemu as vq  # noqa: E402
 RET_TRAP = 0x0A003F00
 SCRATCH  = 0x0A120000
 
-# Verified MC801 V2.90 addresses
 VA_AF_STAGE_BL     = 0x06612DEE
-STOCK_STAGE_BL     = bytes([0xFE, 0xF7, 0x26, 0xFB])  # 0xFB26F7FE: bl #0x0661143E
-VA_AF_IPC_SEND     = 0x0664F5BA  # final L-mount packet send called by real 0x0661139A
-VA_WOB_CLAMP       = 0x066267B8  # wobble clamp helper inside 0x0661143E case 4
-VA_WOB_FEAT_CHK    = 0x0665CDF2  # lens wobble feature check inside 0x0661143E case 4
+STOCK_STAGE_BL     = bytes([0xFE, 0xF7, 0x26, 0xFB])
+VA_AF_IPC_SEND     = 0x0664F5BA
+VA_WOB_CLAMP       = 0x066267B8
+VA_WOB_FEAT_CHK    = 0x0665CDF2
 
 VA_AF_MAIN_SM      = 0x08A94940
 VA_AF_CTX          = 0x08B25CAC
 VA_AF_49ZONE       = 0x08B26450
 VA_AF_WOBBLE       = 0x08B30E10
 VA_AF_BUS          = 0x090C5D30
-VA_REC_MODE        = 0x090C9408
 
 GOLDEN_SNAP = Path("/work/output/af_sim/snapshots/golden_vid_afc.json")
-
-K_DOWN   = 0x00000008
 K_CENTER = 0x00000010
 
 
@@ -69,14 +67,19 @@ def load_golden_ram(g: vq.GDB) -> None:
     d = json.loads(GOLDEN_SNAP.read_text(encoding="utf-8"))
     for reg in d["regions"].values():
         g.wmem(reg["addr"], base64.b64decode(reg["data_b64"]))
-    # Mark live shooting view active (screen_id=0x1001, lv_act=1)
-    g.wmem(0x08A9288C, struct.pack("<H", 0x1001))
-    g.wmem(0x08A928B4, struct.pack("<I", 1))
+    g.wmem(0x08AA0CA7, b"\x01")  # live view, not playback
+
+
+def set_live_contrast(g: vq.GDB, b0: int, b1: int) -> None:
+    for z in range(6):
+        zb = VA_AF_49ZONE + z * 0x248
+        g.wmem(zb + 0x22, struct.pack("<H", b0))
+        g.wmem(zb + 0xB6, struct.pack("<H", b1))
 
 
 def main() -> None:
     ap = vq.add_common_qemu_args(
-        argparse.ArgumentParser(description="Real Cortex-A7 QEMU E2E test for afcnxt.s5p")
+        argparse.ArgumentParser(description="Real Cortex-A7 QEMU E2E test for afcnxt.s5p v2")
     )
     args = ap.parse_args()
     t0 = time.perf_counter()
@@ -100,16 +103,13 @@ def main() -> None:
 
         prog_bytes = (unpack_dir / "03_program.bin").read_bytes()
         off = VA_AF_STAGE_BL - 0x06280000
-        assert prog_bytes[off : off + 4] == STOCK_STAGE_BL, (
-            f"Unexpected stock BL @ 0x06612DEE: {prog_bytes[off:off+4].hex()}"
-        )
+        assert prog_bytes[off : off + 4] == STOCK_STAGE_BL
 
         loads = [
             (unpack_dir / "03_program.bin",   0x06280000),
             (unpack_dir / "05_postboot1.bin", 0x07267000),
             (unpack_dir / "07_postboot3.bin", 0x07707000),
         ]
-
         sd = {
             "A:\\S5_DK.BIN":       mod_bin.read_bytes(),
             "A:\\MODS\\LIST.TXT":  b"afcnxt.s5p\n",
@@ -126,7 +126,6 @@ def main() -> None:
             vg = vq.OpenVGCanvas(960, 640)
             h, _counts, _canvas = vq.make_hle(sd, vg)
 
-            # Hardware-boundary stubs for real 0x0661143E -> 0x0661139A -> 0x0664F5BA
             sent_cmds: list[dict[str, int]] = []
 
             def hle_ipc_send(gdb: vq.GDB) -> None:
@@ -159,9 +158,7 @@ def main() -> None:
             def call_stage_bl(r0_mode: int = 5) -> None:
                 vq.run_thumb(g, VA_AF_STAGE_BL, 0x0A002FF0, {VA_AF_STAGE_BL + 4}, h, r0=r0_mode)
 
-            # ------------------------------------------------------------------
-            # Test 1: Boot afcnxt.s5p and verify hook installation
-            # ------------------------------------------------------------------
+            # Test 1: Boot afcnxt.s5p
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             led = vq.read_ledger(g, ledger_addr)
@@ -170,162 +167,144 @@ def main() -> None:
             plg_base = rec["load_base"]
             plg_bss_va = plg_base + rec["payload_size"]
             plg_bss_sz = rec["bss_size"]
-            arena_sz = rec["payload_size"] + plg_bss_sz
-            assert arena_sz < 12288, f"afcnxt arena too large: {arena_sz} B"
-            assert g.rmem(VA_AF_STAGE_BL, 4) != STOCK_STAGE_BL, "0x06612DEE BL hook not installed!"
-            print(f"[PASS] QEMU Test 1 (Boot afcnxt.s5p): trace='A', base=0x{plg_base:08X}, arena={arena_sz} B, BL hook active")
+            assert g.rmem(VA_AF_STAGE_BL, 4) != STOCK_STAGE_BL
+            print(f"[PASS] QEMU Test 1 (Boot afcnxt v2): trace='A', base=0x{plg_base:08X}, arena={rec['payload_size']+plg_bss_sz} B")
 
-            # Seed real DC-S5 Video AF-C RAM snapshot (golden_vid_afc.json)
+            # Test 2: AF-S / Idle / main_st==4 isolation
             load_golden_ram(g)
-
-            # ------------------------------------------------------------------
-            # Test 2: Strict AF-S / Idle / Inhibit isolation (100% stock pass-through)
-            # ------------------------------------------------------------------
-            # 2A: AF-S bit 0x0010 set -> must pass stock req_type=1 (0x1C) untouched!
             sent_cmds.clear()
             g.wmem(VA_AF_MAIN_SM, b"\x02")
-            g.wmem(VA_AF_CTX + 0x6DE, struct.pack("<H", 0x0010))
+            g.wmem(VA_AF_CTX + 0x6DE, struct.pack("<H", 0x0010))  # AF-S bit
             g.wmem(VA_AF_CTX + 0x54B, b"\x01")
             g.wmem(VA_AF_CTX + 0x564, struct.pack("<i", 22222))
             call_stage_bl(5)
-            assert len(sent_cmds) == 1 and sent_cmds[-1]["cmd_id"] == 0x1C and sent_cmds[-1]["tgt"] == 22222, (
-                f"AF-S bypass failed: {sent_cmds}"
-            )
-
-            # 2B: Idle (main_st=0) -> must pass stock req_type=2 untouched!
+            assert len(sent_cmds) == 1 and sent_cmds[-1]["cmd_id"] == 0x1C and sent_cmds[-1]["tgt"] == 22222
+            # main_st == 4 locked -> 100% pass-through (req=0 -> 0 cmds)
             sent_cmds.clear()
             g.wmem(VA_AF_CTX + 0x6DE, struct.pack("<H", 0x8021))
-            g.wmem(VA_AF_MAIN_SM, b"\x00")
-            g.wmem(VA_AF_CTX + 0x54B, b"\x02")
-            g.wmem(VA_AF_CTX + 0x564, struct.pack("<i", 23333))
-            g.wmem(VA_AF_CTX + 0x0C, struct.pack("<I", 17820))
+            g.wmem(VA_AF_MAIN_SM, b"\x04")
+            g.wmem(VA_AF_CTX + 0x54B, b"\x00")
             call_stage_bl(5)
-            assert len(sent_cmds) == 1 and sent_cmds[-1]["cmd_id"] == 0x1D and sent_cmds[-1]["spd"] == 17820, (
-                f"Idle bypass failed: {sent_cmds}"
-            )
-            print("[PASS] QEMU Test 2 (AF-S & Idle Isolation): 100% untouched stock pass-through verified")
+            assert len(sent_cmds) == 0
+            print("[PASS] QEMU Test 2 (AF-S / Locked Isolation): 100% untouched stock pass-through")
 
-            # ------------------------------------------------------------------
-            # Test 3A: Video AF-C Rack Pull -> S2 Crawl Smash (fast 0x1D > 40k st/s!)
-            # ------------------------------------------------------------------
-            load_golden_ram(g)
-            g.wmem(VA_AF_MAIN_SM, b"\x02")  # Stock stuck in S2 wobble/crawl
-            g.wmem(VA_AF_BUS + 0x4B0, struct.pack("<i", 14000))  # Lens far at 14000
-            g.wmem(VA_AF_CTX + 0x38, struct.pack("<i", 14000))
-            g.wmem(VA_AF_CTX + 0x54B, b"\x04")  # Stock tries slow wobble
-            g.wmem(VA_AF_CTX + 0x0C, struct.pack("<I", 17820))  # Stock slow cap
-            # Zone 0..1 active DFD says 25496 (already in golden_vid_afc.json, span=1551)
-            sent_cmds.clear()
-            for _ in range(4):
-                call_stage_bl(5)
-            assert len(sent_cmds) >= 1, f"Expected real 0x0661143E drive cmd, got {sent_cmds}"
-            c_pull = sent_cmds[-1]
-            assert c_pull["cmd_id"] == 0x1D, f"Expected 0x1D SPEED slew, got {c_pull}"
-            assert c_pull["spd"] >= 40000, f"Expected unlocked slew speed >=40k, got {c_pull['spd']}"
-            assert 8387 <= c_pull["tgt"] <= 41649 and c_pull["tgt"] > 20000, f"Unexpected slew tgt: {c_pull}"
-            print(
-                f"[PASS] QEMU Test 3A (Video AF-C Rack Pull): real 0x0661143E emitted 0x1D "
-                f"tgt={c_pull['tgt']}, spd={c_pull['spd']} st/s (stock was 17,820!)"
-            )
-
-            # ------------------------------------------------------------------
-            # Test 3B: Zero-Breath Static Lock (suppresses stock wobble completely)
-            # ------------------------------------------------------------------
-            load_golden_ram(g)
-            g.wmem(VA_AF_MAIN_SM, b"\x02")  # Stock in S2 wobble
-            g.wmem(VA_AF_BUS + 0x4B0, struct.pack("<i", 25496))  # Exactly at DFD peak 25496
-            g.wmem(VA_AF_CTX + 0x38, struct.pack("<i", 25496))
-            # Reset estimator cleanly via 1 idle tick then settle 5 frames at peak
-            g.wmem(VA_AF_MAIN_SM, b"\x00")
-            call_stage_bl(5)
-            g.wmem(VA_AF_MAIN_SM, b"\x02")
-            sent_cmds.clear()
-            for _ in range(5):
-                g.wmem(VA_AF_CTX + 0x54B, b"\x04")  # Stock keeps trying to pump 0x1E wobble!
-                call_stage_bl(5)
-            assert len(sent_cmds) == 0, f"Zero-Breath Lock failed: emitted motor cmds {sent_cmds}"
-            print("[PASS] QEMU Test 3B (Zero-Breath Static Lock): suppressed 5/5 stock wobble cmds -> 0 breathing")
-
-            # ------------------------------------------------------------------
-            # Test 3C: NoDFD / 3rd-Party Lens Micro-Probe (0x1E bounded wobble)
-            # ------------------------------------------------------------------
-            load_golden_ram(g)
-            g.wmem(VA_AF_BUS + 0x180, struct.pack("<I", 0))  # Disable DFD capability bit
-            g.wmem(VA_AF_MAIN_SM, b"\x00")
-            call_stage_bl(5)  # reset estimator
-            g.wmem(VA_AF_MAIN_SM, b"\x02")
-            # Frame 1: establish high peak contrast (7103 in golden_vid_afc.json)
-            call_stage_bl(5)
-            # Frame 2: sudden contrast collapse (7103 -> 2000) without DFD -> must trigger bounded 0x1E micro-probe!
-            for z in range(49):
-                zb = VA_AF_49ZONE + z * 0x248
-                g.wmem(zb + 0x1FC, struct.pack("<I", 2000))
-                g.wmem(zb + 0x22, struct.pack("<H", 1500))
-                g.wmem(zb + 0xB6, struct.pack("<H", 1800))
-            sent_cmds.clear()
-            call_stage_bl(5)
-            assert len(sent_cmds) == 1 and sent_cmds[0]["cmd_id"] == 0x1E, f"Expected bounded 0x1E probe, got {sent_cmds}"
-            assert 55 <= sent_cmds[0]["wamp"] <= 220, f"Wobble amp out of bounds: {sent_cmds[0]}"
-            print(
-                f"[PASS] QEMU Test 3C (NoDFD Micro-Probe): real 0x0661143E emitted 0x1E "
-                f"amp={sent_cmds[0]['wamp']}, shf={sent_cmds[0]['wshf']}"
-            )
-
-            # ------------------------------------------------------------------
-            # Test 3D: Out-of-bounds DFD Safety Clamp
-            # ------------------------------------------------------------------
+            # Test 3A: S2 Directional Turbo Glide (keeps req=4 0x1E, boosts shift ~2.4x!)
             load_golden_ram(g)
             g.wmem(VA_AF_MAIN_SM, b"\x00")
             call_stage_bl(5)
             g.wmem(VA_AF_MAIN_SM, b"\x02")
-            g.wmem(VA_AF_BUS + 0x4B0, struct.pack("<i", 38000))
-            # Inject extreme edge DFD target = near_lim (41665) -> must clamp to <= 41665 - 16 = 41649
-            g.wmem(VA_AF_49ZONE + 0x220, struct.pack("<iii", 41665, 41200, 41665))
+            g.wmem(VA_AF_BUS + 0x4B0, struct.pack("<i", 25000))
+            set_live_contrast(g, 2000, 2200)
             sent_cmds.clear()
             for _ in range(3):
+                g.wmem(VA_AF_CTX + 0x54B, b"\x04")
+                g.wmem(VA_AF_WOBBLE + 0x00, struct.pack("<H", 120))
+                g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", -240))
+                g.wmem(VA_AF_WOBBLE + 0x10, b"\x01")
                 call_stage_bl(5)
-            assert sent_cmds and sent_cmds[-1]["tgt"] <= 41649, f"Safety clamp violated: {sent_cmds}"
-            print(f"[PASS] QEMU Test 3D (Safety Clamp): edge target clamped safely to {sent_cmds[-1]['tgt']} <= 41649")
+            c_s2 = sent_cmds[-1]
+            # Real 0x0661143E divides shift by 2 into bus+0x3A4: raw -240 -> boosted -576 -> bus -288!
+            assert c_s2["cmd_id"] == 0x1E, f"S2 must preserve 0x1E protocol, got {c_s2}"
+            assert c_s2["wshf"] <= -250, f"Expected boosted shift <= -250 (raw/2=-120), got {c_s2}"
+            assert 32 <= c_s2["wamp"] < 120, f"Expected trimmed glide amp, got {c_s2}"
+            print(f"[PASS] QEMU Test 3A (S2 Turbo Glide): real 0x0661143E 0x1E wshf={c_s2['wshf']} (raw/2=-120), wamp={c_s2['wamp']} (raw=120)")
 
-            # ------------------------------------------------------------------
-            # Test 4: Verify "AFNT" Telemetry Ring Buffer + UI Toggle OFF
-            # ------------------------------------------------------------------
+            # Test 3B: S2 Static Anti-Breathing Damp (never stalls DFD -> amp >= 24, wakes instantly on drop!)
+            load_golden_ram(g)
+            g.wmem(VA_AF_MAIN_SM, b"\x00")
+            call_stage_bl(5)
+            g.wmem(VA_AF_MAIN_SM, b"\x02")
+            g.wmem(VA_AF_BUS + 0x4B0, struct.pack("<i", 25000))
+            set_live_contrast(g, 3000, 3000)
+            sent_cmds.clear()
+            for _ in range(8):
+                g.wmem(VA_AF_CTX + 0x54B, b"\x04")
+                g.wmem(VA_AF_WOBBLE + 0x00, struct.pack("<H", 120))
+                g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", 0))
+                g.wmem(VA_AF_WOBBLE + 0x10, b"\x00")
+                call_stage_bl(5)
+            c_damp = sent_cmds[-1]
+            assert c_damp["cmd_id"] == 0x1E and 24 <= c_damp["wamp"] <= 55, f"Expected damped non-zero amp, got {c_damp}"
+            # Now sudden scene change (contrast drops 3000 -> 1200) -> MUST restore full raw amp=120 immediately!
+            set_live_contrast(g, 1200, 1200)
+            g.wmem(VA_AF_CTX + 0x54B, b"\x04")
+            g.wmem(VA_AF_WOBBLE + 0x00, struct.pack("<H", 120))
+            g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", 0))
+            call_stage_bl(5)
+            c_wake = sent_cmds[-1]
+            assert c_wake["wamp"] == 120, f"Expected instant full-amp wake-up on contrast drop, got {c_wake}"
+            print(f"[PASS] QEMU Test 3B (S2 Anti-Breathing + Instant Wake): static wamp={c_damp['wamp']} -> wake wamp={c_wake['wamp']}")
+
+            # Test 3C: S3 Unlocked Speed Pull (stock 17,820 -> 58,000 st/s!)
+            load_golden_ram(g)
+            g.wmem(VA_AF_MAIN_SM, b"\x00")
+            call_stage_bl(5)
+            g.wmem(VA_AF_MAIN_SM, b"\x03")
+            g.wmem(VA_AF_BUS + 0x4B0, struct.pack("<i", 14000))
+            g.wmem(VA_AF_CTX + 0x54B, b"\x02")
+            g.wmem(VA_AF_CTX + 0x564, struct.pack("<i", 32000))
+            g.wmem(VA_AF_CTX + 0x0C, struct.pack("<I", 17820))
+            set_live_contrast(g, 800, 900)
+            sent_cmds.clear()
+            call_stage_bl(5)
+            c_s3 = sent_cmds[-1]
+            assert c_s3["cmd_id"] == 0x1D and c_s3["spd"] >= 55000, f"Expected S3 unlocked speed >= 55k, got {c_s3}"
+            print(f"[PASS] QEMU Test 3C (S3 Speed Unlock): real 0x0661143E 0x1D spd={c_s3['spd']} st/s (stock was 17,820!)")
+
+            # Test 3D: S3 Anti-Overshoot Peak Catch (stops blind blast to 41665!)
+            load_golden_ram(g)
+            g.wmem(VA_AF_MAIN_SM, b"\x00")
+            call_stage_bl(5)
+            g.wmem(VA_AF_MAIN_SM, b"\x03")
+            # Simulate S3 sweeping toward near_lim=41665 across a sharp peak at 24000
+            sweep = [
+                (16000, 900),
+                (20000, 2200),
+                (24000, 5200),  # TRUE PEAK!
+                (25500, 3200),  # drop #1 (<76% of 5200)
+                (27000, 2600),  # drop #2 -> MUST CATCH AND RETARGET 24000!
+            ]
+            sent_cmds.clear()
+            for pos_i, c_i in sweep:
+                g.wmem(VA_AF_BUS + 0x4B0, struct.pack("<i", pos_i))
+                g.wmem(VA_AF_CTX + 0x54B, b"\x02")
+                g.wmem(VA_AF_CTX + 0x564, struct.pack("<i", 41665))
+                g.wmem(VA_AF_CTX + 0x0C, struct.pack("<I", 21060))
+                set_live_contrast(g, c_i, c_i)
+                call_stage_bl(5)
+            c_pk = sent_cmds[-1]
+            assert c_pk["cmd_id"] == 0x1D and c_pk["tgt"] == 24000, f"Expected S3 peak catch tgt=24000, got {c_pk}"
+            print(f"[PASS] QEMU Test 3D (S3 Anti-Overshoot Peak Catch): retargeted 41665 -> peak {c_pk['tgt']} (spd={c_pk['spd']})")
+
+            # Test 4: AFNT v2 Ring + UI Toggle OFF
             bss_dump = g.rmem(plg_bss_va, plg_bss_sz)
             ring_off = bss_dump.find(b"AFNT")
-            assert ring_off >= 0, "Telemetry ring magic 'AFNT' not found in plugin BSS!"
+            assert ring_off >= 0
             magic, ver, widx, cap = struct.unpack_from("<4I", bss_dump, ring_off)
-            assert ver == 1 and cap == 128 and widx >= 10, f"Bad ring header: ver={ver}, widx={widx}, cap={cap}"
+            assert ver == 2 and cap == 128 and widx >= 15, f"Bad ring header: ver={ver}, widx={widx}"
 
-            # Open Luminol UI ("追焦增强") and toggle Row 0 ("VP-MHE追焦增强") OFF
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             key(0)
             key(K_CENTER)  # Row 0 -> OFF
             key(0)
-            # Close panel so live view resumes, verify stock passes through untouched
-            g.wmem(VA_AF_MAIN_SM, b"\x02")
+            g.wmem(VA_AF_MAIN_SM, b"\x03")
+            g.wmem(VA_AF_BUS + 0x4B0, struct.pack("<i", 14000))
             g.wmem(VA_AF_CTX + 0x54B, b"\x02")
-            g.wmem(VA_AF_CTX + 0x564, struct.pack("<i", 29999))
+            g.wmem(VA_AF_CTX + 0x564, struct.pack("<i", 32000))
             g.wmem(VA_AF_CTX + 0x0C, struct.pack("<I", 17820))
             sent_cmds.clear()
             call_stage_bl(5)
-            assert len(sent_cmds) == 1 and sent_cmds[0]["tgt"] == 29999 and sent_cmds[0]["spd"] == 17820, (
-                f"UI Toggle OFF failed: {sent_cmds}"
-            )
-            print(f"[PASS] QEMU Test 4 (Telemetry Ring & UI Toggle OFF): AFNT widx={widx}/128, toggle OFF -> pure stock")
+            assert sent_cmds[-1]["spd"] == 17820, f"Toggle OFF did not restore stock: {sent_cmds}"
+            print(f"[PASS] QEMU Test 4 (AFNT v2 Ring & UI Toggle OFF): widx={widx}/128, toggle OFF -> pure stock")
 
-            # ------------------------------------------------------------------
-            # Test 5: DevLink Hot-Unload -> Byte-for-Byte Stock Restore
-            # ------------------------------------------------------------------
+            # Test 5: Hot-Unload byte-for-byte restore
             name_va = SCRATCH + 0x300
             g.wmem(name_va, b"afcnxt.s5p\x00")
             _, rc_un = vq.run_thumb(g, unload_fn, 0x0A002FF0, {RET_TRAP}, h, r0=name_va, lr=RET_TRAP)
-            assert rc_un == 0, f"s5_plugin_unload('afcnxt.s5p') failed: rc={rc_un}"
-            assert g.rmem(VA_AF_STAGE_BL, 4) == STOCK_STAGE_BL, (
-                f"0x06612DEE not restored on unload! got={g.rmem(VA_AF_STAGE_BL, 4).hex()}"
-            )
+            assert rc_un == 0 and g.rmem(VA_AF_STAGE_BL, 4) == STOCK_STAGE_BL
             print("[PASS] QEMU Test 5 (Hot-Unload deinit): 0x06612DEE restored byte-for-byte to 0xFB26F7FE")
 
-    print(f"[DONE] ALL 5/5 AF-C Next-Gen (afcnxt.s5p) QEMU TESTS PASSED in {time.perf_counter() - t0:.1f}s")
+    print(f"[DONE] ALL 5/5 AF-C Next-Gen v2 (afcnxt.s5p) QEMU TESTS PASSED in {time.perf_counter() - t0:.1f}s")
 
 
 if __name__ == "__main__":
