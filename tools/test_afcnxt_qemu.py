@@ -272,18 +272,18 @@ def main() -> None:
             assert c_s3["cmd_id"] == 0x1D and c_s3["spd"] >= 65000, f"Expected S3 unlocked speed >= 65k, got {c_s3}"
             print(f"[PASS] QEMU Test 3C (S3 Speed Unlock): real 0x0661143E 0x1D spd={c_s3['spd']} st/s (stock was 17,820!)")
 
-            # Test 3D: S3 Anti-Overshoot Peak Catch (stops blind blast to 41665!)
+            # Test 3D: S3 Lag-Aligned Anti-Overshoot Parabolic Peak Catch (1.5f s_exp alignment!)
             load_golden_ram(g)
             g.wmem(VA_AF_MAIN_SM, b"\x00")
             call_stage_bl(5)
             g.wmem(VA_AF_MAIN_SM, b"\x03")
-            # Simulate S3 sweeping toward near_lim=41665 across a sharp peak at 24000
+            # Simulate S3 sweeping toward near_lim=41665 across a sharp peak exposed around s_exp ~20600-21500
             sweep = [
                 (16000, 900),
                 (20000, 2200),
-                (24000, 5200),  # TRUE PEAK!
-                (25500, 3200),  # drop #1 (<76% of 5200)
-                (27000, 2600),  # drop #2 -> MUST CATCH AND RETARGET 24000!
+                (24000, 5200),  # Peak observed at enc=24000 -> exposed 1.5f earlier at s_exp=20600!
+                (25500, 3200),  # Drop #1 (<66% of 5200) -> immediate lag-aligned parabolic catch!
+                (27000, 2600),  # Holds catch target + restores raw_tgt=41665 after call!
             ]
             sent_cmds.clear()
             for pos_i, c_i in sweep:
@@ -294,15 +294,19 @@ def main() -> None:
                 set_live_contrast(g, c_i, c_i)
                 call_stage_bl(5)
             c_pk = sent_cmds[-1]
-            assert c_pk["cmd_id"] == 0x1D and c_pk["tgt"] == 24000, f"Expected S3 peak catch tgt=24000, got {c_pk}"
-            print(f"[PASS] QEMU Test 3D (S3 Anti-Overshoot Peak Catch): retargeted 41665 -> peak {c_pk['tgt']} (spd={c_pk['spd']})")
+            rem_tgt = struct.unpack("<i", g.rmem(VA_AF_CTX + 0x564, 4))[0]
+            assert c_pk["cmd_id"] == 0x1D and 19500 <= c_pk["tgt"] <= 22500, (
+                f"Expected lag-aligned s_exp parabolic peak catch in [19500..22500], got {c_pk}"
+            )
+            assert rem_tgt == 41665, f"Post-call tgt restore failed: {rem_tgt}"
+            print(f"[PASS] QEMU Test 3D (S3 Lag-Aligned Parabolic Catch): retargeted 41665 -> s_exp peak {c_pk['tgt']} (spd={c_pk['spd']})")
 
-            # Test 4: AFNT v2 Ring + UI Toggle OFF
+            # Test 4: AFNT v6 Ring + UI Toggle OFF
             bss_dump = g.rmem(plg_bss_va, plg_bss_sz)
             ring_off = bss_dump.find(b"AFNT")
             assert ring_off >= 0
             magic, ver, widx, cap = struct.unpack_from("<4I", bss_dump, ring_off)
-            assert ver == 5 and cap == 128 and widx >= 15, f"Bad ring header: ver={ver}, widx={widx}"
+            assert ver == 6 and cap == 128 and widx >= 15, f"Bad ring header: ver={ver}, widx={widx}"
 
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             key(0)
