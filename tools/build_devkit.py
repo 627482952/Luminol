@@ -555,6 +555,7 @@ def main() -> None:
             "# Beta plugins (opt-in; spktr.s5p is mutually exclusive with lut17.s5p and needs A:\\SPK\\):\n"
             "# spktr.s5p\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
+            "# afcnxt.s5p  # Next-Gen VP-MHE + Cauchy DFD AF-C controller\n"
             "# lidareye.s5p\n"
             "# neontst.s5p\n"
         )
