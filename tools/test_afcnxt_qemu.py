@@ -212,16 +212,22 @@ def main() -> None:
             assert rem_amp == 120 and rem_shf == -240, f"Post-call restore failed: amp={rem_amp}, shf={rem_shf}"
             assert 40 <= c_s2["wamp"] < 120, f"Expected trimmed glide amp, got {c_s2}"
 
-            # Now flip direction (+240) -> 4-frame post-reversal cooldown disables boost (wshf = +120)!
+            # Reversal #1 (+240) -> boost stays latched OFF even after 8 frames (kills limit cycles!)
             g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", 240))
             sent_cmds.clear()
-            for _ in range(2):
+            for _ in range(8):
                 g.wmem(VA_AF_CTX + 0x54B, b"\x04")
                 call_stage_bl(5)
-            assert sent_cmds[-1]["wshf"] == 120, f"Post-reversal anti-hunt failed: {sent_cmds[-1]}"
+            assert sent_cmds[-1]["wshf"] == 120, f"Bracket-lock failed after 8 frames: {sent_cmds[-1]}"
+            # Reversal #2 (-240) -> active 0.70x deadbeat damping (-168 -> bus -84)!
+            g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", -240))
+            sent_cmds.clear()
+            g.wmem(VA_AF_CTX + 0x54B, b"\x04")
+            call_stage_bl(5)
+            assert sent_cmds[-1]["wshf"] == -84, f"Deadbeat 0.70x damp failed on rev #2: {sent_cmds[-1]}"
             print(
-                f"[PASS] QEMU Test 3A (S2 Rising-Contrast 2.6x + Zero-Compound + Anti-Hunt): wshf={c_s2['wshf']} "
-                f"(exact 2.6x, restored={rem_shf}), post-rev={sent_cmds[-1]['wshf']}"
+                f"[PASS] QEMU Test 3A (S2 Bracket-Lock + Deadbeat Damp): turbo={c_s2['wshf']}, "
+                f"rev1_8f=120, rev2_damp={sent_cmds[-1]['wshf']}"
             )
 
             # Test 3B: S2 Static Anti-Breathing Damp (never stalls DFD -> amp >= 24, wakes instantly on drop!)
@@ -296,7 +302,7 @@ def main() -> None:
             ring_off = bss_dump.find(b"AFNT")
             assert ring_off >= 0
             magic, ver, widx, cap = struct.unpack_from("<4I", bss_dump, ring_off)
-            assert ver == 4 and cap == 128 and widx >= 15, f"Bad ring header: ver={ver}, widx={widx}"
+            assert ver == 5 and cap == 128 and widx >= 15, f"Bad ring header: ver={ver}, widx={widx}"
 
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             key(0)
