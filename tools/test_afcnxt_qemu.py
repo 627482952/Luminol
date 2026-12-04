@@ -188,41 +188,31 @@ def main() -> None:
             assert len(sent_cmds) == 0
             print("[PASS] QEMU Test 2 (AF-S / Locked Isolation): 100% untouched stock pass-through")
 
-            # Test 3A: S2 Directional Turbo Glide + Zero 2-Frame Compounding + Post-Reversal Cooldown!
+            # Test 3A: S2 Directional Turbo Glide (2.6x even while contrast rises!) + Zero Compounding + Anti-Hunt!
             load_golden_ram(g)
             g.wmem(VA_AF_MAIN_SM, b"\x00")
             call_stage_bl(5)
             g.wmem(VA_AF_MAIN_SM, b"\x02")
             g.wmem(VA_AF_BUS + 0x4B0, struct.pack("<i", 25000))
-            set_live_contrast(g, 2000, 2200)
-            # Establish a higher historical peak so we are clearly far from peak (not >=90% peak)
-            # Frame 0: peak 4500, then defocus to 2000 -> triggers boost!
-            set_live_contrast(g, 4500, 4500)
-            g.wmem(VA_AF_CTX + 0x54B, b"\x04")
-            g.wmem(VA_AF_WOBBLE + 0x00, struct.pack("<H", 120))
-            g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", 0))
-            call_stage_bl(5)
-            set_live_contrast(g, 2000, 2200)
             g.wmem(VA_AF_WOBBLE + 0x00, struct.pack("<H", 120))
             g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", -240))
             g.wmem(VA_AF_WOBBLE + 0x10, b"\x01")
             sent_cmds.clear()
-            # Run 3 frames WITHOUT rewriting 0x08B30E10 (mimicking Panasonic's odd-frame reuse!):
-            # Must stay exactly 2.0x (-480 -> bus -240) and NEVER compound to -960/-1400!
-            for _ in range(3):
+            # Rising contrast across 3 frames WITHOUT rewriting 0x08B30E10:
+            # Must boost IMMEDIATELY to 2.6x (-624 -> bus -312) and NEVER compound!
+            for c_rise in (1500, 2500, 3800):
+                set_live_contrast(g, c_rise, c_rise)
                 g.wmem(VA_AF_CTX + 0x54B, b"\x04")
                 call_stage_bl(5)
             c_s2 = sent_cmds[-1]
-            rem_amp, rem_shf = struct.unpack("<Hh", g.rmem(VA_AF_WOBBLE, 4) + g.rmem(VA_AF_WOBBLE + 4, 2)[:2]) if False else (
-                struct.unpack("<H", g.rmem(VA_AF_WOBBLE, 2))[0],
-                struct.unpack("<h", g.rmem(VA_AF_WOBBLE + 4, 2))[0],
-            )
+            rem_amp = struct.unpack("<H", g.rmem(VA_AF_WOBBLE, 2))[0]
+            rem_shf = struct.unpack("<h", g.rmem(VA_AF_WOBBLE + 4, 2))[0]
             assert c_s2["cmd_id"] == 0x1E, f"S2 must preserve 0x1E protocol, got {c_s2}"
-            assert c_s2["wshf"] == -240, f"Expected exact 2.0x non-compounding wshf=-240, got {c_s2}"
+            assert c_s2["wshf"] == -312, f"Expected exact 2.6x non-compounding wshf=-312, got {c_s2}"
             assert rem_amp == 120 and rem_shf == -240, f"Post-call restore failed: amp={rem_amp}, shf={rem_shf}"
             assert 40 <= c_s2["wamp"] < 120, f"Expected trimmed glide amp, got {c_s2}"
 
-            # Now flip direction (+240) -> post-reversal cooldown MUST disable boost (wshf = +120, not +240)!
+            # Now flip direction (+240) -> 4-frame post-reversal cooldown disables boost (wshf = +120)!
             g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", 240))
             sent_cmds.clear()
             for _ in range(2):
@@ -230,8 +220,8 @@ def main() -> None:
                 call_stage_bl(5)
             assert sent_cmds[-1]["wshf"] == 120, f"Post-reversal anti-hunt failed: {sent_cmds[-1]}"
             print(
-                f"[PASS] QEMU Test 3A (S2 Zero-Compound Glide + Anti-Hunt): wshf={c_s2['wshf']} "
-                f"(exact 2.0x, restored={rem_shf}), post-rev={sent_cmds[-1]['wshf']}"
+                f"[PASS] QEMU Test 3A (S2 Rising-Contrast 2.6x + Zero-Compound + Anti-Hunt): wshf={c_s2['wshf']} "
+                f"(exact 2.6x, restored={rem_shf}), post-rev={sent_cmds[-1]['wshf']}"
             )
 
             # Test 3B: S2 Static Anti-Breathing Damp (never stalls DFD -> amp >= 24, wakes instantly on drop!)
@@ -273,7 +263,7 @@ def main() -> None:
             sent_cmds.clear()
             call_stage_bl(5)
             c_s3 = sent_cmds[-1]
-            assert c_s3["cmd_id"] == 0x1D and c_s3["spd"] >= 55000, f"Expected S3 unlocked speed >= 55k, got {c_s3}"
+            assert c_s3["cmd_id"] == 0x1D and c_s3["spd"] >= 65000, f"Expected S3 unlocked speed >= 65k, got {c_s3}"
             print(f"[PASS] QEMU Test 3C (S3 Speed Unlock): real 0x0661143E 0x1D spd={c_s3['spd']} st/s (stock was 17,820!)")
 
             # Test 3D: S3 Anti-Overshoot Peak Catch (stops blind blast to 41665!)
@@ -306,7 +296,7 @@ def main() -> None:
             ring_off = bss_dump.find(b"AFNT")
             assert ring_off >= 0
             magic, ver, widx, cap = struct.unpack_from("<4I", bss_dump, ring_off)
-            assert ver == 3 and cap == 128 and widx >= 15, f"Bad ring header: ver={ver}, widx={widx}"
+            assert ver == 4 and cap == 128 and widx >= 15, f"Bad ring header: ver={ver}, widx={widx}"
 
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             key(0)
