@@ -383,12 +383,12 @@ static uint32_t eval_vpmhe_q10(const AfnxState *st, int32_t s_now, int32_t v_spf
         cost += (arh * arh) + ((arl * arl * 3u) >> 2) + ((arr * arr) >> 1);
     }
 
-    /* Gentle kinematic prior in DoF units (prevents velocity drift on static scenes) */
+    /* Gentle kinematic prior in DoF units (capped so real peaks always beat a stale prior!) */
     int32_t d = (dof_st > 32) ? dof_st : 32;
     uint32_t ds = (uint32_t)i32_abs(s_now - s_prior) * 16u / (uint32_t)d;
     uint32_t dv = (uint32_t)i32_abs(v_spf - v_prior) * 16u / (uint32_t)d;
-    if (ds > 80u) ds = 80u;
-    if (dv > 80u) dv = 80u;
+    if (ds > 24u) ds = 24u;
+    if (dv > 48u) dv = 48u;
     cost += ((ds * ds) >> 3) + ((dv * dv * 3u) >> 1);
     return cost;
 }
@@ -398,6 +398,12 @@ static void solve_vpmhe_step(AfnxState *st, int32_t s_exp, int32_t lo, int32_t h
     if (st->h_n < 4u) {
         st->mhe_conf = 0u;
         return;
+    }
+
+    /* Never let s_hat decouple > 3 DoF away from the actual exposure trajectory! */
+    if (i32_abs(st->s_hat - s_exp) > dof_st * 3) {
+        st->s_hat = s_exp;
+        st->v_hat = 0;
     }
 
     int32_t s_min = st->h_s[0], s_max = st->h_s[0];
@@ -747,7 +753,10 @@ static int afcnxt_stage_hook(uint32_t r0_rec_mode) {
         int contrast_drop = (!blank_c) && (s_st.c_ema > 30u) &&
                             ((c_live * 100u < s_st.c_ema * 82u && ratio_drop) ||
                              (c_live * 100u < s_st.c_ema * 55u));
-        int scene_jump    = (!blank_c) && (s_st.c_ema > 40u) && (c_live * 100u < s_st.c_ema * 72u);
+        /* Only treat contrast collapse as a NEW scene jump when settled/steady (streak >= 4 or static),
+         * NEVER right after an overshoot reversal (which caused idx 19..33 ping-pong in v7!) */
+        int scene_jump    = (!blank_c) && (s_st.c_ema > 40u) && (c_live * 100u < s_st.c_ema * 58u) &&
+                            (cur_dir == 0 || s_st.s2_dir_streak >= 4u);
         if (scene_jump && s_st.s2_rev_count > 0u) {
             s_st.s2_rev_count     = 0u;
             s_st.s2_dir_start_pos = enc_pos;
@@ -757,9 +766,12 @@ static int afcnxt_stage_hook(uint32_t r0_rec_mode) {
             s_st.s2_static_streak = 0u;
             if (cur_dir == s_st.s2_dir) {
                 if (s_st.s2_dir_streak < 64u) s_st.s2_dir_streak++;
-                /* Re-arm full turbo quickly whenever subject moves monotonically > 450 steps! */
-                if (s_st.s2_rev_count > 0u &&
-                    i32_abs(enc_pos - s_st.s2_dir_start_pos) > 450) {
+                /* Re-arm full turbo ONLY on SIGNED forward travel > 500 steps in cur_dir
+                 * (NEVER from lagged backward travel of the previous opposite-sign burst!) */
+                int32_t fwd_travel = (cur_dir > 0)
+                    ? (enc_pos - s_st.s2_dir_start_pos)
+                    : (s_st.s2_dir_start_pos - enc_pos);
+                if (s_st.s2_rev_count > 0u && s_st.s2_dir_streak >= 4u && fwd_travel > 500) {
                     s_st.s2_rev_count = 0u;
                 }
                 if (!blank_c) {
@@ -1160,7 +1172,7 @@ static void afcnxt_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
     int dry = (s_mode == AFNX_MODE_TELEMETRY);
     line[0] = '\0';
 
-    s5_str_append(line, &pos, (uint32_t)sizeof(line), "AF-G7 [");
+    s5_str_append(line, &pos, (uint32_t)sizeof(line), "AF-G8 [");
     s5_str_append(line, &pos, (uint32_t)sizeof(line), act_tag(s_last_act, dry));
     s5_str_append(line, &pos, (uint32_t)sizeof(line), "] P:");
     s5_str_append_i32(line, &pos, (uint32_t)sizeof(line), s_last_enc);
@@ -1271,7 +1283,7 @@ static void ui_act_reset(void *ctx) {
     s_ring.write_idx = 0u;
     if (s_api) {
         s_api->ui_invalidate();
-        s_api->ui_toast("AF-C v7 状态与遥测已重置", 1500u);
+        s_api->ui_toast("AF-C v8 状态与遥测已重置", 1500u);
     }
 }
 
@@ -1302,7 +1314,7 @@ int s5_plugin_init(const S5CoreApi *api) {
 
     afnx_reset_state();
     s_ring.magic     = AFNX_RING_MAGIC;
-    s_ring.version   = 7u;
+    s_ring.version   = 8u;
     s_ring.write_idx = 0u;
     s_ring.capacity  = AFNX_RING_LEN;
 
@@ -1416,6 +1428,6 @@ int s5_plugin_init(const S5CoreApi *api) {
     }
 
     api->trace_push('A');
-    api->log_str("[afcnxt] v7 Arch-G RealS5 Scale-Invariant VP-MHE AF-C ready @ 0x06612DEE\n");
+    api->log_str("[afcnxt] v8 Arch-G RealS5 Zero-PingPong VP-MHE AF-C ready @ 0x06612DEE\n");
     return 0;
 }

@@ -301,12 +301,12 @@ def main() -> None:
             assert rem_tgt == c_pk["tgt"], f"S3 PK! must persist tgt={c_pk['tgt']} to avoid 1.8s stock hang, got {rem_tgt}"
             print(f"[PASS] QEMU Test 3D (S3 Indoor-Scale Lag-Aligned Parabolic Catch): retargeted 41665 -> s_exp peak {c_pk['tgt']} (persisted, spd={c_pk['spd']})")
 
-            # Test 4: AFNT v7 Ring + UI Toggle OFF
+            # Test 4: AFNT v8 Ring + UI Toggle OFF
             bss_dump = g.rmem(plg_bss_va, plg_bss_sz)
             ring_off = bss_dump.find(b"AFNT")
             assert ring_off >= 0
             magic, ver, widx, cap = struct.unpack_from("<4I", bss_dump, ring_off)
-            assert ver == 7 and cap == 128 and widx >= 15, f"Bad ring header: ver={ver}, widx={widx}"
+            assert ver == 8 and cap == 128 and widx >= 15, f"Bad ring header: ver={ver}, widx={widx}"
 
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             key(0)
