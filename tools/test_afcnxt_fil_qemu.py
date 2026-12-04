@@ -80,7 +80,7 @@ def load_stacks(path: Path) -> list[dict]:
 class FilLens:
     def __init__(self, name: str, f_mm: float, ap: float, d_max: float,
                  far_lim: int, near_lim: int, vmax: float, vid_vmax: float,
-                 sa: float, zmode: str, ev: float):
+                 sa: float, zmode: str, ev: float, cmd_lag: int = 3):
         self.name = name
         self.f_mm = f_mm
         self.ap = ap
@@ -94,6 +94,7 @@ class FilLens:
         self.sa = sa
         self.zmode = zmode
         self.ev = ev
+        self.cmd_lag = max(1, min(3, cmd_lag))
 
     def step_to_d(self, s: float) -> float:
         u = max(0.0, min(1.0, (s - self.far_lim) / (self.near_lim - self.far_lim)))
@@ -186,6 +187,8 @@ def run_fil_episode(g: vq.GDB, h: dict, sent_cmds: list,
     wdir = 0
     prev_shf_dir = 0
     shf_hold = 0
+    cmd_q: list[dict | None] = [None] * L.cmd_lag
+    last_wob_attenuated = False
 
     hit1 = 0
     sq_err = 0.0
@@ -241,7 +244,7 @@ def run_fil_episode(g: vq.GDB, h: dict, sent_cmds: list,
             nf, nb, nh = bin(v_fwd).count("1"), bin(v_bwd).count("1"), bin(v_hld).count("1")
             if c_now > ref_c: ref_c = c_now
             near_pk = (ref_c < 20.0) or (c_now >= ref_c * 0.78)
-            if s2_ticks >= 10 and abs(vel) < dof_st * 3.0 and near_pk and (nh >= 5 or (nf >= 2 and nb >= 2 and abs(nf - nb) <= 1 and s2_ticks >= 14)):
+            if s2_ticks >= 10 and abs(vel) < dof_st * 3.0 and near_pk and not last_wob_attenuated and (nh >= 5 or (nf >= 2 and nb >= 2 and abs(nf - nb) <= 1 and s2_ticks >= 14)):
                 main_st = 4; req = 0
             else:
                 esc = 0
@@ -312,23 +315,34 @@ def run_fil_episode(g: vq.GDB, h: dict, sent_cmds: list,
         if main_st == 3:
             s3_ctx_tgt = struct.unpack("<i", g.rmem(VA_AF_CTX + 0x564, 4))[0]
 
-        # Step motor from REAL intercepted IPC packet sent by 0x0664F5BA!
+        # Step motor from REAL intercepted IPC packet sent by 0x0664F5BA (with real DC-S5 2-3f bus lag!)
         dt = 1.0 / 60.0
+        cur_cmd = dict(sent_cmds[-1]) if sent_cmds else None
+        if cur_cmd is not None and cur_cmd["cmd_id"] == 0x1E:
+            wdir ^= 1
+            last_wob_attenuated = (
+                (abs(raw_shf) > 25 and abs(cur_cmd["wshf"] * 2) * 10 < abs(raw_shf) * 8) or
+                (abs(raw_shf) > 25 and cur_cmd["wamp"] * 10 < raw_amp * 8)
+            )
+        else:
+            last_wob_attenuated = False
+        if cur_cmd is not None and cur_cmd["cmd_id"] in (0x1D, 0x1C):
+            if cur_cmd["tgt"] < L.lo - 64 or cur_cmd["tgt"] > L.hi + 64:
+                bad_ipc += 1
+            s3_mot_tgt = cur_cmd["tgt"]
+
+        cmd_q = [cur_cmd] + cmd_q[:-1]
+        ec = cmd_q[-1]
         target_v = 0.0
-        if sent_cmds:
-            c = sent_cmds[-1]
-            cid = c["cmd_id"]
+        if ec is not None:
+            cid = ec["cmd_id"]
             if cid == 0x1E:
-                # 0x0661143E ALREADY divided shift by 2 into c["wshf"]!
-                wob = (1.0 if c["wdir"] else -1.0) * float(c["wamp"])
-                target_v = max(-L.vmax, min(L.vmax, (float(c["wshf"]) + wob) / dt))
-                wdir ^= 1
+                # 0x0661143E ALREADY divided shift by 2 into ec["wshf"]!
+                wob = (1.0 if ec["wdir"] else -1.0) * float(ec["wamp"])
+                target_v = max(-L.vmax, min(L.vmax, (float(ec["wshf"]) + wob) / dt))
             elif cid in (0x1D, 0x1C):
-                if c["tgt"] < L.lo - 64 or c["tgt"] > L.hi + 64:
-                    bad_ipc += 1
-                s3_mot_tgt = c["tgt"]
-                spd = max(4000.0, min(L.vmax, float(c["spd"] if c["spd"] > 0 else L.vid_vmax)))
-                target_v = max(-spd, min(spd, (float(c["tgt"]) - pos) / dt))
+                spd = max(4000.0, min(L.vmax, float(ec["spd"] if ec["spd"] > 0 else L.vid_vmax)))
+                target_v = max(-spd, min(spd, (float(ec["tgt"]) - pos) / dt))
         max_dv = L.vmax * 10.0 * dt
         vel += max(-max_dv, min(max_dv, target_v - vel))
         pos = max(float(L.lo), min(float(L.hi), pos + vel * dt))
@@ -367,10 +381,10 @@ def main() -> None:
     dev_stks = [s for s in stacks if s["split"] == 0]
     ood_stks = [s for s in stacks if s["split"] == 1]
     lenses = [
-        (FilLens("lumix_s_50_18_3z_dim", 50.0, 1.8, 2.22, 8371, 41665, 97920, 17820, 0.14, "3z", 0.18), dev_stks[5]),
-        (FilLens("lumix_20_60_w_short",  20.0, 3.5, 6.67, 4200, 11200, 62000, 14500, -0.08, "6z", 0.60), dev_stks[20]),
-        (FilLens("lumix_s_85_18_thin",   85.0, 1.8, 1.25, 5000, 48000, 82000, 19200, -0.18, "3z", 0.45), ood_stks[2]),
-        (FilLens("sigma_28_70_inv_3p",   70.0, 2.8, 2.63, 38000, 6000, 54000, 16200, -0.24, "6z", 0.50), ood_stks[10]),
+        (FilLens("lumix_s_50_18_3z_dim", 50.0, 1.8, 2.22, 8371, 41665, 97920, 24000, 0.14, "3z", 0.18, 3), dev_stks[5]),
+        (FilLens("lumix_20_60_w_short",  20.0, 3.5, 6.67, 4200, 11200, 62000, 14500, -0.08, "6z", 0.60, 2), dev_stks[20]),
+        (FilLens("lumix_s_85_18_thin",   85.0, 1.8, 1.25, 5000, 48000, 82000, 19200, -0.18, "3z", 0.45, 3), ood_stks[2]),
+        (FilLens("sigma_28_70_inv_3p",   70.0, 2.8, 2.63, 38000, 6000, 54000, 16200, -0.24, "6z", 0.50, 2), ood_stks[10]),
     ]
 
     qemu_bin = vq.resolve_qemu_bin(args.qemu)

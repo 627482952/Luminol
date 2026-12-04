@@ -188,7 +188,7 @@ def main() -> None:
             assert len(sent_cmds) == 0
             print("[PASS] QEMU Test 2 (AF-S / Locked Isolation): 100% untouched stock pass-through")
 
-            # Test 3A: S2 Directional Turbo Glide (2.6x even while contrast rises!) + Zero Compounding + Anti-Hunt!
+            # Test 3A: Arch-S v10 S2 (Unbracketed Monotonic Glide + Bracketed Zero-Sign-Flip Overshoot Cancel + Zero <1.0x Brake!)
             load_golden_ram(g)
             g.wmem(VA_AF_MAIN_SM, b"\x00")
             call_stage_bl(5)
@@ -198,52 +198,54 @@ def main() -> None:
             g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", -240))
             g.wmem(VA_AF_WOBBLE + 0x10, b"\x01")
             sent_cmds.clear()
-            # Prime ep_peak=4000 on static frame (raw_shf=0), then pull directionally (-240)
-            # with monotonically rising contrast (1200 -> 1800 -> 2400, away from summit):
-            # v9 boosts smoothly to 1.9x (-456 -> bus -228, capped by dof_st=420 -> -210) and NEVER compounds!
-            g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", 0))
-            set_live_contrast(g, 4000, 4000)
-            g.wmem(VA_AF_CTX + 0x54B, b"\x04")
-            call_stage_bl(5)
-            g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", -240))
-            sent_cmds.clear()
-            for c_rise in (1200, 1800, 2400):
+            # Phase A: Unbracketed steep monotonic far-pull glide (-240) while contrast climbs (1200 -> 1800 -> 2400 -> 3000):
+            #   - Frame 3: steep_rise confirmed (2+ rising frames) -> Arch-S boosts to -210 (100% raw_amp=120)!
+            #   - Frame 4: With -450 steps already queued in the 3-frame Smith FIFO (> 0.85 DoF budget),
+            #              Arch-S automatically inserts a Move-and-Verify pause (wshf=0, wamp=120)!
+            for enc_i, c_rise in ((25000, 1200), (24800, 1800), (24600, 2400), (24400, 3000)):
+                g.wmem(VA_AF_BUS + 0x4B0, struct.pack("<i", enc_i))
                 set_live_contrast(g, c_rise, c_rise)
                 g.wmem(VA_AF_CTX + 0x54B, b"\x04")
                 call_stage_bl(5)
-            c_s2 = sent_cmds[-1]
+            c_s2 = sent_cmds[2]
+            c_mv = sent_cmds[3]
             rem_amp = struct.unpack("<H", g.rmem(VA_AF_WOBBLE, 2))[0]
             rem_shf = struct.unpack("<h", g.rmem(VA_AF_WOBBLE + 4, 2))[0]
             assert c_s2["cmd_id"] == 0x1E, f"S2 must preserve 0x1E protocol, got {c_s2}"
-            assert -240 <= c_s2["wshf"] <= -180, f"Expected v9 DoF-bounded glide wshf in [-240..-180], got {c_s2}"
+            assert -240 <= c_s2["wshf"] <= -180, f"Expected Arch-S DoF-bounded glide wshf in [-240..-180] on frame 3, got {c_s2}"
+            assert c_s2["wamp"] == 120, f"Arch-S MUST preserve 100% raw_amp during active shift, got {c_s2}"
+            assert c_mv["wshf"] == 0 and c_mv["wamp"] == 120, f"Expected Smith lookahead Move-and-Verify pause on frame 4, got {c_mv}"
             assert rem_amp == 120 and rem_shf == -240, f"Post-call restore failed: amp={rem_amp}, shf={rem_shf}"
-            assert 28 <= c_s2["wamp"] < 120, f"Expected trimmed glide amp, got {c_s2}"
 
-            # Reversal #1 (+240) near summit -> damped on first 4 frames, NO turbo after 8 frames!
-            set_live_contrast(g, 3900, 3900)
-            g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", 240))
+            # Phase B: Cross summit (4000 @ ~24200, then drop to 2600 @ 23600 -> pk_bracketed=1!)
+            # While stock's 3f-lagged raw_shf STILL pushes -240 (AWAY from s_hat ~24300),
+            # Arch-S cancels overshoot cleanly (wshf == 0, wamp == 120, ZERO sign-flip chatter!).
             sent_cmds.clear()
-            for _ in range(8):
+            for enc_i, c_val in ((24200, 4000), (23900, 3200), (23600, 2600)):
+                g.wmem(VA_AF_BUS + 0x4B0, struct.pack("<i", enc_i))
+                set_live_contrast(g, c_val, c_val)
                 g.wmem(VA_AF_CTX + 0x54B, b"\x04")
                 call_stage_bl(5)
-            assert sent_cmds[-1]["wshf"] == 120, f"Bracket-lock failed after 8 frames: {sent_cmds[-1]}"
-            # Transient 2-frame rshf==0 at summit MUST NOT wipe rev_count!
-            g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", 0))
-            for _ in range(2):
-                g.wmem(VA_AF_CTX + 0x54B, b"\x04")
-                call_stage_bl(5)
-            # Reversal #2 (-240) near summit -> active 0.50x deadbeat damping (-120 -> bus -60)!
-            g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", -240))
+            c_cancel = sent_cmds[-1]
+            assert c_cancel["wshf"] == 0 and c_cancel["wamp"] == 120, (
+                f"Arch-S bracketed overshoot cancel failed: expected wshf=0,wamp=120, got {c_cancel}"
+            )
+
+            # Phase C: Stock reverses (+240) TOWARD bracketed s_hat -> NEVER brakes below 1.0x (wshf >= +120, wamp == 120)!
+            g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", 240))
             sent_cmds.clear()
             g.wmem(VA_AF_CTX + 0x54B, b"\x04")
             call_stage_bl(5)
-            assert sent_cmds[-1]["wshf"] == -60, f"Deadbeat 0.50x damp failed on rev #2: {sent_cmds[-1]}"
+            c_toward = sent_cmds[-1]
+            assert c_toward["wshf"] >= 120 and c_toward["wamp"] == 120, (
+                f"Arch-S MUST NEVER brake <1.0x when moving toward peak: got {c_toward}"
+            )
             print(
-                f"[PASS] QEMU Test 3A (S2 v9 Critically-Damped Glide + Summit Zero-Wipe Guard): "
-                f"glide={c_s2['wshf']}, rev1_8f=120, rev2_damp={sent_cmds[-1]['wshf']}"
+                f"[PASS] QEMU Test 3A (Arch-S v10 Smith Predictor + Zero-Sign-Flip Cancel): "
+                f"glide={c_s2['wshf']}(amp={c_s2['wamp']}), cancel={c_cancel['wshf']}(amp={c_cancel['wamp']}), toward={c_toward['wshf']}"
             )
 
-            # Test 3B: S2 Static Anti-Breathing Damp (never stalls DFD -> amp >= 24, wakes instantly on drop!)
+            # Test 3B: S2 Static Anti-Breathing Damp (never stalls DFD -> amp >= 28, wakes instantly on drop!)
             load_golden_ram(g)
             g.wmem(VA_AF_MAIN_SM, b"\x00")
             call_stage_bl(5)
@@ -258,7 +260,7 @@ def main() -> None:
                 g.wmem(VA_AF_WOBBLE + 0x10, b"\x00")
                 call_stage_bl(5)
             c_damp = sent_cmds[-1]
-            assert c_damp["cmd_id"] == 0x1E and 24 <= c_damp["wamp"] <= 55, f"Expected damped non-zero amp, got {c_damp}"
+            assert c_damp["cmd_id"] == 0x1E and 28 <= c_damp["wamp"] <= 65, f"Expected damped non-zero amp, got {c_damp}"
             # Now sudden scene change (contrast drops 3000 -> 1200) -> MUST restore full raw amp=120 immediately!
             set_live_contrast(g, 1200, 1200)
             g.wmem(VA_AF_CTX + 0x54B, b"\x04")
@@ -269,7 +271,7 @@ def main() -> None:
             assert c_wake["wamp"] == 120, f"Expected instant full-amp wake-up on contrast drop, got {c_wake}"
             print(f"[PASS] QEMU Test 3B (S2 Anti-Breathing + Instant Wake): static wamp={c_damp['wamp']} -> wake wamp={c_wake['wamp']}")
 
-            # Test 3C: S3 Unlocked Speed Pull (stock 17,820 -> 58,000 st/s!)
+            # Test 3C: S3 Inertia-Aware Unlocked Speed Pull (stock 17,820 -> 2.2x = 39,204 st/s!)
             load_golden_ram(g)
             g.wmem(VA_AF_MAIN_SM, b"\x00")
             call_stage_bl(5)
@@ -282,8 +284,8 @@ def main() -> None:
             sent_cmds.clear()
             call_stage_bl(5)
             c_s3 = sent_cmds[-1]
-            assert c_s3["cmd_id"] == 0x1D and c_s3["spd"] >= 48000, f"Expected S3 DoF-paced unlocked speed >= 48k, got {c_s3}"
-            print(f"[PASS] QEMU Test 3C (S3 DoF-Paced Speed Unlock): real 0x0661143E 0x1D spd={c_s3['spd']} st/s (stock was 17,820!)")
+            assert c_s3["cmd_id"] == 0x1D and c_s3["spd"] >= 38000, f"Expected S3 inertia-aware unlocked speed >= 38k, got {c_s3}"
+            print(f"[PASS] QEMU Test 3C (S3 Inertia-Aware Speed Unlock): real 0x0661143E 0x1D spd={c_s3['spd']} st/s (stock was 17,820!)")
 
             # Test 3D: S3 Lag-Aligned Anti-Overshoot Parabolic Peak Catch (1.5f s_exp alignment!)
             # MUST persist out_tgt into VA_AF_CTX+0x564 so stock exits M=3 immediately (ZERO 1.8s hang!)
@@ -332,7 +334,7 @@ def main() -> None:
             ring_off = bss_dump.find(b"AFNT")
             assert ring_off >= 0
             magic, ver, widx, cap = struct.unpack_from("<4I", bss_dump, ring_off)
-            assert ver == 9 and cap == 128 and widx >= 15, f"Bad ring header: ver={ver}, widx={widx}"
+            assert ver == 10 and cap == 128 and widx >= 15, f"Bad ring header: ver={ver}, widx={widx}"
             last_rec_off = ring_off + 16 + ((widx - 1) & 127) * 48
             rec = struct.unpack_from("<IiiiihHHHHhhHHBBBB2xI", bss_dump, last_rec_off)
             hf_3z, lf_3z, flg_3z = rec[6], rec[7], rec[17]

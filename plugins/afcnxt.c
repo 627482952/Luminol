@@ -555,9 +555,9 @@ int s5_plugin_init(const S5CoreApi *api) {
         "仅遥测(不动马达)",
     };
     static const char *const k_style_labels[3] = {
-        "标准(2.6x/68k)",
-        "运动极速(3.4x/86k)",
-        "电影柔顺(1.7x/40k)",
+        "标准(1.8x/68k)",
+        "运动极速(2.2x/86k)",
+        "电影柔顺(1.5x/42k)",
     };
 
     static const S5UiItemSpec items[7] = {

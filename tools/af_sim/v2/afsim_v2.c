@@ -27,6 +27,7 @@
 #include <string.h>
 #include <time.h>
 
+#define AFSIM_INCLUDE_LEGACY_VPMHE
 #include "../../../plugins/afnx_core.h"
 #include "retro_cores.h"
 
@@ -159,14 +160,15 @@ typedef struct {
 } LensSpec;
 
 static const LensSpec g_dev_lenses[8] = {
-    { "lumix_s_50_18",   50.0f, 1.8f, 2.22f,  8371, 41665, 1.00f,  97920.0f, 17820.0f, 950000.0f, 1,  0.14f, 0.04f, DFD_FINE   },
-    { "lumix_20_60_w",   20.0f, 3.5f, 6.67f,  4200, 11200, 0.92f,  62000.0f, 14500.0f, 750000.0f, 1, -0.08f, 0.02f, DFD_FINE   },
-    { "lumix_20_60_t",   60.0f, 5.6f, 2.50f,  6000, 22000, 1.08f,  62000.0f, 15500.0f, 700000.0f, 1,  0.10f, 0.05f, DFD_FINE   },
-    { "lumix_s_85_18",   85.0f, 1.8f, 1.25f,  5000, 48000, 1.00f,  82000.0f, 19200.0f, 820000.0f, 1, -0.18f, 0.07f, DFD_FINE   },
-    { "lumix_70_200_28",200.0f, 2.8f, 1.05f,  4000, 62000, 1.12f,  72000.0f, 21000.0f, 580000.0f, 1,  0.22f, 0.09f, DFD_FINE   },
-    { "sigma_28_70_inv", 70.0f, 2.8f, 2.63f, 38000,  6000, 0.90f,  54000.0f, 16200.0f, 480000.0f, 2, -0.24f, 0.10f, DFD_NONE   },
-    { "sigma_35_14_art", 35.0f, 1.4f, 3.33f,  5000, 39000, 1.05f,  48000.0f, 15000.0f, 420000.0f, 2,  0.26f, 0.11f, DFD_NONE   },
-    { "macro_100_28",   100.0f, 2.8f, 4.00f,  2000, 74000, 1.22f,  46000.0f, 14000.0f, 380000.0f, 2, -0.12f, 0.14f, DFD_COARSE },
+    /* Verified on live DC-S5 v9 telemetry: 50/1.8 has 3-frame bus+motor turnaround lag & vid_vmax up to 25,920! */
+    { "lumix_s_50_18",   50.0f, 1.8f, 2.22f,  8371, 41665, 1.00f,  97920.0f, 24000.0f, 950000.0f, 3,  0.14f, 0.04f, DFD_FINE   },
+    { "lumix_20_60_w",   20.0f, 3.5f, 6.67f,  4200, 11200, 0.92f,  62000.0f, 18000.0f, 750000.0f, 2, -0.08f, 0.02f, DFD_FINE   },
+    { "lumix_20_60_t",   60.0f, 5.6f, 2.50f,  6000, 22000, 1.08f,  62000.0f, 19500.0f, 700000.0f, 2,  0.10f, 0.05f, DFD_FINE   },
+    { "lumix_s_85_18",   85.0f, 1.8f, 1.25f,  5000, 48000, 1.00f,  82000.0f, 23000.0f, 820000.0f, 3, -0.18f, 0.07f, DFD_FINE   },
+    { "lumix_70_200_28",200.0f, 2.8f, 1.05f,  4000, 62000, 1.12f,  72000.0f, 25000.0f, 580000.0f, 3,  0.22f, 0.09f, DFD_FINE   },
+    { "sigma_28_70_inv", 70.0f, 2.8f, 2.63f, 38000,  6000, 0.90f,  54000.0f, 19000.0f, 480000.0f, 3, -0.24f, 0.10f, DFD_NONE   },
+    { "sigma_35_14_art", 35.0f, 1.4f, 3.33f,  5000, 39000, 1.05f,  48000.0f, 18500.0f, 420000.0f, 3,  0.26f, 0.11f, DFD_NONE   },
+    { "macro_100_28",   100.0f, 2.8f, 4.00f,  2000, 74000, 1.22f,  46000.0f, 18000.0f, 380000.0f, 3, -0.12f, 0.14f, DFD_COARSE },
 };
 
 static void make_ood_lens(int idx, uint32_t *rng, LensSpec *out) {
@@ -187,9 +189,9 @@ static void make_ood_lens(int idx, uint32_t *rng, LensSpec *out) {
     out->cam_gamma = 0.78f + 0.48f * rng_f01(rng);
 
     out->motor_vmax = 36000.0f + 72000.0f * rng_f01(rng);
-    out->vid_vmax   = clampf(out->motor_vmax * (0.20f + 0.12f * rng_f01(rng)), 11000.0f, 26000.0f);
+    out->vid_vmax   = clampf(out->motor_vmax * (0.24f + 0.12f * rng_f01(rng)), 14000.0f, 28000.0f);
     out->motor_accel = out->motor_vmax * (6.0f + 8.0f * rng_f01(rng));
-    out->cmd_lag_frames = (rng_f01(rng) < 0.45f) ? 2 : 1;
+    out->cmd_lag_frames = (rng_f01(rng) < 0.55f) ? 3 : 2;
     out->sa_asymmetry = -0.32f + 0.64f * rng_f01(rng);
     out->breathing = 0.01f + 0.14f * rng_f01(rng);
     float u_dfd = rng_f01(rng);
@@ -354,6 +356,7 @@ typedef struct {
     int     has_prev;
     int     prev_shf_dir;
     int     shf_hold_cnt;
+    int     last_wob_attenuated; /* real DC-S5 M2->M4 lock requires unattenuated wobble stroke! */
 } StockPlant;
 
 static int popcnt8(uint8_t x) {
@@ -458,10 +461,13 @@ static void stock_upstream_decide(StockPlant *p, const LensSpec *L,
         int alt = (nf >= 2 && nb >= 2 && abs(nf - nb) <= 1);
         int quiet_vel = (fabs(p->vel) < dof_st * 3.0f);
         if (c_now > p->s4_ref_hf) p->s4_ref_hf = c_now; /* track highest seen contrast */
-        int near_peak = (p->s4_ref_hf < 20.0f) || (c_now >= p->s4_ref_hf * 0.78f);
+        int near_peak = (p->s4_ref_hf < 20.0f) || (c_now >= p->s4_ref_hf * 0.80f);
 
-        /* Lock onto S4 ONLY when genuinely near peak & settled (never lock on defocused flat!) */
-        if (p->s2_ticks >= 10 && quiet_vel && near_peak && (nh >= 5 || (alt && p->s2_ticks >= 14))) {
+        /* Real DC-S5 M2 -> M4 Lock Physics (verified in live v9 telemetry idx 0..124):
+         *   Stock refuses to lock M4 when the hook artificially attenuates wobble amp/shift
+         *   during active shifts (`last_wob_attenuated`), which caused v9's 2.1s lock hang! */
+        if (p->s2_ticks >= 10 && quiet_vel && near_peak && !p->last_wob_attenuated &&
+            (nh >= 5 || (alt && p->s2_ticks >= 14))) {
             p->main_st = 4;
             p->s4_ticks = 0;
             p->s4_drop_streak = 0;
@@ -865,6 +871,11 @@ static void run_episode(CtrlKind ck, const LensSpec *L, const RealFocalStack *st
         if (is_dim && in.main_st == 3u && prev_mst != 3u) ep_s3_pull_dim = 1;
         if (is_dim && out.action == AFNX_ACT_S3_CATCH) ep_s3_catch_dim = 1;
         prev_mst = in.main_st;
+
+        /* Track real DC-S5 M2->M4 lock penalty when hook cuts active shift/amp during reversals */
+        pl.last_wob_attenuated = (in.main_st == 2u && out.mod_wob &&
+                                  ((abs(in.raw_shf) > 25 && abs(out.out_shf) * 10 < abs(in.raw_shf) * 8) ||
+                                   (abs(in.raw_shf) > 25 && out.out_amp * 10 < in.raw_amp * 8)));
 
         /* Step motor plant */
         plant_step_motor(&pl, L, in.stock_req,
