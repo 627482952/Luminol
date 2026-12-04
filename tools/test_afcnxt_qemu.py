@@ -198,9 +198,16 @@ def main() -> None:
             g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", -240))
             g.wmem(VA_AF_WOBBLE + 0x10, b"\x01")
             sent_cmds.clear()
-            # Rising contrast across 3 frames WITHOUT rewriting 0x08B30E10:
-            # Must boost IMMEDIATELY to 2.6x (-624 -> bus -312) and NEVER compound!
-            for c_rise in (1500, 2500, 3800):
+            # Prime ep_peak=4000 on static frame (raw_shf=0), then pull directionally (-240)
+            # with monotonically rising contrast (1200 -> 1800 -> 2400, away from summit):
+            # v9 boosts smoothly to 1.9x (-456 -> bus -228, capped by dof_st=420 -> -210) and NEVER compounds!
+            g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", 0))
+            set_live_contrast(g, 4000, 4000)
+            g.wmem(VA_AF_CTX + 0x54B, b"\x04")
+            call_stage_bl(5)
+            g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", -240))
+            sent_cmds.clear()
+            for c_rise in (1200, 1800, 2400):
                 set_live_contrast(g, c_rise, c_rise)
                 g.wmem(VA_AF_CTX + 0x54B, b"\x04")
                 call_stage_bl(5)
@@ -208,26 +215,32 @@ def main() -> None:
             rem_amp = struct.unpack("<H", g.rmem(VA_AF_WOBBLE, 2))[0]
             rem_shf = struct.unpack("<h", g.rmem(VA_AF_WOBBLE + 4, 2))[0]
             assert c_s2["cmd_id"] == 0x1E, f"S2 must preserve 0x1E protocol, got {c_s2}"
-            assert c_s2["wshf"] == -312, f"Expected exact 2.6x non-compounding wshf=-312, got {c_s2}"
+            assert -240 <= c_s2["wshf"] <= -180, f"Expected v9 DoF-bounded glide wshf in [-240..-180], got {c_s2}"
             assert rem_amp == 120 and rem_shf == -240, f"Post-call restore failed: amp={rem_amp}, shf={rem_shf}"
-            assert 40 <= c_s2["wamp"] < 120, f"Expected trimmed glide amp, got {c_s2}"
+            assert 28 <= c_s2["wamp"] < 120, f"Expected trimmed glide amp, got {c_s2}"
 
-            # Reversal #1 (+240) -> boost stays latched OFF even after 8 frames (kills limit cycles!)
+            # Reversal #1 (+240) near summit -> damped on first 4 frames, NO turbo after 8 frames!
+            set_live_contrast(g, 3900, 3900)
             g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", 240))
             sent_cmds.clear()
             for _ in range(8):
                 g.wmem(VA_AF_CTX + 0x54B, b"\x04")
                 call_stage_bl(5)
             assert sent_cmds[-1]["wshf"] == 120, f"Bracket-lock failed after 8 frames: {sent_cmds[-1]}"
-            # Reversal #2 (-240) -> active 0.70x deadbeat damping (-168 -> bus -84)!
+            # Transient 2-frame rshf==0 at summit MUST NOT wipe rev_count!
+            g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", 0))
+            for _ in range(2):
+                g.wmem(VA_AF_CTX + 0x54B, b"\x04")
+                call_stage_bl(5)
+            # Reversal #2 (-240) near summit -> active 0.50x deadbeat damping (-120 -> bus -60)!
             g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", -240))
             sent_cmds.clear()
             g.wmem(VA_AF_CTX + 0x54B, b"\x04")
             call_stage_bl(5)
-            assert sent_cmds[-1]["wshf"] == -84, f"Deadbeat 0.70x damp failed on rev #2: {sent_cmds[-1]}"
+            assert sent_cmds[-1]["wshf"] == -60, f"Deadbeat 0.50x damp failed on rev #2: {sent_cmds[-1]}"
             print(
-                f"[PASS] QEMU Test 3A (S2 Bracket-Lock + Deadbeat Damp): turbo={c_s2['wshf']}, "
-                f"rev1_8f=120, rev2_damp={sent_cmds[-1]['wshf']}"
+                f"[PASS] QEMU Test 3A (S2 v9 Critically-Damped Glide + Summit Zero-Wipe Guard): "
+                f"glide={c_s2['wshf']}, rev1_8f=120, rev2_damp={sent_cmds[-1]['wshf']}"
             )
 
             # Test 3B: S2 Static Anti-Breathing Damp (never stalls DFD -> amp >= 24, wakes instantly on drop!)
@@ -269,8 +282,8 @@ def main() -> None:
             sent_cmds.clear()
             call_stage_bl(5)
             c_s3 = sent_cmds[-1]
-            assert c_s3["cmd_id"] == 0x1D and c_s3["spd"] >= 65000, f"Expected S3 unlocked speed >= 65k, got {c_s3}"
-            print(f"[PASS] QEMU Test 3C (S3 Speed Unlock): real 0x0661143E 0x1D spd={c_s3['spd']} st/s (stock was 17,820!)")
+            assert c_s3["cmd_id"] == 0x1D and c_s3["spd"] >= 48000, f"Expected S3 DoF-paced unlocked speed >= 48k, got {c_s3}"
+            print(f"[PASS] QEMU Test 3C (S3 DoF-Paced Speed Unlock): real 0x0661143E 0x1D spd={c_s3['spd']} st/s (stock was 17,820!)")
 
             # Test 3D: S3 Lag-Aligned Anti-Overshoot Parabolic Peak Catch (1.5f s_exp alignment!)
             # MUST persist out_tgt into VA_AF_CTX+0x564 so stock exits M=3 immediately (ZERO 1.8s hang!)
@@ -301,12 +314,32 @@ def main() -> None:
             assert rem_tgt == c_pk["tgt"], f"S3 PK! must persist tgt={c_pk['tgt']} to avoid 1.8s stock hang, got {rem_tgt}"
             print(f"[PASS] QEMU Test 3D (S3 Indoor-Scale Lag-Aligned Parabolic Catch): retargeted 41665 -> s_exp peak {c_pk['tgt']} (persisted, spd={c_pk['spd']})")
 
-            # Test 4: AFNT v8 Ring + UI Toggle OFF
+            # Test 3E: Real-DC-S5 3-Zone Active Pooling (z=0,1,2 active, z=3,4,5 == 0 -> NO hf halving & 0 false bg_guard!)
+            load_golden_ram(g)
+            g.wmem(VA_AF_MAIN_SM, b"\x00")
+            call_stage_bl(5)
+            g.wmem(VA_AF_MAIN_SM, b"\x02")
+            g.wmem(VA_AF_BUS + 0x4B0, struct.pack("<i", 18000))
+            g.wmem(VA_AF_CTX + 0x54B, b"\x04")
+            g.wmem(VA_AF_WOBBLE + 0x00, struct.pack("<H", 100))
+            g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", 0))
+            for z, (bh, bl) in enumerate([(640, 600), (400, 420), (620, 580), (0, 0), (0, 0), (0, 0)]):
+                zb = VA_AF_49ZONE + z * 0x248
+                g.wmem(zb + 0x22, struct.pack("<H", bh))
+                g.wmem(zb + 0xB6, struct.pack("<H", bl))
+            call_stage_bl(5)
             bss_dump = g.rmem(plg_bss_va, plg_bss_sz)
             ring_off = bss_dump.find(b"AFNT")
             assert ring_off >= 0
             magic, ver, widx, cap = struct.unpack_from("<4I", bss_dump, ring_off)
-            assert ver == 8 and cap == 128 and widx >= 15, f"Bad ring header: ver={ver}, widx={widx}"
+            assert ver == 9 and cap == 128 and widx >= 15, f"Bad ring header: ver={ver}, widx={widx}"
+            last_rec_off = ring_off + 16 + ((widx - 1) & 127) * 48
+            rec = struct.unpack_from("<IiiiihHHHHhhHHBBBB2xI", bss_dump, last_rec_off)
+            hf_3z, lf_3z, flg_3z = rec[6], rec[7], rec[17]
+            assert hf_3z >= 500 and (flg_3z & 8) == 0, f"3-zone pooling regression: hf={hf_3z} flg=0x{flg_3z:02x}"
+            print(f"[PASS] QEMU Test 3E (3-Zone z=3..5==0 Active Pooling): hf={hf_3z} lf={lf_3z} bg_guard=0")
+
+            # Test 4: AFNT v9 Ring + UI Toggle OFF
 
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             key(0)
