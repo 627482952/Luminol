@@ -188,26 +188,51 @@ def main() -> None:
             assert len(sent_cmds) == 0
             print("[PASS] QEMU Test 2 (AF-S / Locked Isolation): 100% untouched stock pass-through")
 
-            # Test 3A: S2 Directional Turbo Glide (keeps req=4 0x1E, boosts shift ~2.4x!)
+            # Test 3A: S2 Directional Turbo Glide + Zero 2-Frame Compounding + Post-Reversal Cooldown!
             load_golden_ram(g)
             g.wmem(VA_AF_MAIN_SM, b"\x00")
             call_stage_bl(5)
             g.wmem(VA_AF_MAIN_SM, b"\x02")
             g.wmem(VA_AF_BUS + 0x4B0, struct.pack("<i", 25000))
             set_live_contrast(g, 2000, 2200)
+            # Establish a higher historical peak so we are clearly far from peak (not >=90% peak)
+            # Frame 0: peak 4500, then defocus to 2000 -> triggers boost!
+            set_live_contrast(g, 4500, 4500)
+            g.wmem(VA_AF_CTX + 0x54B, b"\x04")
+            g.wmem(VA_AF_WOBBLE + 0x00, struct.pack("<H", 120))
+            g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", 0))
+            call_stage_bl(5)
+            set_live_contrast(g, 2000, 2200)
+            g.wmem(VA_AF_WOBBLE + 0x00, struct.pack("<H", 120))
+            g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", -240))
+            g.wmem(VA_AF_WOBBLE + 0x10, b"\x01")
             sent_cmds.clear()
+            # Run 3 frames WITHOUT rewriting 0x08B30E10 (mimicking Panasonic's odd-frame reuse!):
+            # Must stay exactly 2.0x (-480 -> bus -240) and NEVER compound to -960/-1400!
             for _ in range(3):
                 g.wmem(VA_AF_CTX + 0x54B, b"\x04")
-                g.wmem(VA_AF_WOBBLE + 0x00, struct.pack("<H", 120))
-                g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", -240))
-                g.wmem(VA_AF_WOBBLE + 0x10, b"\x01")
                 call_stage_bl(5)
             c_s2 = sent_cmds[-1]
-            # Real 0x0661143E divides shift by 2 into bus+0x3A4: raw -240 -> boosted -576 -> bus -288!
+            rem_amp, rem_shf = struct.unpack("<Hh", g.rmem(VA_AF_WOBBLE, 4) + g.rmem(VA_AF_WOBBLE + 4, 2)[:2]) if False else (
+                struct.unpack("<H", g.rmem(VA_AF_WOBBLE, 2))[0],
+                struct.unpack("<h", g.rmem(VA_AF_WOBBLE + 4, 2))[0],
+            )
             assert c_s2["cmd_id"] == 0x1E, f"S2 must preserve 0x1E protocol, got {c_s2}"
-            assert c_s2["wshf"] <= -250, f"Expected boosted shift <= -250 (raw/2=-120), got {c_s2}"
-            assert 32 <= c_s2["wamp"] < 120, f"Expected trimmed glide amp, got {c_s2}"
-            print(f"[PASS] QEMU Test 3A (S2 Turbo Glide): real 0x0661143E 0x1E wshf={c_s2['wshf']} (raw/2=-120), wamp={c_s2['wamp']} (raw=120)")
+            assert c_s2["wshf"] == -240, f"Expected exact 2.0x non-compounding wshf=-240, got {c_s2}"
+            assert rem_amp == 120 and rem_shf == -240, f"Post-call restore failed: amp={rem_amp}, shf={rem_shf}"
+            assert 40 <= c_s2["wamp"] < 120, f"Expected trimmed glide amp, got {c_s2}"
+
+            # Now flip direction (+240) -> post-reversal cooldown MUST disable boost (wshf = +120, not +240)!
+            g.wmem(VA_AF_WOBBLE + 0x04, struct.pack("<h", 240))
+            sent_cmds.clear()
+            for _ in range(2):
+                g.wmem(VA_AF_CTX + 0x54B, b"\x04")
+                call_stage_bl(5)
+            assert sent_cmds[-1]["wshf"] == 120, f"Post-reversal anti-hunt failed: {sent_cmds[-1]}"
+            print(
+                f"[PASS] QEMU Test 3A (S2 Zero-Compound Glide + Anti-Hunt): wshf={c_s2['wshf']} "
+                f"(exact 2.0x, restored={rem_shf}), post-rev={sent_cmds[-1]['wshf']}"
+            )
 
             # Test 3B: S2 Static Anti-Breathing Damp (never stalls DFD -> amp >= 24, wakes instantly on drop!)
             load_golden_ram(g)
@@ -281,7 +306,7 @@ def main() -> None:
             ring_off = bss_dump.find(b"AFNT")
             assert ring_off >= 0
             magic, ver, widx, cap = struct.unpack_from("<4I", bss_dump, ring_off)
-            assert ver == 2 and cap == 128 and widx >= 15, f"Bad ring header: ver={ver}, widx={widx}"
+            assert ver == 3 and cap == 128 and widx >= 15, f"Bad ring header: ver={ver}, widx={widx}"
 
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             key(0)

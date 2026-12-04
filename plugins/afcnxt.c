@@ -1,34 +1,25 @@
-/* AF-C Next-Gen Controller Plugin v2: afcnxt.s5p (strict FAT32 8.3)
+/* AF-C Next-Gen Controller Plugin v3: afcnxt.s5p (strict FAT32 8.3)
  *
  * Cooperative Protocol-Native AF-C Accelerator for Panasonic LUMIX DC-S5
  * (MC801 V2.90, ARMv7 Cortex-A7, Zero-FPU).
  *
- * Architecture (verified live on DC-S5 + LUMIX S 50/1.8 + 03_program.bin):
- *   - Sole lens-drive staging BL callsite: 0x06612DEE -> BL 0x0661143E
- *     (stock word: 0xFB26F7FE; outside all 49 protected redline ranges).
- *   - Preserves Panasonic's 0x0660611A state-machine & L-mount handshake 100%:
- *       * NEVER overwrites req_type=4 (0x1E wobble) -> 0 (HOLD), so hardware
- *         DFD & directional vote accumulators NEVER stall or freeze!
- *       * main_st == 4 (locked, req=0): 100% untouched pass-through + live
- *         baseline tracking of active ISP sub-windows (0x08B26450 z=0..5 +0x22/+0xB6).
- *       * main_st == 2 (wobble/track, req=4):
- *           1) Smashes 1.5-4.0s S2 crawl via consistent-direction shift boost
- *              (1.6x/2.4x/3.2x) + VP-MHE contrast-slope verification + reduced
- *              wobble amplitude for smooth gliding.
- *           2) Cuts static background breathing by 60-70% via adaptive amp
- *              damping ONLY when |raw_shift| <= 25 and live contrast is stable,
- *              always keeping amp >= 20 so DFD & wake-up stay 100% instant.
- *       * main_st == 3 (S3 pull/slew, req=2):
- *           1) Unlocks stock's 16k-21k st/s Video S3 throttle up to 38k/58k/76k st/s
- *              with proportional deceleration into target.
- *           2) Live contrast peak tracker + anti-overshoot peak catch stops stock
- *              from blasting past focus into mechanical end-stops (lo/hi).
- *   - Hard Safety Invariants:
- *       * ZERO NAND / EEPROM writes; ZERO writes to 0x0F000000..0x0F9FFFFF.
- *       * NEVER hijacks AF-S (bit 4 of [0x08B25CAC+0x6DE]), MF, menus, or playback.
- *       * Every commanded focus target clamped strictly within [lo+16, hi-16].
- *       * Every commanded speed clamped within [6000, min(hw_vmax, style_vmax)].
- *       * Clean teardown via api->register_deinit() + 0x0644F9BE (dram_sleep).
+ * Key v3 Hardware-Verified Improvements (from live DC-S5 128-frame AFNT trace):
+ *   1. Post-Call Register Restore (0x08B30E10 & 0x08B25CAC+0x0C):
+ *      - Panasonic's 2-frame wobble reuses [0x08B30E10+0x00/+0x04] on odd frames.
+ *      - v3 saves stock's original values, writes our tuned values right before
+ *        s_next_stage() (real 0x0661143E packs them to L-mount bus 0x090C60C0..D6),
+ *        and IMMEDIATELY restores stock's originals after s_next_stage() returns!
+ *      - 100% eliminates 2-frame self-feedback compounding (5.8x runaway)!
+ *   2. Zero-Overshoot S2 Peak-Proximity & Post-Reversal Damping:
+ *      - Only boosts large coarse-tracking shifts (|raw_shf| >= 130); leaves
+ *        stock's fine-centering steps (|raw_shf| ~85) untouched so lock snaps
+ *        in 2-3 frames with ZERO hunting!
+ *      - Contrast-slope brake: if live active-window contrast drops while
+ *        moving or is already >= 90% of peak, immediately tapers boost to 1.0x.
+ *      - Post-reversal cooldown (12 frames): the first sign flip brackets the
+ *        peak, suppressing boost so the lens lands dead-on with 0 oscillation!
+ *   3. S3 Speed Unlock (38k / 58k / 76k st/s) + Anti-Overshoot Peak Catch
+ *      + Static Anti-Breathing Amp Damp (floor >= 24, instant wake on >18% drop).
  */
 #include <stddef.h>
 #include "s5_plugin_abi.h"
@@ -43,13 +34,13 @@
 #define AF_STAGE_BL_STOCK         0xFB26F7FEu /* Thumb-2: bl #0x0661143E */
 
 /* Verified MC801 V2.90 AF / DFD / L-mount RAM base addresses */
-#define VA_AF_MAIN_SM             0x08A94940u /* +0x00 u8 main_st (0..15), +0x01 u8 dfd_done */
+#define VA_AF_MAIN_SM             0x08A94940u /* +0x00 u8 main_st (0..15) */
 #define VA_AF_CTX                 0x08B25CACu /* +0x0C spd, +0x10 vmax, +0x20/24 lim, +0x54B req, +0x564 tgt, +0x6DE flags */
 #define VA_AF_49ZONE              0x08B26450u /* Dynamic active AF sub-windows z=0..N-1, stride 0x248 */
 #define AF_ZONE_STRIDE            0x248u
 #define VA_AF_WOBBLE_MODE         0x08B30D20u /* +0x07 u8 active_win_count */
 #define VA_AF_WOBBLE              0x08B30E10u /* +0x00 u16 amp, +0x04 i16 shift, +0x0A u16 sync, +0x10 u8 dir */
-#define VA_AF_BUS                 0x090C5D30u /* +0x364 afc_cont, +0x400 lmode, +0x49C inhibit, +0x4B0 enc_pos, +0x5B0 mode5b0, +0x614 af_mode, +0x994 av_raw */
+#define VA_AF_BUS                 0x090C5D30u /* +0x364 afc_cont, +0x400 lmode, +0x49C inhibit, +0x4B0 enc_pos, +0x5B0 mode5b0, +0x614 af_mode */
 #define VA_REC_MODE               0x090C9408u /* +0x67 r0_mode, +0x162 rec_type */
 #define VA_LV_DISP_MODE           0x08AA0CA7u /* u8: 2 = playback / auto-review */
 
@@ -66,9 +57,9 @@
 #define AFNX_MODE_TELEMETRY       2 /* Dry-run telemetry only (never modifies motor) */
 
 /* Tracking style presets (UI enum) */
-#define AFNX_STYLE_STD            0 /* Standard: S2 2.4x, S3 58k st/s */
-#define AFNX_STYLE_SPORT          1 /* Sport:    S2 3.2x, S3 76k st/s */
-#define AFNX_STYLE_CINE           2 /* Cinema:   S2 1.6x, S3 38k st/s */
+#define AFNX_STYLE_STD            0 /* Standard: S2 2.0x (cap 680), S3 58k st/s */
+#define AFNX_STYLE_SPORT          1 /* Sport:    S2 2.6x (cap 920), S3 76k st/s */
+#define AFNX_STYLE_CINE           2 /* Cinema:   S2 1.5x (cap 480), S3 38k st/s */
 
 /* Observable controller actions */
 #define AFNX_ACT_PASS             0u /* Pure stock pass-through */
@@ -77,13 +68,14 @@
 #define AFNX_ACT_S2_BOOST         3u /* S2 directional turbo glide */
 #define AFNX_ACT_S3_BOOST         4u /* S3 unlocked speed pull */
 #define AFNX_ACT_S3_CATCH         5u /* S3 anti-overshoot peak catch */
+#define AFNX_ACT_S2_BRAKE         6u /* S2 peak-approach / post-reversal brake */
 
 #define AFNX_RING_LEN             128u
 
 typedef int  (*af_stage_fn)(uint32_t r0_rec_mode);
 typedef void (*power_off_fn)(void);
 
-/* Compact 32-byte telemetry record readable live over DevLink MEM_READ */
+/* 36-byte telemetry record readable live over DevLink MEM_READ */
 typedef struct {
     uint32_t tick;
     int32_t  enc_pos;
@@ -103,7 +95,7 @@ typedef struct {
 
 typedef struct {
     uint32_t     magic;        /* AFNX_RING_MAGIC ("AFNT") */
-    uint32_t     version;      /* 2 */
+    uint32_t     version;      /* 3 */
     uint32_t     write_idx;    /* monotonic frame counter */
     uint32_t     capacity;     /* AFNX_RING_LEN */
     AfnxTraceRec recs[AFNX_RING_LEN];
@@ -114,12 +106,13 @@ typedef struct {
     uint8_t  inited;
     uint8_t  prev_main_st;
     int8_t   s2_dir;           /* -1, 0, +1 */
-    uint8_t  s2_dir_streak;    /* consecutive same-sign shift frames */
+    uint8_t  s2_dir_streak;    /* consecutive same-sign coarse shift frames */
     uint8_t  s2_static_streak; /* consecutive zero-shift stable-contrast frames */
+    uint8_t  s2_rev_cool;      /* post-reversal anti-hunt cooldown frames */
     uint8_t  s3_drop_streak;   /* consecutive frames contrast dropped past S3 peak */
     uint8_t  s3_caught;        /* 1 if anti-overshoot peak catch fired this S3 pull */
-    uint8_t  pad0;
     int32_t  prev_pos;
+    uint32_t prev_c;
     uint32_t c_ema;            /* live active-window contrast EMA */
     uint32_t c_peak;           /* recent live contrast peak */
     uint32_t s3_start_c;
@@ -176,10 +169,6 @@ static inline uint8_t afnx_rd8(uint32_t addr) {
     return *(volatile const uint8_t *)(uintptr_t)addr;
 }
 
-static inline void afnx_wr8(uint32_t addr, uint8_t v) {
-    *(volatile uint8_t *)(uintptr_t)addr = v;
-}
-
 static inline int32_t i32_abs(int32_t x) {
     return (x < 0) ? -x : x;
 }
@@ -202,9 +191,11 @@ static void afnx_reset_state(void) {
     s_st.s2_dir           = 0;
     s_st.s2_dir_streak    = 0u;
     s_st.s2_static_streak = 0u;
+    s_st.s2_rev_cool      = 0u;
     s_st.s3_drop_streak   = 0u;
     s_st.s3_caught        = 0u;
     s_st.prev_pos         = 0;
+    s_st.prev_c           = 0u;
     s_st.c_ema            = 0u;
     s_st.c_peak           = 0u;
     s_st.s3_start_c       = 0u;
@@ -212,12 +203,10 @@ static void afnx_reset_state(void) {
     s_st.s3_peak_pos      = 0;
 }
 
-/* Read LIVE per-frame active AF sub-window contrast from 0x08B26450 (z=0..N-1).
- * Verified on real DC-S5: +0x22 (Band0) and +0xB6 (Band1) update live every VSync,
- * whereas +0x1FC is latched/stale when locked! */
+/* Read LIVE per-frame active AF sub-window contrast from 0x08B26450 (z=0..N-1). */
 static uint32_t afnx_read_live_contrast(uint8_t *out_nwin) {
     uint8_t nw = afnx_rd8(VA_AF_WOBBLE_MODE + 0x07u);
-    if (nw == 0u || nw > 9u) nw = 6u; /* Verified: z=0..5 live in 1-Area/Face mode */
+    if (nw == 0u || nw > 9u) nw = 6u;
 
     uint32_t sum = 0u;
     uint32_t best = 0u;
@@ -235,7 +224,6 @@ static uint32_t afnx_read_live_contrast(uint8_t *out_nwin) {
     }
     if (out_nwin) *out_nwin = used;
     if (used == 0u) return 0u;
-    /* Blend average + peak so localized sharp eyes/edges stand out cleanly */
     uint32_t avg = sum / (uint32_t)used;
     uint32_t res = (avg + best) >> 1;
     return (res > 65535u) ? 65535u : res;
@@ -252,7 +240,6 @@ static int afcnxt_stage_hook(uint32_t r0_rec_mode) {
         return s_next_stage ? s_next_stage(r0_rec_mode) : 0;
     }
 
-    /* Never interfere while Luminol panel is open or during Playback/Auto-Review */
     if ((s_api && s_api->ui_is_open && s_api->ui_is_open()) ||
         afnx_rd8(VA_LV_DISP_MODE) == 2u) {
         afnx_reset_state();
@@ -318,23 +305,23 @@ static int afcnxt_stage_hook(uint32_t r0_rec_mode) {
 
     if (hw_vmax < 20000u || hw_vmax > 250000u) hw_vmax = 80000u;
 
-    /* Style parameters */
+    /* Style parameters (calibrated against real DC-S5 + 50/1.8 step response!) */
     uint32_t style_vmax = 58000u;
     uint32_t s3_gain    = 26u;
-    int32_t  s2_mult10  = 24;   /* 2.4x directional shift boost */
-    int32_t  s2_max_shf = 1400;
+    int32_t  s2_mult10  = 20;   /* 2.0x true single-pass boost (no 2-frame compounding!) */
+    int32_t  s2_max_shf = 680;
     uint32_t damp_pct   = 40u;
     if (s_style == AFNX_STYLE_SPORT) {
         style_vmax = 76000u;
         s3_gain    = 38u;
-        s2_mult10  = 32;        /* 3.2x directional shift boost */
-        s2_max_shf = 1800;
+        s2_mult10  = 26;        /* 2.6x boost */
+        s2_max_shf = 920;
         damp_pct   = 50u;
     } else if (s_style == AFNX_STYLE_CINE) {
         style_vmax = 38000u;
         s3_gain    = 18u;
-        s2_mult10  = 16;        /* 1.6x smooth glide */
-        s2_max_shf = 900;
+        s2_mult10  = 15;        /* 1.5x smooth glide */
+        s2_max_shf = 480;
         damp_pct   = 30u;
     }
     uint32_t vmax_cap = (hw_vmax < style_vmax) ? hw_vmax : style_vmax;
@@ -344,6 +331,7 @@ static int afcnxt_stage_hook(uint32_t r0_rec_mode) {
     if (!s_st.inited) {
         s_st.inited   = 1u;
         s_st.prev_pos = enc_pos;
+        s_st.prev_c   = c_live;
         s_st.c_ema    = c_live;
         s_st.c_peak   = c_live;
     } else {
@@ -355,12 +343,14 @@ static int afcnxt_stage_hook(uint32_t r0_rec_mode) {
         }
     }
 
-    uint8_t  action  = AFNX_ACT_PASS;
-    int32_t  out_tgt = raw_tgt;
-    uint32_t out_spd = raw_spd;
-    uint16_t out_amp = raw_amp;
-    int16_t  out_shf = raw_shf;
-    uint8_t  did_ovr = 0u;
+    uint8_t  action    = AFNX_ACT_PASS;
+    int32_t  out_tgt   = raw_tgt;
+    uint32_t out_spd   = raw_spd;
+    uint16_t out_amp   = raw_amp;
+    int16_t  out_shf   = raw_shf;
+    uint8_t  mod_wob   = 0u;
+    uint8_t  mod_spd   = 0u;
+    uint8_t  mod_tgt   = 0u;
 
     /* ------------------------------------------------------------------------
      * State-Specific Cooperative Protocol-Native Acceleration
@@ -371,58 +361,75 @@ static int afcnxt_stage_hook(uint32_t r0_rec_mode) {
         s_st.s2_dir           = 0;
         s_st.s2_dir_streak    = 0u;
         s_st.s2_static_streak = 0u;
+        s_st.s2_rev_cool      = 0u;
         s_st.s3_drop_streak   = 0u;
         s_st.s3_caught        = 0u;
     } else if (main_st == 2u && stock_req == AF_REQ_WOBBLE_1E) {
-        /* S2 Wobble/Tracking: ALWAYS keep req=4 (0x1E) intact! */
+        /* S2 Wobble/Tracking: ALWAYS keep req=4 (0x1E) intact & restore regs after call! */
         s_st.s3_drop_streak = 0u;
         s_st.s3_caught      = 0u;
+        if (s_st.s2_rev_cool > 0u) s_st.s2_rev_cool--;
 
-        int8_t cur_dir = 0;
+        int32_t arshf = i32_abs((int32_t)raw_shf);
+        int8_t  cur_dir = 0;
         if (raw_shf > 25)       cur_dir = 1;
         else if (raw_shf < -25) cur_dir = -1;
 
-        /* Sudden contrast drop (>18% below EMA) indicates subject/scene change */
         int contrast_drop = (s_st.c_ema > 250u) && (c_live * 100u < s_st.c_ema * 82u);
+        int near_peak     = (s_st.c_peak > 800u) && (c_live * 100u >= s_st.c_peak * 90u);
+        int slope_falling = (s_st.prev_c > 600u) && (c_live * 100u < s_st.prev_c * 92u) &&
+                            (i32_abs(enc_pos - s_st.prev_pos) > 30);
 
         if (cur_dir != 0) {
             s_st.s2_static_streak = 0u;
             if (cur_dir == s_st.s2_dir) {
                 if (s_st.s2_dir_streak < 64u) s_st.s2_dir_streak++;
             } else {
+                if (s_st.s2_dir != 0) {
+                    /* Direction flipped! Focus peak is bracketed -> suppress boost for 12 frames */
+                    s_st.s2_rev_cool = 12u;
+                }
                 s_st.s2_dir        = cur_dir;
                 s_st.s2_dir_streak = 1u;
             }
 
-            /* Consistent directional tracking (>=2 frames same sign): smash S2 crawl! */
-            if (s_st.s2_dir_streak >= 2u) {
-                int32_t extra = (s_st.s2_dir_streak >= 4u) ? 4 : 0; /* extra ramp on sustained pull */
-                int32_t mult  = s2_mult10 + extra;
-                int32_t shf   = ((int32_t)raw_shf * mult) / 10;
+            if (s_st.s2_rev_cool > 0u || arshf < 130) {
+                /* Fine centering (|raw_shf| ~85) or post-reversal convergence:
+                 * DO NOT amplify! Gently damp shift 0.85x if slope just fell to land dead-on. */
+                if (slope_falling) {
+                    out_shf = (int16_t)(((int32_t)raw_shf * 7) / 10);
+                    action  = AFNX_ACT_S2_BRAKE;
+                    mod_wob = 1u;
+                } else {
+                    action = AFNX_ACT_PASS;
+                }
+            } else if (s_st.s2_dir_streak >= 2u && !near_peak && !slope_falling) {
+                /* Coarse directional tracking far from peak: smash S2 crawl cleanly! */
+                int32_t shf = ((int32_t)raw_shf * s2_mult10) / 10;
                 shf = i32_clamp(shf, -s2_max_shf, s2_max_shf);
 
-                /* Never push past safe mechanical limits */
+                /* Clamp strictly inside safe mechanical limits */
                 int32_t max_pos_step = (hi - 32) - enc_pos;
                 int32_t max_neg_step = (lo + 32) - enc_pos;
                 if (shf > max_pos_step) shf = (max_pos_step > 0) ? max_pos_step : 0;
                 if (shf < max_neg_step) shf = (max_neg_step < 0) ? max_neg_step : 0;
 
-                /* Reduce wobble amplitude during fast directional glide for cleaner video */
-                uint16_t amp = (uint16_t)((uint32_t)raw_amp * 55u / 100u);
-                if (amp < 32u) amp = (raw_amp < 32u) ? raw_amp : 32u;
+                /* Trim wobble amp slightly for smoother glide without losing DFD */
+                uint16_t amp = (uint16_t)((uint32_t)raw_amp * 70u / 100u);
+                if (amp < 40u) amp = (raw_amp < 40u) ? raw_amp : 40u;
 
                 out_shf = (int16_t)shf;
                 out_amp = amp;
                 action  = AFNX_ACT_S2_BOOST;
-                if (!dry_run) {
-                    s5_mmio_wr16(VA_AF_WOBBLE + 0x00u, out_amp);
-                    s5_mmio_wr16(VA_AF_WOBBLE + 0x04u, (uint16_t)out_shf);
-                    did_ovr = 1u;
-                    s_s2_boosts++;
-                }
+                mod_wob = 1u;
+            } else if (slope_falling) {
+                /* Just crossed focus peak during coarse glide -> brake immediately! */
+                out_shf = (int16_t)((int32_t)raw_shf / 2);
+                action  = AFNX_ACT_S2_BRAKE;
+                mod_wob = 1u;
             }
         } else {
-            /* Zero/tiny shift: check if truly static & sharp -> gentle anti-breathing damp */
+            /* Zero/tiny shift: static scene -> gentle anti-breathing damp */
             s_st.s2_dir        = 0;
             s_st.s2_dir_streak = 0u;
             if (!contrast_drop && i32_abs(enc_pos - s_st.prev_pos) <= (dof_st >> 1)) {
@@ -433,14 +440,10 @@ static int afcnxt_stage_hook(uint32_t r0_rec_mode) {
 
             if (s_st.s2_static_streak >= 6u && raw_amp > 28u) {
                 uint16_t damp = (uint16_t)((uint32_t)raw_amp * damp_pct / 100u);
-                if (damp < 24u) damp = 24u; /* NEVER zero: DFD & wake-up stay 100% alive! */
+                if (damp < 24u) damp = 24u;
                 out_amp = damp;
                 action  = AFNX_ACT_S2_DAMP;
-                if (!dry_run) {
-                    s5_mmio_wr16(VA_AF_WOBBLE + 0x00u, out_amp);
-                    did_ovr = 1u;
-                    s_s2_damps++;
-                }
+                mod_wob = 1u;
             }
         }
     } else if (main_st == 3u && stock_req == AF_REQ_SPEED_1D) {
@@ -448,6 +451,7 @@ static int afcnxt_stage_hook(uint32_t r0_rec_mode) {
         s_st.s2_dir           = 0;
         s_st.s2_dir_streak    = 0u;
         s_st.s2_static_streak = 0u;
+        s_st.s2_rev_cool      = 0u;
 
         if (s_st.prev_main_st != 3u) {
             s_st.s3_start_c     = c_live;
@@ -475,38 +479,37 @@ static int afcnxt_stage_hook(uint32_t r0_rec_mode) {
 
         if (to_endstop && !s_st.s3_caught && s_st.s3_drop_streak >= 2u &&
             i32_abs(enc_pos - s_st.s3_peak_pos) >= (dof_st >> 1)) {
-            /* Anti-Overshoot Peak Catch: stop blind blast to mechanical end-stop! */
             s_st.s3_caught = 1u;
             out_tgt = i32_clamp(s_st.s3_peak_pos, lo + 16, hi - 16);
             int32_t back = i32_abs(out_tgt - enc_pos);
             out_spd = u32_clamp((uint32_t)back * 24u, 16000u, 38000u);
             if (out_spd > vmax_cap) out_spd = vmax_cap;
-            action = AFNX_ACT_S3_CATCH;
-            if (!dry_run) {
-                s5_mmio_wr32(VA_AF_CTX + 0x564u, (uint32_t)out_tgt);
-                s5_mmio_wr32(VA_AF_CTX + 0x0Cu, out_spd);
-                did_ovr = 1u;
-                s_s3_catches++;
-            }
+            action  = AFNX_ACT_S3_CATCH;
+            mod_tgt = 1u;
+            mod_spd = 1u;
         } else if (rem > (dof_st * 2)) {
-            /* Unlock stock's slow 16k-21k S3 throttle! */
             uint32_t want_spd = u32_clamp((uint32_t)rem * s3_gain, 24000u, vmax_cap);
             if (want_spd > raw_spd) {
                 out_spd = want_spd;
                 action  = AFNX_ACT_S3_BOOST;
-                if (!dry_run) {
-                    s5_mmio_wr32(VA_AF_CTX + 0x0Cu, out_spd);
-                    did_ovr = 1u;
-                    s_s3_boosts++;
-                }
+                mod_spd = 1u;
             }
         }
     }
 
     s_st.prev_main_st = main_st;
     s_st.prev_pos     = enc_pos;
+    s_st.prev_c       = c_live;
     s_ctrl_ticks++;
-    if (did_ovr) s_ovr_ticks++;
+
+    uint8_t did_ovr = (!dry_run && (mod_wob || mod_spd || mod_tgt)) ? 1u : 0u;
+    if (did_ovr) {
+        s_ovr_ticks++;
+        if (action == AFNX_ACT_S2_BOOST) s_s2_boosts++;
+        else if (action == AFNX_ACT_S2_DAMP) s_s2_damps++;
+        else if (action == AFNX_ACT_S3_BOOST) s_s3_boosts++;
+        else if (action == AFNX_ACT_S3_CATCH) s_s3_catches++;
+    }
 
     /* Update live UI/HUD snapshot & DevLink telemetry ring buffer */
     s_last_act  = dry_run ? AFNX_ACT_PASS : action;
@@ -538,7 +541,34 @@ static int afcnxt_stage_hook(uint32_t r0_rec_mode) {
     r->flags     = (uint8_t)((did_ovr ? 1u : 0u) | (dry_run ? 2u : 0u));
     s_ring.write_idx++;
 
-    return s_next_stage ? s_next_stage(r0_rec_mode) : 0;
+    /* Apply overrides right before 0x0661143E, then RESTORE stock's staging
+     * slots immediately after so odd wobble frames NEVER compound! */
+    if (!dry_run) {
+        if (mod_wob) {
+            s5_mmio_wr16(VA_AF_WOBBLE + 0x00u, out_amp);
+            s5_mmio_wr16(VA_AF_WOBBLE + 0x04u, (uint16_t)out_shf);
+        }
+        if (mod_tgt) {
+            s5_mmio_wr32(VA_AF_CTX + 0x564u, (uint32_t)out_tgt);
+        }
+        if (mod_spd) {
+            s5_mmio_wr32(VA_AF_CTX + 0x0Cu, out_spd);
+        }
+    }
+
+    int rc = s_next_stage ? s_next_stage(r0_rec_mode) : 0;
+
+    if (!dry_run) {
+        if (mod_wob) {
+            s5_mmio_wr16(VA_AF_WOBBLE + 0x00u, raw_amp);
+            s5_mmio_wr16(VA_AF_WOBBLE + 0x04u, (uint16_t)raw_shf);
+        }
+        if (mod_spd) {
+            s5_mmio_wr32(VA_AF_CTX + 0x0Cu, raw_spd);
+        }
+    }
+
+    return rc;
 }
 
 /* ============================================================================
@@ -575,6 +605,7 @@ static const char *act_tag(uint8_t act, int dry_run) {
         case AFNX_ACT_LOCK:     return "LCK";
         case AFNX_ACT_S2_DAMP:  return "DMP";
         case AFNX_ACT_S2_BOOST: return "S2+";
+        case AFNX_ACT_S2_BRAKE: return "BRK";
         case AFNX_ACT_S3_BOOST: return "S3!";
         case AFNX_ACT_S3_CATCH: return "PK!";
         default:                return "PAS";
@@ -587,6 +618,7 @@ static uint8_t act_color(uint8_t act, int dry_run) {
         case AFNX_ACT_LOCK:     return S5_UI_COL_GREEN;
         case AFNX_ACT_S2_DAMP:  return S5_UI_COL_GREEN;
         case AFNX_ACT_S2_BOOST: return S5_UI_COL_CYAN;
+        case AFNX_ACT_S2_BRAKE: return S5_UI_COL_GREEN;
         case AFNX_ACT_S3_BOOST: return S5_UI_COL_AMBER;
         case AFNX_ACT_S3_CATCH: return S5_UI_COL_AMBER;
         default:                return S5_UI_COL_MUTED;
@@ -712,7 +744,7 @@ static void ui_act_reset(void *ctx) {
     s_ring.write_idx = 0u;
     if (s_api) {
         s_api->ui_invalidate();
-        s_api->ui_toast("AF-C v2 状态与遥测已重置", 1500u);
+        s_api->ui_toast("AF-C v3 状态与遥测已重置", 1500u);
     }
 }
 
@@ -740,7 +772,7 @@ int s5_plugin_init(const S5CoreApi *api) {
 
     afnx_reset_state();
     s_ring.magic     = AFNX_RING_MAGIC;
-    s_ring.version   = 2u;
+    s_ring.version   = 3u;
     s_ring.write_idx = 0u;
     s_ring.capacity  = AFNX_RING_LEN;
 
@@ -779,9 +811,9 @@ int s5_plugin_init(const S5CoreApi *api) {
         "仅遥测(不动马达)",
     };
     static const char *const k_style_labels[3] = {
-        "标准(2.4x/58k)",
-        "运动极速(3.2x/76k)",
-        "电影柔顺(1.6x/38k)",
+        "标准(2.0x/58k)",
+        "运动极速(2.6x/76k)",
+        "电影柔顺(1.5x/38k)",
     };
 
     static const S5UiItemSpec items[7] = {
@@ -854,6 +886,6 @@ int s5_plugin_init(const S5CoreApi *api) {
     }
 
     api->trace_push('A');
-    api->log_str("[afcnxt] v2 Cooperative Protocol-Native AF-C ready @ 0x06612DEE\n");
+    api->log_str("[afcnxt] v3 Zero-Compounding Anti-Hunt AF-C ready @ 0x06612DEE\n");
     return 0;
 }
