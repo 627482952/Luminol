@@ -431,10 +431,8 @@ static int photo_ensure_hooks_unlocked(void) {
     if (s_hooks_installed)
         return 0;
 
-    /* Assign Core's shared photo hooks to owner -1 so hot-unloading an individual
-     * plugin never tears down shared CDU/DAG hooks while another plugin still uses them! */
-    s5_hook_set_loading_owner(-1);
-
+    /* Core's shared photo hooks are auto-owned by -1 via hook_resolve_owner()
+     * (never touching shared s_hook_loading_owner across tasks). */
     int rc_a = s5_hook_bl(S5_VA_CDU_ENC_CALL_A, (void *)core_cdu_hook_a,
                           &s_hk_cdu_a, (void **)&s_next_cdu_a);
     int rc_b = s5_hook_bl(S5_VA_CDU_ENC_CALL_B, (void *)core_cdu_hook_b,
@@ -443,8 +441,6 @@ static int photo_ensure_hooks_unlocked(void) {
                      &s_hk_dag_norm, (void **)&s_next_dag_norm);
     (void)s5_hook_bl(S5_VA_DAG_BUILD_ALT, (void *)core_dag_hook_alt,
                      &s_hk_dag_alt, (void **)&s_next_dag_alt);
-
-    s5_hook_set_loading_owner(s_photo_loading_owner);
 
     if (rc_a != S5_HOOK_OK && rc_b != S5_HOOK_OK)
         return -1;
@@ -519,10 +515,11 @@ S5PhotoHandle s5_photo_register(const S5PhotoEffectSpec *spec) {
     if (!spec)
         return S5_PHOTO_INVALID_HANDLE;
 
-    int32_t owner = s_photo_loading_owner;
+    int32_t owner;
 #ifndef S5_HOST_TEST
-    if (owner < 0)
-        owner = s5_plugin_find_owner_by_pc((uintptr_t)__builtin_return_address(0));
+    owner = s5_plugin_find_owner_by_pc((uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u);
+#else
+    owner = s_photo_loading_owner;
 #endif
 
     /* Always keep the PB3 EXIF hook self-healed; only install CDU/DAG hooks if a

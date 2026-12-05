@@ -351,6 +351,7 @@ uint32_t         s5_key_action_count(void);
 S5KeyHandle      s5_key_action_get_handle_at(uint32_t index);
 const char      *s5_key_action_get_label(S5KeyHandle action_h);
 int              s5_key_cfg_load(void);
+int              s5_key_cfg_load_owner(int32_t owner_slot);
 int              s5_key_cfg_save(void);
 void             s5_key_reset_defaults(void);
 

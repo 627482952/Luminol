@@ -10,6 +10,7 @@
  */
 #include "s5_net_abi.h"
 #include "s5_bt_abi.h"
+#include "s5_plugin_abi.h"
 #include "s5_sdk.h"
 
 typedef struct {
@@ -889,6 +890,60 @@ int s5_bt_get_status(S5BtStatus *out) {
     uint8_t *d = (uint8_t *)out;
     for (uint32_t i = 0u; i < sizeof(*out); ++i) d[i] = s[i];
     return S5_NET_OK;
+}
+
+static int net_cb_owned_by(const void *cb_ptr, int32_t owner_slot) {
+#ifdef S5_HOST_TEST
+    (void)cb_ptr; (void)owner_slot;
+    return 0;
+#else
+    if (!cb_ptr || owner_slot < 0) return 0;
+    return (s5_plugin_find_owner_by_pc((uintptr_t)cb_ptr & ~(uintptr_t)1u) == owner_slot) ? 1 : 0;
+#endif
+}
+
+void s5_net_release_owner(int32_t owner_slot) {
+    if (owner_slot < 0) return;
+    /* Wait briefly for any in-flight s5_net_poll() on uiTSK before detaching callbacks */
+    for (uint32_t w = 0u; s_net.poll_busy && w < 500u; w += 2u)
+        s5_yield_ms(2u);
+
+    for (uint32_t i = 0u; i < S5_NET_MAX_LISTENERS; ++i) {
+        if (s_net.listeners[i].used &&
+            (net_cb_owned_by((const void *)s_net.listeners[i].on_event, owner_slot) ||
+             net_cb_owned_by((const void *)s_net.listeners[i].on_accept, owner_slot))) {
+            (void)s5_net_tcp_unlisten((int32_t)i);
+        }
+    }
+    for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
+        if (net_cb_owned_by((const void *)s_net.conns[i].on_event, owner_slot)) {
+            if (s_net.conns[i].used && s_net.enabled)
+                (void)s5_net_tcp_close((int32_t)i);
+            s_net.conns[i].used     = 0u;
+            s_net.conns[i].on_event = 0;
+            s_net.conns[i].ctx      = 0;
+        }
+    }
+    for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i) {
+        if (net_cb_owned_by((const void *)s_net.udps[i].on_event, owner_slot)) {
+            if (s_net.udps[i].used && s_net.enabled)
+                (void)s5_net_udp_close((int32_t)i);
+            s_net.udps[i].used     = 0u;
+            s_net.udps[i].on_event = 0;
+            s_net.udps[i].ctx      = 0;
+        }
+    }
+    for (uint32_t i = 0u; i < S5_BT_MAX_LISTENERS; ++i) {
+        if (s_net.bt_listeners[i].used &&
+            net_cb_owned_by((const void *)s_net.bt_listeners[i].on_event, owner_slot)) {
+            s_net.bt_listeners[i].used     = 0u;
+            s_net.bt_listeners[i].on_event = 0;
+            s_net.bt_listeners[i].ctx      = 0;
+        }
+    }
+    net_dmb();
+    for (uint32_t w = 0u; s_net.poll_busy && w < 500u; w += 2u)
+        s5_yield_ms(2u);
 }
 
 int s5_bt_register_cb(s5_bt_event_cb on_event, void *ctx) {
