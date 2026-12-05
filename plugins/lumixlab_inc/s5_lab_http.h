@@ -32,7 +32,10 @@
 #include "s5_lab_lut.h"
 
 #define LAB_HTTP_PORT           443u
-#define LAB_HTTP_MAX_CONNS      8u
+/* Strictly < S5_NET_INBOUND_MAX (8) so s5netd always has >=1 free inbound slot to
+ * accept an overflow client and deliver ACCEPT_EV (allowing our LRU eviction to run)
+ * while still leaving >=1 slot for netssh coexistence. */
+#define LAB_HTTP_MAX_CONNS      6u
 #define LAB_HTTP_RX_CAP         4608u
 #define LAB_HTTP_RESP_CAP       65536u
 #define LAB_HTTP_THUMB_SCRATCH  131072u
