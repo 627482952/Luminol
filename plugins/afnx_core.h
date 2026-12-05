@@ -126,6 +126,7 @@ typedef struct {
     int8_t     scan_dir;
     uint8_t    scan_pts_cnt;
     uint16_t   scan_start_hf;
+    uint16_t   scan_start_lf;
     uint16_t   scan_pk_hf;
     int32_t    scan_pk_p;
     AfnxSample scan_pts[12];
@@ -137,14 +138,20 @@ typedef struct {
 
     /* Lock anti-breathing baseline */
     uint16_t   lock_entry_hf;
+    uint16_t   last_lock_hf_ref;
     uint16_t   hf_ref;
     uint16_t   lf_ref;
     uint16_t   lock_hfs[4];
     uint16_t   lock_lfs[4];
+    uint8_t    scan_done;
+    uint8_t    pad_lk[3];
 
-    /* Read-only DFD freshness tracker (used by platform shell) */
+    /* Read-only DFD freshness & 60Hz ISP lag/baseline tracker (used by platform shell) */
     int32_t    prev_raw_dfd;
     int32_t    prev_enc_pos;
+    int32_t    prev_enc2_pos;
+    int32_t    prev_exp_pos;
+    int32_t    prev_exp2_pos;
     uint8_t    dfd_same_cnt;
     uint8_t    pad3[3];
 } AfnxState;
@@ -224,7 +231,9 @@ static inline void afnx_enter_state(AfnxState *s, uint8_t new_st, int32_t pos) {
         s->ring_cnt     = 0u;
     } else if (new_st == AFNX_ST_SCAN) {
         uint16_t cur_hf = (s->ring_cnt > 0u) ? afnx_ring_at(s, (uint32_t)(s->ring_cnt - 1u))->hf : 0u;
+        uint16_t cur_lf = (s->ring_cnt > 0u) ? afnx_ring_at(s, (uint32_t)(s->ring_cnt - 1u))->lf : 0u;
         s->scan_start_hf = cur_hf;
+        s->scan_start_lf = cur_lf;
         s->scan_pk_hf    = cur_hf;
         s->scan_pk_p     = pos;
         s->scan_drop_cnt = 0u;
@@ -403,9 +412,9 @@ static inline uint32_t afnx_eff_vmax(uint32_t vid_vmax, int32_t style) {
 }
 
 static inline uint32_t afnx_nyquist_spd(int32_t dof_st, uint32_t eff_vmax, int32_t style) {
-    uint32_t mul_q8 = (style == AFNX_STYLE_SPORT) ? 384u : 346u; /* 1.50 or 1.35 DoF/f */
+    uint32_t mul_q8 = (style == AFNX_STYLE_SPORT) ? 666u : 563u; /* 2.60 or 2.20 DoF/f */
     uint32_t nyq = (uint32_t)(((uint64_t)(uint32_t)dof_st * (uint64_t)mul_q8 * 60u) >> 8);
-    return afnx_u32_clamp(nyq, 12000u, eff_vmax);
+    return afnx_u32_clamp(nyq, 14000u, eff_vmax);
 }
 
 /* ============================================================================
@@ -446,7 +455,7 @@ static void afnx_core_step(AfnxState *s, const AfnxTickIn *in, AfnxTickOut *out)
         s->p_pk  = exp_p;
     }
 
-    int is_far_bokeh = (lf >= 150u) && ((uint32_t)hf * 100u < (uint32_t)lf * 50u) && (hf < 1800u);
+    int is_far_bokeh = (lf >= 150u) && ((uint32_t)hf * 100u < (uint32_t)lf * 58u) && (hf < 2200u);
 
     out->cmd_kind     = AFNX_CMD_NONE;
     out->action       = AFNX_ACT_PASS;
@@ -503,11 +512,13 @@ static void afnx_core_step(AfnxState *s, const AfnxTickIn *in, AfnxTickOut *out)
         else s->rise_cnt = 0u;
 
         if (s->drop_cliff_cnt >= 2u || s->drop_mild_cnt >= 3u || s->rise_cnt >= 5u) {
+            s->last_lock_hf_ref = s->hf_ref;
+            s->scan_done        = 0u;
             afnx_enter_state(s, AFNX_ST_PROBE, enc);
             out->cmd_kind     = AFNX_CMD_ABS;
             out->action       = AFNX_ACT_PROBE;
             out->want_main_st = 2u;
-            out->out_tgt      = afnx_i32_clamp(enc + (dof * 25) / 100, lo, hi);
+            out->out_tgt      = afnx_i32_clamp(enc + (dof * 30) / 100, lo, hi);
             out->out_spd      = vmax;
         }
         return;
@@ -557,10 +568,19 @@ static void afnx_core_step(AfnxState *s, const AfnxTickIn *in, AfnxTickOut *out)
         if (s->st_f >= 6u && (!in->has_dfd || s->st_f >= 8u)) {
             AfnxSample tmp[AFNX_RING_SAMPLES];
             uint32_t rn = s->ring_cnt;
-            for (uint32_t i = 0u; i < rn; ++i) tmp[i] = *afnx_ring_at(s, i);
+            uint16_t p_hmin = 65535u, p_hmax = 0u;
+            for (uint32_t i = 0u; i < rn; ++i) {
+                tmp[i] = *afnx_ring_at(s, i);
+                if (tmp[i].hf < p_hmin) p_hmin = tmp[i].hf;
+                if (tmp[i].hf > p_hmax) p_hmax = tmp[i].hf;
+            }
             int32_t slope_q10 = afnx_ols_slope_q10(tmp, rn, dof);
+            int woke_blurred  = (s->last_lock_hf_ref >= 800u) &&
+                                ((uint32_t)p_hmax * 100u < (uint32_t)s->last_lock_hf_ref * 72u);
+            int flat_blur     = (p_hmax < 2000u) &&
+                                ((uint32_t)(p_hmax - p_hmin) * 100u < (uint32_t)(p_hmax > 0u ? p_hmax : 1u) * 10u);
 
-            if (is_far_bokeh) {
+            if (is_far_bokeh || woke_blurred || flat_blur) {
                 int8_t dir = (slope_q10 >= 0) ? 1 : -1;
                 if (afnx_i32_abs(slope_q10) < 26) { /* < 0.025 -> scan toward farther limit */
                     dir = ((hi - enc) >= (enc - lo)) ? 1 : -1;
@@ -626,6 +646,32 @@ static void afnx_core_step(AfnxState *s, const AfnxTickIn *in, AfnxTickOut *out)
     /* ---------------- STATE 2: NYQUIST_SCAN (No-DFD online peak-abort) ---------------- */
     if (s->st == AFNX_ST_SCAN) {
         out->action = AFNX_ACT_SCAN;
+
+        /* Mid-scan hardware DFD ballistic abort: if Venus Engine DFD locks during scan, jump immediately! */
+        if (in->has_dfd && in->dfd_valid && s->st_f >= 2u) {
+            int32_t est = afnx_i32_clamp(in->dfd_pos, lo, hi);
+            s->p_hat_q8         = est << 8;
+            s->v_hat_q8         = 0;
+            s->scan_done        = 1u;
+            s->last_lock_hf_ref = 0u;
+            if (afnx_i32_abs(est - enc) * 10 >= dof * 15) {
+                s->jump_tgt = est;
+                afnx_enter_state(s, AFNX_ST_JUMP, enc);
+                out->cmd_kind = AFNX_CMD_ABS;
+                out->action   = AFNX_ACT_JUMP;
+                out->out_tgt  = est;
+                out->out_spd  = vmax;
+            } else {
+                afnx_enter_state(s, AFNX_ST_TRACK, enc);
+                s->p_hat_q8   = est << 8;
+                out->cmd_kind = AFNX_CMD_ABS;
+                out->action   = AFNX_ACT_TRACK_DFD;
+                out->out_tgt  = est;
+                out->out_spd  = vmax;
+            }
+            return;
+        }
+
         if (s->scan_pts_cnt < 12u) {
             s->scan_pts[s->scan_pts_cnt].pos = exp_p;
             s->scan_pts[s->scan_pts_cnt].hf  = hf;
@@ -658,11 +704,13 @@ static void afnx_core_step(AfnxState *s, const AfnxTickIn *in, AfnxTickOut *out)
         }
 
         if (s->scan_drop_cnt >= 2u) {
-            int32_t p_star = afnx_weighted_parabolic_vertex(s->scan_pts, s->scan_pts_cnt, dof, s->scan_pk_p);
+            int32_t p_star = afnx_weighted_parabolic_vertex(s->scan_pts, s->scan_pts_cnt, dof * 3, s->scan_pk_p);
             p_star = afnx_i32_clamp(p_star, lo, hi);
-            s->p_hat_q8 = p_star << 8;
-            s->v_hat_q8 = 0;
-            s->jump_tgt = p_star;
+            s->p_hat_q8         = p_star << 8;
+            s->v_hat_q8         = 0;
+            s->jump_tgt         = p_star;
+            s->scan_done        = 1u;
+            s->last_lock_hf_ref = 0u;
             afnx_enter_state(s, AFNX_ST_JUMP, enc);
             out->cmd_kind = AFNX_CMD_ABS;
             out->action   = AFNX_ACT_JUMP;
@@ -676,10 +724,14 @@ static void afnx_core_step(AfnxState *s, const AfnxTickIn *in, AfnxTickOut *out)
                             (s->scan_dir < 0 && enc <= lo + (dof >> 1));
             int wrong_way = ((uint32_t)s->scan_pk_hf * 100u <= (uint32_t)s->scan_start_hf * 106u) &&
                             ((uint32_t)hf * 100u < (uint32_t)s->scan_start_hf * 82u);
-            if (near_end || wrong_way) {
+            int lf_wrong  = (s->scan_start_lf >= 200u) &&
+                            ((uint32_t)s->scan_pk_hf * 100u <= (uint32_t)s->scan_start_hf * 106u) &&
+                            ((uint32_t)lf * 100u <= (uint32_t)s->scan_start_lf * 92u);
+            if (near_end || wrong_way || lf_wrong) {
                 s->scan_dir      = (int8_t)(-s->scan_dir);
                 s->scan_reversed = 1u;
                 s->scan_start_hf = hf;
+                s->scan_start_lf = lf;
                 s->scan_pk_hf    = hf;
                 s->scan_pk_p     = exp_p;
                 s->scan_pts_cnt  = 0u;
@@ -690,12 +742,14 @@ static void afnx_core_step(AfnxState *s, const AfnxTickIn *in, AfnxTickOut *out)
             }
         }
 
-        if (s->st_f >= 28u || (s->scan_reversed && !in->motor_busy && s->st_f >= 8u)) {
-            int32_t p_star = afnx_weighted_parabolic_vertex(s->scan_pts, s->scan_pts_cnt, dof, s->scan_pk_p);
+        if (s->st_f >= 90u || (s->scan_reversed && !in->motor_busy && s->st_f >= 12u)) {
+            int32_t p_star = afnx_weighted_parabolic_vertex(s->scan_pts, s->scan_pts_cnt, dof * 3, s->scan_pk_p);
             p_star = afnx_i32_clamp(p_star, lo, hi);
-            s->p_hat_q8 = p_star << 8;
-            s->v_hat_q8 = 0;
-            s->jump_tgt = p_star;
+            s->p_hat_q8         = p_star << 8;
+            s->v_hat_q8         = 0;
+            s->jump_tgt         = p_star;
+            s->scan_done        = 1u;
+            s->last_lock_hf_ref = 0u;
             afnx_enter_state(s, AFNX_ST_JUMP, enc);
             out->cmd_kind = AFNX_CMD_ABS;
             out->action   = AFNX_ACT_JUMP;
@@ -836,7 +890,7 @@ static void afnx_core_step(AfnxState *s, const AfnxTickIn *in, AfnxTickOut *out)
                         (s->v_hat_q8 * 70 + v_nudge_q8 * 30) / 100,
                         -v_lim_esc, v_lim_esc
                     );
-                    if (is_far_bokeh && s->esc_dir_streak >= 3u) {
+                    if (is_far_bokeh && s->esc_dir_streak >= 2u) {
                         s->scan_dir = sdir;
                         afnx_enter_state(s, AFNX_ST_SCAN, enc);
                         out->cmd_kind = AFNX_CMD_SCAN;
@@ -863,7 +917,7 @@ static void afnx_core_step(AfnxState *s, const AfnxTickIn *in, AfnxTickOut *out)
 
     if (s->st_f >= min_tr_f &&
         v_abs_q8 < v_thr_q8 &&
-        afnx_i32_abs(p_hat_st - enc) * 100 <= dof * 45 &&
+        afnx_i32_abs(p_hat_st - enc) * 100 <= dof * 55 &&
         (uint32_t)hf * 100u >= (uint32_t)(s->hf_pk > 0u ? s->hf_pk : 1u) * 88u) {
         if (s->calm_frames < 250u) s->calm_frames++;
     } else {

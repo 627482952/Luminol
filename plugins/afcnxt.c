@@ -26,18 +26,25 @@
 #define AF_STAGE_BL_STOCK         0xFB26F7FEu /* Thumb-2: bl #0x0661143E */
 #define VA_DOF_UNIT_FN            0x0661329Au /* Thumb leaf: returns live dof_unit (~0.8418 * dof_st) */
 #define VA_FOCUS_BUSY_FN          0x0665C8D6u /* Thumb leaf: returns 1 if lens focus motor busy */
-#define VA_DFD_PARSE_FN           0x06622C02u /* Native M2 DFD DSP packet parser (mode=7, buf) */
+#define VA_DFD_PARSE_FN           0x06622C02u /* Native DFD DSP packet parser (mode, buf) */
+#define VA_DFD_SUBMIT_FN          0x0659C8A2u /* Native 30-insn leaf: submit 48B Venus Engine DFD HW job */
+#define VA_DFD_LUT_FN             0x0659C92Eu /* Native leaf: map *(u32*)0x08B30D20 -> DFD lut_tag */
+#define VA_DFD_DELTA_FN           0x06626002u /* Native leaf: |pos_b - pos_a| -> Venus Engine dof_delta */
 
 /* Verified MC801 V2.90 AF / DFD / L-mount RAM base addresses */
 #define VA_AF_MAIN_SM             0x08A94940u /* +0x00 u8 main_st (0..15) */
 #define VA_VSYNC_STAT             0x08A94A5Cu /* +0x34 i32 exp_pos (exposure-integrated focus pos) */
 #define VA_DFD_RING_IDX           0x08AA04B0u /* u8 current DFD DSP ring slot index (from 0x066028B4) */
 #define VA_DFD_INHIBIT            0x08AB18ABu /* u8 DFD inhibit flag (from 0x066028A0) */
-#define VA_AF_CTX                 0x08B25CACu /* +0x0C spd, +0x10 vmax, +0x20/24 lim, +0x7E z_cur, +0x54B req, +0x564 tgt, +0x6DA/6DE flags, +0x724 dfd_flg, +0x728 sync_ptr */
+#define VA_AF_CTX                 0x08B25CACu /* +0x0C spd, +0x10 vmax, +0x20/24 lim, +0x7E z_cur, +0x54B req, +0x564 tgt, +0x6DA/6DE flags, +0x6E8/6EA/6F6/70C/724/728 DFD */
 #define VA_AF_49ZONE              0x08B26450u /* Dynamic active AF sub-windows z=0..48, stride 0x248 */
 #define AF_ZONE_STRIDE            0x248u
+#define VA_AF_WOBBLE              0x08B30E10u /* +0x00 u16 stock wobble amp (~0.31 * dof_st) */
+#define VA_LENS_DESC              0x0632F418u /* +0x110 stills_vmax, +0x114 video_vmax (live L-mount) */
+#define VA_DFD_CFG                0x08B30D20u /* +0x00 ptr, +0x0E u16 fps/scale (from 0x065FE40C) */
 #define VA_DFD_SUSPEND_OBJ        0x08B30DD0u /* +0x36 u8 suspend flag (from 0x066028A8) */
 #define VA_DFD_DSP_RING           0x08C7A6E8u /* DFD DSP DMA ring base, stride 0xAD5*4 (from 0x066028B8) */
+#define VA_DFD_MODE_TBL           0x08C8D634u /* u32[7] per-slot DFD mode (1..9, cleared by 0x06622C02) */
 #define VA_AF_BUS                 0x090C5D30u /* +0x180 dfd_cap, +0x364 afc_cont, +0x39C ipc_spd, +0x400 lmode, +0x404 pos_hist[4], +0x49C inhibit, +0x4B0 enc_pos, +0x5B0 mode5b0, +0x614 af_mode */
 #define VA_REC_MODE               0x090C9408u /* +0x67 r0_mode, +0x162 rec_type */
 #define VA_LV_DISP_MODE           0x08AA0CA7u /* u8: 2 = playback / auto-review */
@@ -52,7 +59,28 @@
 typedef int      (*af_stage_fn)(uint32_t r0_rec_mode);
 typedef void     (*power_off_fn)(void);
 typedef uint32_t (*u32_leaf_fn)(void);
+typedef uint32_t (*u32_arg1_fn)(uint32_t a0);
 typedef void     (*dfd_parse_fn)(uint32_t dfd_mode, uint32_t dsp_buf);
+typedef void     (*dfd_submit_fn)(const void *job_desc);
+
+/* Exact 48-byte Venus Engine DFD hardware job descriptor (matches 0x065FE21A / 0x08B25760) */
+typedef struct {
+    uint32_t mode;       /* +0x00: 9 (continuous AF-C 16-bin DFD) */
+    uint32_t lut_tag;    /* +0x04: 0x0659C92E(*(u32*)0x08B30D20) */
+    uint32_t num_bins;   /* +0x08: 16 */
+    uint32_t dir_flag;   /* +0x0C: 1 */
+    int32_t  pos_a;      /* +0x10: focus position of frame t-2 */
+    int32_t  pos_b;      /* +0x14: focus position of frame t-1 */
+    uint16_t dof_delta;  /* +0x18: 0x06626002(|pos_b - pos_a|) */
+    uint16_t exp_scale;  /* +0x1A: (*(u16*)(0x08B30D20+14) << 5) / *(u16*)(AF_CTX+0x6F6) */
+    uint32_t img_a;      /* +0x1C: (slot - 2) & 7 */
+    uint32_t img_b;      /* +0x20: (slot - 1) & 7 */
+    uint16_t pad24;      /* +0x24: 0 */
+    uint16_t ap_idx;     /* +0x26: *(u16*)(AF_BUS+0x996) */
+    uint16_t ctx_6ea;    /* +0x28: *(u16*)(AF_CTX+0x6EA) */
+    uint16_t ctx_6e8;    /* +0x2A: *(u16*)(AF_CTX+0x6E8) */
+    uint32_t pad2c;      /* +0x2C: 0 */
+} AfnxDfdHwJob;
 
 /* 48-byte telemetry record readable live over DevLink MEM_READ ("AFNT") */
 typedef struct {
@@ -114,6 +142,7 @@ static uint32_t         s_jump_cnt    = 0u;
 static uint32_t         s_scan_cnt    = 0u;
 static uint32_t         s_lock_cnt    = 0u;
 static uint32_t         s_dfd_hits    = 0u;
+static uint32_t         s_last_dfd_sub = 0u;
 
 static uint8_t          s_last_act    = AFNX_ACT_PASS;
 static uint8_t          s_last_mst    = 0u;
@@ -202,28 +231,43 @@ static int afcnxt_stage_hook(uint32_t r0_rec_mode) {
         return s_next_stage ? s_next_stage(r0_rec_mode) : 0;
     }
 
-    /* Query live optical DoF unit via Panasonic's own pure leaf getter (0x0661329A) */
+    /* Query live optical DoF unit: combine Panasonic 0x0661329A getter AND live AF_WOBBLE+0x00 amp
+     * (on live DC-S5 at far focus, 0x0661329A can return cam-scaled ~77 while AF_WOBBLE+0x00=112 -> dof~358!) */
     u32_leaf_fn fn_dof  = (u32_leaf_fn)(uintptr_t)(VA_DOF_UNIT_FN | 1u);
     u32_leaf_fn fn_busy = (u32_leaf_fn)(uintptr_t)(VA_FOCUS_BUSY_FN | 1u);
     uint32_t dof_unit = fn_dof();
-    int32_t dof_st = (dof_unit >= 20u && dof_unit <= 4000u)
-                     ? (int32_t)((dof_unit * 1188u) / 1000u)
-                     : afnx_i32_clamp((hi - lo) / 50, 60, 1200);
+    int32_t dof_fn  = (dof_unit >= 20u && dof_unit <= 4000u)
+                      ? (int32_t)((dof_unit * 1188u) / 1000u) : 0;
+    uint16_t wob_amp = s5_mmio_rd16(VA_AF_WOBBLE + 0x00u);
+    int32_t dof_wob = (wob_amp >= 20u && wob_amp <= 1000u)
+                      ? (int32_t)((wob_amp * 32u) / 10u) : 0;
+    int32_t dof_st  = (dof_fn > dof_wob) ? dof_fn : dof_wob;
+    if (dof_st < 40) dof_st = afnx_i32_clamp((hi - lo) / 80, 60, 1200);
     dof_st = afnx_i32_clamp(dof_st, 40, 4000);
+
+    uint32_t vid_vmax = s5_mmio_rd32(VA_AF_CTX + 0x10u);
+    if (vid_vmax < 12000u) {
+        uint32_t ld_vmax = s5_mmio_rd32(VA_LENS_DESC + 0x114u);
+        if (ld_vmax >= 12000u && ld_vmax <= 250000u) vid_vmax = ld_vmax;
+        else vid_vmax = 64000u;
+    }
 
     uint8_t motor_busy = (fn_busy() != 0u) ? 1u : 0u;
 
-    /* Compute exact rolling-shutter exposure-integrated focus position from AF_BUS+0x404 pos_hist[0..2]
-     * (0.325*p[t] + 0.500*p[t-1] + 0.175*p[t-2] — immune to 0x0661247A overwriting VSYNC_STAT+0x34!) */
+    /* Compute exact rolling-shutter exposure-integrated focus position from AF_BUS+0x404 pos_hist[0..2].
+     * Live DC-S5 hardware proof: AF_BUS+0x404..0x410 is 240Hz sub-frame (~0.22f behind enc_pos), while
+     * AF_49ZONE ISP contrast stats arrive 1.0 frame later (r=+0.957 vs +0.723, scan vertex +0.18 DoF!).
+     * Therefore pair hf(t)/lf(t) with prev_exp_pos (1-frame delayed sub_exp). */
     int32_t ph0 = (int32_t)s5_mmio_rd32(VA_AF_BUS + 0x404u);
     int32_t ph1 = (int32_t)s5_mmio_rd32(VA_AF_BUS + 0x408u);
     int32_t ph2 = (int32_t)s5_mmio_rd32(VA_AF_BUS + 0x40Cu);
-    int32_t exp_pos = enc_pos;
+    int32_t sub_exp = enc_pos;
     if (ph0 >= lo - 2000 && ph0 <= hi + 2000 &&
         ph1 >= lo - 2000 && ph1 <= hi + 2000 &&
         ph2 >= lo - 2000 && ph2 <= hi + 2000) {
-        exp_pos = (ph0 * 325 + ph1 * 500 + ph2 * 175) / 1000;
+        sub_exp = (ph0 * 325 + ph1 * 500 + ph2 * 175) / 1000;
     }
+    int32_t exp_pos = s_st.inited ? s_st.prev_exp_pos : sub_exp;
 
     /* Read active AF zone HF/LF & hardware DFD depth packet (100% read-only) */
     uint8_t z_cur = afnx_rd8(VA_AF_CTX + 0x7Eu);
@@ -243,31 +287,85 @@ static int afcnxt_stage_hook(uint32_t r0_rec_mode) {
 
     uint8_t  has_dfd   = ((s5_mmio_rd16(VA_AF_BUS + 0x180u) & 1u) != 0u) ? 1u : 0u;
 
-    /* Physical 2-frame focus separation baseline & velocity check */
+    /* Physical 2-frame (60Hz) focus separation baseline & velocity check.
+     * Combine 60Hz enc_pos history (real 240Hz AF_BUS+0x404 only spans 8ms!) with ph0..ph2 (QEMU). */
+    int32_t pe1  = s_st.inited ? s_st.prev_enc_pos  : enc_pos;
+    int32_t pe2  = s_st.inited ? s_st.prev_enc2_pos : pe1;
+    int32_t s60a = afnx_i32_abs(enc_pos - pe1);
+    int32_t s60b = afnx_i32_abs(enc_pos - pe2);
+    int32_t s60c = afnx_i32_abs(pe1 - pe2);
+    int32_t sep  = s60a;
+    if (s60b > sep) sep = s60b;
+    if (s60c > sep) sep = s60c;
     int32_t sep1 = afnx_i32_abs(ph1 - ph2);
     int32_t sep2 = afnx_i32_abs(ph0 - ph2);
-    int32_t sep  = (sep1 > sep2) ? sep1 : sep2;
-    int32_t vel  = s_st.inited ? afnx_i32_abs(enc_pos - s_st.prev_enc_pos) : 0;
-    s_st.prev_enc_pos = enc_pos;
+    if (sep1 > sep) sep = sep1;
+    if (sep2 > sep) sep = sep2;
+    int32_t vel  = s_st.inited ? s60a : 0;
 
-    /* Invoke native Panasonic DFD DSP parser (exact 4-guard sequence from 0x06602710..0x0660274A)
-     * whenever has_dfd=1, lens is active (not locked), and physical 2-frame baseline >= 0.10 DoF!
-     * Idempotent on real hardware: 0x06622C02 atomically consumes the DSP slot if not already run by M2. */
-    if (has_dfd && !dry_run && main_st != 4u && sep * 10 >= dof_st && vel <= 1800) {
-        uint32_t sync_ptr = s5_mmio_rd32(VA_AF_CTX + 0x728u);
-        int hw_dfd_ok = (afnx_rd8(VA_DFD_INHIBIT) == 0u) &&
-                        (afnx_rd8(VA_DFD_SUSPEND_OBJ + 0x36u) != 1u) &&
-                        (sync_ptr == 0u || (afnx_rd8(sync_ptr) & 0x40u) != 0u);
-        if (hw_dfd_ok) {
-            uint8_t  dfd_idx = afnx_rd8(VA_DFD_RING_IDX);
-            uint32_t dfd_buf = VA_DFD_DSP_RING + ((uint32_t)dfd_idx * 0xAD5u * 4u);
+    /* 1) Parse any completed Venus Engine DFD DSP packet via 0x06622C02:
+     *    Live DC-S5 hardware populates VA_DFD_MODE_TBL[dfd_idx] with mode 1..9 (e.g. 9 from our
+     *    direct 0x0659C8A2 submit below, or 7 from M2) and 0x06622C02 clears it upon parsing. */
+    uint8_t  dfd_idx   = afnx_rd8(VA_DFD_RING_IDX);
+    uint32_t slot_mode = (dfd_idx < 7u) ? s5_mmio_rd32(VA_DFD_MODE_TBL + (uint32_t)dfd_idx * 4u) : 0u;
+    uint32_t sync_ptr  = s5_mmio_rd32(VA_AF_CTX + 0x728u);
+    int hw_dfd_ok      = (afnx_rd8(VA_DFD_INHIBIT) == 0u) &&
+                         (afnx_rd8(VA_DFD_SUSPEND_OBJ + 0x36u) != 1u) &&
+                         (sync_ptr == 0u || (afnx_rd8(sync_ptr) & 0x40u) != 0u);
+    if (has_dfd && !dry_run && main_st != 4u && hw_dfd_ok && dfd_idx < 7u) {
+        if ((slot_mode >= 1u && slot_mode <= 9u) || (sep * 10 >= dof_st && vel <= 1800)) {
+            uint32_t call_mode = (slot_mode >= 1u && slot_mode <= 9u) ? slot_mode : 7u;
+            uint32_t dfd_buf   = VA_DFD_DSP_RING + ((uint32_t)dfd_idx * 0xAD5u * 4u);
             dfd_parse_fn fn_dfd = (dfd_parse_fn)(uintptr_t)(VA_DFD_PARSE_FN | 1u);
-            fn_dfd(7u, dfd_buf);
+            fn_dfd(call_mode, dfd_buf);
+        }
+    }
+
+    /* 2) Submit next 2-frame Venus Engine DFD HW job via 0x0659C8A2 (matches 0x065FE21A exactly)
+     *    whenever real 2-frame focus separation |pos_b - pos_a| is in [0.20 DoF, 4.0 DoF] and
+     *    hardware DFD LUT/aperture descriptors are live (skipped cleanly in QEMU where d20_ptr==0). */
+    int32_t pos_a = s_st.inited ? s_st.prev_exp2_pos : exp_pos;
+    int32_t pos_b = exp_pos;
+    int32_t d_ab  = afnx_i32_abs(pos_b - pos_a);
+    if (has_dfd && !dry_run && main_st != 4u && hw_dfd_ok && s_st.inited &&
+        d_ab * 5 >= dof_st && d_ab <= dof_st * 4 &&
+        (s_total_ticks - s_last_dfd_sub) >= 2u) {
+        uint32_t d20_ptr = s5_mmio_rd32(VA_DFD_CFG);
+        uint16_t f6f6    = s5_mmio_rd16(VA_AF_CTX + 0x6F6u);
+        uint16_t ap_idx  = s5_mmio_rd16(VA_AF_BUS + 0x996u);
+        if (d20_ptr >= 0x06000000u && f6f6 != 0u && ap_idx != 0u) {
+            u32_arg1_fn   fn_lut = (u32_arg1_fn)(uintptr_t)(VA_DFD_LUT_FN | 1u);
+            u32_arg1_fn   fn_del = (u32_arg1_fn)(uintptr_t)(VA_DFD_DELTA_FN | 1u);
+            dfd_submit_fn fn_sub = (dfd_submit_fn)(uintptr_t)(VA_DFD_SUBMIT_FN | 1u);
+            uint32_t slot5cc = s5_mmio_rd32(VA_AF_BUS + 0x5CCu);
+
+            AfnxDfdHwJob job;
+            job.mode      = 9u;
+            job.lut_tag   = fn_lut(d20_ptr);
+            job.num_bins  = 16u;
+            job.dir_flag  = 1u;
+            job.pos_a     = pos_a;
+            job.pos_b     = pos_b;
+            job.dof_delta = (uint16_t)(fn_del((uint32_t)d_ab) & 0xFFFFu);
+            job.exp_scale = (uint16_t)(((uint32_t)s5_mmio_rd16(VA_DFD_CFG + 14u) << 5) / (uint32_t)f6f6);
+            job.img_a     = (slot5cc - 2u) & 7u;
+            job.img_b     = (slot5cc - 1u) & 7u;
+            job.pad24     = 0u;
+            job.ap_idx    = ap_idx;
+            job.ctx_6ea   = s5_mmio_rd16(VA_AF_CTX + 0x6EAu);
+            job.ctx_6e8   = s5_mmio_rd16(VA_AF_CTX + 0x6E8u);
+            job.pad2c     = 0u;
+
+            s5_mmio_wr32(VA_AF_CTX + 0x70Cu, (uint32_t)((pos_a + pos_b) >> 1));
+            fn_sub(&job);
+            s_last_dfd_sub = s_total_ticks;
         }
     }
 
     uint16_t dfd_f724  = s5_mmio_rd16(VA_AF_CTX + 0x724u);
     uint16_t dfd_bin   = s5_mmio_rd16(zb + 0x214u);
+    uint16_t dfd_binhi = s5_mmio_rd16(zb + 0x216u);
+    uint16_t dfd_conf  = s5_mmio_rd16(zb + 0x21Cu);
     int32_t  dfd_pos   = (int32_t)s5_mmio_rd32(zb + 0x220u);
 
     uint8_t dfd_fresh = 0u;
@@ -279,9 +377,10 @@ static int afcnxt_stage_hook(uint32_t r0_rec_mode) {
         s_st.dfd_same_cnt++;
     }
 
+    /* Exact 0x066230E2 validity match: invalid path writes +216=0xFFFF & +21C=0xFFFF; valid bins are 0x0000..0x3C00 */
     uint8_t dfd_valid = 0u;
     if (has_dfd && dfd_f724 != 0u &&
-        dfd_bin >= 0x0400u && dfd_bin <= 0x3C00u &&
+        dfd_bin <= 0x3C00u && dfd_binhi <= 0x3C00u && dfd_conf != 0xFFFFu &&
         dfd_pos >= lo && dfd_pos <= hi && dfd_pos != 0 &&
         sep * 10 >= dof_st && vel <= 1800 && dfd_fresh) {
         dfd_valid = 1u;
@@ -304,13 +403,17 @@ static int afcnxt_stage_hook(uint32_t r0_rec_mode) {
     in.exp_pos    = exp_pos;
     in.dfd_pos    = dfd_pos;
     in.dof_st     = dof_st;
-    in.vid_vmax   = s5_mmio_rd32(VA_AF_CTX + 0x10u);
+    in.vid_vmax   = vid_vmax;
     in.hf         = hf;
     in.lf         = lf;
 
     uint8_t prev_st = s_st.st;
     AfnxTickOut out;
     afnx_core_step(&s_st, &in, &out);
+    s_st.prev_enc2_pos = pe1;
+    s_st.prev_enc_pos  = enc_pos;
+    s_st.prev_exp2_pos = exp_pos;
+    s_st.prev_exp_pos  = sub_exp;
     s_ctrl_ticks++;
 
     uint8_t did_ovr = (!dry_run && out.cmd_kind != AFNX_CMD_PASSTHRU) ? 1u : 0u;
@@ -365,6 +468,12 @@ static int afcnxt_stage_hook(uint32_t r0_rec_mode) {
                                    (dfd_valid ? 4u : 0u) |
                                    (out.dfd_live ? 8u : 0u) |
                                    (motor_busy ? 16u : 0u));
+        r->pad[0]      = (uint8_t)(slot_mode & 0xFFu);
+        r->pad[1]      = dfd_idx;
+        r->pad[2]      = (uint8_t)(dfd_bin >> 8);
+        r->pad[3]      = (uint8_t)(dfd_binhi >> 8);
+        r->pad[4]      = (uint8_t)(dfd_conf >> 8);
+        r->pad[5]      = z_cur;
         s_ring.write_idx++;
     }
 
