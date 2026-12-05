@@ -1313,6 +1313,7 @@ static void run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size)
     /* Clean teardown back to strict 0-overhead blocking kernel sleep & stock kernel state */
     s_active_hdr = 0;
     wifi_ctrl_teardown();
+    hdr->wifi_up = 0u; hdr->ipv4_be = 0u; hdr->if_name[0] = '\0';
     hdr->ap_band = 0u; hdr->ap_channel = 0u; hdr->ap_bw_mhz = 0u; hdr->ap_sec = 0u;
     bt_close_dev(shm, 0);
     close_all_sockets();

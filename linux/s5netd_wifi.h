@@ -263,15 +263,16 @@ static void wifi_write_hostapd_conf(char *conf, uint32_t cap, uint8_t ch,
     wifi_append_str(conf, &pos, cap, "\n");
     if (has_psk) {
         if (use_sae) {
-            /* WPA2/WPA3 Transition Mode (ieee80211w=1 optional MFP):
-             * Stock wlan_gen3.ko::rsnGenerateRSNIE omits BIP Group Mgmt Cipher on SoftAP,
-             * causing strict iOS CoreWiFi to reject ieee80211w=2 + SAE-only as "Incorrect Password".
-             * Transition mode preserves WPA3-SAE capability while allowing seamless WPA2-PSK fallback. */
+            /* Pure WPA3-SAE (ieee80211w=2): MT6630 wlan_gen3.ko::p2pFuncParseBeaconContent +
+             * rsnGenerateRSNIE only emits 1 AKM suite (AKM[0]) in Beacon/ProbeResp, so
+             * "WPA-PSK SAE" transition mode silently drops SAE from Beacon and breaks WPA3;
+             * moreover hostapd_sae v2.11 fails WPA2-PSK 4-way M2/4 on MT6630 while stock
+             * /usr/pvc/bin/hostapd v2.5-devel handles WPA2-PSK cleanly on 5GHz VHT80 & 2.4GHz. */
             wifi_append_str(conf, &pos, cap,
                 "wpa=2\n"
-                "wpa_key_mgmt=WPA-PSK SAE\n"
+                "wpa_key_mgmt=SAE\n"
                 "rsn_pairwise=CCMP\n"
-                "ieee80211w=1\n"
+                "ieee80211w=2\n"
                 "sae_pwe=0\n"
                 "sae_groups=19\n"
                 "wpa_passphrase=");
@@ -392,11 +393,13 @@ static void wifi_ctrl_start_ap(const S5NetWifiCtrlReq *req) {
     if (s5netd_should_stop()) return;
 
     /* 2.5 Always load companion s5_sae.ko when present (decoupled from WPA3-SAE!) so BOTH
-     *     5 GHz VHT80 channel unlock AND /proc/s5_dma cached DMA work under WPA2-PSK too! */
+     *     5 GHz VHT80 channel unlock AND /proc/s5_dma cached DMA work under WPA2-PSK too!
+     *     Use hostapd_sae ONLY for WPA3-SAE and stock /usr/pvc/bin/hostapd for WPA2-PSK
+     *     (stock hostapd v2.5-devel natively supports 5 GHz VHT80 + clean WPA2-PSK M1..M4). */
     int sae_ko_ready = bt_file_exists(S5_WIFI_SAE_KO_PATH) ? wifi_ensure_sae_module() : 0;
     int has_hapd_sae = bt_file_exists(S5_WIFI_HOSTAPD_SAE_BIN);
     int use_sae      = has_psk && !(req->flags & S5_NET_WIFI_F_WPA2_ONLY) && sae_ko_ready && has_hapd_sae;
-    const char *hapd_bin = has_hapd_sae ? S5_WIFI_HOSTAPD_SAE_BIN : "/usr/pvc/bin/hostapd";
+    const char *hapd_bin = use_sae ? S5_WIFI_HOSTAPD_SAE_BIN : "/usr/pvc/bin/hostapd";
 
     /* 3. Write /tmp/s5_hostapd.conf & start hostapd (5GHz VHT80 -> 5GHz 11n -> 2.4GHz HT20)
      *    and record the ACTUAL band/channel/bandwidth/security into s_ap_act_* for SHM! */
@@ -412,23 +415,23 @@ static void wifi_ctrl_start_ap(const S5NetWifiCtrlReq *req) {
         started = wifi_try_start_hostapd_bin(hapd_bin, conf, pos);
         if (started) {
             act_band = 5u; act_ch = c5; act_bw = 80u;
-            act_sec = !has_psk ? 0u : (use_sae ? 2u : 1u);
+            act_sec = !has_psk ? 0u : (use_sae ? 3u : 1u);
         } else if (!s5netd_should_stop()) {
             /* Tier 2: 5GHz 802.11n (still 5GHz zero BLE interference) */
             wifi_write_hostapd_conf(conf, sizeof(conf), c5, 1, ssid, req->psk, has_psk, use_sae, &pos);
             started = wifi_try_start_hostapd_bin(hapd_bin, conf, pos);
             if (started) {
                 act_band = 5u; act_ch = c5; act_bw = 20u;
-                act_sec = !has_psk ? 0u : (use_sae ? 2u : 1u);
+                act_sec = !has_psk ? 0u : (use_sae ? 3u : 1u);
             }
         }
     }
     if (!started && !s5netd_should_stop() && use_sae) {
-        /* Tier 3: 2.4GHz HT20 WPA2/WPA3-Transition */
+        /* Tier 3: 2.4GHz HT20 WPA3-SAE */
         uint8_t c2 = want_5g ? 6u : ch;
         wifi_write_hostapd_conf(conf, sizeof(conf), c2, 0, ssid, req->psk, 1, 1, &pos);
         started = wifi_try_start_hostapd_bin(hapd_bin, conf, pos);
-        if (started) { act_band = 2u; act_ch = c2; act_bw = 20u; act_sec = 2u; }
+        if (started) { act_band = 2u; act_ch = c2; act_bw = 20u; act_sec = 3u; }
     }
     if (!started && !s5netd_should_stop()) {
         /* Tier 4: 2.4GHz HT20 WPA2-PSK (stock hostapd fallback) */

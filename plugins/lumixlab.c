@@ -167,6 +167,7 @@ static int32_t          s_enable_lab     = 0;
 static int32_t          s_enable_ble     = 1;
 static int32_t          s_enable_ap      = 0;
 static int32_t          s_ap_5g          = 1;
+static int32_t          s_ap_wpa2        = 0;
 
 static uint8_t          s_deinited       = 0u;
 static uint8_t          s_ap_net_held    = 0u;
@@ -1357,7 +1358,7 @@ static int lab_apply_ap(int enable) {
         s5_gatt_memset(&req, 0u, (uint32_t)sizeof(req));
         req.mode    = S5_NET_WIFI_MODE_AP;
         req.channel = s_ap_5g ? 36u : 6u;
-        if (s_ble.wpa2_requested) req.flags |= S5_NET_WIFI_F_WPA2_ONLY;
+        if (s_ap_wpa2 || s_ble.wpa2_requested) req.flags |= S5_NET_WIFI_F_WPA2_ONLY;
         req.ipv4_be = 0x0136A8C0u; /* 192.168.54.1 */
         lab_copy_str(req.ssid, sizeof(req.ssid), s_ble.wifi_ssid, 15u);
         lab_copy_str(req.psk,  sizeof(req.psk),  s_ble.wifi_psk, 11u);
@@ -1553,6 +1554,23 @@ static void lab_set_ap_5g(void *ctx, int32_t new_val) {
     }
 }
 
+static void lab_set_ap_wpa2(void *ctx, int32_t new_val) {
+    (void)ctx;
+    s_ap_wpa2 = new_val ? 1 : 0;
+    int ap_ok = 1;
+    if (s_enable_ap && lab_apply_ap(1) != 0) {
+        s_enable_ap = 0;
+        ap_ok = 0;
+    }
+    if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
+        s_api->ui_invalidate();
+        if (!ap_ok)
+            s_api->ui_toast("加密切换失败，热点已关闭", 1800u);
+        else
+            s_api->ui_toast(s_ap_wpa2 ? "已切至 WPA2-PSK (iPhone兼容)" : "已切至 WPA3-SAE (自动)", 1600u);
+    }
+}
+
 static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     if (!buf || cap < 8u) return;
@@ -1573,16 +1591,17 @@ static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
             if (!nst.linux_ready) {
                 lab_append_str(buf, &p, cap, s_enable_lab ? " | 等待CPU3桥接(需NET底包)" : "等待CPU3桥接(需NET底包)");
             } else if (nst.wifi_up) {
-                uint8_t ab = 0u, ac = 0u, abw = 0u;
+                uint8_t ab = 0u, ac = 0u, abw = 0u, asec = 0u;
 #ifndef S5_HOST_TEST
                 const volatile S5NetShmHdr *sh = (const volatile S5NetShmHdr *)(uintptr_t)S5_NET_SHM_PHYS_ADDR;
                 if (sh->magic == S5_NET_SHM_MAGIC) {
-                    ab  = sh->ap_band;
-                    ac  = sh->ap_channel;
-                    abw = sh->ap_bw_mhz;
+                    ab   = sh->ap_band;
+                    ac   = sh->ap_channel;
+                    abw  = sh->ap_bw_mhz;
+                    asec = sh->ap_sec;
                 }
 #endif
-                lab_append_str(buf, &p, cap, s_enable_lab ? " | AP:443 " : "AP:443 ");
+                lab_append_str(buf, &p, cap, s_enable_lab ? " | AP " : "AP ");
                 if (ab == 5u || ab == 2u) {
                     lab_append_str(buf, &p, cap, (ab == 5u) ? "5G ch" : "2.4G ch");
                     lab_append_u32(buf, &p, cap, ac);
@@ -1591,6 +1610,8 @@ static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
                         lab_append_u32(buf, &p, cap, abw);
                         lab_append_str(buf, &p, cap, "M");
                     }
+                    if (asec == 1u)      lab_append_str(buf, &p, cap, " W2");
+                    else if (asec == 3u) lab_append_str(buf, &p, cap, " W3");
                 } else {
                     lab_append_str(buf, &p, cap, "就绪");
                 }
@@ -1770,7 +1791,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         return -10;
     }
 
-    static const S5UiItemSpec items[8] = {
+    static const S5UiItemSpec items[9] = {
         {
             .plugin_fourcc = FOURCC_LLAB, .item_id = 1u, .kind = S5_UI_TOGGLE,
             /* Persisted directly via "en_lab" KV (single source of truth; avoids UI_FLAG_PERSIST race) */
@@ -1795,6 +1816,12 @@ int s5_plugin_init(const S5CoreApi *api) {
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
             .label = "5GHz高速热点 (ac)",
             .ctx = &s_ap_5g, .get_val = lab_get_i32, .set_val = lab_set_ap_5g,
+        },
+        {
+            .plugin_fourcc = FOURCC_LLAB, .item_id = 9u, .kind = S5_UI_TOGGLE,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "WPA2兼容模式 (iPhone)",
+            .ctx = &s_ap_wpa2, .get_val = lab_get_i32, .set_val = lab_set_ap_wpa2,
         },
         {
             .plugin_fourcc = FOURCC_LLAB, .item_id = 8u, .kind = S5_UI_INFO,
@@ -1822,7 +1849,7 @@ int s5_plugin_init(const S5CoreApi *api) {
             .on_action = lab_act_clear_pair,
         },
     };
-    for (uint32_t i = 0u; i < 8u; ++i) {
+    for (uint32_t i = 0u; i < 9u; ++i) {
         if (api->ui_register_item(l1, &items[i]) < 0) {
             lab_deinit();
             return -11;
