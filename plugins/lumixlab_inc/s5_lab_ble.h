@@ -47,7 +47,7 @@
 /* Extended write characteristics appended after #24 (preserves existing ATT handles 0x0012..0x0042!)
  * Required because LUMIX Lab H5/j.java calls .setWriteType(1) WITHOUT null checks on these! */
 #define LAB_CH_SET_WIFI_BAND      25u
-#define LAB_CH_AUTO_XFER_SET_W    26u
+#define LAB_CH_SHUTTER_ACTION     26u /* bd2014d1-be15-4fab-9f47-4d10437f3a89 (SHUTTER_ACTION in H5/d.java) */
 #define LAB_CH_AUTO_XFER_START    27u
 #define LAB_CH_GPS_INFO           28u
 #define LAB_CH_GPS_START_CMD      29u
@@ -57,6 +57,8 @@
 #define LAB_CH_LIVE_QUALITY       33u
 #define LAB_CH_LIVE_URL           34u
 #define LAB_CH_LIVE_ACTION        35u
+#define LAB_CH_AUTO_XFER_NOTIFY   36u /* 52f8c131-dd62-4e34-9283-3086db261fad (AUTO_TRANSFER_START_NOTIFY) */
+#define LAB_CH_GPS_NOTIFY         37u /* 437e6512-321a-4a94-9281-fab1bff49a91 (GPS_ACTION_NOTIFICATION) */
 
 typedef struct {
     const S5CoreApi *api;
@@ -94,7 +96,7 @@ static const uint8_t k_lab_gatt_svc_le[16] = {
     0x6Au, 0x4Eu, 0x44u, 0x83u, 0x85u, 0x1Bu, 0xE7u, 0x1Fu
 };
 
-static const S5GattCharDef k_lab_gatt_chars[35] = {
+static const S5GattCharDef k_lab_gatt_chars[37] = {
     /* 1: INITIAL_INFORM 239c7203-922f-43e9-bdf1-6d1fedf6f43f */
     { LAB_CH_INITIAL_INFORM, S5_GATT_PROP_READ, 0u,
       { 0x3Fu, 0xF4u, 0xF6u, 0xEDu, 0x1Fu, 0x6Du, 0xF1u, 0xBDu, 0xE9u, 0x43u, 0x2Fu, 0x92u, 0x03u, 0x72u, 0x9Cu, 0x23u } },
@@ -170,8 +172,8 @@ static const S5GattCharDef k_lab_gatt_chars[35] = {
     /* 25: SET_WIFI_FREQUENCY_BAND e1e91dde-ad9b-4887-9cee-07a8284bdc16 (Camera 5GHz toggle!) */
     { LAB_CH_SET_WIFI_BAND, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
       { 0x16u, 0xDCu, 0x4Bu, 0x28u, 0xA8u, 0x07u, 0xEEu, 0x9Cu, 0x87u, 0x48u, 0x9Bu, 0xADu, 0xDEu, 0x1Du, 0xE9u, 0xE1u } },
-    /* 26: AUTO_TRANSFER_SET_SETTING bd2014d1-be15-4fab-9f47-4d10437f3a89 (Auto-transfer toggle!) */
-    { LAB_CH_AUTO_XFER_SET_W, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+    /* 26: SHUTTER_ACTION bd2014d1-be15-4fab-9f47-4d10437f3a89 */
+    { LAB_CH_SHUTTER_ACTION, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
       { 0x89u, 0x3Au, 0x7Fu, 0x43u, 0x10u, 0x4Du, 0x47u, 0x9Fu, 0xABu, 0x4Fu, 0x15u, 0xBEu, 0xD1u, 0x14u, 0x20u, 0xBDu } },
     /* 27: AUTO_TRANSFER_START_CMD 09b2bddf-452b-48e8-96de-92954f48c21b */
     { LAB_CH_AUTO_XFER_START, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
@@ -200,6 +202,12 @@ static const S5GattCharDef k_lab_gatt_chars[35] = {
     /* 35: LIVE_STREAMING_ACTION ed38e89c-0a0c-4e0b-a3f5-ee0ef2e7fb68 */
     { LAB_CH_LIVE_ACTION, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
       { 0x68u, 0xFBu, 0xE7u, 0xF2u, 0x0Eu, 0xEEu, 0xF5u, 0xA3u, 0x0Bu, 0x4Eu, 0x0Cu, 0x0Au, 0x9Cu, 0xE8u, 0x38u, 0xEDu } },
+    /* 36: AUTO_TRANSFER_START_NOTIFY 52f8c131-dd62-4e34-9283-3086db261fad */
+    { LAB_CH_AUTO_XFER_NOTIFY, S5_GATT_PROP_NOTIFY, 0u,
+      { 0xADu, 0x1Fu, 0x26u, 0xDBu, 0x86u, 0x30u, 0x83u, 0x92u, 0x34u, 0x4Eu, 0x62u, 0xDDu, 0x31u, 0xC1u, 0xF8u, 0x52u } },
+    /* 37: GPS_ACTION_NOTIFICATION 437e6512-321a-4a94-9281-fab1bff49a91 */
+    { LAB_CH_GPS_NOTIFY, S5_GATT_PROP_NOTIFY, 0u,
+      { 0x91u, 0x9Au, 0xF4u, 0xBFu, 0xB1u, 0xFAu, 0x81u, 0x92u, 0x94u, 0x4Au, 0x1Au, 0x32u, 0x12u, 0x65u, 0x7Eu, 0x43u } },
 };
 
 static int lab_ble_hci_tx(void *io_ctx, const uint8_t *pkt, uint32_t len) {
@@ -227,7 +235,9 @@ static int lab_ble_on_read(void *user_ctx, uint16_t char_id, uint8_t *out, uint3
         return 3;
     }
     if (char_id == LAB_CH_FUNCTION_LEVEL && cap >= 1u) {
-        out[0] = 0x11u; /* bit0=LUT transfer + bit4=Remote PhotoStyle (keep bit7=0!) */
+        /* bit0=LUT transfer ONLY over BLE/Wi-Fi (do NOT advertise unsupported Wi-Fi Remote PhotoStyle bit4;
+         * USB-C Remote PhotoStyle is hardcoded to 17 inside official APK C2538k2.java:1222). */
+        out[0] = 0x01u;
         return 1;
     }
     if (char_id == LAB_CH_SD_CARD_SLOTS && cap >= 11u) {
@@ -275,7 +285,8 @@ static int lab_ble_on_read(void *user_ctx, uint16_t char_id, uint8_t *out, uint3
         return 22;
     }
     if (char_id == LAB_CH_LENS_FW && cap >= 3u) {
-        s5_gatt_memcpy(out, "1.0", 3u);
+        /* M1.java:216-254 parses LENS_FM_VERSION as decimal int (v>>8).(v&0x7F): "256" = 0x0100 -> "1.0" */
+        s5_gatt_memcpy(out, "256", 3u);
         return 3;
     }
     if (char_id == LAB_CH_LENS_SERIAL && cap >= 12u) {
@@ -330,11 +341,16 @@ static void lab_ble_on_write(void *user_ctx, uint16_t char_id, const uint8_t *da
             if (b->api && b->api->log_str)
                 b->api->log_str(b->wifi_5g_en ? "[lab] BLE W:band=5G\n" : "[lab] BLE W:band=2.4G\n");
         }
-    } else if (char_id == LAB_CH_AUTO_XFER_SET_W && len >= 1u) {
-        if (data[0] >= 0x01u && data[0] <= 0x03u) {
-            b->auto_xfer_setting = data[0];
-            if (b->api && b->api->log_str) b->api->log_str("[lab] BLE W:autoxfer\n");
-        }
+    } else if (char_id == LAB_CH_AUTO_XFER_START && len >= 1u) {
+        /* Acknowledge Auto-Transfer command with OFF (0x02) notification so LUMIX Lab UI
+         * cleanly unlocks f6984b0 instead of staying wedged waiting for a notification. */
+        b->auto_xfer_setting = 0x02u;
+        uint8_t off = 0x02u;
+        (void)s5_gatt_notify(&b->gatt, LAB_CH_AUTO_XFER_NOTIFY, &off, 1u);
+        if (b->api && b->api->log_str) b->api->log_str("[lab] BLE W:autoxfer -> off\n");
+    } else if (char_id == LAB_CH_GPS_START_CMD && len >= 1u) {
+        uint8_t off = 0x02u;
+        (void)s5_gatt_notify(&b->gatt, LAB_CH_GPS_NOTIFY, &off, 1u);
     } else if (char_id == LAB_CH_BLE_CTRL_S && len >= 1u) {
         if (data[0] == 0x02u) b->wpa2_requested = 1u;
     } else if (char_id == LAB_CH_ACTION_MODE && len >= 1u) {
@@ -376,7 +392,9 @@ static void lab_ble_on_conn(void *user_ctx, uint32_t ev, uint32_t arg) {
         b->ble_connected = 1u;
         if (b->api && b->api->log_str) b->api->log_str("[lab] BLE conn\n");
     } else if (ev == S5_GATT_EV_DISCONNECTED) {
-        b->ble_connected = 0u;
+        b->ble_connected  = 0u;
+        b->wpa2_requested = 0u;
+        b->ap_notified    = 0u;
         if (b->api && b->api->log_str) b->api->log_str("[lab] BLE disc\n");
         /* Re-advertise cleanly if BLE bridge is still active */
         if (b->bt_active)
@@ -452,7 +470,7 @@ static void lab_ble_init(LabBleState *b, const S5CoreApi *api) {
     b->cam_serial[10] = '\0';
 
     b->auto_xfer_setting = 0x02u;
-    s5_gatt_init(&b->gatt, "DC-S9", k_lab_gatt_svc_le, k_lab_gatt_chars, 35u,
+    s5_gatt_init(&b->gatt, "DC-S9", k_lab_gatt_svc_le, k_lab_gatt_chars, 37u,
                  lab_ble_hci_tx, b, lab_ble_on_read, lab_ble_on_write, lab_ble_on_conn, b);
 }
 
@@ -481,18 +499,41 @@ static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) 
         return 0;
     }
 
+    int newly_held = 0;
     if (!b->net_held && b->api->net_set_enabled) {
         int nrc = b->api->net_set_enabled(1);
         if (nrc != S5_NET_OK)
             return nrc;
         b->net_held = 1u;
+        newly_held  = 1;
     }
-    if (b->bt_cb_id < 0 && b->api->bt_register_cb)
+    if (b->bt_cb_id < 0 && b->api->bt_register_cb) {
         b->bt_cb_id = b->api->bt_register_cb(lab_ble_bt_ev_cb, b);
+        if (b->bt_cb_id < 0) {
+            if (newly_held && b->api->net_set_enabled) {
+                b->net_held = 0u;
+                (void)b->api->net_set_enabled(0);
+            }
+            return b->bt_cb_id;
+        }
+    }
     b->bt_active   = 1u;
     b->adv_pairing = pairing_mode ? 1u : 0u;
-    if (b->api->bt_set_enabled)
-        (void)b->api->bt_set_enabled(1, S5_BT_FLAG_FORCE_WMT);
+    if (b->api->bt_set_enabled) {
+        int brc = b->api->bt_set_enabled(1, S5_BT_FLAG_FORCE_WMT);
+        if (brc != S5_NET_OK) {
+            b->bt_active = 0u;
+            if (b->bt_cb_id >= 0 && b->api->bt_unregister_cb) {
+                (void)b->api->bt_unregister_cb(b->bt_cb_id);
+                b->bt_cb_id = -1;
+            }
+            if (newly_held && b->api->net_set_enabled) {
+                b->net_held = 0u;
+                (void)b->api->net_set_enabled(0);
+            }
+            return brc;
+        }
+    }
     if (b->ble_connected && b->gatt.conn_handle != 0xFFFFu && b->api->bt_hci_send) {
         /* Drop active peer cleanly so Disconnection Complete re-advertises in requested mode */
         uint8_t disc[7] = {

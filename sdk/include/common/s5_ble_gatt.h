@@ -21,8 +21,8 @@
 
 #include <stdint.h>
 
-#define S5_GATT_MAX_CHARS          36u
-#define S5_GATT_MAX_ATTRS          116u
+#define S5_GATT_MAX_CHARS          40u
+#define S5_GATT_MAX_ATTRS          132u
 #define S5_GATT_MAX_PDU            200u
 #define S5_GATT_SERVER_MTU         185u
 #define S5_GATT_DEFAULT_ACL_MTU    27u
@@ -734,7 +734,11 @@ static inline void s5_gatt_on_hci_rx(S5GattServer *g, const uint8_t *pkt, uint32
         const uint8_t *pay = pkt + 5u;
 
         if (pb == 0x02u || pb == 0x00u) {
-            if (dlen < 4u) return;
+            if (dlen < 4u) {
+                g->rx_expected = 0u;
+                g->rx_got      = 0u;
+                return;
+            }
             uint16_t l2_len = s5_gatt_rd16(pay + 0u);
             uint16_t l2_cid = s5_gatt_rd16(pay + 2u);
             if (l2_len == 0u || l2_len > S5_GATT_MAX_PDU) {

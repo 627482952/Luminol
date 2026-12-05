@@ -57,10 +57,10 @@ typedef struct {
 
 typedef struct {
     const S5CoreApi *api;
-    uint8_t          cur_slot;        /* 0=SD1 (A:), 1=SD2 (B:) */
+    uint8_t          cur_slot;        /* Active scanned slot: 0=SD1 (A:), 1=SD2 (B:) */
     uint8_t          scanned_slot;    /* 0xFF = not scanned */
     uint8_t          items_on_heap;
-    uint8_t          pad0;
+    uint8_t          ui_cur_slot;     /* User-selected gallery slot (preserved across cross-SD downloads!) */
     uint32_t         item_count;
     uint32_t         item_cap;
     LabGalItem      *items;
@@ -429,7 +429,37 @@ static inline uint32_t lab_gal_rd_u32be(const uint8_t *p) {
            ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
 }
 
-/* Read real MP4/MOV duration in seconds from top-level ftyp -> moov -> mvhd (cached per item). */
+/* Read real MP4/MOV duration in seconds by walking top-level MP4/MOV boxes
+ * (supports both fast-start moov-before-mdat AND camera-recorded moov-after-mdat). */
+static uint32_t lab_gal_parse_mvhd_buf(const uint8_t *buf, uint32_t n) {
+    for (uint32_t i = 4u; i + 28u <= n; ++i) {
+        if (buf[i] == 'm' && buf[i + 1u] == 'v' && buf[i + 2u] == 'h' && buf[i + 3u] == 'd') {
+            uint8_t ver = buf[i + 4u];
+            uint32_t ts = 0u, dur = 0u;
+            if (ver == 0u && i + 24u <= n) {
+                ts  = lab_gal_rd_u32be(buf + i + 16u);
+                dur = lab_gal_rd_u32be(buf + i + 20u);
+            } else if (ver == 1u && i + 36u <= n) {
+                ts = lab_gal_rd_u32be(buf + i + 24u);
+                uint32_t dhi = lab_gal_rd_u32be(buf + i + 28u);
+                uint32_t dlo = lab_gal_rd_u32be(buf + i + 32u);
+                while (dhi != 0u && ts > 1u) {
+                    dlo = (dlo >> 1) | (dhi << 31);
+                    dhi >>= 1;
+                    ts >>= 1;
+                }
+                dur = dlo;
+            }
+            if (ts > 0u) {
+                uint32_t secs = dur / ts;
+                return (secs > 0u) ? secs : 1u;
+            }
+            break;
+        }
+    }
+    return 0u;
+}
+
 static uint32_t lab_gal_probe_vid_dur(const LabGalState *g, const LabGalItem *it) {
     if (!g || !g->api || !g->api->file_open || !it) return 1u;
     if (it->vid_dur_valid) return (it->vid_dur_s > 0u) ? (uint32_t)it->vid_dur_s : 1u;
@@ -440,35 +470,39 @@ static uint32_t lab_gal_probe_vid_dur(const LabGalState *g, const LabGalItem *it
     if (g->api->file_open(path, S5_FOPEN_READ, &fd) == 0) {
         uint8_t hdr[192];
         int32_t nr = g->api->file_read(fd, hdr, sizeof(hdr));
-        g->api->file_close(fd);
-        if (nr >= 64) {
-            uint32_t n = (uint32_t)nr;
-            for (uint32_t i = 4u; i + 28u <= n; ++i) {
-                if (hdr[i] == 'm' && hdr[i + 1u] == 'v' && hdr[i + 2u] == 'h' && hdr[i + 3u] == 'd') {
-                    uint8_t ver = hdr[i + 4u];
-                    uint32_t ts = 0u, dur = 0u;
-                    if (ver == 0u && i + 24u <= n) {
-                        ts  = lab_gal_rd_u32be(hdr + i + 16u);
-                        dur = lab_gal_rd_u32be(hdr + i + 20u);
-                    } else if (ver == 1u && i + 36u <= n) {
-                        ts = lab_gal_rd_u32be(hdr + i + 24u);
-                        uint32_t dhi = lab_gal_rd_u32be(hdr + i + 28u);
-                        uint32_t dlo = lab_gal_rd_u32be(hdr + i + 32u);
-                        while (dhi != 0u && ts > 1u) {
-                            dlo = (dlo >> 1) | (dhi << 31);
-                            dhi >>= 1;
-                            ts >>= 1;
-                        }
-                        dur = dlo;
+        uint32_t parsed = (nr >= 64) ? lab_gal_parse_mvhd_buf(hdr, (uint32_t)nr) : 0u;
+        if (parsed == 0u && g->api->file_seek && it->jpg_size > 0u && it->jpg_size <= 0x7FFFFFFFu) {
+            /* Walk top-level MP4/MOV boxes to locate moov after mdat */
+            uint32_t off = 0u;
+            for (uint32_t step = 0u; step < 32u && off + 8u <= it->jpg_size; ++step) {
+                if (g->api->file_seek(fd, (int32_t)off, S5_SEEK_SET) != 0) break;
+                uint8_t bh[16];
+                int32_t bnr = g->api->file_read(fd, bh, 16u);
+                if (bnr < 8) break;
+                uint32_t bsz = lab_gal_rd_u32be(bh);
+                if (bh[4] == 'm' && bh[5] == 'o' && bh[6] == 'o' && bh[7] == 'v') {
+                    if (g->api->file_seek(fd, (int32_t)(off + 8u), S5_SEEK_SET) == 0) {
+                        int32_t mnr = g->api->file_read(fd, hdr, sizeof(hdr));
+                        if (mnr >= 32)
+                            parsed = lab_gal_parse_mvhd_buf(hdr, (uint32_t)mnr);
                     }
-                    if (ts > 0u) {
-                        uint32_t secs = dur / ts;
-                        result = (secs > 0u) ? secs : 1u;
-                    }
+                    break;
+                }
+                if (bsz == 1u && bnr >= 16) {
+                    /* 64-bit extended box size */
+                    uint32_t hi = lab_gal_rd_u32be(bh + 8u);
+                    uint32_t lo = lab_gal_rd_u32be(bh + 12u);
+                    if (hi != 0u || lo < 16u || lo > it->jpg_size - off) break;
+                    off += lo;
+                } else if (bsz >= 8u && bsz <= it->jpg_size - off) {
+                    off += bsz;
+                } else {
                     break;
                 }
             }
         }
+        g->api->file_close(fd);
+        if (parsed > 0u) result = parsed;
     }
     /* Cache duration on the mutable LabGalItem inside g->items[] */
     uint32_t local_id = (it->obj_id > LAB_GAL_SD2_ID_BASE) ? (it->obj_id - LAB_GAL_SD2_ID_BASE) : it->obj_id;
@@ -491,6 +525,7 @@ static void lab_gal_write_entry(const LabGalState *g, uint8_t *e, uint32_t esz,
     e[4u + fp++] = '.';
     if (it->type == LAB_GAL_TYPE_MP4)      { e[4u + fp++] = 'M'; e[4u + fp++] = 'P'; e[4u + fp++] = '4'; }
     else if (it->type == LAB_GAL_TYPE_MOV) { e[4u + fp++] = 'M'; e[4u + fp++] = 'O'; e[4u + fp++] = 'V'; }
+    else if (it->is_hsp)                   { e[4u + fp++] = 'H'; e[4u + fp++] = 'S'; e[4u + fp++] = 'P'; }
     else if (it->has_jpg)                  { e[4u + fp++] = 'J'; e[4u + fp++] = 'P'; e[4u + fp++] = 'G'; }
     else                                   { e[4u + fp++] = 'R'; e[4u + fp++] = 'W'; e[4u + fp++] = '2'; }
 

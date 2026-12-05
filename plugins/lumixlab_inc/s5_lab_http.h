@@ -548,6 +548,7 @@ static void lht_append_gal_item_json(LabHttpServer *h, uint8_t *buf, uint32_t *p
     if (it->type == LAB_GAL_TYPE_MP4) ext = ".MP4";
     else if (it->type == LAB_GAL_TYPE_MOV) ext = ".MOV";
     else if (it->type == LAB_GAL_TYPE_RAW) ext = ".RW2";
+    else if (it->is_hsp) ext = ".HSP";
 
     uint8_t dur6[6] = { '0', '0', '0', '0', '0', '0' };
     if (is_vid) {
@@ -583,19 +584,39 @@ static void lht_append_gal_item_json(LabHttpServer *h, uint8_t *buf, uint32_t *p
     lht_append(buf, pos, cap, "\",\"Resolution\":\"");
     lht_append(buf, pos, cap, is_vid ? "3840x2160" : "6000x4000");
     lht_append(buf, pos, cap, "\",\"Orientation\":1,\"Rating\":0,\"SlotInfo\":\"");
-    lht_append(buf, pos, cap, (h->gal->cur_slot == 1u) ? "SD2" : "SD1");
+    lht_append(buf, pos, cap, (it->slot_idx == 1u) ? "SD2" : "SD1");
     lht_append(buf, pos, cap,
                "\",\"PhotoStyle\":\"\",\"RealTimeLutName\":\"\",\"RealTimeLutName2\":\"\""
                ",\"BitRate\":0,\"BurstType\":0,\"BurstCount\":0,\"HiresoMode\":0,\"Synthesis\":0}");
 }
 
+static int lht_parse_date_filter(const char *body, uint32_t blen,
+                                 uint16_t *out_y, uint8_t *out_m, uint8_t *out_d) {
+    char dstr[20];
+    if (!lht_json_get_str(body, blen, "Date", dstr, sizeof(dstr))) return 0;
+    uint32_t n = lht_strlen(dstr);
+    if (n < 8u) return 0;
+    uint8_t c[8];
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        if (dstr[i] < '0' || dstr[i] > '9') return 0;
+        c[i] = (uint8_t)(dstr[i] - '0');
+    }
+    *out_y = (uint16_t)((uint32_t)c[0] * 1000u + (uint32_t)c[1] * 100u + (uint32_t)c[2] * 10u + (uint32_t)c[3]);
+    *out_m = (uint8_t)(c[4] * 10u + c[5]);
+    *out_d = (uint8_t)(c[6] * 10u + c[7]);
+    return (*out_y >= 2000u && *out_m >= 1u && *out_m <= 12u && *out_d >= 1u && *out_d <= 31u) ? 1 : 0;
+}
+
 static void lht_handle_gallery_info(LabHttpServer *h, uint32_t idx, const char *body, uint32_t blen) {
     LabHttpSlot *s = &h->slots[idx];
+    h->gal->cur_slot = h->gal->ui_cur_slot;
     lab_gal_scan(h->gal, 0);
     uint32_t start = 0u, limit = 50u;
     (void)lht_json_get_u32(body, blen, "StartIndex", &start);
     (void)lht_json_get_u32(body, blen, "Limit", &limit);
     if (limit == 0u || limit > 50u) limit = 50u;
+    uint16_t fy = 0u; uint8_t fm = 0u, fd = 0u;
+    int has_date = lht_parse_date_filter(body, blen, &fy, &fm, &fd);
 
     const uint32_t body_off = 256u;
     uint32_t pos = body_off;
@@ -606,11 +627,19 @@ static void lht_handle_gallery_info(LabHttpServer *h, uint32_t idx, const char *
     lht_append_u32(s->resp_buf, &pos, cap, limit);
     lht_append(s->resp_buf, &pos, cap, ",\"DataList\":[");
 
-    uint32_t emitted = 0u;
-    for (uint32_t i = start; i < h->gal->item_count && emitted < limit; ++i) {
+    uint32_t matched = 0u, emitted = 0u;
+    for (uint32_t i = 0u; i < h->gal->item_count && emitted < limit; ++i) {
+        const LabGalItem *it = &h->gal->items[i];
+        if (has_date && (it->year != fy || it->month != fm || it->day != fd))
+            continue;
+        if (matched < start) {
+            matched++;
+            continue;
+        }
+        matched++;
         if (pos + 480u > cap) break;
         if (emitted > 0u) lht_append(s->resp_buf, &pos, cap, ",");
-        lht_append_gal_item_json(h, s->resp_buf, &pos, cap, &h->gal->items[i]);
+        lht_append_gal_item_json(h, s->resp_buf, &pos, cap, it);
         emitted++;
     }
     lht_append(s->resp_buf, &pos, LAB_HTTP_RESP_CAP, "]}}");
@@ -799,7 +828,8 @@ static void lht_handle_lut_file(LabHttpServer *h, uint32_t idx, const char *body
     lht_append(s->stage, &pos, LAB_HTTP_FILE_CHUNK,
                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ");
     lht_append_u32(s->stage, &pos, LAB_HTTP_FILE_CHUNK, sl->file_size);
-    lht_append(s->stage, &pos, LAB_HTTP_FILE_CHUNK, "\r\nConnection: keep-alive\r\n\r\n");
+    lht_append(s->stage, &pos, LAB_HTTP_FILE_CHUNK,
+               s->close_after_tx ? "\r\nConnection: close\r\n\r\n" : "\r\nConnection: keep-alive\r\n\r\n");
     s->fd        = fd;
     s->fd_open   = 1u;
     s->file_rem  = sl->file_size;
@@ -867,6 +897,7 @@ static void lht_dispatch_req(LabHttpServer *h, uint32_t idx,
         char sd[8];
         if (lht_json_get_str(jb, blen, "CurrentSd", sd, sizeof(sd))) {
             uint8_t nslot = (sd[0] == 'S' && sd[1] == 'D' && sd[2] == '2') ? 1u : 0u;
+            h->gal->ui_cur_slot = nslot;
             if (nslot != h->gal->cur_slot) {
                 h->gal->cur_slot     = nslot;
                 h->gal->scanned_slot = 0xFFu;
@@ -877,11 +908,21 @@ static void lht_dispatch_req(LabHttpServer *h, uint32_t idx,
         return;
     }
     if (lht_streq(path, plen, "/media/gallery/count") || lht_streq(path, plen, "/media/transfer/count")) {
+        h->gal->cur_slot = h->gal->ui_cur_slot;
         lab_gal_scan(h->gal, 1);
+        uint32_t cnt = h->gal->item_count;
+        uint16_t fy = 0u; uint8_t fm = 0u, fd = 0u;
+        if (lht_parse_date_filter(jb, blen, &fy, &fm, &fd)) {
+            cnt = 0u;
+            for (uint32_t i = 0u; i < h->gal->item_count; ++i) {
+                if (h->gal->items[i].year == fy && h->gal->items[i].month == fm && h->gal->items[i].day == fd)
+                    cnt++;
+            }
+        }
         uint8_t tmp[96];
         uint32_t p = 0u;
         lht_append(tmp, &p, sizeof(tmp) - 1u, "{\"Header\":{\"ResponseCode\":200,\"Messages\":\"\"},\"Data\":{\"Count\":");
-        lht_append_u32(tmp, &p, sizeof(tmp) - 1u, h->gal->item_count);
+        lht_append_u32(tmp, &p, sizeof(tmp) - 1u, cnt);
         lht_append(tmp, &p, sizeof(tmp) - 1u, "}}");
         tmp[p] = '\0';
         lht_send_small_json(h, idx, (const char *)tmp);
@@ -941,6 +982,8 @@ static void lht_dispatch_req(LabHttpServer *h, uint32_t idx,
             lht_send_small_json(h, idx, "{\"Header\":{\"ResponseCode\":200,\"Messages\":\"\"},\"Data\":{\"Result\":1}}");
             return;
         }
+        /* OkHttp may rotate keep-alive sockets mid-upload; track current carrier slot */
+        h->lut_rx_slot = (int8_t)idx;
         int is_first = (h->lut_rx_got == 0u) ? 1 : 0;
         h->lut_rx_got += blen;
         int is_last = (h->lut_rx_total == 0u || h->lut_rx_got >= h->lut_rx_total) ? 1 : 0;
@@ -994,7 +1037,9 @@ static void lht_dispatch_req(LabHttpServer *h, uint32_t idx,
     if (lht_streq(path, plen, "/lut/set-display-setting")) {
         uint32_t lut_id = 0u, sel = 1u;
         if (lht_json_get_u32(jb, blen, "LutId", &lut_id) && lut_id >= 1u && lut_id <= LAB_LUT_MAX_SLOTS) {
-            (void)lht_json_get_u32(jb, blen, "Selectable", &sel);
+            /* Official LUMIX Lab LutCameraPostBean sends "Visibility" (fallback to "Selectable") */
+            if (!lht_json_get_u32(jb, blen, "Visibility", &sel))
+                (void)lht_json_get_u32(jb, blen, "Selectable", &sel);
             (void)lab_lut_set_vis_slot(h->lut, lut_id - 1u, sel ? 1u : 0u);
         }
         lht_send_small_json(h, idx, "{\"Header\":{\"ResponseCode\":200,\"Messages\":\"\"},\"Data\":{\"Result\":0}}");
@@ -1011,6 +1056,12 @@ static void lht_dispatch_req(LabHttpServer *h, uint32_t idx,
     }
 
     lht_log_kv(h, "[H?] ", blen, idx, path);
+    if ((plen >= 12u && lht_hdr_eq_ci(path, 12u, "/photostyle/")) ||
+        (plen >= 8u && lht_hdr_eq_ci(path, 8u, "/remote/"))) {
+        lht_send_small_json_status(h, idx, "404 Not Found",
+            "{\"Header\":{\"ResponseCode\":404,\"Messages\":\"Unsupported\"},\"Data\":{\"Result\":1}}");
+        return;
+    }
     lht_send_small_json(h, idx, "{\"Header\":{\"ResponseCode\":200,\"Messages\":\"\"},\"Data\":{\"Result\":0}}");
 }
 
@@ -1302,9 +1353,9 @@ static void lab_http_stop(LabHttpServer **ph) {
         h->lut_rx_active = 0u;
         h->lut_rx_slot   = -1;
     }
-    /* Fence any in-flight CPU3 SEND_PHYS DMA before freeing dma_buf[]! */
+    /* Fence any in-flight CPU3 SEND_PHYS DMA before freeing dma_buf[] (up to 1.5s for slow 2.4G)! */
     if (h->dma_inflight && h->api && h->api->net_poll) {
-        for (uint32_t w = 0u; w < 60u && h->dma_inflight; ++w) {
+        for (uint32_t w = 0u; w < 300u && h->dma_inflight; ++w) {
             (void)h->api->net_poll();
 #ifndef S5_HOST_TEST
             if (h->dma_inflight) {
