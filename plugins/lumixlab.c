@@ -162,9 +162,8 @@ static usb_evt_fn       s_next_usb_evt   = 0;
 static usb_out_done_fn  s_next_usb_out   = 0;
 static heartbeat_fn     s_next_heartbeat = 0;
 
-/* User switches (persisted in Luminol A/B KV; default OFF = strict zero overhead) */
+/* User switches (default OFF = strict zero overhead; BLE reflects live s_ble.bt_active) */
 static int32_t          s_enable_lab     = 0;
-static int32_t          s_enable_ble     = 1;
 static int32_t          s_enable_ap      = 0;
 static int32_t          s_ap_5g          = 1;
 static int32_t          s_ap_wpa2        = 0;
@@ -699,8 +698,7 @@ static void lab_finish_small_data_out(void) {
         }
         if (p1 == 0x53000032u) {
             /* PairingOperation -> ensure BLE advertising in Pairing Mode (0x03) */
-            if (s_enable_ble)
-                lab_ble_set_active(&s_ble, 1, 1u);
+            (void)lab_ble_set_active(&s_ble, 1, 1u);
             lab_reply_now(S5_PTP_RC_OK, 0, 0u);
             return;
         }
@@ -711,7 +709,7 @@ static void lab_finish_small_data_out(void) {
             s_kv_dirty_pair = 1u;
             /* Pairing & USB handshake succeeded — release /dev/stpbt cleanly! */
             if (s_ble.bt_active)
-                lab_ble_set_active(&s_ble, 0, 0u);
+                (void)lab_ble_set_active(&s_ble, 0, 0u);
             lab_reply_now(S5_PTP_RC_OK, 0, 0u);
             return;
         }
@@ -1278,6 +1276,8 @@ static void lab_persist_pair_if_dirty(void) {
         }
         if (s_api->kv_flush) (void)s_api->kv_flush();
         if (s_api->log_str) s_api->log_str("[lab] KV pair saved!\n");
+        if (s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
+            s_api->ui_invalidate();
     }
     s_kv_dirty_pair = 0u;
     if (s_ble.step_mask == 0x0Fu)
@@ -1294,7 +1294,7 @@ static int lab_apply_ap(int enable);
  *      and sends AP_STATE=0x01 notification as soon as ap0 (192.168.54.1) is up. */
 static void lab_hook_heartbeat(void) {
     if (s_next_heartbeat) s_next_heartbeat();
-    if ((!s_enable_lab && !s_enable_ap) || s_deinited) return;
+    if ((!s_enable_lab && !s_enable_ap && !s_ble.bt_active) || s_deinited) return;
 
     uint32_t hw = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
 
@@ -1319,8 +1319,11 @@ static void lab_hook_heartbeat(void) {
     if (s_ble.ap_req_pending) {
         s_ble.ap_req_pending = 0u;
         if (!s_enable_ap) {
-            if (lab_apply_ap(1) == 0)
+            if (lab_apply_ap(1) == 0) {
                 s_enable_ap = 1;
+                if (s_api && s_api->ui_is_open && s_api->ui_is_open())
+                    s_api->ui_invalidate();
+            }
         } else if (!s_http) {
             s_http = lab_http_start(s_api, &s_gal, &s_lut);
         }
@@ -1333,12 +1336,19 @@ static void lab_hook_heartbeat(void) {
     if (s_enable_lab)
         lab_ensure_hooks();
 
-    /* Notify BLE peer once standalone ap0 (192.168.54.1) is ready */
-    if (s_enable_ap && s_ble.ble_connected && !s_ble.ap_notified &&
-        s_api && s_api->net_get_status) {
+    /* Notify BLE peer once standalone ap0 (192.168.54.1) is ready & refresh UI if open */
+    if (s_api && s_api->net_get_status) {
         S5NetStatus nst;
-        if (s_api->net_get_status(&nst) == 0 && nst.wifi_up)
-            lab_ble_notify_ap_ready(&s_ble);
+        if (s_api->net_get_status(&nst) == 0) {
+            static uint8_t s_prev_wifi_up = 0xFFu;
+            if (nst.wifi_up != s_prev_wifi_up) {
+                s_prev_wifi_up = nst.wifi_up;
+                if (s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
+                    s_api->ui_invalidate();
+            }
+            if (s_enable_ap && s_ble.ble_connected && !s_ble.ap_notified && nst.wifi_up)
+                lab_ble_notify_ap_ready(&s_ble);
+        }
     }
 }
 
@@ -1375,9 +1385,9 @@ static int lab_apply_ap(int enable) {
                 return -3;
             }
         }
-        if (s_enable_ble && !s_ble.bt_active) {
+        if (!s_ble.bt_active) {
             s_ble.sd2_present = (uint8_t)lab_probe_sd_present('B');
-            lab_ble_set_active(&s_ble, 1, s_ble.has_paired_uuid ? 0u : 1u);
+            (void)lab_ble_set_active(&s_ble, 1, s_ble.has_paired_uuid ? 0u : 1u);
         }
         return 0;
     } else {
@@ -1391,9 +1401,8 @@ static int lab_apply_ap(int enable) {
         }
         /* Also stop BLE when shutting down standalone AP so a single toggle OFF
          * releases s5_net refcount to 0 -> netdevstop -> MT6630 HW power OFF,
-         * allowing immediate conflict-free switch to stock Panasonic Wi-Fi!
-         * (s_enable_ble remains persisted ON for the next AP start.) */
-        lab_ble_set_active(&s_ble, 0, 0u);
+         * allowing immediate conflict-free switch to stock Panasonic Wi-Fi! */
+        (void)lab_ble_set_active(&s_ble, 0, 0u);
         if (s_ap_net_held && s_api->net_set_enabled) {
             s_ap_net_held = 0u;
             (void)s_api->net_set_enabled(0);
@@ -1413,7 +1422,7 @@ static void lab_restore_all(void) {
         (void)lab_apply_ap(0);
         s_enable_ap = 0;
     }
-    lab_ble_set_active(&s_ble, 0, 0u);
+    (void)lab_ble_set_active(&s_ble, 0, 0u);
     lab_apply_model_spoof(0);
     if (s_api && s_api->hook_remove) {
         if (s_hk_heartbeat != S5_HOOK_INVALID_ID) { (void)s_api->hook_remove(s_hk_heartbeat); s_hk_heartbeat = S5_HOOK_INVALID_ID; }
@@ -1461,6 +1470,11 @@ static int32_t lab_get_i32(void *ctx) {
     return ctx ? *(int32_t *)ctx : 0;
 }
 
+static int32_t lab_get_ble(void *ctx) {
+    (void)ctx;
+    return s_ble.bt_active ? 1 : 0;
+}
+
 static void lab_set_enable(void *ctx, int32_t new_val) {
     (void)ctx;
     s_enable_lab = new_val ? 1 : 0;
@@ -1470,13 +1484,15 @@ static void lab_set_enable(void *ctx, int32_t new_val) {
         (void)s_api->kv_set_i32(s_kv, "en_lab", s_enable_lab);
         if (s_api->kv_flush) (void)s_api->kv_flush();
     }
-    if (s_enable_lab && s_enable_ble) {
+    if (s_enable_lab) {
         /* Only open /dev/stpbt on interactive UI toggle (never silently on boot
          * during S5_DEVKIT.CFG restore, which collides with stock ./mtkbt!). */
-        if (from_ui && !s_ble.has_paired_uuid)
-            lab_ble_set_active(&s_ble, 1, 1u);
-    } else {
-        lab_ble_set_active(&s_ble, 0, 0u);
+        if (from_ui && !s_ble.has_paired_uuid && !s_ble.bt_active) {
+            s_ble.sd2_present = (uint8_t)lab_probe_sd_present('B');
+            (void)lab_ble_set_active(&s_ble, 1, 1u);
+        }
+    } else if (!s_enable_ap) {
+        (void)lab_ble_set_active(&s_ble, 0, 0u);
     }
     if (from_ui) {
         s_api->ui_invalidate();
@@ -1486,16 +1502,29 @@ static void lab_set_enable(void *ctx, int32_t new_val) {
 
 static void lab_set_ble(void *ctx, int32_t new_val) {
     (void)ctx;
-    s_enable_ble = new_val ? 1 : 0;
+    int want = new_val ? 1 : 0;
     int from_ui = (s_api && s_api->ui_is_open && s_api->ui_is_open()) ? 1 : 0;
-    if (s_enable_lab && s_enable_ble) {
-        if (from_ui)
-            lab_ble_set_active(&s_ble, 1, s_ble.has_paired_uuid ? 0u : 1u);
+    if (want) {
+        s_ble.sd2_present = (uint8_t)lab_probe_sd_present('B');
+        uint8_t pair_mode = s_ble.has_paired_uuid ? 0u : 1u;
+        int rc = lab_ble_set_active(&s_ble, 1, pair_mode);
+        if (from_ui) {
+            s_api->ui_invalidate();
+            if (rc != 0) {
+                s_api->ui_toast((rc == S5_NET_ERR_BUSY) ? "请先关闭原厂Wi-Fi/蓝牙" : "BLE启动失败(需NET底座)", 1800u);
+            } else if (pair_mode) {
+                s_api->ui_toast("BLE配对广播已开(App可搜索)", 1800u);
+            } else {
+                s_api->ui_toast("BLE回连已开(新手机请清除配对)", 1800u);
+            }
+        }
     } else {
-        lab_ble_set_active(&s_ble, 0, 0u);
+        (void)lab_ble_set_active(&s_ble, 0, 0u);
+        if (from_ui) {
+            s_api->ui_invalidate();
+            s_api->ui_toast("BLE广播已关闭", 1400u);
+        }
     }
-    if (from_ui)
-        s_api->ui_invalidate();
 }
 
 static void lab_set_ap(void *ctx, int32_t new_val) {
@@ -1579,8 +1608,13 @@ static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
      * otherwise spinlock contention with uiTSK's SD write deadlocks the camera! */
     uint32_t p = 0u;
     buf[0] = '\0';
-    if (!s_enable_lab && !s_enable_ap) {
-        lab_append_str(buf, &p, cap, "关闭 (PID 0x2382 DevLink)");
+    if (!s_enable_lab && !s_enable_ap && !s_ble.bt_active) {
+        if (s_ble.paired_phone[0]) {
+            lab_append_str(buf, &p, cap, "待机 | 已配对:");
+            lab_append_str(buf, &p, cap, s_ble.paired_phone);
+        } else {
+            lab_append_str(buf, &p, cap, "关闭 (PID 0x2382 DevLink)");
+        }
         return;
     }
     if (s_enable_lab)
@@ -1589,7 +1623,7 @@ static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
         S5NetStatus nst;
         if (s_api && s_api->net_get_status && s_api->net_get_status(&nst) == 0) {
             if (!nst.linux_ready) {
-                lab_append_str(buf, &p, cap, s_enable_lab ? " | 等待CPU3桥接(需NET底包)" : "等待CPU3桥接(需NET底包)");
+                lab_append_str(buf, &p, cap, p ? " | 等待CPU3桥接(需NET底包)" : "等待CPU3桥接(需NET底包)");
             } else if (nst.wifi_up) {
                 uint8_t ab = 0u, ac = 0u, abw = 0u, asec = 0u;
 #ifndef S5_HOST_TEST
@@ -1601,7 +1635,7 @@ static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
                     asec = sh->ap_sec;
                 }
 #endif
-                lab_append_str(buf, &p, cap, s_enable_lab ? " | AP " : "AP ");
+                lab_append_str(buf, &p, cap, p ? " | AP " : "AP ");
                 if (ab == 5u || ab == 2u) {
                     lab_append_str(buf, &p, cap, (ab == 5u) ? "5G ch" : "2.4G ch");
                     lab_append_u32(buf, &p, cap, ac);
@@ -1616,37 +1650,46 @@ static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
                     lab_append_str(buf, &p, cap, "就绪");
                 }
             } else {
-                lab_append_str(buf, &p, cap, s_enable_lab ? " | AP启动中" : "AP启动中...");
+                lab_append_str(buf, &p, cap, p ? " | AP启动中" : "AP启动中...");
             }
         } else {
-            lab_append_str(buf, &p, cap, s_enable_lab ? " | AP启动中" : "AP启动中...");
+            lab_append_str(buf, &p, cap, p ? " | AP启动中" : "AP启动中...");
         }
-    } else if (s_ble.paired_phone[0]) {
-        lab_append_str(buf, &p, cap, " | ");
-        lab_append_str(buf, &p, cap, s_ble.paired_phone);
     } else if (s_ble.bt_active) {
         S5NetStatus nst;
         int lready = (s_api && s_api->net_get_status && s_api->net_get_status(&nst) == 0 && nst.linux_ready);
         S5BtStatus bst;
         if (!lready) {
-            lab_append_str(buf, &p, cap, " | 等待CPU3桥接(需NET底包)");
+            lab_append_str(buf, &p, cap, p ? " | 等待CPU3桥接(需NET底包)" : "等待CPU3桥接(需NET底包)");
+        } else if (s_ble.ble_connected) {
+            lab_append_str(buf, &p, cap, p ? " | BLE已连" : "BLE已连");
+            if (s_ble.paired_phone[0]) {
+                lab_append_str(buf, &p, cap, ":");
+                lab_append_str(buf, &p, cap, s_ble.paired_phone);
+            }
         } else if (s_api && s_api->bt_get_status && s_api->bt_get_status(&bst) == 0) {
             if (bst.ready && bst.advertising) {
-                lab_append_str(buf, &p, cap, " | BLE广播中");
+                if (s_ble.adv_pairing)
+                    lab_append_str(buf, &p, cap, p ? " | BLE配对广播(03)" : "BLE配对广播(03)");
+                else
+                    lab_append_str(buf, &p, cap, p ? " | BLE回连广播(00)" : "BLE回连广播(00)");
             } else if (bst.ready) {
-                lab_append_str(buf, &p, cap, " | BLE就绪");
+                lab_append_str(buf, &p, cap, p ? " | BLE就绪" : "BLE就绪");
             } else if (bst.last_err == S5_BT_ERR_BUSY) {
-                lab_append_str(buf, &p, cap, " | 请关闭原厂蓝牙");
+                lab_append_str(buf, &p, cap, p ? " | 请关闭原厂蓝牙" : "请关闭原厂蓝牙");
             } else if (bst.last_err != 0) {
-                lab_append_str(buf, &p, cap, " | BLE失败");
+                lab_append_str(buf, &p, cap, p ? " | BLE失败" : "BLE失败");
             } else {
-                lab_append_str(buf, &p, cap, " | 启动MT6630...");
+                lab_append_str(buf, &p, cap, p ? " | 启动MT6630..." : "启动MT6630...");
             }
         } else {
-            lab_append_str(buf, &p, cap, " | BLE配对中");
+            lab_append_str(buf, &p, cap, p ? " | BLE配对中" : "BLE配对中");
         }
+    } else if (s_ble.paired_phone[0]) {
+        lab_append_str(buf, &p, cap, p ? " | " : "");
+        lab_append_str(buf, &p, cap, s_ble.paired_phone);
     } else {
-        lab_append_str(buf, &p, cap, " | 未配对");
+        lab_append_str(buf, &p, cap, p ? " | 未配对" : "未配对");
     }
 }
 
@@ -1677,11 +1720,14 @@ static void lab_do_clear_pair(void) {
         (void)s_api->kv_del(s_kv, "pair_name");
         if (s_api->kv_flush) (void)s_api->kv_flush();
     }
-    if (s_enable_lab && s_enable_ble)
-        lab_ble_set_active(&s_ble, 1, 1u);
+    s_ble.sd2_present = (uint8_t)lab_probe_sd_present('B');
+    int rc = lab_ble_set_active(&s_ble, 1, 1u);
     if (s_api) {
         s_api->ui_invalidate();
-        s_api->ui_toast("已清除配对，进入BLE配对广播", 1600u);
+        if (rc == 0)
+            s_api->ui_toast("已清除配对，BLE配对广播中", 1800u);
+        else
+            s_api->ui_toast((rc == S5_NET_ERR_BUSY) ? "已清除配对，请关原厂Wi-Fi/蓝牙" : "已清除配对，BLE启动失败", 1800u);
     }
 }
 
@@ -1801,9 +1847,10 @@ int s5_plugin_init(const S5CoreApi *api) {
         },
         {
             .plugin_fourcc = FOURCC_LLAB, .item_id = 2u, .kind = S5_UI_TOGGLE,
-            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            /* Live BLE state (never persisted ON when /dev/stpbt is actually OFF!) */
+            .flags = S5_UI_FLAG_HIGHLIGHT_ON,
             .label = "BLE自动配对广播",
-            .ctx = &s_enable_ble, .get_val = lab_get_i32, .set_val = lab_set_ble,
+            .ctx = 0, .get_val = lab_get_ble, .set_val = lab_set_ble,
         },
         {
             .plugin_fourcc = FOURCC_LLAB, .item_id = 6u, .kind = S5_UI_TOGGLE,

@@ -331,6 +331,8 @@ static void lab_ble_on_conn(void *user_ctx, uint32_t ev, uint32_t arg) {
         if (b->bt_active)
             lab_ble_start_adv(b, b->has_paired_uuid ? 0u : 1u);
     }
+    if (b->api && b->api->ui_is_open && b->api->ui_is_open() && b->api->ui_invalidate)
+        b->api->ui_invalidate();
 }
 
 static void lab_ble_bt_ev_cb(void *ctx, uint32_t ev_type, const void *data, uint32_t len) {
@@ -344,6 +346,8 @@ static void lab_ble_bt_ev_cb(void *ctx, uint32_t ev_type, const void *data, uint
              * ALWAYS matches PTP 0xC221 j12 before, during, and after MT6630 open! */
             lab_ble_start_adv(b, b->adv_pairing);
         }
+        if (b->api && b->api->ui_is_open && b->api->ui_is_open() && b->api->ui_invalidate)
+            b->api->ui_invalidate();
     } else if (ev_type == S5_BT_EV_HCI_RX && data && len > 0u) {
         s5_gatt_on_hci_rx(&b->gatt, (const uint8_t *)data, len);
     }
@@ -400,8 +404,8 @@ static void lab_ble_init(LabBleState *b, const S5CoreApi *api) {
                  lab_ble_hci_tx, b, lab_ble_on_read, lab_ble_on_write, lab_ble_on_conn, b);
 }
 
-static void lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) {
-    if (!b || !b->api) return;
+static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) {
+    if (!b || !b->api) return -1;
     if (!enable) {
         if (b->bt_active) {
             if (b->api->bt_adv_stop) (void)b->api->bt_adv_stop();
@@ -422,12 +426,13 @@ static void lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode)
             b->net_held = 0u;
             (void)b->api->net_set_enabled(0);
         }
-        return;
+        return 0;
     }
 
     if (!b->net_held && b->api->net_set_enabled) {
-        if (b->api->net_set_enabled(1) != S5_NET_OK)
-            return;
+        int nrc = b->api->net_set_enabled(1);
+        if (nrc != S5_NET_OK)
+            return nrc;
         b->net_held = 1u;
     }
     if (b->bt_cb_id < 0 && b->api->bt_register_cb)
@@ -436,7 +441,19 @@ static void lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode)
     b->adv_pairing = pairing_mode ? 1u : 0u;
     if (b->api->bt_set_enabled)
         (void)b->api->bt_set_enabled(1, S5_BT_FLAG_FORCE_WMT);
-    lab_ble_start_adv(b, b->adv_pairing);
+    if (b->ble_connected && b->gatt.conn_handle != 0xFFFFu && b->api->bt_hci_send) {
+        /* Drop active peer cleanly so Disconnection Complete re-advertises in requested mode */
+        uint8_t disc[7] = {
+            0x01u, 0x06u, 0x04u, 0x03u,
+            (uint8_t)(b->gatt.conn_handle & 0xFFu),
+            (uint8_t)((b->gatt.conn_handle >> 8) & 0xFFu),
+            0x13u /* Remote User Terminated Connection */
+        };
+        (void)b->api->bt_hci_send(disc, 7u);
+    } else {
+        lab_ble_start_adv(b, b->adv_pairing);
+    }
+    return 0;
 }
 
 #endif /* S5_LAB_BLE_H */
