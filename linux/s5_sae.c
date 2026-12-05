@@ -299,7 +299,7 @@ static void s5_patch_wiphy_5g_vht(void *wiphy)
     *(u16 *)(band5 + 0x3au) = 0u;            /* tx_highest */
 }
 
-static void s5_patch_wiphy_5g_chans(void *wiphy, u16 target_freq)
+static void s5_patch_wiphy_5g_chans(void *wiphy, u16 target_freq, u32 chan_width)
 {
     u8 *band5, *chans;
     u32 n_ch, i, unlocked = 0u, ch36_before = 0xffffffffu;
@@ -327,10 +327,9 @@ static void s5_patch_wiphy_5g_chans(void *wiphy, u16 target_freq)
     }
 
     /* Configure MT6630 AP bandwidth & HT40 secondary-channel offset (SCO) accurately
-     * for the requested frequency:
-     *   - 2.4 GHz (freq in 2400..2500): bw=0 (20MHz), sco=0 (CHNL_EXT_SCN)
-     *   - 5 GHz HT40- (ch40=5200, ch48=5240, ch153=5765, ch161=5805): bw=2 (80MHz), sco=3 (SCB)
-     *   - 5 GHz HT40+ (ch36=5180, ch44=5220, ch149=5745, ch157=5785) or init default (0): bw=2, sco=1 (SCA) */
+     * for the requested frequency & Linux 3.18 nl80211_chan_width:
+     *   - 2.4 GHz or explicit 20 MHz (width 0=20_NOHT, 1=20): bw=0, sco=0 (CHNL_EXT_SCN)
+     *   - 5 GHz 40/80 MHz (or init default width=0xFFFFFFFF): bw=2 (80MHz) or 1 (40MHz) + SCA/SCB */
     prGlueInfo = *(void **)((u8 *)wiphy + 0x1e0u);
     prAdapter  = prGlueInfo ? *(void **)((u8 *)prGlueInfo + 0x6e4u) : NULL;
     if (prAdapter) {
@@ -345,12 +344,14 @@ static void s5_patch_wiphy_5g_chans(void *wiphy, u16 target_freq)
         u16 old_cc = *p_cc;
         u32 old_rt = *p_rtype;
         *p_en5g = 1u;       /* fgEnable5GBand = TRUE */
-        if (target_freq >= 2400u && target_freq < 2500u) {
-            *p_ap_bw  = 0u; /* 2.4 GHz HT20 */
+        if ((target_freq >= 2400u && target_freq < 2500u) ||
+            (target_freq >= 5000u && (chan_width == 0u || chan_width == 1u))) {
+            *p_ap_bw  = 0u; /* 20 MHz */
             *p_ap_sco = 0u; /* CHNL_EXT_SCN */
         } else {
-            if (*p_ap_bw < 2u) *p_ap_bw = 2u;
-            if (*p_p2p_bw < 2u) *p_p2p_bw = 2u;
+            u8 want_bw = (chan_width == 2u) ? 1u : 2u; /* 40MHz vs 80MHz */
+            *p_ap_bw = want_bw;
+            if (*p_p2p_bw < want_bw) *p_p2p_bw = want_bw;
             if (target_freq == 5200u || target_freq == 5240u ||
                 target_freq == 5765u || target_freq == 5805u) {
                 *p_ap_sco = 3u; /* CHNL_EXT_SCB (HT40-) */
@@ -363,8 +364,8 @@ static void s5_patch_wiphy_5g_chans(void *wiphy, u16 target_freq)
             *p_rtype = 0u;      /* Force lookup by u2CountryCode="US" */
             *p_dom   = 0u;      /* Force rlmDomainGetDomainInfo() reload */
         }
-        printk(KERN_INFO "[s5_sae] chcfg freq=%u ch36=0x%x->0 ap_bw=%u->%u en5g=%u->1 sco=%u->%u rtype=%u->0 cc=0x%04x\n",
-               (u32)target_freq, ch36_before, (u32)old_ap, (u32)*p_ap_bw,
+        printk(KERN_INFO "[s5_sae] chcfg freq=%u w=%u ch36=0x%x->0 ap_bw=%u->%u en5g=%u->1 sco=%u->%u rtype=%u->0 cc=0x%04x\n",
+               (u32)target_freq, chan_width, ch36_before, (u32)old_ap, (u32)*p_ap_bw,
                (u32)old_en5g, (u32)old_sco, (u32)*p_ap_sco, old_rt, (u32)old_cc);
     } else {
         printk(KERN_INFO "[s5_sae] 5GHz VHT80 ready: ch36_flags=0x%x->0 unlocked=%u (adapter=NULL)\n",
@@ -375,6 +376,7 @@ static void s5_patch_wiphy_5g_chans(void *wiphy, u16 target_freq)
 static int s5_wiphy_register_hook(void *wiphy)
 {
     int rc;
+    int pinned = (p_try_module_get && p_try_module_get(&__this_module)) ? 1 : 0;
     __sync_fetch_and_add(&g_active_hooks, 1);
     if (wiphy) {
         u32 *p_features = (u32 *)((u8 *)wiphy + 0x2cu);
@@ -386,9 +388,10 @@ static int s5_wiphy_register_hook(void *wiphy)
     rc = p_wiphy_register(wiphy);
     if (rc == 0 && wiphy) {
         /* Clear world-regdom NO_IR flags applied during wiphy_register() */
-        s5_patch_wiphy_5g_chans(wiphy, 0u);
+        s5_patch_wiphy_5g_chans(wiphy, 0u, 0xffffffffu);
     }
     __sync_fetch_and_sub(&g_active_hooks, 1);
+    if (pinned && p_module_put) p_module_put(&__this_module);
     return rc;
 }
 
@@ -436,13 +439,21 @@ int s5_handle_rx_sae_auth(void *prAdapter, void *prSwRfb, u8 *prAuthFrame)
         u16 u2Status = 0;
         u8 ok = p_p2pFuncValidateAuth(prAdapter, prBssInfo, prSwRfb, &prStaRec, &u2Status);
         if (ok && prStaRec && u2Status == 0) {
-            void *prHifRxHdr = *(void **)((u8 *)prSwRfb + 0x20u);
-            if (prHifRxHdr)
-                *((u8 *)prStaRec + 0x64u) = *((u8 *)prHifRxHdr + 9u); /* ucRCPI */
-            *(u32 *)((u8 *)prStaRec + 0x14u) = 7u; /* eAuthAssocState = AAA_STATE_SEND_AUTH2 */
-            p_cnmStaRecChangeState(prAdapter, prStaRec, 1u); /* STA_STATE_2 */
-            printk(KERN_INFO "[s5_sae] Prepared prStaRec=%p idx=%u -> STA_STATE_2\n",
-                   prStaRec, (u32)*((u8 *)prStaRec + 8u));
+            u8 cur_state = *((u8 *)prStaRec + 0x21u);
+            /* Never let an unauthenticated spoofed SAE Confirm downgrade an already-connected
+             * STA_STATE_3 (2) client back to STA_STATE_2 (DoS protection). */
+            if (cur_state >= 2u) {
+                printk(KERN_INFO "[s5_sae] Ignore SAE seq=2 downgrade for STA_STATE_3 prStaRec=%p\n",
+                       prStaRec);
+            } else {
+                void *prHifRxHdr = *(void **)((u8 *)prSwRfb + 0x20u);
+                if (prHifRxHdr)
+                    *((u8 *)prStaRec + 0x64u) = *((u8 *)prHifRxHdr + 9u); /* ucRCPI */
+                *(u32 *)((u8 *)prStaRec + 0x14u) = 7u; /* eAuthAssocState = AAA_STATE_SEND_AUTH2 */
+                p_cnmStaRecChangeState(prAdapter, prStaRec, 1u); /* STA_STATE_2 */
+                printk(KERN_INFO "[s5_sae] Prepared prStaRec=%p idx=%u -> STA_STATE_2\n",
+                       prStaRec, (u32)*((u8 *)prStaRec + 8u));
+            }
         } else {
             printk(KERN_ERR "[s5_sae] p2pFuncValidateAuth failed: ok=%u sta=%p st=%u\n",
                    (u32)ok, prStaRec, (u32)u2Status);
@@ -688,7 +699,7 @@ static s32 s5_proc_dma_write(void *file, const void *ubuf, u32 count, void *ppos
     (void)file;
     (void)ppos;
     if (!p_copy_from_user || !p_copy_to_user || !p_arm_ioremap || !p_arm_iounmap ||
-        !ubuf || count < 12u || (ulong)ubuf >= 0xbf000000UL)
+        !ubuf || count < 12u || (ulong)ubuf > 0xbf000000UL - 12UL)
         return -22; /* -EINVAL */
     if (p_copy_from_user(req, ubuf, 12u) != 0UL) return -14; /* -EFAULT */
     pa     = req[0];
@@ -730,17 +741,22 @@ static int s5_start_ap_hook(void *wiphy, void *dev, void *settings)
 {
     int rc = -22;
     u16 target_freq = 0u;
+    u32 chan_width  = 0xffffffffu;
+    int pinned = (p_try_module_get && p_try_module_get(&__this_module)) ? 1 : 0;
     __sync_fetch_and_add(&g_active_hooks, 1);
-    /* Linux 3.18 struct cfg80211_ap_settings starts with struct cfg80211_chan_def chandef
-     * whose first field (+0x00) is struct ieee80211_channel *chan (+0x04 = u16 center_freq). */
+    /* Linux 3.18 struct cfg80211_ap_settings starts with struct cfg80211_chan_def chandef:
+     *   +0x00: struct ieee80211_channel *chan (+0x04 = u16 center_freq)
+     *   +0x04: enum nl80211_chan_width width (0=20_NOHT, 1=20, 2=40, 3=80) */
     if (settings) {
         u8 *chan = *(u8 **)settings;
         if (chan) target_freq = *(u16 *)(chan + 0x04u);
+        chan_width = *(u32 *)((u8 *)settings + 4u);
     }
-    s5_patch_wiphy_5g_chans(wiphy, target_freq);
+    s5_patch_wiphy_5g_chans(wiphy, target_freq, chan_width);
     if (p_orig_start_ap)
         rc = p_orig_start_ap(wiphy, dev, settings);
     __sync_fetch_and_sub(&g_active_hooks, 1);
+    if (pinned && p_module_put) p_module_put(&__this_module);
     return rc;
 }
 
@@ -892,7 +908,7 @@ int init_module(void)
                     *p_feat |= 0x20u;
                     printk(KERN_INFO "[s5_sae] live-patched existing wiphy=%p features=0x%08x\n",
                            wiphy, *p_feat);
-                    s5_patch_wiphy_5g_chans(wiphy, 0u);
+                    s5_patch_wiphy_5g_chans(wiphy, 0u, 0xffffffffu);
                 }
             }
         }
@@ -991,7 +1007,7 @@ void cleanup_module(void)
     /* Drain any in-flight hook/stub calls on other CPUs before kernel frees module .text */
     if (p_msleep) {
         p_msleep(40u);
-        for (wait = 0u; wait < 25u && __sync_fetch_and_add(&g_active_hooks, 0) > 0; ++wait)
+        for (wait = 0u; wait < 100u && __sync_fetch_and_add(&g_active_hooks, 0) > 0; ++wait)
             p_msleep(20u);
     }
     if (g_wlan_mod && p_module_put) {

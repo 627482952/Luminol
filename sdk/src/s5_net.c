@@ -53,7 +53,8 @@ typedef struct {
     uint8_t       enable_retry_count;
     uint8_t       last_linux_ready;
     uint8_t       fast_shutdown;
-    uint8_t       pad0[3];
+    uint8_t       bt_refcnt;
+    uint8_t       pad0[2];
     volatile uint32_t poll_busy;
     volatile uint32_t tx_lock;
     uint64_t      zc_rx_retained_mask;
@@ -339,9 +340,25 @@ int s5_net_set_enabled(int enable) {
     S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
 
     if (want) {
+#ifndef S5_HOST_TEST
+        /* Never zero active SHM while CPU3 is still tearing down a previous session */
+        net_dmb();
+        if (hdr->magic == S5_NET_SHM_MAGIC && hdr->linux_ready != 0u) {
+            for (uint32_t w = 0u; w < 100u && hdr->linux_ready != 0u; ++w) {
+                (void)s5_fw_rtos_dly_tsk(20u);
+                net_dmb();
+            }
+            if (hdr->linux_ready != 0u) {
+                if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
+                s5_log_str("[net] enable busy: CPU3 still tearing down\n");
+                return S5_NET_ERR_BUSY;
+            }
+        }
+#endif
         for (uint32_t i = 0u; i < S5_NET_MAX_LISTENERS; ++i) s_net.listeners[i].used = 0u;
         for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i)     s_net.conns[i].used = 0u;
         for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i)       s_net.udps[i].used = 0u;
+        s_net.bt_refcnt = 0u;
 
 #ifndef S5_HOST_TEST
         /* Defensive D-Cache clean+invalidate on the cached low-VA alias (0x07A00000)
@@ -396,6 +413,7 @@ int s5_net_set_enabled(int enable) {
         }
         s_net.zc_rx_retained_mask = 0u;
         s_net.last_linux_ready = 0u;
+        s_net.bt_refcnt = 0u;
         uint8_t *bp = (uint8_t *)&s_net.bt_status;
         for (uint32_t i = 0u; i < sizeof(s_net.bt_status); ++i) bp[i] = 0u;
         uint32_t was_linux_ready = hdr->linux_ready;
@@ -422,7 +440,7 @@ int s5_net_set_enabled(int enable) {
         if (hdr->linux_ready == 0u) {
             net_mt6630_hw_power_off();
         } else {
-            s_net.mt6630_hw_on = 0u;
+            /* Keep mt6630_hw_on intact so a subsequent re-enable knows rail is still powered */
             s5_log_str("[net] skip MT6630 power-off (CPU3 busy)\n");
         }
 #else
@@ -702,6 +720,8 @@ int s5_net_send_phys(int32_t handle, const S5NetSendPhysDesc *desc) {
      * Hard-reject 0x70000000..0x7FFFFFFF (on-chip SRAM / GIC / MMIO). */
     uint32_t raw_addr = desc->phys_addr;
     if (raw_addr >= 0x70000000u && raw_addr < 0x80000000u) return S5_NET_ERR_INVAL;
+    if (raw_addr < 0x70000000u && (raw_addr + desc->len < raw_addr || raw_addr + desc->len > 0x70000000u))
+        return S5_NET_ERR_INVAL;
     uint32_t bus_pa   = (raw_addr < 0x70000000u) ? (raw_addr | 0x80000000u) : raw_addr;
     if (!net_phys_range_allowed(bus_pa, desc->len)) return S5_NET_ERR_INVAL;
 
@@ -744,16 +764,23 @@ void *s5_net_zc_tx_alloc(int32_t *out_slot) {
     volatile uint8_t *shm = net_shm_base();
     if (!shm) return 0;
     S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
+    while (__sync_lock_test_and_set(&s_net.tx_lock, 1u) != 0u) {
+#ifndef S5_HOST_TEST
+        __asm__ volatile("yield" ::: "memory");
+#endif
+    }
     net_dmb();
     for (uint32_t n = 0u; n < S5_NET_ZC_TX_SLOTS; ++n) {
         uint32_t s = ((uint32_t)s_net.zc_tx_cursor + n) & (S5_NET_ZC_TX_SLOTS - 1u);
         if (hdr->zc_tx_owner[s] == S5_NET_ZC_FREE) {
             hdr->zc_tx_owner[s] = S5_NET_ZC_PRODUCER;
             s_net.zc_tx_cursor = (uint8_t)((s + 1u) & (S5_NET_ZC_TX_SLOTS - 1u));
+            __sync_lock_release(&s_net.tx_lock);
             if (out_slot) *out_slot = (int32_t)s;
             return (void *)net_zc_tx_ptr(s);
         }
     }
+    __sync_lock_release(&s_net.tx_lock);
     return 0;
 }
 
@@ -801,7 +828,13 @@ static int net_zc_tx_submit(int32_t slot_id, uint8_t proto, int32_t handle,
         net_dmb();
         return rc;
     }
+    while (__sync_lock_test_and_set(&s_net.tx_lock, 1u) != 0u) {
+#ifndef S5_HOST_TEST
+        __asm__ volatile("yield" ::: "memory");
+#endif
+    }
     hdr->zc_tx_pkts++;
+    __sync_lock_release(&s_net.tx_lock);
     return (int)len;
 }
 
@@ -866,22 +899,46 @@ static void bt_dispatch_event(uint32_t ev_type, const void *data, uint32_t len) 
 
 int s5_bt_set_enabled(int enable, uint32_t flags) {
     if (!s_net.enabled) return S5_NET_ERR_DISABLED;
-    if (enable && (flags & S5_BT_FLAG_FORCE_WMT) != 0u)
-        net_mt6630_hw_power_on();
-    S5BtCtrlReq req;
-    req.enable   = enable ? 1u : 0u;
-    req.flags    = (uint8_t)(flags & 0xFFu);
-    req.reserved = 0u;
-    int rc = net_tx_push(S5_NET_MSG_BT_CTRL, 0, &req, (uint16_t)sizeof(req));
-    if (rc == S5_NET_OK) {
-        s_net.bt_status.enabled = req.enable;
-        if (!req.enable) {
+    if (enable) {
+#ifndef S5_HOST_TEST
+        if (!s_net.mt6630_hw_on && *(const volatile uint32_t *)(uintptr_t)S5_VA_NETMW_PWR_REFMASK != 0u)
+            return S5_NET_ERR_BUSY;
+#endif
+        if (s_net.bt_refcnt > 0u) {
+            if (s_net.bt_refcnt < 255u) s_net.bt_refcnt++;
+            return S5_NET_OK;
+        }
+        if ((flags & S5_BT_FLAG_FORCE_WMT) != 0u)
+            net_mt6630_hw_power_on();
+        S5BtCtrlReq req;
+        req.enable   = 1u;
+        req.flags    = (uint8_t)(flags & 0xFFu);
+        req.reserved = 0u;
+        int rc = net_tx_push(S5_NET_MSG_BT_CTRL, 0, &req, (uint16_t)sizeof(req));
+        if (rc == S5_NET_OK) {
+            s_net.bt_refcnt = 1u;
+            s_net.bt_status.enabled = 1u;
+        }
+        return rc;
+    } else {
+        if (s_net.bt_refcnt > 1u) {
+            s_net.bt_refcnt--;
+            return S5_NET_OK;
+        }
+        s_net.bt_refcnt = 0u;
+        S5BtCtrlReq req;
+        req.enable   = 0u;
+        req.flags    = (uint8_t)(flags & 0xFFu);
+        req.reserved = 0u;
+        int rc = net_tx_push(S5_NET_MSG_BT_CTRL, 0, &req, (uint16_t)sizeof(req));
+        if (rc == S5_NET_OK) {
+            s_net.bt_status.enabled     = 0u;
             s_net.bt_status.ready       = 0u;
             s_net.bt_status.scanning    = 0u;
             s_net.bt_status.advertising = 0u;
         }
+        return rc;
     }
-    return rc;
 }
 
 int s5_bt_get_status(S5BtStatus *out) {
@@ -1100,11 +1157,14 @@ int s5_net_poll(void) {
                 uint8_t *d = (uint8_t *)&rc;
                 for (uint32_t i = 0u; i < 4u; ++i) d[i] = s[i];
             }
-            if (rc != 0 && lid >= 0 && (uint32_t)lid < S5_NET_MAX_LISTENERS) {
+            if (rc != 0 && lid >= 0 && (uint32_t)lid < S5_NET_MAX_LISTENERS && s_net.listeners[lid].used) {
+                s5_net_event_cb cb = s_net.listeners[lid].on_event;
+                void *ctx = s_net.listeners[lid].ctx;
                 s_net.listeners[lid].used = 0u;
                 s_net.listeners[lid].on_accept = 0;
                 s_net.listeners[lid].on_event = 0;
                 s_net.listeners[lid].ctx = 0;
+                if (cb) cb(ctx, lid, S5_NET_EV_CLOSED, 0, 0u);
             }
         } else if (fh.type == S5_NET_MSG_ACCEPT_EV && fh.len >= sizeof(S5NetAcceptEv)) {
             S5NetAcceptEv ev;
@@ -1117,6 +1177,13 @@ int s5_net_poll(void) {
             if (cid >= 0 && (uint32_t)cid < S5_NET_INBOUND_MAX &&
                 lid >= 0 && (uint32_t)lid < S5_NET_MAX_LISTENERS &&
                 s_net.listeners[lid].used) {
+                /* If a prior conn on this inbound slot hadn't received CLOSED yet, close it cleanly first */
+                if (s_net.conns[cid].used && s_net.conns[cid].on_event) {
+                    s5_net_event_cb prev_cb = s_net.conns[cid].on_event;
+                    void *prev_ctx = s_net.conns[cid].ctx;
+                    s_net.conns[cid].used = 0u;
+                    prev_cb(prev_ctx, cid, S5_NET_EV_CLOSED, 0, 0u);
+                }
                 s_net.conns[cid].used     = 1u;
                 s_net.conns[cid].on_event = s_net.listeners[lid].on_event;
                 s_net.conns[cid].ctx      = s_net.listeners[lid].ctx;
@@ -1229,7 +1296,7 @@ int s5_net_poll(void) {
                 uint8_t *buf = net_zc_rx_ptr(desc.slot_id);
 #ifndef S5_HOST_TEST
                 if (desc.len > 0u)
-                    s5_dcache_clean_inv((uint32_t)(uintptr_t)buf, desc.len);
+                    s5_dcache_inval((uint32_t)(uintptr_t)buf, desc.len);
 #endif
                 s_net.zc_rx_retained_mask &= ~(1ULL << desc.slot_id);
                 if (desc.proto == S5_NET_ZC_PROTO_TCP) {

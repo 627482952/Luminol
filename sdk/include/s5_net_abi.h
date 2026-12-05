@@ -138,6 +138,9 @@ typedef struct {
     volatile uint8_t  ap_channel;  /* Actual active channel (e.g. 6, 36, 149) */
     volatile uint8_t  ap_bw_mhz;   /* 20 / 40 / 80 */
     volatile uint8_t  ap_sec;      /* 0 = open, 1 = WPA2-PSK, 2 = WPA2/WPA3-Trans, 3 = WPA3-SAE */
+    volatile uint8_t  ap_state;    /* 0 = idle/off, 1 = starting, 2 = ready, 3 = failed */
+    volatile int8_t   ap_err;      /* Last AP startup errno (negative, 0 = ok) */
+    uint8_t           ap_pad[2];
 } S5NetShmHdr;
 
 /* Ring frame header (8 bytes; followed by `len` payload bytes, padded to 4B boundary) */

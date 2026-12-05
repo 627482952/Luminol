@@ -22,7 +22,7 @@ case "$1" in
       pid=$(cat "$PIDFILE" 2>/dev/null)
       kill -TERM "$pid" 2>/dev/null || true
       i=0
-      while [ "$i" -lt 15 ] && kill -0 "$pid" 2>/dev/null; do
+      while [ "$i" -lt 80 ] && kill -0 "$pid" 2>/dev/null; do
         usleep 50000 2>/dev/null || sleep 1
         i=$((i + 1))
       done

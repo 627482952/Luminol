@@ -154,8 +154,13 @@ static void wifi_kill_pidfile(const char *pid_path) {
             if (sys_kill(pid, 0) != 0) break;
             sys_sleep_ms(30u);
         }
-        if (sys_kill(pid, 0) == 0)
+        if (sys_kill(pid, 0) == 0) {
             (void)sys_kill(pid, SIGKILL);
+            for (int i = 0; i < 5; ++i) {
+                if (sys_kill(pid, 0) != 0) break;
+                sys_sleep_ms(20u);
+            }
+        }
     }
     (void)sys_unlink(pid_path);
 }
@@ -169,7 +174,7 @@ static int wifi_pidfile_alive(const char *pid_path) {
 static int wifi_ensure_sae_module(void) {
     if (bt_file_exists(S5_WIFI_SAE_SYSFS)) return 1;
     char *av_ins[3] = { "/sbin/insmod", S5_WIFI_SAE_KO_PATH, 0 };
-    bt_run_helper("/sbin/insmod", av_ins);
+    bt_run_helper("/sbin/insmod", av_ins, 1);
     sys_sleep_ms(50u);
     return bt_file_exists(S5_WIFI_SAE_SYSFS);
 }
@@ -177,7 +182,7 @@ static int wifi_ensure_sae_module(void) {
 static void wifi_unload_sae_module(void) {
     if (!bt_file_exists(S5_WIFI_SAE_SYSFS)) return;
     char *av_rm[3] = { "/sbin/rmmod", "s5_sae", 0 };
-    bt_run_helper("/sbin/rmmod", av_rm);
+    bt_run_helper("/sbin/rmmod", av_rm, 0);
 }
 
 /* Full stock-symmetric MT6630 teardown on session exit (ICC_DISABLE):
@@ -187,21 +192,21 @@ static void wifi_unload_sae_module(void) {
 static void wifi_wmt_full_teardown(void) {
     if (s_bt_mod_owned) {
         char *av_rmbt[4] = { "/sbin/modprobe", "-r", "mtk_stp_bt", 0 };
-        bt_run_helper("/sbin/modprobe", av_rmbt);
+        bt_run_helper("/sbin/modprobe", av_rmbt, 0);
         s_bt_mod_owned = 0u;
     }
     if (s_wmt_owned) {
         char *av_wdown[4] = { "/sbin/ifconfig", "wlan0", "down", 0 };
-        bt_run_helper("/sbin/ifconfig", av_wdown);
+        bt_run_helper("/sbin/ifconfig", av_wdown, 0);
         wifi_write_wmt("0", 1u);
         sys_sleep_ms(150u);
         char *av_stop[2] = { "/etc/init.d/netdevstop", 0 };
-        bt_run_helper("/etc/init.d/netdevstop", av_stop);
+        bt_run_helper("/etc/init.d/netdevstop", av_stop, 0);
         s_wmt_owned = 0u;
     }
     if (s_rfs2_mounted) {
         char *av_umnt[3] = { "/bin/umount", "/mnt/rfs2", 0 };
-        bt_run_helper("/bin/umount", av_umnt);
+        bt_run_helper("/bin/umount", av_umnt, 0);
         s_rfs2_mounted = 0u;
     }
 }
@@ -299,7 +304,7 @@ static int wifi_try_start_hostapd_bin(const char *bin, const char *conf, uint32_
         "-P", S5_WIFI_HOSTAPD_PID,
         S5_WIFI_HOSTAPD_CONF, 0
     };
-    bt_run_helper(bin, av);
+    bt_run_helper(bin, av, 1);
     for (uint32_t w = 0u; w < 1500u; w += 100u) {
         if (s5netd_should_stop()) break;
         sys_sleep_ms(100u);
@@ -311,21 +316,25 @@ static int wifi_try_start_hostapd_bin(const char *bin, const char *conf, uint32_
         }
     }
     wifi_kill_pidfile(S5_WIFI_HOSTAPD_PID);
+    (void)sys_unlink(S5_WIFI_HOSTAPD_CONF);
     return 0;
 }
 
-static uint8_t s_ap_act_band = 0u;
-static uint8_t s_ap_act_chan = 0u;
-static uint8_t s_ap_act_bw   = 0u;
-static uint8_t s_ap_act_sec  = 0u;
+static uint8_t s_ap_act_band  = 0u;
+static uint8_t s_ap_act_chan  = 0u;
+static uint8_t s_ap_act_bw    = 0u;
+static uint8_t s_ap_act_sec   = 0u;
+static uint8_t s_ap_act_state = 0u;
+static int8_t  s_ap_act_err   = 0;
 
 static void wifi_ctrl_teardown(void) {
     s_ap_act_band = 0u; s_ap_act_chan = 0u; s_ap_act_bw = 0u; s_ap_act_sec = 0u;
+    s_ap_act_state = 0u; s_ap_act_err = 0;
     if (!s_wifi_ap_owned) return;
     wifi_kill_pidfile(S5_WIFI_DHCPD_PID);
     wifi_kill_pidfile(S5_WIFI_HOSTAPD_PID);
     char *av_down[4] = { "/sbin/ifconfig", "ap0", "down", 0 };
-    bt_run_helper("/sbin/ifconfig", av_down);
+    bt_run_helper("/sbin/ifconfig", av_down, 0);
     /* Do NOT write "0" to /dev/wmtWifi here: powering off MT6630 mid-session
      * breaks subsequent ap0 restarts/band switches and drops active BLE! */
     (void)sys_unlink(S5_WIFI_HOSTAPD_CONF);
@@ -334,9 +343,12 @@ static void wifi_ctrl_teardown(void) {
     s_wifi_ap_owned = 0u;
 }
 
-static void wifi_ctrl_start_ap(const S5NetWifiCtrlReq *req) {
+static void wifi_ctrl_start_ap(S5NetShmHdr *hdr, const S5NetWifiCtrlReq *req) {
     wifi_ctrl_teardown();
     if (s5netd_should_stop()) return;
+
+    s_ap_act_state = 1u; s_ap_act_err = 0;
+    if (hdr) { hdr->ap_state = 1u; hdr->ap_err = 0; dmb_sy(); }
 
     const char *ssid = req->ssid;
     char def_ssid[16];
@@ -344,10 +356,10 @@ static void wifi_ctrl_start_ap(const S5NetWifiCtrlReq *req) {
         k_strncpy(def_ssid, "LUMINOL-S5", sizeof(def_ssid));
         ssid = def_ssid;
     }
-    if (!wifi_valid_ascii(ssid, 1u, 31u)) return;
+    if (!wifi_valid_ascii(ssid, 1u, 31u)) { s_ap_act_state = 3u; s_ap_act_err = -22; return; }
 
     int has_psk = (req->psk[0] != '\0');
-    if (has_psk && !wifi_valid_ascii(req->psk, 8u, 63u)) return;
+    if (has_psk && !wifi_valid_ascii(req->psk, 8u, 63u)) { s_ap_act_state = 3u; s_ap_act_err = -22; return; }
 
     uint8_t ch = req->channel;
     int want_5g = (ch >= 36u);
@@ -371,31 +383,35 @@ static void wifi_ctrl_start_ap(const S5NetWifiCtrlReq *req) {
     if (s5netd_should_stop()) return;
 
     /* 2. Ensure ap0 exists FIRST (reuse existing ap0 on fast band switch / toggle!) */
-    if (!wifi_wait_iface("ap0", 100u)) {
+    int ap0_ok = wifi_wait_iface("ap0", 100u);
+    if (!ap0_ok) {
         wifi_write_wmt("1", 1u);
         if (!wifi_wait_iface("wlan0", 2500u) && !s5netd_should_stop()) {
             char *av_wmt[4] = { "/usr/pvc/bin/wmt_tool", "/dev/stpwmt", "1", 0 };
-            bt_run_helper("/usr/pvc/bin/wmt_tool", av_wmt);
+            bt_run_helper("/usr/pvc/bin/wmt_tool", av_wmt, 1);
             sys_sleep_ms(200u);
             wifi_write_wmt("1", 1u);
             (void)wifi_wait_iface("wlan0", 2500u);
         }
         if (s5netd_should_stop()) return;
         wifi_write_wmt("AP", 2u);
-        if (!wifi_wait_iface("ap0", 2500u) && !s5netd_should_stop()) {
+        ap0_ok = wifi_wait_iface("ap0", 2500u);
+        if (!ap0_ok && !s5netd_should_stop()) {
             char *av_wup[4] = { "/sbin/ifconfig", "wlan0", "up", 0 };
-            bt_run_helper("/sbin/ifconfig", av_wup);
+            bt_run_helper("/sbin/ifconfig", av_wup, 1);
             sys_sleep_ms(200u);
             wifi_write_wmt("AP", 2u);
-            (void)wifi_wait_iface("ap0", 2500u);
+            ap0_ok = wifi_wait_iface("ap0", 2500u);
         }
     }
     if (s5netd_should_stop()) return;
+    if (!ap0_ok) {
+        /* Abort immediately instead of burning 6-7s on 4 hostapd retries for a missing interface */
+        s_ap_act_state = 3u; s_ap_act_err = -ENODEV;
+        return;
+    }
 
-    /* 2.5 Always load companion s5_sae.ko when present (decoupled from WPA3-SAE!) so BOTH
-     *     5 GHz VHT80 channel unlock AND /proc/s5_dma cached DMA work under WPA2-PSK too!
-     *     Use hostapd_sae ONLY for WPA3-SAE and stock /usr/pvc/bin/hostapd for WPA2-PSK
-     *     (stock hostapd v2.5-devel natively supports 5 GHz VHT80 + clean WPA2-PSK M1..M4). */
+    /* 2.5 Always load companion s5_sae.ko when present (decoupled from WPA3-SAE!) */
     int sae_ko_ready = bt_file_exists(S5_WIFI_SAE_KO_PATH) ? wifi_ensure_sae_module() : 0;
     int has_hapd_sae = bt_file_exists(S5_WIFI_HOSTAPD_SAE_BIN);
     int use_sae      = has_psk && !(req->flags & S5_NET_WIFI_F_WPA2_ONLY) && sae_ko_ready && has_hapd_sae;
@@ -407,6 +423,9 @@ static void wifi_ctrl_start_ap(const S5NetWifiCtrlReq *req) {
     uint32_t pos = 0u;
     int started = 0;
     uint8_t act_band = 0u, act_ch = 0u, act_bw = 0u, act_sec = 0u;
+
+    /* Mark ownership BEFORE spawning hostapd so any mid-startup abort cleans up pids & conf! */
+    s_wifi_ap_owned = 1u;
 
     if (want_5g && sae_ko_ready) {
         uint8_t c5 = wifi_sanitize_5g_ch(ch);
@@ -440,7 +459,11 @@ static void wifi_ctrl_start_ap(const S5NetWifiCtrlReq *req) {
         started = wifi_try_start_hostapd_bin("/usr/pvc/bin/hostapd", conf, pos);
         if (started) { act_band = 2u; act_ch = c2; act_bw = 20u; act_sec = has_psk ? 1u : 0u; }
     }
-    if (!started || s5netd_should_stop()) return;
+    if (!started || s5netd_should_stop()) {
+        wifi_ctrl_teardown();
+        s_ap_act_state = 3u; s_ap_act_err = -5;
+        return;
+    }
     s_ap_act_band = act_band;
     s_ap_act_chan = act_ch;
     s_ap_act_bw   = act_bw;
@@ -451,9 +474,9 @@ static void wifi_ctrl_start_ap(const S5NetWifiCtrlReq *req) {
     uint32_t ipos = 0u;
     wifi_append_ipv4(ip_str, &ipos, sizeof(ip_str), ip_be, ip_last);
     char *av_ifc[6] = { "/sbin/ifconfig", "ap0", ip_str, "netmask", "255.255.255.0", 0 };
-    bt_run_helper("/sbin/ifconfig", av_ifc);
+    bt_run_helper("/sbin/ifconfig", av_ifc, 1);
     char *av_up[4] = { "/sbin/ifconfig", "ap0", "up", 0 };
-    bt_run_helper("/sbin/ifconfig", av_up);
+    bt_run_helper("/sbin/ifconfig", av_up, 1);
 
     /* 5. Write /tmp/s5_dhcpd.conf + empty leases & start /usr/sbin/dhcpd */
     uint8_t dhcp_lo = (ip_last == 1u) ? 2u : ((ip_last < 20u || ip_last > 50u) ? 20u : 60u);
@@ -484,8 +507,12 @@ static void wifi_ctrl_start_ap(const S5NetWifiCtrlReq *req) {
         "-pf", S5_WIFI_DHCPD_PID,
         "ap0", 0
     };
-    bt_run_helper("/usr/sbin/dhcpd", av_dhcp);
-    s_wifi_ap_owned = 1u;
+    bt_run_helper("/usr/sbin/dhcpd", av_dhcp, 1);
+    if (s5netd_should_stop()) {
+        wifi_ctrl_teardown();
+        return;
+    }
+    s_ap_act_state = 2u; s_ap_act_err = 0;
 }
 
 static void wifi_ctrl_handle(volatile uint8_t *shm, const S5NetWifiCtrlReq *req) {
@@ -493,13 +520,15 @@ static void wifi_ctrl_handle(volatile uint8_t *shm, const S5NetWifiCtrlReq *req)
     if (req->mode == S5_NET_WIFI_MODE_STOP) {
         wifi_ctrl_teardown();
     } else if (req->mode == S5_NET_WIFI_MODE_AP) {
-        wifi_ctrl_start_ap(req);
+        wifi_ctrl_start_ap(hdr, req);
     }
     if (hdr) {
         hdr->ap_band    = s_ap_act_band;
         hdr->ap_channel = s_ap_act_chan;
         hdr->ap_bw_mhz  = s_ap_act_bw;
         hdr->ap_sec     = s_ap_act_sec;
+        hdr->ap_state   = s_ap_act_state;
+        hdr->ap_err     = s_ap_act_err;
         dmb_sy();
     }
     probe_wifi_status(shm, 1);

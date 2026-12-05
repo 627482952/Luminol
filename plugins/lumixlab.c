@@ -1691,10 +1691,18 @@ static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
                     lab_append_str(buf, &p, cap, "就绪");
                 }
             } else {
-                lab_append_str(buf, &p, cap, p ? " | AP启动中" : "AP启动中...");
+                const volatile S5NetShmHdr *shm = (const volatile S5NetShmHdr *)(uintptr_t)S5_NET_SHM_PHYS_ADDR;
+                uint8_t ast = (shm->magic == S5_NET_SHM_MAGIC) ? shm->ap_state : 0u;
+                lab_append_str(buf, &p, cap, (ast == 3u)
+                    ? (p ? " | AP启动失败" : "AP启动失败")
+                    : (p ? " | AP启动中" : "AP启动中..."));
             }
         } else {
-            lab_append_str(buf, &p, cap, p ? " | AP启动中" : "AP启动中...");
+            const volatile S5NetShmHdr *shm = (const volatile S5NetShmHdr *)(uintptr_t)S5_NET_SHM_PHYS_ADDR;
+            uint8_t ast = (shm->magic == S5_NET_SHM_MAGIC) ? shm->ap_state : 0u;
+            lab_append_str(buf, &p, cap, (ast == 3u)
+                ? (p ? " | AP启动失败" : "AP启动失败")
+                : (p ? " | AP启动中" : "AP启动中..."));
         }
         /* Show compact BLE state alongside AP so BLE connection / busy errors are never hidden */
         if (s_ble.bt_active) {
