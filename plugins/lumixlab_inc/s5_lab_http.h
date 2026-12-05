@@ -908,7 +908,7 @@ static void lht_dispatch_req(LabHttpServer *h, uint32_t idx,
         return;
     }
     if (lht_streq(path, plen, "/lut/send-prepare")) {
-        uint32_t lut_id = 1u, fsize = 0u;
+        uint32_t lut_id = 0u, fsize = 0u;
         char fname[LAB_LUT_NAME_CAP];
         fname[0] = '\0';
         (void)lht_json_get_u32(jb, blen, "LutId", &lut_id);
@@ -916,8 +916,8 @@ static void lht_dispatch_req(LabHttpServer *h, uint32_t idx,
         (void)lht_json_get_str(jb, blen, "filename", fname, sizeof(fname));
         uint32_t flen = lht_strlen(fname);
         lht_strip_lut_ext(fname, &flen);
-        uint32_t slot0 = (lut_id > 0u) ? (lut_id - 1u) : 0u;
-        if (lab_lut_start_upload(h->lut, slot0, (const uint8_t *)fname, flen) != 0) {
+        if (lut_id < 1u || lut_id > LAB_LUT_MAX_SLOTS ||
+            lab_lut_start_upload(h->lut, lut_id - 1u, (const uint8_t *)fname, flen) != 0) {
             lht_send_small_json(h, idx,
                 "{\"Header\":{\"ResponseCode\":200,\"Messages\":\"\"},\"Data\":{\"Result\":1,\"bufsize\":0,\"errorinfo\":\"slot\"}}");
             return;

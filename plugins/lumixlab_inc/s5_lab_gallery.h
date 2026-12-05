@@ -19,6 +19,7 @@
 #include "common/s5_common.h"
 
 #define LAB_GAL_HEAP_CAP       4096u /* 4,096 items (~180 KiB in 16 MiB DRAM heap) */
+#define LAB_GAL_SD2_ID_BASE    100000u /* Globally unique SD2 ImageId namespace (100001+) */
 #define LAB_GAL_FALLBACK_CAP   64u   /* Tiny static fallback if heap_alloc unavailable */
 #define LAB_GAL_MAX_DIRS       64u
 #define LAB_GAL_ENTRY_601      601u  /* p205s6/C2218v.java:68-95 */
@@ -230,7 +231,7 @@ static int lab_gal_file_cb(const S5DirEntry *e, void *ctx) {
     if (g->item_count >= g->item_cap) return 0;
 
     LabGalItem *it = &g->items[g->item_count++];
-    it->obj_id        = g->item_count;
+    it->obj_id        = ((g->cur_slot == 1u) ? LAB_GAL_SD2_ID_BASE : 0u) + g->item_count;
     it->slot_idx      = g->cur_slot;
     it->dir_idx       = cur_didx;
     it->has_jpg       = (uint8_t)is_still;
@@ -274,8 +275,9 @@ static int lab_gal_item_cmp(const LabGalItem *a, const LabGalItem *b) {
 
 /* In-place Shell sort by real timestamp ascending (zero recursion, <2 ms for 4096 items) */
 static void lab_gal_sort_chronological(LabGalState *g) {
+    uint32_t id_base = (g && g->cur_slot == 1u) ? LAB_GAL_SD2_ID_BASE : 0u;
     if (!g || !g->items || g->item_count < 2u) {
-        if (g && g->items && g->item_count == 1u) g->items[0].obj_id = 1u;
+        if (g && g->items && g->item_count == 1u) g->items[0].obj_id = id_base + 1u;
         return;
     }
     static const uint16_t k_gaps[8] = { 701u, 301u, 132u, 57u, 23u, 10u, 4u, 1u };
@@ -294,7 +296,7 @@ static void lab_gal_sort_chronological(LabGalState *g) {
         }
     }
     for (uint32_t i = 0u; i < n; ++i)
-        g->items[i].obj_id = i + 1u;
+        g->items[i].obj_id = id_base + i + 1u;
 }
 
 static void lab_gal_scan(LabGalState *g, int force) {
@@ -341,9 +343,19 @@ static void lab_gal_scan(LabGalState *g, int force) {
     lab_gal_sort_chronological(g);
 }
 
-static const LabGalItem *lab_gal_find(const LabGalState *g, uint32_t obj_id) {
-    if (!g || !g->items || obj_id == 0u || obj_id > g->item_count) return 0;
-    return &g->items[obj_id - 1u];
+/* Globally unique cross-SD1/SD2 lookup: LUMIX Lab official app allows multi-selecting
+ * items across SD1 & SD2 and calls /media/image without switching /media/gallery/current-sd
+ * back, so SD2 uses obj_id = 100001+ and lab_gal_find() auto-switches slots transparently! */
+static const LabGalItem *lab_gal_find(LabGalState *g, uint32_t obj_id) {
+    if (!g || obj_id == 0u) return 0;
+    uint8_t want_slot = (obj_id > LAB_GAL_SD2_ID_BASE) ? 1u : 0u;
+    uint32_t local_id = (want_slot == 1u) ? (obj_id - LAB_GAL_SD2_ID_BASE) : obj_id;
+    if (g->cur_slot != want_slot || g->scanned_slot != want_slot || !g->items) {
+        g->cur_slot = want_slot;
+        lab_gal_scan(g, 0);
+    }
+    if (!g->items || local_id == 0u || local_id > g->item_count) return 0;
+    return &g->items[local_id - 1u];
 }
 
 /* Decode LUMIX Lab A6/r.java:q0 date filter (2x big-endian ASCII u32: "YYYY" + "MMDD") */
@@ -459,10 +471,11 @@ static uint32_t lab_gal_probe_vid_dur(const LabGalState *g, const LabGalItem *it
         }
     }
     /* Cache duration on the mutable LabGalItem inside g->items[] */
-    if (g->items && it->obj_id >= 1u && it->obj_id <= g->item_count &&
-        &g->items[it->obj_id - 1u] == it) {
-        g->items[it->obj_id - 1u].vid_dur_s     = (result > 65535u) ? 65535u : (uint16_t)result;
-        g->items[it->obj_id - 1u].vid_dur_valid = 1u;
+    uint32_t local_id = (it->obj_id > LAB_GAL_SD2_ID_BASE) ? (it->obj_id - LAB_GAL_SD2_ID_BASE) : it->obj_id;
+    if (g->items && local_id >= 1u && local_id <= g->item_count &&
+        &g->items[local_id - 1u] == it) {
+        g->items[local_id - 1u].vid_dur_s     = (result > 65535u) ? 65535u : (uint16_t)result;
+        g->items[local_id - 1u].vid_dur_valid = 1u;
     }
     return result;
 }
