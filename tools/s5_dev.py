@@ -162,43 +162,23 @@ class S5PtpClient:
         self.ep_out = None
         self.ep_in = None
         self._detached_kernel = False
+        self._rx_extra = b""
 
         self._open(pid)
 
-    def _open(self, pid: int | None) -> None:
-        usb_core = self._usb_core
+    def _find_ptp_endpoints(self, dev) -> tuple | None:
         usb_util = self._usb_util
-
-        devs = []
-        if pid is not None:
-            d = usb_core.find(idVendor=PANASONIC_VID, idProduct=pid)
-            if d is not None:
-                devs.append(d)
-        else:
-            d = usb_core.find(idVendor=PANASONIC_VID, idProduct=S5_PTP_PID_DEFAULT)
-            if d is not None:
-                devs.append(d)
-            else:
-                for cand in usb_core.find(find_all=True, idVendor=PANASONIC_VID):
-                    devs.append(cand)
-
-        if not devs:
-            raise SystemExit(
-                "No Panasonic DC-S5 USB PTP device found (expected VID:PID 04DA:2382).\n"
-                "Make sure camera USB Mode is set to 'PC (Tether)' and USB-C cable is connected.\n"
-                "Tip: On Linux, stop gvfs-gphoto2 if it auto-claims the camera, or run with udev permissions."
-            )
-
-        self.dev = devs[0]
         try:
-            cfg = self.dev.get_active_configuration()
+            cfg = dev.get_active_configuration()
         except Exception:
-            self.dev.set_configuration()
-            cfg = self.dev.get_active_configuration()
+            dev.set_configuration()
+            cfg = dev.get_active_configuration()
 
-        # Find Still Image / PTP interface (class 6) or first interface with Bulk IN + Bulk OUT
-        chosen_intf = None
         for intf in cfg:
+            # Strictly require Still Image / PTP class (6); never bind Mass Storage (8)
+            # or Panasonic Service Mode (04DA:2370 vendor class 0xFF) to send PTP frames!
+            if intf.bInterfaceClass != 6:
+                continue
             ep_out = usb_util.find_descriptor(
                 intf,
                 custom_match=lambda e: (
@@ -214,20 +194,57 @@ class S5PtpClient:
                 ),
             )
             if ep_out is not None and ep_in is not None:
-                if intf.bInterfaceClass == 6 or chosen_intf is None:
-                    chosen_intf = intf
-                    self.ep_out = ep_out
-                    self.ep_in = ep_in
-                    if intf.bInterfaceClass == 6:
-                        break
+                return intf, ep_out, ep_in
+        return None
 
-        if chosen_intf is None or self.ep_out is None or self.ep_in is None:
+    def _open(self, pid: int | None) -> None:
+        usb_core = self._usb_core
+        usb_util = self._usb_util
+
+        devs = []
+        if pid is not None:
+            if pid == 0x2370:
+                raise SystemExit(
+                    "Refusing to open Panasonic USB Service Mode (04DA:2370) with PTP DevLink.\n"
+                    "Use tools/s5_usb_deploy.py for 04DA:2370, or switch camera USB Mode to 'PC (Tether)' (04DA:2382)."
+                )
+            d = usb_core.find(idVendor=PANASONIC_VID, idProduct=pid)
+            if d is not None:
+                devs.append(d)
+        else:
+            d = usb_core.find(idVendor=PANASONIC_VID, idProduct=S5_PTP_PID_DEFAULT)
+            if d is not None:
+                devs.append(d)
+            else:
+                for cand in usb_core.find(find_all=True, idVendor=PANASONIC_VID) or []:
+                    if cand.idProduct == 0x2370:
+                        continue
+                    devs.append(cand)
+
+        if not devs:
             raise SystemExit(
-                f"Connected Panasonic device {self.dev.idVendor:04X}:{self.dev.idProduct:04X} "
-                f"does not expose a PTP Bulk IN/OUT interface."
+                "No Panasonic DC-S5 USB PTP device found (expected VID:PID 04DA:2382).\n"
+                "Make sure camera USB Mode is set to 'PC (Tether)' and USB-C cable is connected.\n"
+                "Tip: On Linux, stop gvfs-gphoto2 (`pkill gvfsd-gphoto2`) or add udev rule:\n"
+                '  SUBSYSTEM=="usb", ATTR{idVendor}=="04da", ATTR{idProduct}=="2382", MODE="0666"'
             )
 
-        self.intf = chosen_intf
+        chosen = None
+        for cand in devs:
+            found = self._find_ptp_endpoints(cand)
+            if found is not None:
+                self.dev = cand
+                chosen = found
+                break
+
+        if chosen is None or self.dev is None:
+            pids = ", ".join(f"{d.idVendor:04X}:{d.idProduct:04X}" for d in devs)
+            raise SystemExit(
+                f"Connected Panasonic device(s) ({pids}) do not expose a Still Image / PTP (class 6) Bulk IN/OUT interface.\n"
+                "Switch camera USB Mode from Storage/Webcam/Service to 'PC (Tether)' (04DA:2382)."
+            )
+
+        self.intf, self.ep_out, self.ep_in = chosen
         intf_num = self.intf.bInterfaceNumber
         try:
             if self.dev.is_kernel_driver_active(intf_num):
@@ -241,10 +258,22 @@ class S5PtpClient:
                 usb_util.claim_interface(self.dev, intf_num)
                 break
             except Exception as exc:  # macOS ptpcamerad (Image Capture) grabs PTP cameras and respawns
-                if sys.platform != "darwin" or "Access denied" not in str(exc) or attempt == 4:
-                    raise
-                subprocess.run(["pkill", "-9", "ptpcamerad"], capture_output=True)
-                time.sleep(0.2)
+                if sys.platform == "darwin" and "Access denied" in str(exc) and attempt < 4:
+                    subprocess.run(["pkill", "-9", "ptpcamerad"], capture_output=True)
+                    time.sleep(0.2)
+                    continue
+                if sys.platform.startswith("linux") and (
+                    "Access denied" in str(exc) or "Resource busy" in str(exc) or "Entity not found" in str(exc)
+                ):
+                    raise SystemExit(
+                        f"Failed to claim USB PTP interface on 04DA:{self.dev.idProduct:04X}: {exc}\n"
+                        "On Linux:\n"
+                        "  1. Release gvfs-gphoto2: `gio mount -u gphoto2://...` or `pkill gvfsd-gphoto2`\n"
+                        "  2. Grant non-root access via /etc/udev/rules.d/99-lumix-s5.rules:\n"
+                        '     SUBSYSTEM=="usb", ATTR{idVendor}=="04da", ATTR{idProduct}=="2382", MODE="0666"\n'
+                        "     then `sudo udevadm control --reload-rules && sudo udevadm trigger`"
+                    ) from exc
+                raise
 
     def close(self) -> None:
         if self.dev is not None and self.intf is not None:
@@ -283,7 +312,16 @@ class S5PtpClient:
     def _read_container(self) -> tuple[int, int, int, bytes]:
         """Read one full PTP Bulk-IN container -> (ctype, code, tid, payload)."""
         mps = self.ep_in.wMaxPacketSize or 512
-        first_chunk = bytes(self.ep_in.read(max(mps, 16384), timeout=self.timeout_ms))
+        first_req = max(mps, 16384)
+        if self._rx_extra:
+            first_chunk = self._rx_extra
+            self._rx_extra = b""
+            last_req = -1
+            last_got = len(first_chunk)
+        else:
+            first_chunk = bytes(self.ep_in.read(first_req, timeout=self.timeout_ms))
+            last_req = first_req
+            last_got = len(first_chunk)
         if len(first_chunk) < 12:
             raise PtpError(f"Short PTP container header ({len(first_chunk)} B)")
         total_len, ctype, code, tid = struct.unpack_from("<IHHI", first_chunk, 0)
@@ -292,10 +330,23 @@ class S5PtpClient:
         buf = bytearray(first_chunk)
         while len(buf) < total_len:
             rem = total_len - len(buf)
-            chunk = bytes(self.ep_in.read(max(rem, mps), timeout=self.timeout_ms))
+            req = max(rem, mps)
+            chunk = bytes(self.ep_in.read(req, timeout=self.timeout_ms))
+            last_req = req
+            last_got = len(chunk)
             if not chunk:
                 break
             buf.extend(chunk)
+        if len(buf) < total_len:
+            raise PtpError(f"Short PTP container body ({len(buf)}/{total_len} B)")
+        if len(buf) > total_len:
+            self._rx_extra = bytes(buf[total_len:])
+        elif (total_len % mps) == 0 and last_got == last_req:
+            # Transfer ended on an exact USB packet boundary and filled our entire read request;
+            # drain the USB Bulk-IN ZLP (or buffer the next container if the peer omitted ZLP).
+            tail = bytes(self.ep_in.read(mps, timeout=self.timeout_ms))
+            if tail:
+                self._rx_extra = tail
         return ctype, code, tid, bytes(buf[12:total_len])
 
     def transact(
@@ -319,11 +370,15 @@ class S5PtpClient:
         data_in = b""
         ctype, code, rtid, payload = self._read_container()
         if ctype == PTP_TYPE_DATA:
+            if rtid != tid:
+                raise PtpError(f"PTP DATA transaction ID mismatch: sent tid={tid}, got rtid={rtid}")
             data_in = payload
             ctype, code, rtid, payload = self._read_container()
 
         if ctype != PTP_TYPE_RESP:
             raise PtpError(f"Expected PTP Response container (3), got type={ctype} code=0x{code:04X}")
+        if rtid != tid:
+            raise PtpError(f"PTP RESP transaction ID mismatch: sent tid={tid}, got rtid={rtid}")
 
         npar = len(payload) // 4
         rparams = struct.unpack(f"<{npar}I", payload[: npar * 4]) if npar else ()
@@ -581,7 +636,9 @@ def cmd_mem(ptp: S5PtpClient, args: argparse.Namespace) -> None:
     print(f"[OK] Read {len(out):,} B from 0x{addr:08X} in {dt*1000:.1f} ms ({mbps:.2f} MiB/s)")
 
     if args.out:
-        Path(args.out).write_bytes(bytes(out))
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(bytes(out))
         print(f"  Saved -> {args.out}")
 
     if args.audit_ff:
@@ -725,6 +782,7 @@ def cmd_screen(ptp: S5PtpClient, args: argparse.Namespace) -> None:
         "RGBA", (OSD_FB_STRIDE, OSD_FB_HEIGHT), bytes(raw), "raw", "ABGR"
     ).crop((0, 0, OSD_FB_WIDTH, OSD_FB_HEIGHT))
     out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_path)
     print(f"[OK] Saved {OSD_FB_WIDTH}x{OSD_FB_HEIGHT} OSD screenshot (FB{args.fb}) -> {out_path} ({dt_ms:.1f} ms)")
 
@@ -814,6 +872,7 @@ def cmd_get(ptp: S5PtpClient, args: argparse.Namespace) -> None:
             break
     dt = time.perf_counter() - t0
     dst = Path(args.local)
+    dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_bytes(bytes(out))
     if chunks > 1:
         mbps = (len(out) / (1024 * 1024)) / max(dt, 1e-6)
@@ -884,6 +943,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     ap = build_parser()
     args = ap.parse_args()
+
+    # Run any local build BEFORE claiming the camera USB interface so compile
+    # errors or long builds never stall/hold the live camera USB session.
+    if args.cmd == "push":
+        target = Path(args.file)
+        if target.suffix.lower() == ".c" or args.build:
+            args.file = str(_auto_build_plugin(target))
+            args.build = False
 
     ptp = S5PtpClient(pid=args.pid, timeout_ms=args.timeout)
     try:
