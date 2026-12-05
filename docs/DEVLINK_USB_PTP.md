@@ -165,7 +165,7 @@ python3 tools/s5_dev.py mem 0x07100000 0x10000 --out core_dump.bin
 | `0x9D09` | `FILE_WRITE` | Data-OUT | `p0=chunk_len`, `p1=stream_flags` | `p1=0` 兼容单次写入；流式标志：`1=OPEN`, `2=CONT`, `4=CLOSE`, `8=MKDIR`。`OPEN` 块载荷为 `[path[64] \| data]`，`CONT`/`CLOSE` 块为 `[data]`；响应 `p0=err, p1=written` |
 | `0x9D0A` | `SET_PATH` | Data-OUT | 无 | `[path[64]]`，为后续 `FILE_READ` 设定目标 SD 路径 |
 | `0x9D0B` | `FILE_READ` | Data-IN | `p0=offset`, `p1=len` (`<= 256 KiB`) | 基于 `FS_SEEK(fd, offset, 0)` 分块读取；响应 `p0=got_bytes, p1=eof(0/1)` |
-| `0x9D0C` | `PHYS_KEY` | 无数据 | `p0=bank(0..2)`, `p1=mask`, `p2=hold_ms`（或控制帧 `p0=0xFF, p1=0, p2=0/1` 查询/安全中止） | 写入 16 项无锁 SPSC 队列，由 `uiTSK` 心跳每 20 ms 一步基于锁存包 `0x08CA967C` 调用原厂 `0x06642D22(0, pkt)`（拨轮位附带硬件有符号 `int8_t` 步数 `+1/-1`）；响应 `p0=待处理数`；队列满返回 `0x2019` (`DeviceBusy`)，参数非法返回 `0x201D` |
+| `0x9D0C` | `PHYS_KEY` | 无数据 | `p0=bank(0..2)`, `p1=mask`, `p2=hold_ms`（或控制帧 `p0=0xFF, p1=0, p2=0/1` 查询/安全中止） | 写入 16 项无锁 SPSC 队列，由 `uiTSK` 心跳按实机 1 ms `SYSTIM` 精确计时（20 ms 最小步进、60 ms 按键间隔），基于锁存包 `0x08CA967C` 调用原厂 `0x06642D22(0, pkt)`（拨轮位附带硬件有符号 `int8_t` 步数 `+1/-1`）；响应 `p0=待处理数`；队列满返回 `0x2019` (`DeviceBusy`)，参数非法返回 `0x201D` |
 
 常用 PTP 响应码：`0x2001` (`OK`)、`0x2002` (`GeneralError`)、`0x2005` (`OperationNotSupported`)、`0x2009` (`InvalidObjectHandle / NotFound`)、`0x200C` (`StoreFull / StagingOverflow`)、`0x2019` (`DeviceBusy`)、`0x201D` (`InvalidParameter`)。
 

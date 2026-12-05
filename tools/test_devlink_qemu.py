@@ -436,7 +436,7 @@ def main() -> None:
 
             hb_tick()
             assert not sent, "heartbeat sent a key message with an empty queue"
-            rc, par, _ = drv.transact(s5_dev.OP_PHYS_KEY, (0, 0x10, 40))          # MENU/SET, 40 ms = 2 hold steps
+            rc, par, _ = drv.transact(s5_dev.OP_PHYS_KEY, (0, 0x10, 60))          # MENU/SET, 60 ms = trig(0),held(20),held(40),rel(60)
             assert rc == s5_dev.PTP_RC_OK and par[0] == 1, f"PHYS_KEY rc=0x{rc:04X} par={par}"
             rc, par, _ = drv.transact(s5_dev.OP_PHYS_KEY, (1, 0x00000002, 0))     # front dial right (+1)
             assert rc == s5_dev.PTP_RC_OK and par[0] == 2

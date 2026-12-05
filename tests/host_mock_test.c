@@ -2864,8 +2864,8 @@ static void test_key_service(void) {
     s5_key_remote_abort();
     s5_key_remote_tick(10u);
     assert(s5_key_remote_pending() == 0u);
-    /* Verify MENU/SET hold=2 + signed dial deltas (fdial_r=+1, fdial_l=-1, cdial_l=-1, rdial_r=+1) */
-    assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x00000010u, 2u) == S5_OK);
+    /* Verify MENU/SET hold_ms=60 + signed dial deltas (fdial_r=+1, fdial_l=-1, cdial_l=-1, rdial_r=+1) */
+    assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x00000010u, 60u) == S5_OK);
     assert(s5_key_remote_press(S5_KEY_BANK_B1, 0x00000002u, 0u) == S5_OK); /* fdial_r */
     assert(s5_key_remote_press(S5_KEY_BANK_B1, 0x00000001u, 0u) == S5_OK); /* fdial_l */
     assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x04000000u, 0u) == S5_OK); /* cdial_l */
@@ -2878,7 +2878,7 @@ static void test_key_service(void) {
     assert(s5_key_remote_pending() == 0u);
     uint8_t rpkts[32][0x58];
     uint32_t rcnt = s5_key_test_remote_get(rpkts, 32u);
-    assert(rcnt == 12u); /* 4 MENU + 2*4 dials */
+    assert(rcnt == 12u); /* 4 MENU (0/20/40/60ms) + 2*4 dials */
     for (uint32_t i = 0u; i < rcnt; ++i) {
         assert(rpkts[i][0x30] == 0x53u);
         assert((rpkts[i][0x04] & 0x80u) == 0u);
@@ -2887,10 +2887,20 @@ static void test_key_service(void) {
     assert((int8_t)rpkts[6][0x41] == -1);  /* fdial_l = -1 */
     assert((int8_t)rpkts[8][0x3F] == -1);  /* cdial_l = -1 */
     assert((int8_t)rpkts[10][0x42] == 1);  /* rdial_r = +1 */
+    /* Real-hardware 30 ms uiTSK cadence: hold_ms=1200 must release right at ~1200 ms (NOT 1800 ms!) */
+    s5_key_test_remote_reset(init_latched);
+    assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x00000400u, 1200u) == S5_OK);
+    uint32_t t_start = rnow;
+    while (s5_key_remote_pending() != 0u) {
+        s5_key_remote_tick(rnow);
+        rnow += 30u;
+    }
+    uint32_t dt_real = rnow - t_start;
+    assert(dt_real >= 1200u && dt_real <= 1350u);
     /* Mid-hold abort must emit a clean release packet instead of leaving held bit stuck */
     s5_key_test_remote_reset(init_latched);
-    assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x00000300u, 100u) == S5_OK);
-    assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x00000010u, 1u) == S5_OK);
+    assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x00000300u, 5000u) == S5_OK);
+    assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x00000010u, 40u) == S5_OK);
     s5_key_remote_tick(rnow); rnow += 20u; /* trig+held for shutter */
     s5_key_remote_abort();
     s5_key_remote_tick(rnow); rnow += 20u; /* immediate rel for shutter; queued menu dropped */

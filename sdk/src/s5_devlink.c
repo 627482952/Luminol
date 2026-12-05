@@ -576,11 +576,9 @@ void s5_devlink_handle_msg(S5PtpMsg *msg) {
                     ptp_rc = S5_PTP_RC_INVALID_PARAM;
                 }
             } else {
-                uint32_t max_ms = S5_KEY_REMOTE_MAX_POLLS * S5_KEY_REMOTE_STEP_MS;
-                if (ms > max_ms) ms = max_ms;
-                uint32_t polls = (ms + (S5_KEY_REMOTE_STEP_MS - 1u)) / S5_KEY_REMOTE_STEP_MS;
-                int rc = s5_key_remote_press(bank, mask, polls);
-                if (rc == S5_OK)           ptp_rc = S5_PTP_RC_OK;
+                if (ms > S5_KEY_REMOTE_MAX_MS) ms = S5_KEY_REMOTE_MAX_MS;
+                int rc = s5_key_remote_press(bank, mask, ms);
+                if (rc == S5_OK)            ptp_rc = S5_PTP_RC_OK;
                 else if (rc == S5_ERR_BUSY) ptp_rc = S5_PTP_RC_DEVICE_BUSY;
                 else                        ptp_rc = S5_PTP_RC_INVALID_PARAM;
             }

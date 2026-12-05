@@ -51,9 +51,9 @@ static S5KeyActionSlot s_actions[S5_KEY_MAX_ACTIONS];
 static int32_t         s_loading_owner = -1;
 typedef struct {
     uint8_t  bank;
-    uint8_t  rsv;
-    uint16_t hold;
+    uint8_t  pad[3];
     uint32_t mask;
+    uint32_t hold_ms;
 } S5KeyRemote;
 static S5KeyRemote       s_rk_q[S5_KEY_REMOTE_QUEUE];
 static volatile uint32_t s_rk_head;       /* SPSC producer (USB PTP / DevLink) */
@@ -62,7 +62,7 @@ static volatile uint8_t  s_rk_abort;      /* async safe-abort request flag */
 static uint8_t           s_rk_time_init;  /* 0 until first remote step sent */
 static S5KeyRemote       s_rk_cur;
 static uint32_t          s_rk_phase;      /* 0 idle, 1 holding, 2 gap */
-static uint32_t          s_rk_cnt;
+static uint32_t          s_rk_phase_ms;   /* SYSTIM timestamp when current phase started */
 static uint32_t          s_rk_last_ms;
 static uint32_t        s_next_order    = 1u;
 static uint32_t        s_fb_ms         = 0u;
@@ -274,7 +274,8 @@ void s5_key_init(void) {
     s_rk_head = s_rk_tail  = 0u;
     s_rk_abort             = 0u;
     s_rk_time_init         = 0u;
-    s_rk_phase = s_rk_cnt  = 0u;
+    s_rk_phase             = 0u;
+    s_rk_phase_ms          = 0u;
     s_rk_last_ms           = 0u;
     s_next_order           = 1u;
     s_fb_ms                = 0u;
@@ -1101,7 +1102,7 @@ uint32_t s5_key_test_remote_get(uint8_t (*out_pkts)[S5_KEY_PKT_BYTES], uint32_t 
 }
 #endif
 
-int s5_key_remote_press(uint32_t bank, uint32_t mask, uint32_t hold_polls) {
+int s5_key_remote_press(uint32_t bank, uint32_t mask, uint32_t hold_ms) {
     if (bank > S5_KEY_BANK_B2 || mask == 0u)
         return S5_ERR_INVAL;
     uint32_t h = s_rk_head;
@@ -1110,10 +1111,10 @@ int s5_key_remote_press(uint32_t bank, uint32_t mask, uint32_t hold_polls) {
     if ((uint32_t)(h - t) >= S5_KEY_REMOTE_QUEUE)
         return S5_ERR_BUSY;
     S5KeyRemote *e = &s_rk_q[h % S5_KEY_REMOTE_QUEUE];
-    e->bank = (uint8_t)bank;
-    e->rsv  = 0u;
-    e->hold = (uint16_t)(hold_polls > S5_KEY_REMOTE_MAX_POLLS ? S5_KEY_REMOTE_MAX_POLLS : hold_polls);
-    e->mask = mask;
+    e->bank    = (uint8_t)bank;
+    e->pad[0]  = e->pad[1] = e->pad[2] = 0u;
+    e->mask    = mask;
+    e->hold_ms = (hold_ms > S5_KEY_REMOTE_MAX_MS) ? S5_KEY_REMOTE_MAX_MS : hold_ms;
     s5_dmb_sy();
     s_rk_head = h + 1u;
     return S5_OK;
@@ -1196,10 +1197,9 @@ void s5_key_remote_tick(uint32_t now_ms) {
         s_rk_tail = s_rk_head;
         s5_dmb_sy();
         if (s_rk_phase == 1u) {
-            s_rk_cnt = 0u;
+            s_rk_cur.hold_ms = 0u;
         } else {
             s_rk_phase = 0u;
-            s_rk_cnt   = 0u;
             return;
         }
     }
@@ -1215,25 +1215,22 @@ void s5_key_remote_tick(uint32_t now_ms) {
         s5_dmb_sy();
         s_rk_cur = s_rk_q[t % S5_KEY_REMOTE_QUEUE];
         s5_dmb_sy();
-        s_rk_tail  = t + 1u;
-        s_rk_cnt   = s_rk_cur.hold;
-        s_rk_phase = 1u;
+        s_rk_tail     = t + 1u;
+        s_rk_phase_ms = now_ms;
+        s_rk_phase    = 1u;
         key_remote_send(1u, 1u, 0u);
         return;
     }
     if (s_rk_phase == 1u) {
-        if (s_rk_cnt > 0u) {
-            --s_rk_cnt;
+        if ((uint32_t)(now_ms - s_rk_phase_ms) < s_rk_cur.hold_ms) {
             key_remote_send(1u, 0u, 0u);
         } else {
             key_remote_send(0u, 0u, 1u);
-            s_rk_cnt   = 3u;
-            s_rk_phase = 2u;
+            s_rk_phase_ms = now_ms;
+            s_rk_phase    = 2u;
         }
         return;
     }
-    if (s_rk_cnt > 0u)
-        --s_rk_cnt;
-    if (s_rk_cnt == 0u)
+    if ((uint32_t)(now_ms - s_rk_phase_ms) >= S5_KEY_REMOTE_GAP_MS)
         s_rk_phase = 0u;
 }
