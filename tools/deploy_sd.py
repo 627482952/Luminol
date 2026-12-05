@@ -504,6 +504,12 @@ def cmd_stage_first_flash(args: argparse.Namespace) -> int:
             print(f"  Core Runtime  : S5_DK.BIN ({mods_res['s5_dk']['ram_bytes']:,} / {MOD_CODE_LIMIT:,} B RAM)")
             print(f"  Enabled Mods  : {', '.join(mods_res['enabled_plugins'])} "
                   f"({mods_res['arena_used_bytes']:,} / {PLUGIN_ARENA_LIMIT:,} B arena)")
+            net_mods = [m for m in mods_res["enabled_plugins"] if m.lower() in ("netssh.s5p", "lumixlab.s5p")]
+            if net_mods and "rootfs1" not in allow_parts:
+                print(
+                    f"  [WARN] Network plugins enabled ({', '.join(net_mods)}) with plain DEVKIT_BASE firmware:\n"
+                    f"         Wi-Fi/BLE/NetSSH require S5___V29_DEVKIT_NET.bin (--net-firmware)!"
+                )
         root_clean_chk = next((c for c in audit_res["checks"] if c["name"] == "sd.root_hygiene"), None)
         if root_clean_chk and root_clean_chk["status"] == "PASS":
             print(f"  SD Root Clean : {root_clean_chk['detail']}")

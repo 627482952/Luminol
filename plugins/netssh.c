@@ -186,6 +186,13 @@ static void netssh_on_event(void *ctx, int32_t cid, uint32_t ev, const uint8_t *
         ssh_server_on_data(&s_ssh_srv, cid, data, len);
     } else if (ev == S5_NET_EV_CLOSED) {
         ssh_server_on_close(&s_ssh_srv, cid);
+        if (s_net_enable && s_api && s_api->net_is_enabled && !s_api->net_is_enabled()) {
+            /* Core s5_net auto-fuse tripped on plain DEVKIT_BASE: cleanly revert local state */
+            s5_ssh_bt_deinit(s_api);
+            s_net_enable  = 0;
+            s_net_held    = 0u;
+            s_listener_id = -1;
+        }
         s_api->ui_invalidate();
     } else if (ev == S5_NET_EV_TICK) {
         s5_ssh_watch_tick();
@@ -207,7 +214,7 @@ static void netssh_stop_listener(void) {
     }
 }
 
-static void netssh_apply_state(void) {
+static int netssh_apply_state(void) {
     if (!s_net_enable) {
         s5_ssh_debug_cleanup(s_api);
         netssh_stop_listener();
@@ -216,7 +223,7 @@ static void netssh_apply_state(void) {
             s_net_held = 0u;
             (void)s_api->net_set_enabled(0);
         }
-        return;
+        return S5_NET_OK;
     }
     if (!s_srv_inited) {
         netssh_load_cfg_pass();
@@ -229,8 +236,10 @@ static void netssh_apply_state(void) {
         s_srv_inited = 1u;
     }
     if (!s_net_held) {
-        if (s_api->net_set_enabled(1) == S5_NET_OK)
-            s_net_held = 1u;
+        int nrc = s_api->net_set_enabled(1);
+        if (nrc != S5_NET_OK)
+            return nrc;
+        s_net_held = 1u;
     }
     if (s_net_held) {
         s5_ssh_bt_init(s_api);
@@ -243,6 +252,7 @@ static void netssh_apply_state(void) {
     } else {
         netssh_stop_listener();
     }
+    return S5_NET_OK;
 }
 
 /* ============================================================================
@@ -254,12 +264,32 @@ static void    ui_set_net_en(void *ctx, int32_t v) {
     (void)ctx;
     s_net_enable = v ? 1 : 0;
     if (!s_net_enable) s5_ssh_bt_deinit(s_api);
-    netssh_apply_state();
+    int rc = netssh_apply_state();
+    if (s_net_enable && rc == S5_NET_ERR_NO_DAEMON) {
+        /* Plain DEVKIT_BASE guard: roll back toggle & never save broken net_en=1 to KV */
+        s_net_enable = 0;
+        if (s_api->ui_show_dialog) {
+            S5UiDialogSpec dlg = {
+                .title       = "需要 NET 底座固件",
+                .message     = "未检测到 CPU3 网络桥接 (s5netd)\n网络调试插件需刷入 NET 底座固件:\nS5___V29_DEVKIT_NET.bin",
+                .btn_left    = "知道了",
+                .btn_right   = 0,
+                .default_btn = 0u,
+                .ctx         = 0,
+                .on_result   = 0,
+            };
+            (void)s_api->ui_show_dialog(&dlg);
+        } else {
+            s_api->ui_toast("需要刷入 NET 底座固件", 2200u);
+        }
+        s_api->ui_invalidate();
+        return;
+    }
     if (s_kv != S5_KV_INVALID_HANDLE) (void)s_api->kv_set_i32(s_kv, "net_en", s_net_enable);
     if (s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
     if (s_net_enable) {
         if (!s_net_held)
-            s_api->ui_toast("网络层开启失败", 1600u);
+            s_api->ui_toast((rc == S5_NET_ERR_BUSY) ? "网络桥接忙，请稍后重试" : "网络层开启失败", 1600u);
         else if (s_ssh_enable && s_listener_id < 0)
             s_api->ui_toast("网络层已开，SSH监听失败", 1600u);
         else
@@ -303,6 +333,12 @@ static void    ui_set_port(void *ctx, int32_t v) {
 static void ui_fmt_status(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     uint32_t pos = 0u;
+    S5NetStatus st;
+    int st_rc = s_api->net_get_status(&st);
+    if (st_rc == S5_NET_ERR_NO_DAEMON) {
+        netssh_append_str(buf, &pos, cap, "需刷入 NET 底座固件");
+        return;
+    }
     if (!s_net_enable) {
         if (s_api->net_is_enabled && s_api->net_is_enabled())
             netssh_append_str(buf, &pos, cap, "桥接由其他插件保持");
@@ -310,8 +346,7 @@ static void ui_fmt_status(void *ctx, char *buf, uint32_t cap) {
             netssh_append_str(buf, &pos, cap, "已关闭 (零开销)");
         return;
     }
-    S5NetStatus st;
-    if (s_api->net_get_status(&st) != S5_NET_OK || !st.linux_ready) {
+    if (st_rc != S5_NET_OK || !st.linux_ready) {
         netssh_append_str(buf, &pos, cap, "等待CPU3桥接...");
         return;
     }

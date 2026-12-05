@@ -1453,6 +1453,19 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
 
 /* ========================= ENTRY POINT =================================== */
 
+static void publish_boot_marker(void) {
+    int fd = sys_open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC, 0);
+    if (fd < 0) return;
+    void *pg = sys_mmap_phys(4096u, PROT_READ | PROT_WRITE, MAP_SHARED,
+                             fd, S5_NET_SHM_PHYS_ADDR);
+    if ((uintptr_t)pg < 0xFFFFF000u) {
+        *(volatile uint32_t *)((volatile uint8_t *)pg + S5_NET_BOOT_MARKER_OFF) = S5_NET_BOOT_MARKER_MAGIC;
+        dmb_sy();
+        (void)sys_munmap(pg, 4096u);
+    }
+    (void)sys_close(fd);
+}
+
 void _start(void) __attribute__((noreturn));
 void _start(void) {
     struct linux_sigaction sa;
@@ -1470,6 +1483,7 @@ void _start(void) {
         icc_fd = sys_open(S5_NET_ICC_DEV_PATH, O_RDWR | O_CLOEXEC, 0);
         if (icc_fd < 0) sys_sleep_ms(500u);
     }
+    if (icc_fd >= 0) publish_boot_marker();
 
     int32_t inf_timeout = -1;
     if (icc_fd >= 0) (void)sys_ioctl(icc_fd, S5_NET_ICC_IOCTL_TIMEOUT, &inf_timeout);

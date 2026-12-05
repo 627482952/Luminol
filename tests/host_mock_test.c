@@ -898,11 +898,19 @@ static void test_net_and_stream_fs(void) {
     assert(hdr->magic == S5_NET_SHM_MAGIC && hdr->rtos_enabled == 1u && hdr->linux_ready == 0u);
     for (int i = 0; i < 500; ++i) (void)s5_net_poll();
     assert(v_icc_kicks == 3u); /* 1 initial + max 2 retries << 8-slot global icc_localbuf */
-    /* Disabling while linux_ready == 0 must NOT push an orphaned ICC_DISABLE */
+    /* Foolproof guard: absent s5netd auto-tripped no_daemon fuse cleanly to 0-overhead OFF */
+    assert(s5_net_is_enabled() == 0 && hdr->rtos_enabled == 0u);
+    S5NetStatus nd_st;
+    assert(s5_net_get_status(&nd_st) == S5_NET_ERR_NO_DAEMON);
+    /* Disabling while already auto-disabled must NOT push an orphaned ICC_DISABLE */
     assert(s5_net_set_enabled(0) == S5_NET_OK);
     assert(v_icc_kicks == 3u);
+    /* Subsequent enable attempts fast-refuse with 0 ICC kicks until s5netd is present */
+    assert(s5_net_set_enabled(1) == S5_NET_ERR_NO_DAEMON);
+    assert(v_icc_kicks == 3u);
 
-    /* 3. Enable -> ICC ENABLE kick, listen -> TX frame, simulated Linux accept/data/close -> callbacks */
+    /* 3. Simulate DEVKIT_NET boot marker -> Enable -> ICC ENABLE kick, listen -> TX frame */
+    *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = S5_NET_BOOT_MARKER_MAGIC;
     v_icc_kicks = 0u;
     assert(s5_net_set_enabled(1) == S5_NET_OK);
     assert(v_icc_kicks == 1u && v_icc_last_op == S5_NET_ICC_ENABLE);
@@ -1148,6 +1156,27 @@ static void test_net_and_stream_fs(void) {
     assert(s5_net_set_enabled(1) == S5_NET_OK);
     s5_net_shutdown();
     assert(s5_net_is_enabled() == 0 && hdr->rtos_enabled == 0u);
+
+    /* 5. Plain DEVKIT_BASE foolproof guard: clearing boot marker + polling without s5netd re-trips fuse */
+    *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = 0u;
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    hdr->linux_ready = 0u;
+    uint32_t kicks_before = v_icc_kicks;
+    for (int t = 0; t < 310 && s5_net_is_enabled(); ++t) {
+        (void)s5_net_poll();
+    }
+    assert(s5_net_is_enabled() == 0);
+    assert(hdr->rtos_enabled == 0u);
+    assert(v_icc_kicks - kicks_before == 2u);
+    assert(s5_net_get_status(&nd_st) == S5_NET_ERR_NO_DAEMON);
+    assert(nd_st.enabled == 0u && nd_st.linux_ready == 0u);
+    uint32_t kicks_locked = v_icc_kicks;
+    assert(s5_net_set_enabled(1) == S5_NET_ERR_NO_DAEMON);
+    assert(v_icc_kicks == kicks_locked);
+    *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = S5_NET_BOOT_MARKER_MAGIC;
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    s5_net_shutdown();
+    *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = 0u;
 }
 
 /* Mock Plugin Manager hooks for host DevLink transport tests (full ARMv7 .s5p hot-reload tested in L2 QEMU!) */

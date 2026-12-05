@@ -1354,7 +1354,22 @@ static void lab_hook_heartbeat(void) {
     /* Notify BLE peer once standalone ap0 (192.168.54.1) is ready & refresh UI if open */
     if (s_api && s_api->net_get_status) {
         S5NetStatus nst;
-        if (s_api->net_get_status(&nst) == 0) {
+        int nrc = s_api->net_get_status(&nst);
+        if (nrc == S5_NET_ERR_NO_DAEMON) {
+            /* Plain DEVKIT_BASE auto-fuse tripped: cleanly roll back wireless toggles */
+            if (s_enable_ap || s_ap_net_held || s_ble.bt_active || s_ble.net_held) {
+                lab_http_stop(&s_http);
+                s_enable_ap      = 0;
+                s_ap_net_held    = 0u;
+                s_ble_manual     = 0u;
+                s_ble.bt_active  = 0u;
+                s_ble.net_held   = 0u;
+                s_ble.ble_connected = 0u;
+                s_ble.ap_notified   = 0u;
+                if (s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
+                    s_api->ui_invalidate();
+            }
+        } else if (nrc == 0) {
             static uint8_t s_prev_wifi_up = 0xFFu;
             if (nst.wifi_up != s_prev_wifi_up) {
                 s_prev_wifi_up = nst.wifi_up;
@@ -1376,8 +1391,9 @@ static int lab_apply_ap_ex(int enable, int preserve_ble) {
     if (enable) {
         int had_ble = s_ble.bt_active ? 1 : 0;
         if (!s_ap_net_held && s_api->net_set_enabled) {
-            if (s_api->net_set_enabled(1) != S5_NET_OK)
-                return -1;
+            int nrc = s_api->net_set_enabled(1);
+            if (nrc != S5_NET_OK)
+                return (nrc == S5_NET_ERR_NO_DAEMON) ? S5_NET_ERR_NO_DAEMON : -1;
             s_ap_net_held = 1u;
         }
         S5NetWifiCtrlReq req;
@@ -1497,6 +1513,24 @@ static int32_t lab_get_ble(void *ctx) {
     return s_ble.bt_active ? 1 : 0;
 }
 
+static void lab_show_need_net_dialog(void) {
+    if (!s_api) return;
+    if (s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_show_dialog) {
+        S5UiDialogSpec dlg = {
+            .title       = "需要 NET 底座固件",
+            .message     = "当前为普通基座，无 CPU3 网络桥接\nBLE/Wi-Fi 需刷入 NET 底座固件:\nS5___V29_DEVKIT_NET.bin",
+            .btn_left    = "知道了",
+            .btn_right   = 0,
+            .default_btn = 0u,
+            .ctx         = 0,
+            .on_result   = 0,
+        };
+        (void)s_api->ui_show_dialog(&dlg);
+    } else if (s_api->ui_toast) {
+        s_api->ui_toast("需要刷入 NET 底座固件", 2200u);
+    }
+}
+
 static void lab_set_enable(void *ctx, int32_t new_val) {
     (void)ctx;
     s_enable_lab = new_val ? 1 : 0;
@@ -1512,7 +1546,10 @@ static void lab_set_enable(void *ctx, int32_t new_val) {
          * during S5_DEVKIT.CFG restore, which collides with stock ./mtkbt!). */
         if (from_ui && !s_ble.has_paired_uuid && !s_ble.bt_active) {
             s_ble.sd2_present = (uint8_t)lab_probe_sd_present('B');
-            if (lab_ble_set_active(&s_ble, 1, 1u) != 0)
+            int brc = lab_ble_set_active(&s_ble, 1, 1u);
+            if (brc == S5_NET_ERR_NO_DAEMON)
+                ble_warn = 2;
+            else if (brc != 0)
                 ble_warn = 1;
         }
     } else {
@@ -1528,7 +1565,9 @@ static void lab_set_enable(void *ctx, int32_t new_val) {
     }
     if (from_ui) {
         s_api->ui_invalidate();
-        if (ble_warn)
+        if (ble_warn == 2)
+            s_api->ui_toast("USB-C已开(BLE/热点需NET底座)", 2200u);
+        else if (ble_warn == 1)
             s_api->ui_toast("USB-C已开，但BLE启动失败(请关原厂蓝牙)", 1800u);
         else
             s_api->ui_toast(s_enable_lab ? "LUMIX Lab已开(重插USB生效)" : "已恢复原厂USB/DevLink", 1600u);
@@ -1547,7 +1586,9 @@ static void lab_set_ble(void *ctx, int32_t new_val) {
         if (rc == 0) s_ble_manual = 1u;
         if (from_ui) {
             s_api->ui_invalidate();
-            if (rc != 0) {
+            if (rc == S5_NET_ERR_NO_DAEMON) {
+                lab_show_need_net_dialog();
+            } else if (rc != 0) {
                 s_api->ui_toast((rc == S5_NET_ERR_BUSY) ? "请先关闭原厂Wi-Fi/蓝牙" : "BLE启动失败(需NET底座)", 1800u);
             } else if (pair_mode) {
                 s_api->ui_toast("BLE配对广播已开(App可搜索)", 1800u);
@@ -1573,7 +1614,10 @@ static void lab_set_ap(void *ctx, int32_t new_val) {
         s_enable_ap = 0;
         if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
             s_api->ui_invalidate();
-            s_api->ui_toast((rc == -4) ? "请先关闭原厂Wi-Fi/蓝牙" : "热点启动失败(需NET底座)", 1800u);
+            if (rc == S5_NET_ERR_NO_DAEMON)
+                lab_show_need_net_dialog();
+            else
+                s_api->ui_toast((rc == -4) ? "请先关闭原厂Wi-Fi/蓝牙" : "热点启动失败(需NET底座)", 1800u);
         }
         return;
     }
@@ -1650,6 +1694,11 @@ static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
     uint32_t p = 0u;
     buf[0] = '\0';
     if (!s_enable_lab && !s_enable_ap && !s_ble.bt_active) {
+        S5NetStatus nst;
+        if (s_api && s_api->net_get_status && s_api->net_get_status(&nst) == S5_NET_ERR_NO_DAEMON) {
+            lab_append_str(buf, &p, cap, "普通底座(仅USB-C，无线需NET底包)");
+            return;
+        }
         if (s_ble.paired_phone[0]) {
             lab_append_str(buf, &p, cap, "待机 | 已配对:");
             lab_append_str(buf, &p, cap, s_ble.paired_phone);

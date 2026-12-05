@@ -36,6 +36,8 @@
 #define S5_NET_SHM_PHYS_ADDR      0x87A00000u
 #define S5_NET_SHM_SIZE           0x00060000u /* 384 KiB */
 #define S5_NET_SHM_HDR_SIZE       0x00001000u /*   4 KiB header */
+#define S5_NET_BOOT_MARKER_OFF    0x00000FFCu /* Last 4 B of 4 KiB hdr: written once by s5netd at boot */
+#define S5_NET_BOOT_MARKER_MAGIC  0x544E584Cu /* "LXNT" (CPU3 Linux s5netd presence marker) */
 #define S5_NET_RTOS_SCRATCH_OFF   0x00001000u /*   4 KiB RTOS RX staging */
 #define S5_NET_TX_RING_OFF        0x00002000u /* RTOS -> Linux (56 KiB) */
 #define S5_NET_TX_RING_CAP        (56u * 1024u)
@@ -79,6 +81,7 @@
 #define S5_NET_ERR_IO             (-5)
 #define S5_NET_ERR_AGAIN          (-6)
 #define S5_NET_ERR_BUSY           (-7)
+#define S5_NET_ERR_NO_DAEMON      (-8) /* CPU3 s5netd absent: plain DEVKIT_BASE firmware detected */
 
 /* ICC doorbell opcodes (16-byte packet sent over /dev/icc2) */
 #define S5_NET_ICC_ENABLE         1u
