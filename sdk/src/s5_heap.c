@@ -434,6 +434,8 @@ void *s5_heap_alloc(uint32_t size, uint32_t align) {
 #ifndef S5_HOST_TEST
     uintptr_t caller_pc = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
     owner = s5_plugin_find_owner_by_pc(caller_pc);
+    if (owner < 0)
+        owner = s_heap_loading_owner;
 #else
     owner = s_heap_loading_owner;
 #endif

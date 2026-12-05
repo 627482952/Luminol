@@ -1210,13 +1210,19 @@ static void vp_set_enabled(void *ctx, int32_t v) {
         }
         return;
     }
+    if (!s_core_valid) {
+        if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
+            if (s_api->ui_toast)
+                s_api->ui_toast(vp_init_err_toast(), 1500u);
+            s_api->ui_invalidate();
+        }
+        return;
+    }
     *(int32_t *)ctx = v ? 1 : 0;
     vp_update_latched_br();
     vp_sync_all_ram_state(v ? 0 : 1);
     if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
-        if (!s_core_valid) {
-            s_api->ui_toast(vp_init_err_toast(), 1500u);
-        } else if (v) {
+        if (v) {
             uint32_t idx = (s_br_idx >= 0 && s_br_idx < (int32_t)VP_BR_COUNT)
                            ? (uint32_t)s_br_idx : (uint32_t)VP_BR_200M;
             s_api->ui_toast(VP_ON_TOASTS[idx], 1500u);
@@ -1232,6 +1238,14 @@ static void vp_set_bitrate(void *ctx, int32_t v) {
         if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
             if (s_api->ui_toast)
                 s_api->ui_toast("录制中禁止切换码率，请先停止录制", 1800u);
+            s_api->ui_invalidate();
+        }
+        return;
+    }
+    if (!s_core_valid) {
+        if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
+            if (s_api->ui_toast)
+                s_api->ui_toast(vp_init_err_toast(), 1500u);
             s_api->ui_invalidate();
         }
         return;
@@ -1254,6 +1268,14 @@ static void vp_set_og_en(void *ctx, int32_t v) {
         }
         return;
     }
+    if (!s_core_valid) {
+        if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
+            if (s_api->ui_toast)
+                s_api->ui_toast(vp_init_err_toast(), 1500u);
+            s_api->ui_invalidate();
+        }
+        return;
+    }
     *(int32_t *)ctx = v ? 1 : 0;
     vp_sync_live_menu(0);
     if (s_api && s_api->ui_is_open && s_api->ui_is_open())
@@ -1265,6 +1287,14 @@ static void vp_set_alli_en(void *ctx, int32_t v) {
         if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
             if (s_api->ui_toast)
                 s_api->ui_toast("录制中禁止修改视频设置，请先停止录制", 1800u);
+            s_api->ui_invalidate();
+        }
+        return;
+    }
+    if (!s_core_valid) {
+        if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
+            if (s_api->ui_toast)
+                s_api->ui_toast(vp_init_err_toast(), 1500u);
             s_api->ui_invalidate();
         }
         return;

@@ -983,7 +983,7 @@ static void flash120_afon_key_sync(int enable) {
         spec.plugin_fourcc = FOURCC_FLSH;
         spec.key_id        = S5_KEY_ID_AF_ON;
         spec.ev_mask       = S5_KEY_EV_PRESS | S5_KEY_EV_RELEASE;
-        spec.scope_mask    = S5_KEY_SCOPE_ALL;
+        spec.scope_mask    = S5_KEY_SCOPE_LIVEVIEW;
         spec.on_key        = flash120_afon_key_cb;
         s_id_f120_afon = s_api->key_register(&spec);
     }
@@ -1592,6 +1592,14 @@ static void fn2_dispatch_tick_c(void) {
     if (fn2_key != 0u) {
         if (s_fn2.prev_fn2 == 0u) {
             s_fn2.prev_fn2 = 1u;
+            /* Never hijack Fn2 while Luminol UI, Panasonic menu, or Playback is active */
+            if (s_api && s_api->ui_is_open && s_api->ui_is_open())
+                return;
+            if (s_api &&
+                s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, is_live_shooting_view) +
+                                                 sizeof(s_api->is_live_shooting_view)) &&
+                s_api->is_live_shooting_view && !s_api->is_live_shooting_view())
+                return;
             s_fn2.fn2_edges++;
             if (s_fn2.phase != 0u) {
                 s_fn2.phase         = 0u;
@@ -2009,8 +2017,10 @@ static void fl_set_ttl_mode(void *ctx, int32_t v) {
     int32_t prev = *(int32_t *)ctx;
     *(int32_t *)ctx = v;
     int ok = ttl_apply(v, s_ttl_bounce, s_ttl_use_dist);
-    if (!ok)
+    if (!ok) {
         *(int32_t *)ctx = prev;
+        if (s_api && s_api->ui_invalidate) s_api->ui_invalidate();
+    }
     if (s_api && s_api->ui_is_open()) {
         if (!ok) {
             s_api->ui_toast("TTL 补丁字节校验失败，已中止", 2200u);
@@ -2102,10 +2112,11 @@ static void fl_set_fps_mode(void *ctx, int32_t v) {
     int ok = fps_policy_apply(v);
     if (!ok) {
         *(int32_t *)ctx = prev;
-        (void)shared_input_hooks_sync(2u);
+        (void)fps_policy_apply(prev);
+        if (s_api && s_api->ui_invalidate) s_api->ui_invalidate();
     }
     if (s_api && s_api->ui_is_open() && !ok)
-        s_api->ui_toast("帧率钩子校验失败，已中止", 2200u);
+        s_api->ui_toast("帧率钩子校验失败，已回滚", 2200u);
 }
 
 static void fl_set_mburst(void *ctx, int32_t v) {
@@ -2116,6 +2127,7 @@ static void fl_set_mburst(void *ctx, int32_t v) {
     if (!ok) {
         *(int32_t *)ctx = prev;
         (void)burst_hooks_sync();
+        if (s_api && s_api->ui_invalidate) s_api->ui_invalidate();
     }
     if (s_api && s_api->ui_is_open()) {
         if (!ok)
@@ -2135,6 +2147,7 @@ static void fl_set_ttl_burst(void *ctx, int32_t v) {
     if (!ok) {
         *(int32_t *)ctx = prev;
         (void)burst_hooks_sync();
+        if (s_api && s_api->ui_invalidate) s_api->ui_invalidate();
     }
     if (s_api && s_api->ui_is_open()) {
         if (!ok)
@@ -2152,6 +2165,7 @@ static void fl_set_fn2(void *ctx, int32_t v) {
     if (!ok) {
         *(int32_t *)ctx = prev;
         (void)shared_input_hooks_sync(8u);
+        if (s_api && s_api->ui_invalidate) s_api->ui_invalidate();
     }
     if (s_api && s_api->ui_is_open()) {
         if (!ok)
@@ -2171,14 +2185,15 @@ static void fl_action_reset_all(void *ctx) {
     s_ttl_burst_en = 0;
     s_fn2_en       = 0;
     ttl_reset_tuning_defaults();
-    (void)ttl_apply(TTL_MODE_OFF, 1, 1);
-    (void)fps_policy_apply(FPS_MODE_STOCK60);
-    (void)burst_hooks_sync();
-    (void)fn2_apply(0);
+    int ok = 1;
+    if (!ttl_apply(TTL_MODE_OFF, 1, 1))      ok = 0;
+    if (!fps_policy_apply(FPS_MODE_STOCK60)) ok = 0;
+    if (!burst_hooks_sync())                 ok = 0;
+    if (!fn2_apply(0))                       ok = 0;
     if (s_api) {
         s_api->ui_mark_cfg_dirty();
         s_api->ui_invalidate();
-        s_api->ui_toast("全部闪光灯补丁已逐字节回滚原厂", 1800u);
+        s_api->ui_toast(ok ? "全部闪光灯补丁已逐字节回滚原厂" : "部分补丁回滚异常，请检查状态", 2000u);
     }
 }
 
@@ -2247,6 +2262,10 @@ static void fl_fmt_ttl_dist(void *ctx, char *buf, uint32_t cap) {
 
 static void fl_fmt_mb_stat(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
+    if (!s_mburst_en) {
+        str_copy(buf, "关闭", cap);
+        return;
+    }
     static const char *const MB_FAIL[6] = {
         "就绪", "关", "拦RDY0", "拦TTL", "拦HND", "拦CFG0"
     };

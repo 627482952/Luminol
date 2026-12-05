@@ -82,7 +82,7 @@ static void netssh_load_cfg_pass(void) {
     s_custom_pass = 0u;
 
     static const char *const PATHS[2] = { "A:\\SSH.CFG", "B:\\SSH.CFG" };
-    char buf[128];
+    char buf[512];
     for (uint32_t d = 0u; d < 2u; ++d) {
         uint32_t got = 0u;
         if (s_api->file_read_all(PATHS[d], buf, sizeof(buf) - 1u, &got) == 0 && got > 5u) {
@@ -232,7 +232,10 @@ static void netssh_apply_state(void) {
         if (s_api->net_set_enabled(1) == S5_NET_OK)
             s_net_held = 1u;
     }
-    if (s_ssh_enable) {
+    if (s_net_held) {
+        s5_ssh_bt_init(s_api);
+    }
+    if (s_net_held && s_ssh_enable) {
         if (s_listener_id < 0) {
             s_listener_id = s_api->net_tcp_listen((uint16_t)s_ssh_port,
                                                   netssh_on_accept, netssh_on_event, 0);
@@ -250,9 +253,21 @@ static int32_t ui_get_net_en(void *ctx)  { (void)ctx; return s_net_enable; }
 static void    ui_set_net_en(void *ctx, int32_t v) {
     (void)ctx;
     s_net_enable = v ? 1 : 0;
+    if (!s_net_enable) s5_ssh_bt_deinit(s_api);
     netssh_apply_state();
     if (s_kv != S5_KV_INVALID_HANDLE) (void)s_api->kv_set_i32(s_kv, "net_en", s_net_enable);
-    s_api->ui_toast(s_net_enable ? "网络层已开启" : "网络层已关闭 (0开销)", 1500u);
+    if (s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
+    if (s_net_enable) {
+        if (!s_net_held)
+            s_api->ui_toast("网络层开启失败", 1600u);
+        else if (s_ssh_enable && s_listener_id < 0)
+            s_api->ui_toast("网络层已开，SSH监听失败", 1600u);
+        else
+            s_api->ui_toast("网络层已开启", 1500u);
+    } else {
+        s_api->ui_toast((s_api->net_is_enabled && s_api->net_is_enabled())
+                        ? "已关闭(其他插件保持桥接)" : "网络层已关闭 (0开销)", 1500u);
+    }
     s_api->ui_invalidate();
 }
 
@@ -262,6 +277,9 @@ static void    ui_set_ssh_en(void *ctx, int32_t v) {
     s_ssh_enable = v ? 1 : 0;
     netssh_apply_state();
     if (s_kv != S5_KV_INVALID_HANDLE) (void)s_api->kv_set_i32(s_kv, "ssh_en", s_ssh_enable);
+    if (s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
+    if (s_net_enable && s_ssh_enable && s_listener_id < 0)
+        s_api->ui_toast("SSH 端口监听失败", 1500u);
     s_api->ui_invalidate();
 }
 
@@ -277,6 +295,7 @@ static void    ui_set_port(void *ctx, int32_t v) {
             netssh_apply_state();
         }
         if (s_kv != S5_KV_INVALID_HANDLE) (void)s_api->kv_set_i32(s_kv, "port", s_ssh_port);
+        if (s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
         s_api->ui_invalidate();
     }
 }
@@ -285,7 +304,10 @@ static void ui_fmt_status(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     uint32_t pos = 0u;
     if (!s_net_enable) {
-        netssh_append_str(buf, &pos, cap, "已关闭 (零开销)");
+        if (s_api->net_is_enabled && s_api->net_is_enabled())
+            netssh_append_str(buf, &pos, cap, "桥接由其他插件保持");
+        else
+            netssh_append_str(buf, &pos, cap, "已关闭 (零开销)");
         return;
     }
     S5NetStatus st;
@@ -295,6 +317,11 @@ static void ui_fmt_status(void *ctx, char *buf, uint32_t cap) {
     }
     if (!st.wifi_up || st.ipv4_be == 0u) {
         netssh_append_str(buf, &pos, cap, "就绪 / 请开原厂Wi-Fi");
+        return;
+    }
+    if (!s_ssh_enable || s_listener_id < 0) {
+        netssh_append_ipv4(buf, &pos, cap, st.ipv4_be);
+        netssh_append_str(buf, &pos, cap, " (SSH未监听)");
         return;
     }
     netssh_append_ipv4(buf, &pos, cap, st.ipv4_be);
@@ -419,8 +446,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         (void)api->ui_register_item(tab, &it_reb);
     }
 
-    /* Strictly zero overhead on boot when s_net_enable == 0! */
-    s5_ssh_bt_init(api);
+    /* Strictly zero overhead on boot when s_net_enable == 0 (BT listener attached only when enabled)! */
     if (s_net_enable) netssh_apply_state();
 
     api->trace_push('N');
