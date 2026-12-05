@@ -616,7 +616,7 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
         (hdr.payload_size & 3u) != 0u ||
         hdr.entry_off >= hdr.payload_size ||
         !(hdr.entry_off & 1u) ||
-        hdr.reloc_count > 1024u) {
+        hdr.reloc_count > 2048u) {
         return (int)S5_PLG_ERR_HDR;
     }
 

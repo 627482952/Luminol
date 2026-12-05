@@ -64,7 +64,7 @@ static void bt_run_helper(const char *path, char *const argv[]) {
         for (;;) {
             int32_t r = sys_wait4(pid, &st, WNOHANG, 0);
             if (r == pid || (r < 0 && r != -EINTR)) break;
-            if ((sys_mono_ms() - t0) >= 8000u) {
+            if ((sys_mono_ms() - t0) >= 8000u || s5netd_should_stop()) {
                 (void)sys_kill(pid, SIGKILL);
                 (void)sys_wait4(pid, &st, 0, 0);
                 break;

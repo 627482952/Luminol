@@ -111,7 +111,7 @@ Offset  Size  Field          说明
 | 常量 | 当前值 | 说明 |
 | :--- | ---: | :--- |
 | `S5_UI_MAX_PAGES` | `40` | L1/L2/子页合计；每插件按自身页数占用 |
-| `S5_UI_MAX_ITEMS` | `192` | 菜单条目合计 |
+| `S5_UI_MAX_ITEMS` | `240` | 菜单条目合计（`<= 255` 保持 `uint8_t` ABI 兼容） |
 | `S5_UI_MAX_HUDS` | `16` | 全屏 HUD 叠加层 |
 
 **插件数量不是唯一约束，UI 槽位才是。** `plugins/` 下全部内置插件同时启用时（`lut17 v_patch sfx menu_bg spktr flash wfm cinhud dualiso shutoff`）合计约需 `30` 页 / `126` 项；其中 `spktr.s5p` 单个就占 `10` 页 / `60` 项。若把上限退回旧值（`24 / 96`），后加载的插件会在 `s5_plugin_init()` 内因 `ui_add_l2_tab()` / `ui_register_item()` 无槽位而返回负值，被账本记为 `S5_PLG_ERR_INIT (6)`，机身菜单里对应整页静默消失。

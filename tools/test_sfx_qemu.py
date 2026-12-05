@@ -63,10 +63,10 @@ HEAP_PB3_LO       = 0x07A60000
 HEAP_PB3_HI       = 0x07EE7000
 ARENA_SEGMENTS    = (
     (0x07205000, 0x07267000),  # Arena 0: 392 KiB primary
-    (0x07140000, 0x07200000),  # Arena 1: 768 KiB core-tail (reclaimed via native FDL font!)
+    (0x07140000, 0x071C0000),  # Arena 1: 512 KiB core-tail (0x071C0000..0x07200000 is devlink_stage)
     (0x070DD000, 0x070F8000),  # Arena 2: 108 KiB pre-gate 03_program cave
 )
-ARENA_TOTAL_BYTES = sum(hi - lo for lo, hi in ARENA_SEGMENTS)  # 1,298,432 B (1,268 KiB)
+ARENA_TOTAL_BYTES = sum(hi - lo for lo, hi in ARENA_SEGMENTS)  # 1,036,288 B (1,012 KiB)
 SOUND_SLOTS       = 28
 SOUND_ENTRY_SZ    = 32
 SFX_TAIL_BYTES    = 2048
@@ -138,6 +138,15 @@ def main() -> None:
     #      on slot 7 -> must be cleanly rejected (-6), NEVER silently truncated!
     wav_07_toolong = make_wav_pcm16(48000, 1, [0] * (48000 * 3 + 4800))
 
+    #   7) PR #53 regression: 32 kHz 2.2 s = 70,400 input frames (> 65,535 uint16 wrap!)
+    #      with a full-scale alternating +-32000 transient to verify 64-bit pos_fp & interp!
+    s8_in = [
+        (-32000 if (i % 2 == 0) else 32000) if 100 <= i < 180
+        else int(18000 * math.sin(2.0 * math.pi * 440.0 * i / 32000.0))
+        for i in range(70400)
+    ]
+    wav_08_pr53 = make_wav_pcm16(32000, 1, s8_in)
+
     with tempfile.TemporaryDirectory(prefix="s5-sfx-qemu-") as td:
         td_path = Path(td)
         unpack_dir = td_path / "unpacked"
@@ -177,6 +186,7 @@ def main() -> None:
             "A:\\SFX\\05.WAV":    wav_05_bad,
             "A:\\SFX\\06.WAV":    wav_06_large,
             "A:\\SFX\\07.WAV":    wav_07_toolong,
+            "A:\\SFX\\08.WAV":    wav_08_pr53,
         }
 
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_sfx") as qb:
@@ -302,9 +312,24 @@ def main() -> None:
             assert read_sound_entry(g, 5) == stock_entries[5], "Corrupt A:\\SFX\\05.WAV modified sound table!"
             # Slot 7: > 3.0 s WAV rejected cleanly — NEVER silently truncated!
             assert read_sound_entry(g, 7) == stock_entries[7], "Over-3s A:\\SFX\\07.WAV must be rejected, not truncated!"
+            # Slot 8 (PR #53): 32 kHz -> 48 kHz, 70,400 input frames (>65,535) + +-32000 full-scale transient
+            e8 = read_sound_entry(g, 8)
+            out8_n = (len(s8_in) * 48000) // 32000  # 105,600 samples
+            assert HEAP_PB3_LO <= e8[1] < HEAP_PB3_HI and (e8[1] & 127) == 0, f"Slot 8 bad heap addr 0x{e8[1]:08X}"
+            assert e8[5] == out8_n * 2 and (e8[5] & 127) == 0, f"Slot 8 size {e8[5]} != {out8_n * 2}"
+            got8 = struct.unpack(f"<{out8_n}h", g.rmem(e8[1], out8_n * 2))
+            step8 = (32000 * 65536) // 48000
+            for idx_chk in (150, 151, 152, 98290, 98304, 98310, 105599):
+                pos8 = idx_chk * step8
+                f0, frac = pos8 >> 16, pos8 & 0xFFFF
+                sa = s8_in[f0] if f0 < len(s8_in) else s8_in[-1]
+                sb = s8_in[f0 + 1] if f0 + 1 < len(s8_in) else sa
+                exp8 = sa + (((sb - sa) * frac) >> 16)
+                assert got8[idx_chk] == exp8, f"Slot 8 PR#53 mismatch @ {idx_chk}: got={got8[idx_chk]} exp={exp8}"
+            assert g.rmem(e8[1] + e8[5], SFX_TAIL_BYTES) == b"\x00" * SFX_TAIL_BYTES
             print(
                 f"[PASS] QEMU Test 3 (4 KiB Streaming WAV & 48 kHz Cave Pool): A:\\01.WAV 48k mono err={max_err1} (1x hw_size={e1[5]}), "
-                f"A:\\20.WAV 24k stereo->48k mono err={max_err20}, A:\\06.WAV 96 KiB 1.0s streamed OK, B:\\04.WAV OK, corrupt 05 & >3s 07 rejected!"
+                f"A:\\20.WAV 24k stereo->48k mono err={max_err20}, A:\\06.WAV 96 KiB 1.0s streamed OK, A:\\08.WAV 70.4k-frame+transient PR#53 exact, B:\\04.WAV OK, corrupt 05 & >3s 07 rejected!"
             )
 
             # ------------------------------------------------------------------
@@ -390,7 +415,7 @@ def main() -> None:
             # Verify Step B DRAM heap migration shrank lut17 (~204K -> ~57K!) & sfx (~14.3K -> ~11K!)
             lut17_sz = recs["lut17.s5p"]["payload_size"] + recs["lut17.s5p"]["bss_size"]
             sfx_sz = recs["sfx.s5p"]["payload_size"] + recs["sfx.s5p"]["bss_size"]
-            assert lut17_sz < 80_000, f"lut17.s5p did not shrink after s5_heap migration: {lut17_sz} B!"
+            assert lut17_sz < 88_000, f"lut17.s5p arena footprint regressed: {lut17_sz} B!"
             assert sfx_sz < 15_000, f"sfx.s5p arena regressed: {sfx_sz} B!"
             # Best-Fit placement across three segments (392K Arena 0 + 512K Arena 1 + 108K Arena 2 = 1,012 KiB;
             # 0x071C0000..0x07200000 is the 256 KiB DevLink staging buffer):

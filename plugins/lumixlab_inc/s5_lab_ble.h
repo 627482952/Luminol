@@ -58,7 +58,9 @@ typedef struct {
     uint8_t          ap_notified;     /* 1 after AP_STATE=0x01 notification sent */
     uint8_t          wpa2_requested;  /* 1 if phone wrote BLE_CTRL_S={0x02} */
     uint8_t          net_held;        /* 1 while BLE holds an s5_net refcount */
-    uint8_t          pad_ble[3];
+    uint8_t          wifi_5g_en;      /* Mirrored from s_ap_5g: 1=5GHz, 0=2.4GHz */
+    uint8_t          wifi_band_dirty; /* 1 when phone wrote LAB_CH_WIFI_BAND */
+    uint8_t          pad_ble;
 
     uint8_t          pub_mac[6];      /* MSB-first 6-byte BD_ADDR; pub_mac[2..5] = 4B PublicBTAddr */
     uint8_t          xor_key[4];      /* INITIAL_INFORM 4-byte scramble key */
@@ -116,8 +118,8 @@ static const S5GattCharDef k_lab_gatt_chars[24] = {
     /* 12: WIFI_PASSWORD 42d509f7-f122-4816-92d1-5e402d9453cb */
     { LAB_CH_WIFI_PASS, S5_GATT_PROP_READ, 0u,
       { 0xCBu, 0x53u, 0x94u, 0x2Du, 0x40u, 0x5Eu, 0xD1u, 0x92u, 0x16u, 0x48u, 0x22u, 0xF1u, 0xF7u, 0x09u, 0xD5u, 0x42u } },
-    /* 13: READ_WIFI_FREQUENCY_BAND 419010c2-3a85-47d6-9e71-a1ea58ced881 */
-    { LAB_CH_WIFI_BAND, S5_GATT_PROP_READ, 0u,
+    /* 13: READ_WIFI_FREQUENCY_BAND 419010c2-3a85-47d6-9e71-a1ea58ced881 (allow write so iOS 5G toggle works) */
+    { LAB_CH_WIFI_BAND, S5_GATT_PROP_READ | S5_GATT_PROP_WRITE | S5_GATT_PROP_WRITE_NR, 0u,
       { 0x81u, 0xD8u, 0xCEu, 0x58u, 0xEAu, 0xA1u, 0x71u, 0x9Eu, 0xD6u, 0x47u, 0x85u, 0x3Au, 0xC2u, 0x10u, 0x90u, 0x41u } },
     /* 14: CAMERA_DESTINATION e08508ea-b4f8-4a22-8025-b1f22748e8e4 */
     { LAB_CH_CAM_DEST, S5_GATT_PROP_READ, 0u,
@@ -201,7 +203,8 @@ static int lab_ble_on_read(void *user_ctx, uint16_t char_id, uint8_t *out, uint3
         return 12;
     }
     if (char_id == LAB_CH_WIFI_BAND && cap >= 1u) {
-        out[0] = 0x01u; /* M1.java:291 EnumC0639m.values()[bArr[0] - 1] -> MUST be >= 1! */
+        /* M1.java:291 EnumC0639m.values()[bArr[0] - 1]: 1 = 2.4GHz, 2 = 5GHz (MUST be >= 1!) */
+        out[0] = b->wifi_5g_en ? 0x02u : 0x01u;
         return 1;
     }
     if (char_id == LAB_CH_CAM_DEST && cap >= 1u) {
@@ -274,11 +277,20 @@ static void lab_ble_on_write(void *user_ctx, uint16_t char_id, const uint8_t *da
             b->step_mask |= 0x08u;
             if (b->api && b->api->log_str) b->api->log_str("[lab] BLE W:name OK\n");
         }
+    } else if (char_id == LAB_CH_WIFI_BAND && len >= 1u) {
+        if (data[0] == 0x01u || data[0] == 0x02u) {
+            b->wifi_5g_en      = (data[0] == 0x02u) ? 1u : 0u;
+            b->wifi_band_dirty = 1u;
+            if (b->api && b->api->log_str)
+                b->api->log_str(b->wifi_5g_en ? "[lab] BLE W:band=5G\n" : "[lab] BLE W:band=2.4G\n");
+        }
     } else if (char_id == LAB_CH_BLE_CTRL_S && len >= 1u) {
         if (data[0] == 0x02u) b->wpa2_requested = 1u;
     } else if (char_id == LAB_CH_ACTION_MODE && len >= 1u) {
         b->ap_req_pending = 1u;
         b->ap_notified    = 0u;
+        uint8_t ok = 0x00u;
+        (void)s5_gatt_notify(&b->gatt, LAB_CH_ACTION_MODE_RES, &ok, 1u);
         if (b->api && b->api->log_str) b->api->log_str("[lab] BLE W:act -> AP\n");
     }
 }

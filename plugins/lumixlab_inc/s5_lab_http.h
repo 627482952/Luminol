@@ -52,7 +52,10 @@ typedef struct {
     uint8_t    tx_mode;
     uint8_t    fd_open;
     uint8_t    in_parse;
+    uint8_t    close_after_tx;
+    uint8_t    pad_slot[3];
     int32_t    conn_id;
+    uint32_t   last_active_ms;
 
     LabTlsConn tls;
 
@@ -82,13 +85,14 @@ typedef struct {
     int8_t           dma_owner;       /* -1 = free, 0..7 = slot owning Plan B DMA pool */
     uint8_t          dma_inflight;    /* 1 while CPU3 s5netd is transmitting dma_active_idx */
     uint8_t          dma_active_idx;  /* 0 or 1: buffer currently owned by CPU3 DMA */
-    uint8_t          pad0[2];
+    uint8_t          dma_fill_done[2];/* 1 once dma_buf[b] is ready to submit */
 
     char             auth_token[20];  /* Per-boot 16-char random hex AuthToken */
 
     uint32_t         dma_len[2];      /* Pre-encrypted TLS bytes ready in dma_buf[0..1] */
     uint32_t         dma_token;       /* Monotonic completion token for S5_NET_EV_PHYS_DONE */
     uint32_t         dma_t0_ms;       /* Start SYSTIM_MS for throughput log */
+    uint32_t         dma_submit_ms;   /* Submit timestamp for 15s DMA watchdog */
     uint32_t         dma_bytes;       /* Raw file bytes sent in current DMA transfer */
 
     uint32_t         lut_rx_total;
@@ -235,9 +239,11 @@ static void lht_close_slot(LabHttpServer *h, uint32_t idx, int call_tcp_close) {
     LabHttpSlot *s = &h->slots[idx];
     if (!s->active) return;
     if (h->dma_owner == (int8_t)idx) {
-        h->dma_owner  = -1;
-        h->dma_len[0] = 0u;
-        h->dma_len[1] = 0u;
+        h->dma_owner        = -1;
+        h->dma_len[0]       = 0u;
+        h->dma_len[1]       = 0u;
+        h->dma_fill_done[0] = 0u;
+        h->dma_fill_done[1] = 0u;
         /* Keep dma_inflight intact until S5_NET_EV_PHYS_DONE arrives so CPU0
          * never overwrites dma_buf while CPU3 s5netd is still reading it! */
     }
@@ -268,12 +274,13 @@ static int lht_find_slot(const LabHttpServer *h, int32_t conn_id) {
 
 /* ========================= Plan B Zero-Copy DMA Pump ===================== */
 
-/* Fill dma_buf[b] with optional HTTP response header + up to 256 KiB of 16 KiB
- * TLS 1.2 records read in 64 KiB sequential SD bursts. Returns >0 bytes, 0=EOF, -1=err. */
-static int lht_dma_fill(LabHttpServer *h, uint32_t idx, uint32_t b) {
+/* Fill dma_buf[b] with optional HTTP response header + up to max_chunks x 256 KiB of 16 KiB
+ * TLS 1.2 records. Passing max_chunks=1 during background overlap keeps uiTSK responsive!
+ * Returns >0 bytes when buffer is ready/progressed, 0=EOF, -1=err. */
+static int lht_dma_fill_chunks(LabHttpServer *h, uint32_t idx, uint32_t b, uint32_t max_chunks) {
     LabHttpSlot *s = &h->slots[idx];
     uint8_t *dst = h->dma_buf[b];
-    uint32_t pos = 0u;
+    uint32_t pos = h->dma_len[b];
 
     if (s->stage_len > 0u) {
         uint32_t enc = lab_tls_encrypt_rec_to(&s->tls, LAB_TLS_REC_APP, s->stage, s->stage_len, dst + pos);
@@ -282,7 +289,8 @@ static int lht_dma_fill(LabHttpServer *h, uint32_t idx, uint32_t b) {
         s->stage_len = 0u;
     }
 
-    while (s->file_rem > 0u && s->fd_open &&
+    uint32_t chunks = 0u;
+    while (chunks < max_chunks && s->file_rem > 0u && s->fd_open &&
            pos + LAB_HTTP_SD_READ_CAP + 16u * 21u <= LAB_HTTP_DMA_BUF_CAP) {
         uint32_t want = (s->file_rem > LAB_HTTP_SD_READ_CAP) ? LAB_HTTP_SD_READ_CAP : s->file_rem;
         int32_t nr = (h->api && h->api->file_read) ? h->api->file_read(s->fd, h->sd_buf, want) : 0;
@@ -299,6 +307,7 @@ static int lht_dma_fill(LabHttpServer *h, uint32_t idx, uint32_t b) {
         }
         s->file_rem -= got;
         h->dma_bytes += got;
+        chunks++;
         if (s->file_rem == 0u && s->fd_open && h->api && h->api->file_close) {
             h->api->file_close(s->fd);
             s->fd_open = 0u;
@@ -306,6 +315,10 @@ static int lht_dma_fill(LabHttpServer *h, uint32_t idx, uint32_t b) {
     }
 
     h->dma_len[b] = pos;
+    if (pos > 0u && (s->file_rem == 0u || !s->fd_open ||
+                     pos + LAB_HTTP_SD_READ_CAP + 16u * 21u > LAB_HTTP_DMA_BUF_CAP)) {
+        h->dma_fill_done[b] = 1u;
+    }
     return (int)pos;
 }
 
@@ -322,8 +335,11 @@ static int lht_dma_submit(LabHttpServer *h, uint32_t idx, uint32_t b) {
     d.proto     = S5_NET_ZC_PROTO_TCP;
     int rc = h->api->net_send_phys(s->conn_id, &d);
     if (rc == 0) {
-        h->dma_inflight   = 1u;
-        h->dma_active_idx = (uint8_t)b;
+        h->dma_inflight     = 1u;
+        h->dma_active_idx   = (uint8_t)b;
+        h->dma_fill_done[b] = 0u;
+        h->dma_submit_ms    = lht_now_ms();
+        s->last_active_ms   = h->dma_submit_ms;
         return 0;
     }
     if (rc == S5_NET_ERR_FULL) return 1;
@@ -353,10 +369,14 @@ static void lht_dma_finish(LabHttpServer *h, uint32_t idx) {
         buf[p] = '\0';
         h->api->log_str((const char *)buf);
     }
-    h->dma_owner  = -1;
-    h->dma_len[0] = 0u;
-    h->dma_len[1] = 0u;
-    s->tx_mode    = LAB_HTTP_TX_IDLE;
+    h->dma_owner        = -1;
+    h->dma_len[0]       = 0u;
+    h->dma_len[1]       = 0u;
+    h->dma_fill_done[0] = 0u;
+    h->dma_fill_done[1] = 0u;
+    s->tx_mode          = LAB_HTTP_TX_IDLE;
+    if (s->close_after_tx)
+        lht_close_slot(h, idx, 1);
 }
 
 static void lht_try_parse_rx(LabHttpServer *h, uint32_t idx);
@@ -377,24 +397,25 @@ static void lht_pump_slot(LabHttpServer *h, uint32_t idx) {
     if (s->tx_mode == LAB_HTTP_TX_PHYS) {
         if (h->dma_owner != (int8_t)idx) return;
         if (h->dma_inflight) {
-            /* Double-buffer overlap: pre-read & encrypt the other 1 MiB buffer
-             * while CPU3 Linux blasts dma_buf[dma_active_idx] over Wi-Fi! */
+            /* Incremental 256 KiB/tick double-buffer overlap: pre-read & encrypt the
+             * opposite buffer in 4 small slices while CPU3 blasts dma_buf[dma_active_idx]
+             * so uiTSK never stalls 250ms in a single tick (Issue #71)! */
             uint32_t other = (uint32_t)(h->dma_active_idx ^ 1u);
-            if (h->dma_len[other] == 0u && (s->stage_len > 0u || s->file_rem > 0u)) {
-                if (lht_dma_fill(h, idx, other) < 0)
+            if (!h->dma_fill_done[other] && (s->stage_len > 0u || s->file_rem > 0u)) {
+                if (lht_dma_fill_chunks(h, idx, other, 1u) < 0)
                     lht_close_slot(h, idx, 1);
             }
             return;
         }
-        /* Not inflight: submit whichever buffer is ready, or fill & submit */
+        /* Not inflight: prefer already-filled opposite buffer, finish any partial fill, or start new */
         uint32_t next = (h->dma_len[0] > 0u) ? 0u : ((h->dma_len[1] > 0u) ? 1u : (uint32_t)(h->dma_active_idx ^ 1u));
-        if (h->dma_len[next] == 0u) {
-            if (s->stage_len == 0u && s->file_rem == 0u) {
+        if (!h->dma_fill_done[next]) {
+            if (h->dma_len[next] == 0u && s->stage_len == 0u && s->file_rem == 0u) {
                 lht_dma_finish(h, idx);
                 if (s->active && s->rx_len > 0u) lht_try_parse_rx(h, idx);
                 return;
             }
-            if (lht_dma_fill(h, idx, next) <= 0) {
+            if (lht_dma_fill_chunks(h, idx, next, 4u) <= 0) {
                 lht_close_slot(h, idx, 1);
                 return;
             }
@@ -458,8 +479,14 @@ static void lht_pump_slot(LabHttpServer *h, uint32_t idx) {
             break;
         }
     }
-    if (s->active && s->tx_mode == LAB_HTTP_TX_IDLE && s->rx_len > 0u)
-        lht_try_parse_rx(h, idx);
+    if (s->active && s->tx_mode == LAB_HTTP_TX_IDLE) {
+        if (s->close_after_tx && !s->tls.tx_pending) {
+            lht_close_slot(h, idx, 1);
+            return;
+        }
+        if (s->rx_len > 0u)
+            lht_try_parse_rx(h, idx);
+    }
 }
 
 /* Send a small JSON response with custom HTTP status using slot's stage[] */
@@ -471,7 +498,8 @@ static void lht_send_small_json_status(LabHttpServer *h, uint32_t idx, const cha
     lht_append(s->stage, &pos, LAB_HTTP_FILE_CHUNK, status);
     lht_append(s->stage, &pos, LAB_HTTP_FILE_CHUNK, "\r\nContent-Type: application/json\r\nContent-Length: ");
     lht_append_u32(s->stage, &pos, LAB_HTTP_FILE_CHUNK, jlen);
-    lht_append(s->stage, &pos, LAB_HTTP_FILE_CHUNK, "\r\nConnection: keep-alive\r\n\r\n");
+    lht_append(s->stage, &pos, LAB_HTTP_FILE_CHUNK,
+               s->close_after_tx ? "\r\nConnection: close\r\n\r\n" : "\r\nConnection: keep-alive\r\n\r\n");
     lht_append_n(s->stage, &pos, LAB_HTTP_FILE_CHUNK, json, jlen);
     s->tx_mode   = LAB_HTTP_TX_FILE; /* Reuses stage[] flush cleanly */
     s->stage_len = pos;
@@ -494,7 +522,8 @@ static void lht_begin_resp_buf(LabHttpServer *h, uint32_t idx, const char *statu
     lht_append(s->resp_buf, &hlen, body_off, ctype);
     lht_append(s->resp_buf, &hlen, body_off, "\r\nContent-Length: ");
     lht_append_u32(s->resp_buf, &hlen, body_off, body_len);
-    lht_append(s->resp_buf, &hlen, body_off, "\r\nConnection: keep-alive\r\n\r\n");
+    lht_append(s->resp_buf, &hlen, body_off,
+               s->close_after_tx ? "\r\nConnection: close\r\n\r\n" : "\r\nConnection: keep-alive\r\n\r\n");
     if (body_off < hlen) return;
     if (body_off > hlen)
         ltls_memmove(s->resp_buf + (body_off - hlen), s->resp_buf, hlen);
@@ -684,7 +713,8 @@ static void lht_handle_media_image(LabHttpServer *h, uint32_t idx, const char *b
         lht_append(s->stage, &pos, LAB_HTTP_FILE_CHUNK, "\r\nContent-Range: bytes ");
         lht_append_u32(s->stage, &pos, LAB_HTTP_FILE_CHUNK, total);
     }
-    lht_append(s->stage, &pos, LAB_HTTP_FILE_CHUNK, "\r\nConnection: keep-alive\r\n\r\n");
+    lht_append(s->stage, &pos, LAB_HTTP_FILE_CHUNK,
+               s->close_after_tx ? "\r\nConnection: close\r\n\r\n" : "\r\nConnection: keep-alive\r\n\r\n");
 
     s->fd        = fd;
     s->fd_open   = 1u;
@@ -692,15 +722,17 @@ static void lht_handle_media_image(LabHttpServer *h, uint32_t idx, const char *b
     s->stage_len = pos;
     h->gal->files_sent++;
     if (h->api && h->api->net_send_phys && h->dma_owner < 0 && !h->dma_inflight && !s->tls.tx_pending) {
-        h->dma_owner      = (int8_t)idx;
-        h->dma_active_idx = 1u; /* Next buffer to fill/send is 0 */
-        h->dma_len[0]     = 0u;
-        h->dma_len[1]     = 0u;
-        h->dma_t0_ms      = lht_now_ms();
-        h->dma_bytes      = 0u;
-        s->tx_mode        = LAB_HTTP_TX_PHYS;
+        h->dma_owner        = (int8_t)idx;
+        h->dma_active_idx   = 1u; /* Next buffer to fill/send is 0 */
+        h->dma_len[0]       = 0u;
+        h->dma_len[1]       = 0u;
+        h->dma_fill_done[0] = 0u;
+        h->dma_fill_done[1] = 0u;
+        h->dma_t0_ms        = lht_now_ms();
+        h->dma_bytes        = 0u;
+        s->tx_mode          = LAB_HTTP_TX_PHYS;
     } else {
-        s->tx_mode        = LAB_HTTP_TX_FILE;
+        s->tx_mode          = LAB_HTTP_TX_FILE;
     }
     lht_pump_slot(h, idx);
 }
@@ -975,6 +1007,7 @@ static void lht_dispatch_req(LabHttpServer *h, uint32_t idx,
         return;
     }
 
+    lht_log_kv(h, "[H?] ", blen, idx, path);
     lht_send_small_json(h, idx, "{\"Header\":{\"ResponseCode\":200,\"Messages\":\"\"},\"Data\":{\"Result\":0}}");
 }
 
@@ -1005,10 +1038,11 @@ static void lht_try_parse_rx(LabHttpServer *h, uint32_t idx) {
         while (p < hdr_end && rx[p] != ' ' && rx[p] != '?' && rx[p] != '\r') p++;
         uint32_t path_len = p - path_s;
 
-        /* Scan headers for Content-Length, Range, and Authorization */
+        /* Scan headers for Content-Length, Range, Connection, and Authorization */
         uint32_t clen = 0u;
         int has_range = 0;
         int auth_ok = 0;
+        int want_close = 0;
         uint32_t r_start = 0u, r_end = 0u;
         while (p < hdr_end && rx[p] != '\n') p++;
         if (p < hdr_end) p++;
@@ -1030,6 +1064,8 @@ static void lht_try_parse_rx(LabHttpServer *h, uint32_t idx) {
                 clen = lht_parse_u32(rx + vs, rx + le, 0);
             } else if (lht_hdr_eq_ci(rx + ls, colon - ls, "Authorization")) {
                 auth_ok = lht_check_auth_hdr(h, rx + vs, le - vs);
+            } else if (lht_hdr_eq_ci(rx + ls, colon - ls, "Connection")) {
+                if (lht_hdr_eq_ci(rx + vs, le - vs, "close")) want_close = 1;
             } else if (lht_hdr_eq_ci(rx + ls, colon - ls, "Range")) {
                 /* Range: bytes=<start>-<end> */
                 const char *rp = rx + vs;
@@ -1057,6 +1093,8 @@ static void lht_try_parse_rx(LabHttpServer *h, uint32_t idx) {
         if (s->rx_len - hdr_end < clen) break; /* Wait for complete HTTP body */
 
         /* Dispatch! */
+        s->close_after_tx = (uint8_t)want_close;
+        s->last_active_ms = lht_now_ms();
         char path_copy[64];
         uint32_t cp = (path_len >= sizeof(path_copy)) ? (sizeof(path_copy) - 1u) : path_len;
         ltls_memcpy(path_copy, rx + path_s, cp);
@@ -1105,14 +1143,38 @@ static void lht_on_accept(void *ctx, int32_t listener_id, int32_t conn_id,
         if (!h->slots[i].active) { free_i = (int)i; break; }
     }
     if (free_i < 0) {
+        /* Issue #79: evict oldest idle keep-alive slot instead of dropping gallery thumbnails! */
+        uint32_t now = lht_now_ms();
+        uint32_t best_age = 0u;
+        int evict_i = -1;
+        for (uint32_t i = 0u; i < LAB_HTTP_MAX_CONNS; ++i) {
+            LabHttpSlot *cand = &h->slots[i];
+            if (cand->active && cand->tx_mode == LAB_HTTP_TX_IDLE &&
+                cand->tls.state == LAB_TLS_ST_APP && !cand->tls.tx_pending &&
+                cand->rx_len == 0u && h->dma_owner != (int8_t)i &&
+                (!h->lut_rx_active || h->lut_rx_slot != (int8_t)i)) {
+                uint32_t age = now - cand->last_active_ms;
+                if (evict_i < 0 || age >= best_age) {
+                    evict_i = (int)i;
+                    best_age = age;
+                }
+            }
+        }
+        if (evict_i >= 0) {
+            lht_close_slot(h, (uint32_t)evict_i, 1);
+            free_i = evict_i;
+        }
+    }
+    if (free_i < 0) {
         if (h->api && h->api->log_str) h->api->log_str("[H] !full\n");
         if (h->api && h->api->net_tcp_close) (void)h->api->net_tcp_close(conn_id);
         return;
     }
     LabHttpSlot *s = &h->slots[free_i];
     ltls_memset(s, 0u, (uint32_t)sizeof(*s));
-    s->active  = 1u;
-    s->conn_id = conn_id;
+    s->active         = 1u;
+    s->conn_id        = conn_id;
+    s->last_active_ms = lht_now_ms();
     lab_tls_conn_reset(&s->tls, conn_id);
 }
 
@@ -1150,12 +1212,30 @@ static void lht_on_event(void *ctx, int32_t conn_id, uint32_t ev_type,
         return;
     }
     if (ev_type == S5_NET_EV_TICK) {
+        uint32_t now = lht_now_ms();
+        LabHttpSlot *s = &h->slots[idx];
+        /* 15s Plan B DMA watchdog safety net (prevents permanent dma_inflight wedge) */
+        if (h->dma_inflight && h->dma_owner == (int8_t)idx && now != 0u &&
+            h->dma_submit_ms != 0u && (now - h->dma_submit_ms) >= 15000u) {
+            if (h->api && h->api->log_str) h->api->log_str("[DMA] timeout!\n");
+            h->dma_inflight = 0u;
+            lht_close_slot(h, (uint32_t)idx, 1);
+            return;
+        }
+        /* Expire idle keep-alive sockets after 30s so stale iOS connections never pile up */
+        if (s->tx_mode == LAB_HTTP_TX_IDLE && !s->tls.tx_pending && s->rx_len == 0u &&
+            now != 0u && s->last_active_ms != 0u && (now - s->last_active_ms) >= 30000u &&
+            (!h->lut_rx_active || h->lut_rx_slot != (int8_t)idx)) {
+            lht_close_slot(h, (uint32_t)idx, 1);
+            return;
+        }
         lht_pump_slot(h, (uint32_t)idx);
         return;
     }
     if (ev_type == S5_NET_EV_DATA && data && len > 0u) {
         h->rng_salt += 0x9E3779B9u ^ len ^ (uint32_t)conn_id;
         LabHttpSlot *s = &h->slots[idx];
+        s->last_active_ms = lht_now_ms();
         if (lab_tls_on_rx(&s->tls, idx, (const uint8_t *)data, len,
                           h->rng_salt, lht_raw_tx, h, lht_on_app_rx, h) != 0) {
             lht_close_slot(h, (uint32_t)idx, 1);

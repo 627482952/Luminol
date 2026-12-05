@@ -346,6 +346,19 @@ static int append_node_to_site(int site_idx, void *replacement, S5HookId *out_id
     }
     s->tail_node = (int16_t)nidx;
 
+#ifndef S5_HOST_TEST
+    /* Self-heal: if a postboot module reload reverted live RAM bytes back to stock
+     * orig_bytes while another plugin stayed attached to this site, re-emit the head jump! */
+    if (s->head_node >= 0) {
+        const volatile uint8_t *live = (const volatile uint8_t *)(uintptr_t)s->target_addr;
+        int reverted = 1;
+        for (uint32_t i = 0u; i < s->patch_len; ++i) {
+            if (live[i] != s->orig_bytes[i]) { reverted = 0; break; }
+        }
+        if (reverted) (void)site_retarget_head(s, s_nodes[s->head_node].replacement);
+    }
+#endif
+
     *out_id = (S5HookId)nidx;
     return S5_HOOK_OK;
 }

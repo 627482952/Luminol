@@ -777,8 +777,21 @@ static int ttl_apply(int32_t mode, int32_t bounce_en, int32_t use_dist) {
  * MODULE 2: FLASH120 / Sensor Frame-Rate Policy
  * ============================================================================ */
 
+static volatile uint32_t s_tbl_lock = 0u;
+
+static inline void sensor_tbl_lock(void) {
+    while (__sync_lock_test_and_set(&s_tbl_lock, 1u) != 0u) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+}
+
+static inline void sensor_tbl_unlock(void) {
+    __sync_lock_release(&s_tbl_lock);
+}
+
 static void sensor_tables_write_60(void) {
     /* TBL0 STOCK: (0, 0, 60, 0x08AAC02B), TBL18 STOCK: (0, 0, 60, 0x08AAC1D8) */
+    sensor_tbl_lock();
     mem_write_u32_dual(VA_TBL0  + 0x04u, 0u);
     mem_write_u32_dual(VA_TBL0  + 0x08u, 0u);
     mem_write_u32_dual(VA_TBL0  + 0x0Cu, 60u);
@@ -787,6 +800,7 @@ static void sensor_tables_write_60(void) {
     mem_write_u32_dual(VA_TBL18 + 0x08u, 0u);
     mem_write_u32_dual(VA_TBL18 + 0x0Cu, 60u);
     mem_write_u32_dual(VA_TBL18 + 0x10u, 0x08AAC1D8u);
+    sensor_tbl_unlock();
 }
 
 static void sensor_tables_write_120(void) {
@@ -795,6 +809,7 @@ static void sensor_tables_write_120(void) {
      *   TBL18 (slot 0x12, AF/pre-shutter): f1=0, sidx=2, fps=120, cfg=0x08AAC1D8 (MUST keep stock slot-18 cfg!)
      * Overwriting TBL18.cfg with 0x08AAC04C prevents DFD 240fps (slot 6) release during AF-C shutter
      * preemption, wedging AE (+0xb7c != 1) into a 20-frame timeout (~200ms lag) + ae_err=0x18 full-power blowout. */
+    sensor_tbl_lock();
     mem_write_u32_dual(VA_TBL0  + 0x04u, 0u);
     mem_write_u32_dual(VA_TBL0  + 0x08u, 2u);
     mem_write_u32_dual(VA_TBL0  + 0x0Cu, 120u);
@@ -803,11 +818,13 @@ static void sensor_tables_write_120(void) {
     mem_write_u32_dual(VA_TBL18 + 0x08u, 2u);
     mem_write_u32_dual(VA_TBL18 + 0x0Cu, 120u);
     mem_write_u32_dual(VA_TBL18 + 0x10u, 0x08AAC1D8u);
+    sensor_tbl_unlock();
 }
 
 static void sensor_tables_write_af120(void) {
     /* AF-only 120fps: keep TBL0 (idle LCD LiveView) at 100% stock 60fps,
      * only elevate TBL18 (AF / pre-shutter) to 120fps while preserving stock slot-18 cfg. */
+    sensor_tbl_lock();
     mem_write_u32_dual(VA_TBL0  + 0x04u, 0u);
     mem_write_u32_dual(VA_TBL0  + 0x08u, 0u);
     mem_write_u32_dual(VA_TBL0  + 0x0Cu, 60u);
@@ -816,6 +833,7 @@ static void sensor_tables_write_af120(void) {
     mem_write_u32_dual(VA_TBL18 + 0x08u, 2u);
     mem_write_u32_dual(VA_TBL18 + 0x0Cu, 120u);
     mem_write_u32_dual(VA_TBL18 + 0x10u, 0x08AAC1D8u);
+    sensor_tbl_unlock();
 }
 
 /* Chained BL hook @ 0x06664348 (sole caller of 0x066642CC -> b.w 0x065A254E).
@@ -1006,7 +1024,11 @@ static void flash120_af_arm_tables(void) {
         return;
     if (*(const volatile uint32_t *)(uintptr_t)ADDR_ARB_STATE != 0u)
         return;
-    if (mem_read_u32(VA_TBL0 + 0x0Cu) != 120u || mem_read_u32(VA_TBL18 + 0x0Cu) != 120u) {
+    if (mem_read_u32(VA_TBL0 + 0x08u) != 2u ||
+        mem_read_u32(VA_TBL0 + 0x0Cu) != 120u ||
+        mem_read_u32(VA_TBL0 + 0x10u) != 0x08AAC04Cu ||
+        mem_read_u32(VA_TBL18 + 0x0Cu) != 120u ||
+        mem_read_u32(VA_TBL18 + 0x10u) != 0x08AAC1D8u) {
         sensor_tables_write_120();
         s_f120.pending_nudge = 1u;
         s_f120.nudge_cd      = 0u;
@@ -1047,7 +1069,11 @@ static void flash120_af_tick_c(void) {
      * on slot 0 (zero torn-table reads across Core 0/1/2 during sensor mode transitions!). */
     if (!sensor_arbiter_idle_slot0())
         return;
-    if (mem_read_u32(VA_TBL0 + 0x0Cu) != 60u || mem_read_u32(VA_TBL18 + 0x0Cu) != 120u) {
+    if (mem_read_u32(VA_TBL0 + 0x08u) != 0u ||
+        mem_read_u32(VA_TBL0 + 0x0Cu) != 60u ||
+        mem_read_u32(VA_TBL0 + 0x10u) != 0x08AAC02Bu ||
+        mem_read_u32(VA_TBL18 + 0x0Cu) != 120u ||
+        mem_read_u32(VA_TBL18 + 0x10u) != 0x08AAC1D8u) {
         sensor_tables_write_af120();
         s_f120.pending_nudge = 1u;
         s_f120.nudge_cd      = 0u;
@@ -1144,6 +1170,7 @@ static int fps_policy_apply(int32_t mode) {
         }
         s_f120.af_key_held    = 0u;
         s_f120.af_hold_ticks  = 0u;
+        s_f120.af_press_ticks = 0u;
         s_f120.nudge_cd       = 0u;
         flash120_afon_key_sync(0);
         (void)shared_input_hooks_sync(2u);
@@ -1183,11 +1210,12 @@ static int fps_policy_apply(int32_t mode) {
     }
 
     /* Auto 120fps on flash (EVF120) */
-    s_f120.active        = 0xFFu;
-    s_f120.pending_nudge = 0u;
-    s_f120.af_key_held   = 0u;
-    s_f120.af_hold_ticks = 0u;
-    s_f120.nudge_cd      = 0u;
+    s_f120.active         = 0xFFu;
+    s_f120.pending_nudge  = 0u;
+    s_f120.af_key_held    = 0u;
+    s_f120.af_hold_ticks  = 0u;
+    s_f120.af_press_ticks = 0u;
+    s_f120.nudge_cd       = 0u;
     if (!patch_staged_u32(VA_FLASH120_HOOK, 0xE000u, o_hw1, o_hw2, p_hw1, p_hw2, p_hw1, p_hw2)) {
         if (!had_dfd_hook)
             (void)flash120_dfd_hook_sync(0);
@@ -1653,6 +1681,9 @@ static void fn2_dispatch_tick_c(void) {
 
 static void fn2_phys_main_hook(const uint32_t *pkt) {
     if (pkt && s_fps_mode == FPS_MODE_AF_ONLY_120) {
+        /* Self-heal AF-ON held state from live hardware level on every key packet so
+         * releasing AF-ON during capture blackout or UI overlay can never latch af_key_held=1. */
+        s_f120.af_key_held = (pkt[0] & F120_KEY_AF_ON_MASK) ? 1u : 0u;
         /* Arm TBL0+TBL18=120fps on S1 / AF-ON press ONLY when S2 (full-press) is NOT active.
          * Never force req[0]=2 here — prevents 60->120 mid-preflash switch (ae_err=0x18 blowout)! */
         if (((pkt[0] | pkt[1]) & F120_KEY_S2_MASK) == 0u &&

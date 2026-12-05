@@ -25,7 +25,7 @@
 #define S5_UI_CFG_VERSION         1u
 
 #define S5_UI_MAX_PAGES           40u
-#define S5_UI_MAX_ITEMS          192u
+#define S5_UI_MAX_ITEMS          240u        /* <= 255: preserves uint8_t item_count ABI */
 #define S5_UI_MAX_HUDS           16u
 #define S5_UI_NAV_DEPTH           3u
 #define S5_UI_ROWS_PER_PAGE       7u         /* No bottom footer bar -> 7 crisp rows fit cleanly */

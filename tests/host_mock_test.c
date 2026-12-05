@@ -889,22 +889,36 @@ static void test_net_and_stream_fs(void) {
     int32_t ztmp = -1;
     assert(s5_net_zc_tx_alloc(&ztmp) == NULL && ztmp == -1);
 
-    /* 3. Enable -> ICC ENABLE kick, listen -> TX frame, simulated Linux accept/data/close -> callbacks */
+    /* 2B. Issue #68/#76 regression: cap ICC_ENABLE retries when linux_ready == 0
+     *     so a non-NET base NEVER exhausts cpu_iccdrv's 8-slot global icc_localbuf! */
     assert(s5_net_set_enabled(1) == S5_NET_OK);
     assert(v_icc_kicks == 1u && v_icc_last_op == S5_NET_ICC_ENABLE);
     S5NetShmHdr *hdr = (S5NetShmHdr *)s_mock_net_shm;
+    assert(hdr->magic == S5_NET_SHM_MAGIC && hdr->rtos_enabled == 1u && hdr->linux_ready == 0u);
+    for (int i = 0; i < 500; ++i) (void)s5_net_poll();
+    assert(v_icc_kicks == 3u); /* 1 initial + max 2 retries << 8-slot global icc_localbuf */
+    /* Disabling while linux_ready == 0 must NOT push an orphaned ICC_DISABLE */
+    assert(s5_net_set_enabled(0) == S5_NET_OK);
+    assert(v_icc_kicks == 3u);
+
+    /* 3. Enable -> ICC ENABLE kick, listen -> TX frame, simulated Linux accept/data/close -> callbacks */
+    v_icc_kicks = 0u;
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    assert(v_icc_kicks == 1u && v_icc_last_op == S5_NET_ICC_ENABLE);
     assert(hdr->magic == S5_NET_SHM_MAGIC && hdr->rtos_enabled == 1u);
+    /* Queuing a frame before linux_ready == 1 must not kick ICC; transitioning 0->1 kicks once! */
+    int lid = s5_net_tcp_listen(2222u, net_test_accept, net_test_event, 0);
+    assert(lid == 0 && hdr->tx_frames == 1u && v_icc_kicks == 1u);
     hdr->linux_ready = 1u;
     hdr->wifi_up = 1u;
     hdr->ipv4_be = 0x0136A8C0u; /* 192.168.54.1 */
     strcpy(hdr->if_name, "wlan0");
+    (void)s5_net_poll();
+    assert(v_icc_kicks == 2u && v_icc_last_op == S5_NET_ICC_KICK);
 
     S5NetStatus st;
     assert(s5_net_get_status(&st) == S5_NET_OK);
     assert(st.enabled == 1u && st.linux_ready == 1u && st.wifi_up == 1u && st.ipv4_be == 0x0136A8C0u);
-
-    int lid = s5_net_tcp_listen(2222u, net_test_accept, net_test_event, 0);
-    assert(lid == 0 && hdr->tx_frames == 1u);
 
     /* Inject ACCEPT_EV + RECV_DATA + CONN_CLOSED from simulated Linux into RX ring */
     s_net_test_cid = -1; s_net_test_rx_len = 0u; s_net_test_closed = 0;
@@ -2398,10 +2412,19 @@ typedef struct {
     int      steps_mask;
     int      conn_ev_cnt;
     uint16_t eff_mtu;
+    uint16_t last_l2_cid;
+    uint8_t  last_cmd[16];
+    uint32_t last_cmd_len;
 } LabBleTestCtx;
 
 static int lab_ble_test_hci_tx(void *io_ctx, const uint8_t *pkt, uint32_t len) {
     LabBleTestCtx *c = (LabBleTestCtx *)io_ctx;
+    if (len >= 4u && pkt[0] == 0x01u) {
+        assert(len <= sizeof(c->last_cmd));
+        memcpy(c->last_cmd, pkt, len);
+        c->last_cmd_len = len;
+        return 0;
+    }
     assert(len >= 5u && pkt[0] == 0x02u);
     uint16_t hf = (uint16_t)pkt[1] | ((uint16_t)pkt[2] << 8);
     uint8_t pb = (uint8_t)((hf >> 12) & 0x03u);
@@ -2412,7 +2435,8 @@ static int lab_ble_test_hci_tx(void *io_ctx, const uint8_t *pkt, uint32_t len) {
         assert(dlen >= 4u);
         uint16_t l2_len = (uint16_t)pkt[5] | ((uint16_t)pkt[6] << 8);
         uint16_t l2_cid = (uint16_t)pkt[7] | ((uint16_t)pkt[8] << 8);
-        assert(l2_cid == 0x0004u);
+        assert(l2_cid == 0x0004u || l2_cid == 0x0006u);
+        c->last_l2_cid = l2_cid;
         c->l2_exp = 4u + l2_len;
         assert(c->l2_exp <= sizeof(c->l2_buf) && dlen <= sizeof(c->l2_buf));
         memcpy(c->l2_buf, pkt + 5u, dlen);
@@ -2586,6 +2610,31 @@ static void test_ble_gatt_lumix_lab(void) {
     uint8_t ap_up = 0x01u;
     assert(s5_gatt_notify(&g, 5u, &ap_up, 1u) == 0);
     assert(ctx.last_att[0] == S5_ATT_OP_NOTIFY && s5_gatt_rd16(ctx.last_att + 1u) == g.char_val_handles[4] && ctx.last_att[3] == 0x01u);
+
+    /* Issue #79 regression: GATT 0x2A05 Service Changed CCCD (0x0007) read/write,
+     * LE Long Term Key Request (0x3E/0x05) -> Negative Reply (0x201B), and
+     * L2CAP SMP (CID 0x0006) -> Pairing Failed (0x05, 0x05). */
+    uint8_t sc_rd[3] = { S5_ATT_OP_READ_REQ, 0x07u, 0x00u };
+    lab_ble_inject_att(&g, 0x0040u, sc_rd, 3u);
+    assert(ctx.last_att[0] == S5_ATT_OP_READ_RSP && ctx.last_att_len == 3u && ctx.last_att[1] == 0u && ctx.last_att[2] == 0u);
+    uint8_t sc_wr[5] = { S5_ATT_OP_WRITE_REQ, 0x07u, 0x00u, 0x02u, 0x00u };
+    lab_ble_inject_att(&g, 0x0040u, sc_wr, 5u);
+    assert(ctx.last_att[0] == S5_ATT_OP_WRITE_RSP && ctx.last_att_len == 1u);
+
+    uint8_t ev_ltk[16] = { 0x04u, 0x3Eu, 0x0Du, 0x05u, 0x40u, 0x00u };
+    s5_gatt_on_hci_rx(&g, ev_ltk, sizeof(ev_ltk));
+    assert(ctx.last_cmd_len == 6u && ctx.last_cmd[0] == 0x01u &&
+           ctx.last_cmd[1] == 0x1Bu && ctx.last_cmd[2] == 0x20u &&
+           ctx.last_cmd[4] == 0x40u && ctx.last_cmd[5] == 0x00u);
+
+    uint8_t smp_acl[5u + 4u + 7u] = {
+        0x02u, 0x40u, 0x20u, 11u, 0x00u,
+        7u, 0x00u, 0x06u, 0x00u, /* L2CAP len=7, CID=0x0006 (SMP) */
+        0x01u, 0x04u, 0x00u, 0x01u, 0x10u, 0x07u, 0x07u /* SMP Pairing Request */
+    };
+    s5_gatt_on_hci_rx(&g, smp_acl, sizeof(smp_acl));
+    assert(ctx.last_l2_cid == 0x0006u && ctx.last_att_len == 2u &&
+           ctx.last_att[0] == 0x05u && ctx.last_att[1] == 0x05u);
 
     uint8_t ev_disc[7] = { 0x04u, 0x05u, 0x04u, 0x00u, 0x40u, 0x00u, 0x13u };
     s5_gatt_on_hci_rx(&g, ev_disc, sizeof(ev_disc));

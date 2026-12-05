@@ -763,6 +763,16 @@ static void lab_handle_ptp_msg(S5PtpMsg *msg) {
     if (mid == S5_PTP_MSG_CMD) {
         uint16_t op = cmd->opcode;
         lab_close_tx_stream(); /* Release any abandoned Bulk-IN file FD before new command */
+        /* Issue #79: clean reset on OpenSession (0x1002) / CloseSession (0x1003) so an
+         * earlier USB-C unplug mid-transfer never wedges Bulk-OUT or EP3 on reconnect! */
+        if (op == 0x1002u || op == 0x1003u) {
+            s_active_op   = 0u;
+            s_phase       = LAB_PH_IDLE;
+            s_rx_off      = 0u;
+            s_rx_expected = 0u;
+            s_ev_deferred = 0u;
+            s_c222_armed  = 0u;
+        }
         if (op != 0x9924u && op != 0x9923u && s_lut.up_pending && (!s_http || !s_http->lut_rx_active))
             lab_lut_cancel_upload(&s_lut);
         int handled = lab_is_handled_opcode(op, cmd->param[0]);
@@ -1193,18 +1203,32 @@ static void lab_apply_model_spoof(int enable) {
     }
 }
 
+static void lab_reinstall_bl_if_stock(uint32_t va, uint32_t stock_word, void *fn,
+                                      S5HookId *hid, void **next_slot) {
+    if (s5_mmio_rd32(va) != stock_word) return;
+    if (*hid != S5_HOOK_INVALID_ID) {
+        (void)s_api->hook_remove(*hid);
+        *hid = S5_HOOK_INVALID_ID;
+        *next_slot = 0;
+    }
+    (void)s_api->hook_bl(va, fn, hid, next_slot);
+}
+
 static void lab_ensure_hooks(void) {
     if (!s_api || s_deinited) return;
-    /* Wait until 09_postboot5 is resident in RAM */
-    if (s5_mmio_rd32(VA_PB5_PID_CALL_A) == PB5_PID_CALL_A_STOCK && s_hk_pid_a == S5_HOOK_INVALID_ID) {
-        (void)s_api->hook_bl(VA_PB5_PID_CALL_A, (void *)lab_hook_pid_a, &s_hk_pid_a, (void **)&s_next_pid_a);
-    }
-    if (s5_mmio_rd32(VA_PB5_PID_CALL_B) == PB5_PID_CALL_B_STOCK && s_hk_pid_b == S5_HOOK_INVALID_ID) {
-        (void)s_api->hook_bl(VA_PB5_PID_CALL_B, (void *)lab_hook_pid_b, &s_hk_pid_b, (void **)&s_next_pid_b);
-    }
+    /* Install or self-heal 09_postboot5 hooks if postboot5 was reloaded in RAM (Issue #79) */
+    lab_reinstall_bl_if_stock(VA_PB5_PID_CALL_A, PB5_PID_CALL_A_STOCK,
+                              (void *)lab_hook_pid_a, &s_hk_pid_a, (void **)&s_next_pid_a);
+    lab_reinstall_bl_if_stock(VA_PB5_PID_CALL_B, PB5_PID_CALL_B_STOCK,
+                              (void *)lab_hook_pid_b, &s_hk_pid_b, (void **)&s_next_pid_b);
     /* Chained BL hook on 0x07F6943E: wait until Core DevLink claims stock BL first
      * so s5_devlink_poll_heal() never misses 09_postboot5 reload/dram_sleep wake! */
     uint32_t w_ptp = s5_mmio_rd32(S5_VA_PTP_MSG_CALLSITE);
+    if (w_ptp == S5_PTP_MSG_CALLSITE_STOCK && s_hk_ptp != S5_HOOK_INVALID_ID) {
+        (void)s_api->hook_remove(s_hk_ptp);
+        s_hk_ptp = S5_HOOK_INVALID_ID;
+        s_next_ptp = 0;
+    }
     if (s_hk_ptp == S5_HOOK_INVALID_ID && w_ptp != 0u && w_ptp != 0xFFFFFFFFu) {
         static uint8_t s_ptp_wait_ticks = 0u;
         if (w_ptp != S5_PTP_MSG_CALLSITE_STOCK || s_ptp_wait_ticks >= 4u) {
@@ -1214,12 +1238,10 @@ static void lab_ensure_hooks(void) {
             s_ptp_wait_ticks++;
         }
     }
-    if (s5_mmio_rd32(VA_PB5_USB_EVT_CALL) == PB5_USB_EVT_CALL_STOCK && s_hk_usb_evt == S5_HOOK_INVALID_ID) {
-        (void)s_api->hook_bl(VA_PB5_USB_EVT_CALL, (void *)lab_hook_usb_evt, &s_hk_usb_evt, (void **)&s_next_usb_evt);
-    }
-    if (s5_mmio_rd32(VA_PB5_USB_OUT_DONE_CALL) == PB5_USB_OUT_DONE_STOCK && s_hk_usb_out == S5_HOOK_INVALID_ID) {
-        (void)s_api->hook_bl(VA_PB5_USB_OUT_DONE_CALL, (void *)lab_hook_usb_out_done, &s_hk_usb_out, (void **)&s_next_usb_out);
-    }
+    lab_reinstall_bl_if_stock(VA_PB5_USB_EVT_CALL, PB5_USB_EVT_CALL_STOCK,
+                              (void *)lab_hook_usb_evt, &s_hk_usb_evt, (void **)&s_next_usb_evt);
+    lab_reinstall_bl_if_stock(VA_PB5_USB_OUT_DONE_CALL, PB5_USB_OUT_DONE_STOCK,
+                              (void *)lab_hook_usb_out_done, &s_hk_usb_out, (void **)&s_next_usb_out);
     lab_apply_model_spoof(s_enable_lab ? 1 : 0);
 }
 
@@ -1281,6 +1303,17 @@ static void lab_hook_heartbeat(void) {
         lab_send_intr_event(LAB_PTP_EV_CAM_MODE, s_c222_j10, 0u, 0u);
     }
 
+    /* Route C: phone wrote BLE WIFI_BAND -> sync s_ap_5g and restart AP if active */
+    if (s_ble.wifi_band_dirty) {
+        s_ble.wifi_band_dirty = 0u;
+        s_ap_5g = s_ble.wifi_5g_en ? 1 : 0;
+        if (s_enable_ap) {
+            if (lab_apply_ap(1) != 0) s_enable_ap = 0;
+        }
+    } else {
+        s_ble.wifi_5g_en = s_ap_5g ? 1u : 0u;
+    }
+
     /* Route C: phone wrote BLE ACTION_MODE -> immediately spin up ap0 + HTTPS :443 */
     if (s_ble.ap_req_pending) {
         s_ble.ap_req_pending = 0u;
@@ -1328,9 +1361,11 @@ static int lab_apply_ap(int enable) {
         req.ipv4_be = 0x0136A8C0u; /* 192.168.54.1 */
         lab_copy_str(req.ssid, sizeof(req.ssid), s_ble.wifi_ssid, 15u);
         lab_copy_str(req.psk,  sizeof(req.psk),  s_ble.wifi_psk, 11u);
-        if (s_api->net_wifi_ctrl(&req) != S5_NET_OK) {
+        s_ble.wifi_5g_en = s_ap_5g ? 1u : 0u;
+        int wrc = s_api->net_wifi_ctrl(&req);
+        if (wrc != S5_NET_OK) {
             (void)lab_apply_ap(0);
-            return -2;
+            return (wrc == S5_NET_ERR_BUSY) ? -4 : -2;
         }
         if (!s_http) {
             s_http = lab_http_start(s_api, &s_gal, &s_lut);
@@ -1470,7 +1505,7 @@ static void lab_set_ap(void *ctx, int32_t new_val) {
         s_enable_ap = 0;
         if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
             s_api->ui_invalidate();
-            s_api->ui_toast("热点启动失败(需NET底座)", 1800u);
+            s_api->ui_toast((rc == -4) ? "请先关闭原厂Wi-Fi/蓝牙" : "热点启动失败(需NET底座)", 1800u);
         }
         return;
     }
@@ -1503,6 +1538,7 @@ static void lab_fmt_wifi_creds(void *ctx, char *buf, uint32_t cap) {
 static void lab_set_ap_5g(void *ctx, int32_t new_val) {
     (void)ctx;
     s_ap_5g = new_val ? 1 : 0;
+    s_ble.wifi_5g_en = s_ap_5g ? 1u : 0u;
     int ap_ok = 1;
     if (s_enable_ap && lab_apply_ap(1) != 0) {
         s_enable_ap = 0;
@@ -1513,7 +1549,7 @@ static void lab_set_ap_5g(void *ctx, int32_t new_val) {
         if (!ap_ok)
             s_api->ui_toast("频段切换失败，热点已关闭", 1800u);
         else
-            s_api->ui_toast(s_ap_5g ? "已切至5GHz VHT80 (ch36)" : "已切至2.4GHz (ch6)", 1600u);
+            s_api->ui_toast(s_ap_5g ? "请求5GHz (状态栏看实际频段)" : "已切至2.4GHz (ch6)", 1600u);
     }
 }
 
@@ -1533,20 +1569,53 @@ static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
         lab_append_str(buf, &p, cap, "DC-S9 2387");
     if (s_enable_ap) {
         S5NetStatus nst;
-        if (s_api && s_api->net_get_status && s_api->net_get_status(&nst) == 0 && nst.wifi_up)
-            lab_append_str(buf, &p, cap, s_enable_lab ? " | AP:443就绪" : "AP:443 192.168.54.1");
-        else
+        if (s_api && s_api->net_get_status && s_api->net_get_status(&nst) == 0) {
+            if (!nst.linux_ready) {
+                lab_append_str(buf, &p, cap, s_enable_lab ? " | 等待CPU3桥接(需NET底包)" : "等待CPU3桥接(需NET底包)");
+            } else if (nst.wifi_up) {
+                uint8_t ab = 0u, ac = 0u, abw = 0u;
+#ifndef S5_HOST_TEST
+                const volatile S5NetShmHdr *sh = (const volatile S5NetShmHdr *)(uintptr_t)S5_NET_SHM_PHYS_ADDR;
+                if (sh->magic == S5_NET_SHM_MAGIC) {
+                    ab  = sh->ap_band;
+                    ac  = sh->ap_channel;
+                    abw = sh->ap_bw_mhz;
+                }
+#endif
+                lab_append_str(buf, &p, cap, s_enable_lab ? " | AP:443 " : "AP:443 ");
+                if (ab == 5u || ab == 2u) {
+                    lab_append_str(buf, &p, cap, (ab == 5u) ? "5G ch" : "2.4G ch");
+                    lab_append_u32(buf, &p, cap, ac);
+                    if (abw > 0u) {
+                        lab_append_str(buf, &p, cap, " ");
+                        lab_append_u32(buf, &p, cap, abw);
+                        lab_append_str(buf, &p, cap, "M");
+                    }
+                } else {
+                    lab_append_str(buf, &p, cap, "就绪");
+                }
+            } else {
+                lab_append_str(buf, &p, cap, s_enable_lab ? " | AP启动中" : "AP启动中...");
+            }
+        } else {
             lab_append_str(buf, &p, cap, s_enable_lab ? " | AP启动中" : "AP启动中...");
+        }
     } else if (s_ble.paired_phone[0]) {
         lab_append_str(buf, &p, cap, " | ");
         lab_append_str(buf, &p, cap, s_ble.paired_phone);
     } else if (s_ble.bt_active) {
+        S5NetStatus nst;
+        int lready = (s_api && s_api->net_get_status && s_api->net_get_status(&nst) == 0 && nst.linux_ready);
         S5BtStatus bst;
-        if (s_api && s_api->bt_get_status && s_api->bt_get_status(&bst) == 0) {
+        if (!lready) {
+            lab_append_str(buf, &p, cap, " | 等待CPU3桥接(需NET底包)");
+        } else if (s_api && s_api->bt_get_status && s_api->bt_get_status(&bst) == 0) {
             if (bst.ready && bst.advertising) {
                 lab_append_str(buf, &p, cap, " | BLE广播中");
             } else if (bst.ready) {
                 lab_append_str(buf, &p, cap, " | BLE就绪");
+            } else if (bst.last_err == S5_BT_ERR_BUSY) {
+                lab_append_str(buf, &p, cap, " | 请关闭原厂蓝牙");
             } else if (bst.last_err != 0) {
                 lab_append_str(buf, &p, cap, " | BLE失败");
             } else {

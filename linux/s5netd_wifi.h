@@ -98,6 +98,7 @@ static int wifi_wait_iface(const char *ifname, uint32_t max_ms) {
     if (s < 0) return 0;
     int found = 0;
     for (uint32_t waited = 0u; waited <= max_ms; waited += 100u) {
+        if (s5netd_should_stop()) break;
         struct linux_ifreq ifr;
         k_memset(&ifr, 0, sizeof(ifr));
         k_strncpy(ifr.ifr_name, ifname, sizeof(ifr.ifr_name));
@@ -262,11 +263,15 @@ static void wifi_write_hostapd_conf(char *conf, uint32_t cap, uint8_t ch,
     wifi_append_str(conf, &pos, cap, "\n");
     if (has_psk) {
         if (use_sae) {
+            /* WPA2/WPA3 Transition Mode (ieee80211w=1 optional MFP):
+             * Stock wlan_gen3.ko::rsnGenerateRSNIE omits BIP Group Mgmt Cipher on SoftAP,
+             * causing strict iOS CoreWiFi to reject ieee80211w=2 + SAE-only as "Incorrect Password".
+             * Transition mode preserves WPA3-SAE capability while allowing seamless WPA2-PSK fallback. */
             wifi_append_str(conf, &pos, cap,
                 "wpa=2\n"
-                "wpa_key_mgmt=SAE\n"
+                "wpa_key_mgmt=WPA-PSK SAE\n"
                 "rsn_pairwise=CCMP\n"
-                "ieee80211w=2\n"
+                "ieee80211w=1\n"
                 "sae_pwe=0\n"
                 "sae_groups=19\n"
                 "wpa_passphrase=");
@@ -283,22 +288,24 @@ static void wifi_write_hostapd_conf(char *conf, uint32_t cap, uint8_t ch,
     *out_pos = pos;
 }
 
-static int wifi_try_start_hostapd_sae(const char *conf, uint32_t len) {
+static int wifi_try_start_hostapd_bin(const char *bin, const char *conf, uint32_t len) {
+    if (s5netd_should_stop()) return 0;
     (void)sys_unlink(S5_WIFI_HOSTAPD_CONF);
     if (wifi_write_file_mode(S5_WIFI_HOSTAPD_CONF, conf, len, 0600) != 0) return 0;
     (void)sys_unlink(S5_WIFI_HOSTAPD_PID);
-    char *av_sae[6] = {
-        S5_WIFI_HOSTAPD_SAE_BIN, "-B",
+    char *av[6] = {
+        (char *)bin, "-B",
         "-P", S5_WIFI_HOSTAPD_PID,
         S5_WIFI_HOSTAPD_CONF, 0
     };
-    bt_run_helper(S5_WIFI_HOSTAPD_SAE_BIN, av_sae);
+    bt_run_helper(bin, av);
     for (uint32_t w = 0u; w < 1500u; w += 100u) {
+        if (s5netd_should_stop()) break;
         sys_sleep_ms(100u);
         if (wifi_pidfile_alive(S5_WIFI_HOSTAPD_PID)) {
             /* Confirm it did not immediately die during channel/VHT setup */
             sys_sleep_ms(150u);
-            if (wifi_pidfile_alive(S5_WIFI_HOSTAPD_PID)) return 1;
+            if (!s5netd_should_stop() && wifi_pidfile_alive(S5_WIFI_HOSTAPD_PID)) return 1;
             break;
         }
     }
@@ -306,7 +313,13 @@ static int wifi_try_start_hostapd_sae(const char *conf, uint32_t len) {
     return 0;
 }
 
+static uint8_t s_ap_act_band = 0u;
+static uint8_t s_ap_act_chan = 0u;
+static uint8_t s_ap_act_bw   = 0u;
+static uint8_t s_ap_act_sec  = 0u;
+
 static void wifi_ctrl_teardown(void) {
+    s_ap_act_band = 0u; s_ap_act_chan = 0u; s_ap_act_bw = 0u; s_ap_act_sec = 0u;
     if (!s_wifi_ap_owned) return;
     wifi_kill_pidfile(S5_WIFI_DHCPD_PID);
     wifi_kill_pidfile(S5_WIFI_HOSTAPD_PID);
@@ -322,6 +335,7 @@ static void wifi_ctrl_teardown(void) {
 
 static void wifi_ctrl_start_ap(const S5NetWifiCtrlReq *req) {
     wifi_ctrl_teardown();
+    if (s5netd_should_stop()) return;
 
     const char *ssid = req->ssid;
     char def_ssid[16];
@@ -349,22 +363,25 @@ static void wifi_ctrl_start_ap(const S5NetWifiCtrlReq *req) {
 
     /* 0. Ensure /tmp/mediatek/WIFI NVRAM file exists (required by wlan_gen3.ko) */
     wifi_ensure_nvram();
+    if (s5netd_should_stop()) return;
 
     /* 1. Ensure WMT/MT6630 kernel driver stack is loaded */
     bt_ensure_wmt_loaded();
+    if (s5netd_should_stop()) return;
 
     /* 2. Ensure ap0 exists FIRST (reuse existing ap0 on fast band switch / toggle!) */
     if (!wifi_wait_iface("ap0", 100u)) {
         wifi_write_wmt("1", 1u);
-        if (!wifi_wait_iface("wlan0", 2500u)) {
+        if (!wifi_wait_iface("wlan0", 2500u) && !s5netd_should_stop()) {
             char *av_wmt[4] = { "/usr/pvc/bin/wmt_tool", "/dev/stpwmt", "1", 0 };
             bt_run_helper("/usr/pvc/bin/wmt_tool", av_wmt);
             sys_sleep_ms(200u);
             wifi_write_wmt("1", 1u);
             (void)wifi_wait_iface("wlan0", 2500u);
         }
+        if (s5netd_should_stop()) return;
         wifi_write_wmt("AP", 2u);
-        if (!wifi_wait_iface("ap0", 2500u)) {
+        if (!wifi_wait_iface("ap0", 2500u) && !s5netd_should_stop()) {
             char *av_wup[4] = { "/sbin/ifconfig", "wlan0", "up", 0 };
             bt_run_helper("/sbin/ifconfig", av_wup);
             sys_sleep_ms(200u);
@@ -372,49 +389,59 @@ static void wifi_ctrl_start_ap(const S5NetWifiCtrlReq *req) {
             (void)wifi_wait_iface("ap0", 2500u);
         }
     }
+    if (s5netd_should_stop()) return;
 
-    /* 2.5 Load companion WPA3-SAE + 5GHz VHT80 kernel module AFTER ap0 exists so
-     *     live-patch unlocks ch36_flags=0, ap_bw=2, rtype=0, cc=US on the very first boot! */
-    int want_sae = has_psk &&
-                   !(req->flags & S5_NET_WIFI_F_WPA2_ONLY) &&
-                   bt_file_exists(S5_WIFI_HOSTAPD_SAE_BIN) &&
-                   bt_file_exists(S5_WIFI_SAE_KO_PATH);
-    int sae_ready = want_sae ? wifi_ensure_sae_module() : 0;
+    /* 2.5 Always load companion s5_sae.ko when present (decoupled from WPA3-SAE!) so BOTH
+     *     5 GHz VHT80 channel unlock AND /proc/s5_dma cached DMA work under WPA2-PSK too! */
+    int sae_ko_ready = bt_file_exists(S5_WIFI_SAE_KO_PATH) ? wifi_ensure_sae_module() : 0;
+    int has_hapd_sae = bt_file_exists(S5_WIFI_HOSTAPD_SAE_BIN);
+    int use_sae      = has_psk && !(req->flags & S5_NET_WIFI_F_WPA2_ONLY) && sae_ko_ready && has_hapd_sae;
+    const char *hapd_bin = has_hapd_sae ? S5_WIFI_HOSTAPD_SAE_BIN : "/usr/pvc/bin/hostapd";
 
-    /* 3. Write /tmp/s5_hostapd.conf & start hostapd_sae (5GHz VHT80 -> 5GHz 20MHz -> 2.4GHz) */
+    /* 3. Write /tmp/s5_hostapd.conf & start hostapd (5GHz VHT80 -> 5GHz 11n -> 2.4GHz HT20)
+     *    and record the ACTUAL band/channel/bandwidth/security into s_ap_act_* for SHM! */
     char conf[768];
     uint32_t pos = 0u;
     int started = 0;
+    uint8_t act_band = 0u, act_ch = 0u, act_bw = 0u, act_sec = 0u;
 
-    if (sae_ready) {
-        if (want_5g) {
-            /* Tier 1: 5GHz 802.11ac VHT80 (433 Mbps PHY, zero 2.4GHz BLE coexistence!) */
-            wifi_write_hostapd_conf(conf, sizeof(conf), ch, 2, ssid, req->psk, 1, 1, &pos);
-            started = wifi_try_start_hostapd_sae(conf, pos);
-            if (!started) {
-                /* Tier 2: 5GHz 802.11n (still 5GHz zero BLE interference; HW AP-SME runs VHT80!) */
-                wifi_write_hostapd_conf(conf, sizeof(conf), ch, 1, ssid, req->psk, 1, 1, &pos);
-                started = wifi_try_start_hostapd_sae(conf, pos);
+    if (want_5g && sae_ko_ready) {
+        uint8_t c5 = wifi_sanitize_5g_ch(ch);
+        /* Tier 1: 5GHz 802.11ac VHT80 (433 Mbps PHY, zero 2.4GHz BLE coexistence!) */
+        wifi_write_hostapd_conf(conf, sizeof(conf), c5, 2, ssid, req->psk, has_psk, use_sae, &pos);
+        started = wifi_try_start_hostapd_bin(hapd_bin, conf, pos);
+        if (started) {
+            act_band = 5u; act_ch = c5; act_bw = 80u;
+            act_sec = !has_psk ? 0u : (use_sae ? 2u : 1u);
+        } else if (!s5netd_should_stop()) {
+            /* Tier 2: 5GHz 802.11n (still 5GHz zero BLE interference) */
+            wifi_write_hostapd_conf(conf, sizeof(conf), c5, 1, ssid, req->psk, has_psk, use_sae, &pos);
+            started = wifi_try_start_hostapd_bin(hapd_bin, conf, pos);
+            if (started) {
+                act_band = 5u; act_ch = c5; act_bw = 20u;
+                act_sec = !has_psk ? 0u : (use_sae ? 2u : 1u);
             }
         }
-        if (!started) {
-            /* Tier 3: 2.4GHz 802.11n HT20 fallback */
-            wifi_write_hostapd_conf(conf, sizeof(conf), want_5g ? 6u : ch, 0, ssid, req->psk, 1, 1, &pos);
-            started = wifi_try_start_hostapd_sae(conf, pos);
-        }
     }
-
-    if (!started) {
-        wifi_write_hostapd_conf(conf, sizeof(conf), want_5g ? 6u : ch, 0, ssid, req->psk, has_psk, 0, &pos);
-        (void)sys_unlink(S5_WIFI_HOSTAPD_CONF);
-        if (wifi_write_file_mode(S5_WIFI_HOSTAPD_CONF, conf, pos, 0600) != 0) return;
-        (void)sys_unlink(S5_WIFI_HOSTAPD_PID);
-        char *av_hapd[6] = {
-            "/usr/pvc/bin/hostapd", "-B", "-P", S5_WIFI_HOSTAPD_PID, S5_WIFI_HOSTAPD_CONF, 0
-        };
-        bt_run_helper("/usr/pvc/bin/hostapd", av_hapd);
-        sys_sleep_ms(200u);
+    if (!started && !s5netd_should_stop() && use_sae) {
+        /* Tier 3: 2.4GHz HT20 WPA2/WPA3-Transition */
+        uint8_t c2 = want_5g ? 6u : ch;
+        wifi_write_hostapd_conf(conf, sizeof(conf), c2, 0, ssid, req->psk, 1, 1, &pos);
+        started = wifi_try_start_hostapd_bin(hapd_bin, conf, pos);
+        if (started) { act_band = 2u; act_ch = c2; act_bw = 20u; act_sec = 2u; }
     }
+    if (!started && !s5netd_should_stop()) {
+        /* Tier 4: 2.4GHz HT20 WPA2-PSK (stock hostapd fallback) */
+        uint8_t c2 = want_5g ? 6u : ch;
+        wifi_write_hostapd_conf(conf, sizeof(conf), c2, 0, ssid, req->psk, has_psk, 0, &pos);
+        started = wifi_try_start_hostapd_bin("/usr/pvc/bin/hostapd", conf, pos);
+        if (started) { act_band = 2u; act_ch = c2; act_bw = 20u; act_sec = has_psk ? 1u : 0u; }
+    }
+    if (!started || s5netd_should_stop()) return;
+    s_ap_act_band = act_band;
+    s_ap_act_chan = act_ch;
+    s_ap_act_bw   = act_bw;
+    s_ap_act_sec  = act_sec;
 
     /* 4. Configure static IPv4 on ap0 */
     char ip_str[20];
@@ -459,10 +486,18 @@ static void wifi_ctrl_start_ap(const S5NetWifiCtrlReq *req) {
 }
 
 static void wifi_ctrl_handle(volatile uint8_t *shm, const S5NetWifiCtrlReq *req) {
+    S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
     if (req->mode == S5_NET_WIFI_MODE_STOP) {
         wifi_ctrl_teardown();
     } else if (req->mode == S5_NET_WIFI_MODE_AP) {
         wifi_ctrl_start_ap(req);
+    }
+    if (hdr) {
+        hdr->ap_band    = s_ap_act_band;
+        hdr->ap_channel = s_ap_act_chan;
+        hdr->ap_bw_mhz  = s_ap_act_bw;
+        hdr->ap_sec     = s_ap_act_sec;
+        dmb_sy();
     }
     probe_wifi_status(shm, 1);
 }

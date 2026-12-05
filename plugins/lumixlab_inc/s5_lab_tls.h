@@ -91,6 +91,14 @@ static inline void ltls_wr64be(uint8_t *p, uint64_t v) {
 static void ltls_memcpy(void *dst, const void *src, uint32_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
+    if ((((uintptr_t)d | (uintptr_t)s) & 3u) == 0u) {
+        uint32_t *dw = (uint32_t *)dst;
+        const uint32_t *sw = (const uint32_t *)src;
+        uint32_t words = n >> 2;
+        for (uint32_t w = 0u; w < words; ++w) dw[w] = sw[w];
+        uint32_t done = words << 2;
+        d += done; s += done; n -= done;
+    }
     while (n--) *d++ = *s++;
 }
 static void ltls_memmove(void *dst, const void *src, uint32_t n) {
@@ -1231,7 +1239,7 @@ static int lab_tls_on_rx(LabTlsConn *c, int32_t slot, const uint8_t *data, uint3
                 if (c->state == LAB_TLS_ST_SEND_SH) {
                     int pr = lab_tls_poll(c, raw_tx, tx_ctx);
                     if (pr < 0) err = -1;
-                    else if (pr == 1) return 0; /* Wait for ServerHello flight to flush first */
+                    else if (pr == 1) break; /* Wait for ServerHello flight; keep appending any remaining RX bytes */
                 }
                 if (!err) {
                     if (rtype == LAB_TLS_REC_ALERT) err = -1;

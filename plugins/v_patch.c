@@ -617,7 +617,7 @@ static int vp_prefill_immutable_tables(void) {
                 out_p[i] = 0u;
 
             if (eff_mbps > 200u) {
-                /* Only boost modes strictly below 91 MiB DDR redline (0x1054..0x1057). */
+                /* Only boost modes strictly below 91 MiB DDR redline (0x1056..0x1057). */
                 uint32_t eff_bps = eff_mbps * 1000000u;
                 out_p[6]  = eff_bps;
                 out_p[7]  = eff_bps;
@@ -1527,6 +1527,6 @@ int s5_plugin_init(const S5CoreApi *api) {
     }
 
     api->trace_push('V');
-    api->log_str("[v_patch] unified video unlock + opt-in 5.9K/OG 250M/265M VBV2 plugin ready (default 200M)\n");
+    api->log_str("[v_patch] unified video unlock + opt-in 5.9K 250M/265M VBV2 plugin ready (default 200M)\n");
     return 0;
 }
