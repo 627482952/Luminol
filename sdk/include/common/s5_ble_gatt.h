@@ -21,8 +21,8 @@
 
 #include <stdint.h>
 
-#define S5_GATT_MAX_CHARS          24u
-#define S5_GATT_MAX_ATTRS          80u
+#define S5_GATT_MAX_CHARS          36u
+#define S5_GATT_MAX_ATTRS          116u
 #define S5_GATT_MAX_PDU            200u
 #define S5_GATT_SERVER_MTU         185u
 #define S5_GATT_DEFAULT_ACL_MTU    27u

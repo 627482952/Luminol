@@ -44,6 +44,19 @@
 #define LAB_CH_TIME_INFO          22u
 #define LAB_CH_ACTION_MODE        23u
 #define LAB_CH_ACTION_MODE_RES    24u
+/* Extended write characteristics appended after #24 (preserves existing ATT handles 0x0012..0x0042!)
+ * Required because LUMIX Lab H5/j.java calls .setWriteType(1) WITHOUT null checks on these! */
+#define LAB_CH_SET_WIFI_BAND      25u
+#define LAB_CH_AUTO_XFER_SET_W    26u
+#define LAB_CH_AUTO_XFER_START    27u
+#define LAB_CH_GPS_INFO           28u
+#define LAB_CH_GPS_START_CMD      29u
+#define LAB_CH_IMG_XFER_ACT       30u
+#define LAB_CH_LIVE_SSID          31u
+#define LAB_CH_LIVE_PASS          32u
+#define LAB_CH_LIVE_QUALITY       33u
+#define LAB_CH_LIVE_URL           34u
+#define LAB_CH_LIVE_ACTION        35u
 
 typedef struct {
     const S5CoreApi *api;
@@ -59,8 +72,8 @@ typedef struct {
     uint8_t          wpa2_requested;  /* 1 if phone wrote BLE_CTRL_S={0x02} */
     uint8_t          net_held;        /* 1 while BLE holds an s5_net refcount */
     uint8_t          wifi_5g_en;      /* Mirrored from s_ap_5g: 1=5GHz, 0=2.4GHz */
-    uint8_t          wifi_band_dirty; /* 1 when phone wrote LAB_CH_WIFI_BAND */
-    uint8_t          pad_ble;
+    uint8_t          wifi_band_dirty; /* 1 when phone wrote SET_WIFI_FREQUENCY_BAND */
+    uint8_t          auto_xfer_setting; /* 0x01=ON, 0x02=OFF (default 0x02) */
 
     uint8_t          pub_mac[6];      /* MSB-first 6-byte BD_ADDR; pub_mac[2..5] = 4B PublicBTAddr */
     uint8_t          xor_key[4];      /* INITIAL_INFORM 4-byte scramble key */
@@ -81,7 +94,7 @@ static const uint8_t k_lab_gatt_svc_le[16] = {
     0x6Au, 0x4Eu, 0x44u, 0x83u, 0x85u, 0x1Bu, 0xE7u, 0x1Fu
 };
 
-static const S5GattCharDef k_lab_gatt_chars[24] = {
+static const S5GattCharDef k_lab_gatt_chars[35] = {
     /* 1: INITIAL_INFORM 239c7203-922f-43e9-bdf1-6d1fedf6f43f */
     { LAB_CH_INITIAL_INFORM, S5_GATT_PROP_READ, 0u,
       { 0x3Fu, 0xF4u, 0xF6u, 0xEDu, 0x1Fu, 0x6Du, 0xF1u, 0xBDu, 0xE9u, 0x43u, 0x2Fu, 0x92u, 0x03u, 0x72u, 0x9Cu, 0x23u } },
@@ -154,6 +167,39 @@ static const S5GattCharDef k_lab_gatt_chars[24] = {
     /* 24: ACTION_MODE_RESULT 6c875728-7636-425e-818a-f1d93a39e075 */
     { LAB_CH_ACTION_MODE_RES, S5_GATT_PROP_NOTIFY, 0u,
       { 0x75u, 0xE0u, 0x39u, 0x3Au, 0xD9u, 0xF1u, 0x8Au, 0x81u, 0x5Eu, 0x42u, 0x36u, 0x76u, 0x28u, 0x57u, 0x87u, 0x6Cu } },
+    /* 25: SET_WIFI_FREQUENCY_BAND e1e91dde-ad9b-4887-9cee-07a8284bdc16 (Camera 5GHz toggle!) */
+    { LAB_CH_SET_WIFI_BAND, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0x16u, 0xDCu, 0x4Bu, 0x28u, 0xA8u, 0x07u, 0xEEu, 0x9Cu, 0x87u, 0x48u, 0x9Bu, 0xADu, 0xDEu, 0x1Du, 0xE9u, 0xE1u } },
+    /* 26: AUTO_TRANSFER_SET_SETTING bd2014d1-be15-4fab-9f47-4d10437f3a89 (Auto-transfer toggle!) */
+    { LAB_CH_AUTO_XFER_SET_W, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0x89u, 0x3Au, 0x7Fu, 0x43u, 0x10u, 0x4Du, 0x47u, 0x9Fu, 0xABu, 0x4Fu, 0x15u, 0xBEu, 0xD1u, 0x14u, 0x20u, 0xBDu } },
+    /* 27: AUTO_TRANSFER_START_CMD 09b2bddf-452b-48e8-96de-92954f48c21b */
+    { LAB_CH_AUTO_XFER_START, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0x1Bu, 0xC2u, 0x48u, 0x4Fu, 0x95u, 0x92u, 0xDEu, 0x96u, 0xE8u, 0x48u, 0x2Bu, 0x45u, 0xDFu, 0xBDu, 0xB2u, 0x09u } },
+    /* 28: GPS_INFORMATION 565b4253-8bac-46ae-8c5d-ec6f94fc8714 */
+    { LAB_CH_GPS_INFO, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0x14u, 0x87u, 0xFCu, 0x94u, 0x6Fu, 0xECu, 0x5Du, 0x8Cu, 0xAEu, 0x46u, 0xACu, 0x8Bu, 0x53u, 0x42u, 0x5Bu, 0x56u } },
+    /* 29: GPS_ACTION_START_CMD c289b6a4-b9ee-49ab-ab06-7099bb5edaa8 */
+    { LAB_CH_GPS_START_CMD, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0xA8u, 0xDAu, 0x5Eu, 0xBBu, 0x99u, 0x70u, 0x06u, 0xABu, 0xABu, 0x49u, 0xEEu, 0xB9u, 0xA4u, 0xB6u, 0x89u, 0xC2u } },
+    /* 30: IMAGE_TRANSFER_ACTION 72ef8930-887b-47b2-bab0-a2cbbd657300 */
+    { LAB_CH_IMG_XFER_ACT, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0x00u, 0x73u, 0x65u, 0xBDu, 0xCBu, 0xA2u, 0xB0u, 0xBAu, 0xB2u, 0x47u, 0x7Bu, 0x88u, 0x30u, 0x89u, 0xEFu, 0x72u } },
+    /* 31: SSID 1641e3dc-b07e-4028-b5dc-d09e591b576a */
+    { LAB_CH_LIVE_SSID, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0x6Au, 0x57u, 0x1Bu, 0x59u, 0x9Eu, 0xD0u, 0xDCu, 0xB5u, 0x28u, 0x40u, 0x7Eu, 0xB0u, 0xDCu, 0xE3u, 0x41u, 0x16u } },
+    /* 32: AP_PASSWORD_APS 3a42969f-2c83-4a1f-a140-b8f4d08e6062 */
+    { LAB_CH_LIVE_PASS, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0x62u, 0x60u, 0x8Eu, 0xD0u, 0xF4u, 0xB8u, 0x40u, 0xA1u, 0x1Fu, 0x4Au, 0x83u, 0x2Cu, 0x9Fu, 0x96u, 0x42u, 0x3Au } },
+    /* 33: SET_QUALITY 3ee36c7f-0e48-4c47-8446-04b103b771c5 */
+    { LAB_CH_LIVE_QUALITY, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0xC5u, 0x71u, 0xB7u, 0x03u, 0xB1u, 0x04u, 0x46u, 0x84u, 0x47u, 0x4Cu, 0x48u, 0x0Eu, 0x7Fu, 0x6Cu, 0xE3u, 0x3Eu } },
+    /* 34: SERVER_URL 5c565e17-8fba-4aec-b863-32b9b318bfbd */
+    { LAB_CH_LIVE_URL, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0xBDu, 0xBFu, 0x18u, 0xB3u, 0xB9u, 0x32u, 0x63u, 0xB8u, 0xECu, 0x4Au, 0xBAu, 0x8Fu, 0x17u, 0x5Eu, 0x56u, 0x5Cu } },
+    /* 35: LIVE_STREAMING_ACTION ed38e89c-0a0c-4e0b-a3f5-ee0ef2e7fb68 */
+    { LAB_CH_LIVE_ACTION, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0x68u, 0xFBu, 0xE7u, 0xF2u, 0x0Eu, 0xEEu, 0xF5u, 0xA3u, 0x0Bu, 0x4Eu, 0x0Cu, 0x0Au, 0x9Cu, 0xE8u, 0x38u, 0xEDu } },
 };
 
 static int lab_ble_hci_tx(void *io_ctx, const uint8_t *pkt, uint32_t len) {
@@ -237,7 +283,7 @@ static int lab_ble_on_read(void *user_ctx, uint16_t char_id, uint8_t *out, uint3
         return 12;
     }
     if (char_id == LAB_CH_AUTO_XFER_SET && cap >= 1u) {
-        out[0] = 0x02u; /* 2 = auto-transfer OFF (C1704l1.java:331) */
+        out[0] = b->auto_xfer_setting ? b->auto_xfer_setting : 0x02u; /* 2 = auto-transfer OFF */
         return 1;
     }
     return 0;
@@ -277,12 +323,17 @@ static void lab_ble_on_write(void *user_ctx, uint16_t char_id, const uint8_t *da
             b->step_mask |= 0x08u;
             if (b->api && b->api->log_str) b->api->log_str("[lab] BLE W:name OK\n");
         }
-    } else if (char_id == LAB_CH_WIFI_BAND && len >= 1u) {
+    } else if ((char_id == LAB_CH_SET_WIFI_BAND || char_id == LAB_CH_WIFI_BAND) && len >= 1u) {
         if (data[0] == 0x01u || data[0] == 0x02u) {
             b->wifi_5g_en      = (data[0] == 0x02u) ? 1u : 0u;
             b->wifi_band_dirty = 1u;
             if (b->api && b->api->log_str)
                 b->api->log_str(b->wifi_5g_en ? "[lab] BLE W:band=5G\n" : "[lab] BLE W:band=2.4G\n");
+        }
+    } else if (char_id == LAB_CH_AUTO_XFER_SET_W && len >= 1u) {
+        if (data[0] >= 0x01u && data[0] <= 0x03u) {
+            b->auto_xfer_setting = data[0];
+            if (b->api && b->api->log_str) b->api->log_str("[lab] BLE W:autoxfer\n");
         }
     } else if (char_id == LAB_CH_BLE_CTRL_S && len >= 1u) {
         if (data[0] == 0x02u) b->wpa2_requested = 1u;
@@ -400,7 +451,8 @@ static void lab_ble_init(LabBleState *b, const S5CoreApi *api) {
     b->cam_serial[9]  = k_hex[digest[21] & 0xFu];
     b->cam_serial[10] = '\0';
 
-    s5_gatt_init(&b->gatt, "DC-S9", k_lab_gatt_svc_le, k_lab_gatt_chars, 24u,
+    b->auto_xfer_setting = 0x02u;
+    s5_gatt_init(&b->gatt, "DC-S9", k_lab_gatt_svc_le, k_lab_gatt_chars, 35u,
                  lab_ble_hci_tx, b, lab_ble_on_read, lab_ble_on_write, lab_ble_on_conn, b);
 }
 

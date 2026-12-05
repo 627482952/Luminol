@@ -754,6 +754,21 @@ def main() -> None:
             ble_cert_fp = (rsp_fp1[0][1:] + rsp_fp2[0][1:]).decode("ascii")
             assert len(ble_cert_fp) == 64
 
+            # Verify SET_WIFI_FREQUENCY_BAND (0x0044) <-> READ_WIFI_FREQUENCY_BAND (0x002B)
+            # and AUTO_TRANSFER_SET_SETTING (0x0046) <-> AUTO_TRANSFER_GET_SETTING (0x003B)!
+            ble_send_att(struct.pack("<BH", 0x52, 0x0044) + b"\x01")  # Switch to 2.4GHz
+            rsp_b1 = ble_send_att(struct.pack("<BH", 0x0A, 0x002B))
+            assert rsp_b1 and rsp_b1[0] == b"\x0B\x01", f"Expected 2.4GHz (0x01), got {rsp_b1}"
+            ble_send_att(struct.pack("<BH", 0x52, 0x0044) + b"\x02")  # Switch back to 5GHz
+            rsp_b2 = ble_send_att(struct.pack("<BH", 0x0A, 0x002B))
+            assert rsp_b2 and rsp_b2[0] == b"\x0B\x02", f"Expected 5GHz (0x02), got {rsp_b2}"
+            ble_send_att(struct.pack("<BH", 0x52, 0x0046) + b"\x01")  # Auto-transfer ON
+            rsp_ax1 = ble_send_att(struct.pack("<BH", 0x0A, 0x003B))
+            assert rsp_ax1 and rsp_ax1[0] == b"\x0B\x01", f"Expected auto-xfer 0x01, got {rsp_ax1}"
+            ble_send_att(struct.pack("<BH", 0x52, 0x0046) + b"\x02")  # Auto-transfer OFF
+            rsp_ax2 = ble_send_att(struct.pack("<BH", 0x0A, 0x003B))
+            assert rsp_ax2 and rsp_ax2[0] == b"\x0B\x02", f"Expected auto-xfer 0x02, got {rsp_ax2}"
+
             # 6b. Write BLE ACTION_MODE = 0x01 (handle 0x003F) -> trigger heartbeat -> verify WIFI_CTRL(AP) & LISTEN_REQ(:443)
             ble_send_att(struct.pack("<BH", 0x52, 0x003F) + b"\x01")
             # Advance SYSTIM_MS by 600 ms and invoke uiTSK heartbeat hook (0x06475E62)

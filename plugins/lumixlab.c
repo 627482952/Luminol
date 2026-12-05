@@ -1304,13 +1304,15 @@ static void lab_hook_heartbeat(void) {
         lab_send_intr_event(LAB_PTP_EV_CAM_MODE, s_c222_j10, 0u, 0u);
     }
 
-    /* Route C: phone wrote BLE WIFI_BAND -> sync s_ap_5g and restart AP if active */
+    /* Route C: phone wrote BLE SET_WIFI_FREQUENCY_BAND -> sync s_ap_5g, UI, and restart AP if active */
     if (s_ble.wifi_band_dirty) {
         s_ble.wifi_band_dirty = 0u;
         s_ap_5g = s_ble.wifi_5g_en ? 1 : 0;
         if (s_enable_ap) {
             if (lab_apply_ap(1) != 0) s_enable_ap = 0;
         }
+        if (s_api && s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
+            s_api->ui_invalidate();
     } else {
         s_ble.wifi_5g_en = s_ap_5g ? 1u : 0u;
     }
@@ -1506,6 +1508,7 @@ static void lab_set_ble(void *ctx, int32_t new_val) {
     int from_ui = (s_api && s_api->ui_is_open && s_api->ui_is_open()) ? 1 : 0;
     if (want) {
         s_ble.sd2_present = (uint8_t)lab_probe_sd_present('B');
+        s_ble.wifi_5g_en  = s_ap_5g ? 1u : 0u;
         uint8_t pair_mode = s_ble.has_paired_uuid ? 0u : 1u;
         int rc = lab_ble_set_active(&s_ble, 1, pair_mode);
         if (from_ui) {
@@ -1790,6 +1793,7 @@ int s5_plugin_init(const S5CoreApi *api) {
 
     lab_ble_init(&s_ble, api);
     s_ble.sd2_present = (uint8_t)lab_probe_sd_present('B');
+    s_ble.wifi_5g_en  = s_ap_5g ? 1u : 0u;
     s_http            = 0;
     s5_gatt_memset(&s_lut, 0u, (uint32_t)sizeof(s_lut));
     s_lut.api = api;
