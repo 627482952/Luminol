@@ -10,6 +10,7 @@
  *   - PUSH_PLUGIN validates S5P1 header + CRC32 BEFORE unloading any live plugin
  */
 #include "s5_devlink.h"
+#include "s5_key_abi.h"
 #include "s5_sdk.h"
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
@@ -560,6 +561,33 @@ void s5_devlink_handle_msg(S5PtpMsg *msg) {
             s5_ui_inject_key(s_cmd_snap.param[0]);
             dl_reply_now(S5_PTP_RC_OK, 0, 0u);
             return;
+        case S5_PTP_OP_PHYS_KEY: {
+            uint32_t bank = s_cmd_snap.param[0];
+            uint32_t mask = s_cmd_snap.param[1];
+            uint32_t ms   = s_cmd_snap.param[2];
+            uint16_t ptp_rc;
+            if (bank == S5_KEY_REMOTE_CTRL_BANK && mask == 0u) {
+                if (ms == 0u) {
+                    ptp_rc = S5_PTP_RC_OK;
+                } else if (ms == 1u) {
+                    s5_key_remote_abort();
+                    ptp_rc = S5_PTP_RC_OK;
+                } else {
+                    ptp_rc = S5_PTP_RC_INVALID_PARAM;
+                }
+            } else {
+                uint32_t max_ms = S5_KEY_REMOTE_MAX_POLLS * S5_KEY_REMOTE_STEP_MS;
+                if (ms > max_ms) ms = max_ms;
+                uint32_t polls = (ms + (S5_KEY_REMOTE_STEP_MS - 1u)) / S5_KEY_REMOTE_STEP_MS;
+                int rc = s5_key_remote_press(bank, mask, polls);
+                if (rc == S5_OK)           ptp_rc = S5_PTP_RC_OK;
+                else if (rc == S5_ERR_BUSY) ptp_rc = S5_PTP_RC_DEVICE_BUSY;
+                else                        ptp_rc = S5_PTP_RC_INVALID_PARAM;
+            }
+            uint32_t pend = s5_key_remote_pending();
+            dl_reply_now(ptp_rc, &pend, 1u);
+            return;
+        }
         case S5_PTP_OP_SCREEN_GRAB:
             dl_exec_screen_grab(s_cmd_snap.param[0], s_cmd_snap.param[1], s_cmd_snap.param[2]);
             return;

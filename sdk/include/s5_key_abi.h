@@ -361,11 +361,29 @@ int              s5_key_learn_is_active(void);
 int              s5_key_learn_try_capture(uint32_t *pkt);
 int              s5_key_get_last_capture(S5KeyCaptureInfo *out_cap);
 
+/* Remote physical key injection (DevLink 0x9D0C PHYS_KEY):
+ * Lock-free SPSC queue (producer: USB PTP task, consumer: uiTSK heartbeat).
+ * Delivered every 20 ms via stock key-message handler 0x06642D22(0, pkt) using
+ * last latched packet (0x08CA967C) + synthesized bits:
+ *   trig+held edge -> held for hold_polls steps -> rel edge -> 3-step gap.
+ * Dial bits (B0 0x0C000000, B1 0x0000000F) also emit hardware-exact signed
+ * int8_t detent deltas (-1 left, +1 right) at pkt+0x3F / +0x41 / +0x42. */
+#define S5_KEY_REMOTE_QUEUE      16u
+#define S5_KEY_REMOTE_MAX_POLLS  15000u  /* ~5 min at 20 ms/poll */
+#define S5_KEY_REMOTE_STEP_MS    20u
+#define S5_KEY_REMOTE_CTRL_BANK  0xFFu   /* p1=0, p2=0: query pending; p2=1: safe abort/flush */
+int              s5_key_remote_press(uint32_t bank, uint32_t mask, uint32_t hold_polls);
+void             s5_key_remote_abort(void);
+uint32_t         s5_key_remote_pending(void);
+void             s5_key_remote_tick(uint32_t now_ms);   /* uiTSK heartbeat only */
+
 #ifdef S5_HOST_TEST
 void s5_key_test_set_screen(uint16_t screen_id, uint32_t rec, uint32_t busy,
                             uint32_t lv_act, uint8_t disp_en, uint32_t disp_supp,
                             uint8_t disp_mode);
 void s5_key_test_advance_ms(uint32_t dt_ms);
+void s5_key_test_remote_reset(const uint8_t *latched_88b);
+uint32_t s5_key_test_remote_get(uint8_t (*out_pkts)[0x58], uint32_t max_pkts);
 #endif
 
 #endif /* S5_KEY_ABI_H */

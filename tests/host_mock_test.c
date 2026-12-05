@@ -2846,8 +2846,66 @@ static void test_key_service(void) {
     assert(s5_key_dispatch_pkt(pkt) == 0 && ctx_lp.hits == 1u);
     assert(s5_key_unregister(h_lp) == S5_OK);
 
+    /* 9. Remote physical key injection (0x9D0C PHYS_KEY SPSC queue + signed dial detents + abort) */
+    uint8_t init_latched[0x58];
+    memset(init_latched, 0, sizeof(init_latched));
+    init_latched[0x30] = 0x53u; /* mode/drive switches must survive */
+    init_latched[0x04] = 0x80u; /* stale b0 trig edge must be scrubbed */
+    s5_key_test_remote_reset(init_latched);
+    assert(s5_key_remote_press(3u, 0x10u, 0u) == S5_ERR_INVAL);
+    assert(s5_key_remote_press(0u, 0u, 0u) == S5_ERR_INVAL);
+    assert(s5_key_remote_pending() == 0u);
+    /* Fill 16-slot SPSC ring -> 17th must return S5_ERR_BUSY */
+    for (uint32_t i = 0u; i < S5_KEY_REMOTE_QUEUE; ++i)
+        assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x10u, 1u) == S5_OK);
+    assert(s5_key_remote_pending() == S5_KEY_REMOTE_QUEUE);
+    assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x10u, 1u) == S5_ERR_BUSY);
+    /* Abort before any tick clears all 16 queued items cleanly */
+    s5_key_remote_abort();
+    s5_key_remote_tick(10u);
+    assert(s5_key_remote_pending() == 0u);
+    /* Verify MENU/SET hold=2 + signed dial deltas (fdial_r=+1, fdial_l=-1, cdial_l=-1, rdial_r=+1) */
+    assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x00000010u, 2u) == S5_OK);
+    assert(s5_key_remote_press(S5_KEY_BANK_B1, 0x00000002u, 0u) == S5_OK); /* fdial_r */
+    assert(s5_key_remote_press(S5_KEY_BANK_B1, 0x00000001u, 0u) == S5_OK); /* fdial_l */
+    assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x04000000u, 0u) == S5_OK); /* cdial_l */
+    assert(s5_key_remote_press(S5_KEY_BANK_B1, 0x00000008u, 0u) == S5_OK); /* rdial_r */
+    uint32_t rnow = 100u;
+    for (int i = 0; i < 40; ++i) {
+        s5_key_remote_tick(rnow);
+        rnow += 20u;
+    }
+    assert(s5_key_remote_pending() == 0u);
+    uint8_t rpkts[32][0x58];
+    uint32_t rcnt = s5_key_test_remote_get(rpkts, 32u);
+    assert(rcnt == 12u); /* 4 MENU + 2*4 dials */
+    for (uint32_t i = 0u; i < rcnt; ++i) {
+        assert(rpkts[i][0x30] == 0x53u);
+        assert((rpkts[i][0x04] & 0x80u) == 0u);
+    }
+    assert((int8_t)rpkts[4][0x41] == 1);   /* fdial_r = +1 */
+    assert((int8_t)rpkts[6][0x41] == -1);  /* fdial_l = -1 */
+    assert((int8_t)rpkts[8][0x3F] == -1);  /* cdial_l = -1 */
+    assert((int8_t)rpkts[10][0x42] == 1);  /* rdial_r = +1 */
+    /* Mid-hold abort must emit a clean release packet instead of leaving held bit stuck */
+    s5_key_test_remote_reset(init_latched);
+    assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x00000300u, 100u) == S5_OK);
+    assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x00000010u, 1u) == S5_OK);
+    s5_key_remote_tick(rnow); rnow += 20u; /* trig+held for shutter */
+    s5_key_remote_abort();
+    s5_key_remote_tick(rnow); rnow += 20u; /* immediate rel for shutter; queued menu dropped */
+    for (int i = 0; i < 6; ++i) { s5_key_remote_tick(rnow); rnow += 20u; }
+    assert(s5_key_remote_pending() == 0u);
+    rcnt = s5_key_test_remote_get(rpkts, 32u);
+    assert(rcnt == 2u);
+    uint32_t rel_held = 0u, rel_edge = 0u;
+    memcpy(&rel_held, &rpkts[1][0], 4u);
+    memcpy(&rel_edge, &rpkts[1][12], 4u);
+    assert((rel_held & 0x300u) == 0u && (rel_edge & 0x300u) == 0x300u);
+
     s5_key_shutdown();
     assert(s5_key_has_active_hooks() == 0);
+    assert(s5_key_remote_pending() == 0u);
 }
 
 int main(void) {

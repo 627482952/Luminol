@@ -3,7 +3,7 @@
 
 Communicates directly with the DC-S5 running S5_DK.BIN over standard USB-C
 `PC (Tether)` PTP (VID 0x04DA, PID 0x2382) using custom non-colliding vendor
-opcodes 0x9D01..0x9D0B. Zero NAND reflash, zero SD card pulling!
+opcodes 0x9D01..0x9D0C. Zero NAND reflash, zero SD card pulling!
 
 Examples:
   python3 tools/s5_dev.py ping
@@ -14,6 +14,7 @@ Examples:
   python3 tools/s5_dev.py log --follow
   python3 tools/s5_dev.py mem 0x079FC000 0x4EB000 --audit-ff
   python3 tools/s5_dev.py key open
+  python3 tools/s5_dev.py press menu down set
   python3 tools/s5_dev.py screen out.png
   python3 tools/s5_dev.py put focfx.wav "A:\\SFX\\01.WAV"
   python3 tools/s5_dev.py get "A:\\S5_DK.LOG" s5_dk.log
@@ -39,9 +40,11 @@ PTP_TYPE_RESP = 3
 
 PTP_OP_OPEN_SESSION = 0x1002
 PTP_RC_OK = 0x2001
+PTP_RC_DEVICE_BUSY = 0x2019
+PTP_RC_INVALID_PARAM = 0x201D
 PTP_RC_SESSION_ALREADY_OPEN = 0x201E
 
-# Luminol DevLink custom vendor opcodes (0x9D01..0x9D0B)
+# Luminol DevLink custom vendor opcodes (0x9D01..0x9D0C)
 OP_PING = 0x9D01
 OP_LEDGER = 0x9D02
 OP_LOG_READ = 0x9D03
@@ -53,6 +56,29 @@ OP_SCREEN_GRAB = 0x9D08
 OP_FILE_WRITE = 0x9D09
 OP_SET_PATH = 0x9D0A
 OP_FILE_READ = 0x9D0B
+OP_PHYS_KEY = 0x9D0C
+
+PHYS_KEY_CTRL_BANK = 0xFF
+PHYS_KEY_MAX_HOLD_MS = 300000
+
+# Stock physical keys for `press`: name -> (bank, mask); bits verified 1:1 with sdk/src/s5_key.c
+PHYS_KEY_MAP = {
+    "left": (0, 0x00000001), "right": (0, 0x00000002), "up": (0, 0x00000004), "down": (0, 0x00000008),
+    "set": (0, 0x00000010), "menu": (0, 0x00000010), "center": (0, 0x00000010),
+    "play": (0, 0x00000020), "disp": (0, 0x00000040), "back": (0, 0x00000080), "delete": (0, 0x00000080),
+    "half": (0, 0x00000100), "shutter": (0, 0x00000300), "afon": (0, 0x00000400),
+    "rec": (0, 0x00000800), "movie": (0, 0x00000800), "q": (0, 0x00002000), "lvf": (0, 0x00004000),
+    "fn1": (0, 0x00080000), "fn2": (0, 0x00100000), "fn3": (0, 0x00200000), "af_mode": (0, 0x00200000),
+    "fn4": (0, 0x00400000), "iso": (0, 0x00800000), "wb": (0, 0x01000000),
+    "ev": (0, 0x02000000), "expose": (0, 0x02000000),
+    "cdial_l": (0, 0x04000000), "cdial_r": (0, 0x08000000),
+    "zoom_w": (0, 0x10000000), "zoom_t": (0, 0x20000000), "fn5": (0, 0x80000000),
+    "fdial_l": (1, 0x00000001), "fdial_r": (1, 0x00000002),
+    "rdial_l": (1, 0x00000004), "rdial_r": (1, 0x00000008),
+    "wifi": (1, 0x00000800), "lens_fn": (1, 0x00008000),
+    "joy_l": (2, 0x00000001), "joy_r": (2, 0x00000002),
+    "joy_u": (2, 0x00000004), "joy_d": (2, 0x00000008), "joy": (2, 0x00000010),
+}
 
 DEVLINK_MAGIC = 0x4B4E4C44  # "DLNK"
 LEDGER_MAGIC = 0x474C5053   # "SPLG"
@@ -210,7 +236,15 @@ class S5PtpClient:
         except (NotImplementedError, Exception):
             pass
 
-        usb_util.claim_interface(self.dev, intf_num)
+        for attempt in range(5):
+            try:
+                usb_util.claim_interface(self.dev, intf_num)
+                break
+            except Exception as exc:  # macOS ptpcamerad (Image Capture) grabs PTP cameras and respawns
+                if sys.platform != "darwin" or "Access denied" not in str(exc) or attempt == 4:
+                    raise
+                subprocess.run(["pkill", "-9", "ptpcamerad"], capture_output=True)
+                time.sleep(0.2)
 
     def close(self) -> None:
         if self.dev is not None and self.intf is not None:
@@ -580,6 +614,88 @@ def cmd_key(ptp: S5PtpClient, args: argparse.Namespace) -> None:
     print(f"[OK] Injected UI key '{args.key}' (0x{code:X})")
 
 
+def _parse_phys_key_token(tok: str, default_hold: int) -> tuple[int, int, int]:
+    parts = tok.split(":")
+    head = parts[0].lower()
+    if head in PHYS_KEY_MAP:
+        if len(parts) > 2:
+            raise SystemExit(f"[FAIL] invalid key token '{tok}' (expected name[:hold_ms])")
+        bank, mask = PHYS_KEY_MAP[head]
+        hold = int(parts[1], 0) if len(parts) == 2 else default_hold
+    elif len(parts) in (2, 3):
+        try:
+            bank = int(parts[0], 0)
+            mask = int(parts[1], 0)
+            hold = int(parts[2], 0) if len(parts) == 3 else default_hold
+        except ValueError as exc:
+            raise SystemExit(f"[FAIL] invalid bank:mask[:hold_ms] token '{tok}': {exc}") from exc
+    else:
+        raise SystemExit(f"[FAIL] unknown key '{tok}'. Known: {', '.join(sorted(PHYS_KEY_MAP))}")
+
+    if bank < 0 or bank > 2:
+        raise SystemExit(f"[FAIL] invalid bank {bank} in '{tok}' (expected 0..2)")
+    if mask <= 0 or mask > 0xFFFFFFFF:
+        raise SystemExit(f"[FAIL] invalid mask 0x{mask:X} in '{tok}' (expected 1..0xFFFFFFFF)")
+    if hold < 0 or hold > PHYS_KEY_MAX_HOLD_MS:
+        raise SystemExit(f"[FAIL] invalid hold {hold} ms in '{tok}' (expected 0..{PHYS_KEY_MAX_HOLD_MS})")
+    return bank, mask, hold
+
+
+def cmd_press(ptp: S5PtpClient, args: argparse.Namespace) -> None:
+    """Queue stock physical key presses: `press menu down set`, `press shutter:300`, `press 0:0x10:100`."""
+    if args.flush:
+        rc, par, _ = ptp.transact(OP_PHYS_KEY, (PHYS_KEY_CTRL_BANK, 0, 1))
+        if rc != PTP_RC_OK:
+            raise SystemExit(f"[FAIL] PHYS_KEY flush -> rc=0x{rc:04X} (old S5_DK.BIN without 0x9D0C?)")
+        print(f"[OK] Flushed remote physical key queue (pending: {par[0] if par else '?'})")
+        if not args.keys and not args.pending and not args.wait_idle:
+            return
+
+    if args.pending and not args.keys:
+        rc, par, _ = ptp.transact(OP_PHYS_KEY, (PHYS_KEY_CTRL_BANK, 0, 0))
+        if rc != PTP_RC_OK:
+            raise SystemExit(f"[FAIL] PHYS_KEY query -> rc=0x{rc:04X}")
+        print(f"[OK] Remote physical key queue pending: {par[0] if par else '?'}")
+        return
+
+    if not args.keys and not args.wait_idle:
+        raise SystemExit("[FAIL] specify one or more keys, or --pending / --flush / --wait-idle")
+
+    retry_timeout = max(0.2, float(args.retry_timeout))
+    for tok in args.keys:
+        bank, mask, hold = _parse_phys_key_token(tok, args.hold)
+        deadline = time.monotonic() + retry_timeout
+        while True:
+            rc, par, _ = ptp.transact(OP_PHYS_KEY, (bank, mask, hold))
+            if rc == PTP_RC_OK:
+                break
+            if rc == PTP_RC_DEVICE_BUSY:
+                if time.monotonic() >= deadline:
+                    raise SystemExit(f"[FAIL] PHYS_KEY {tok}: queue remained full for {retry_timeout:.1f}s")
+                time.sleep(0.05)
+                continue
+            if rc == PTP_RC_INVALID_PARAM:
+                raise SystemExit(f"[FAIL] PHYS_KEY {tok}: invalid parameter (bank={bank}, mask=0x{mask:08X})")
+            raise SystemExit(f"[FAIL] PHYS_KEY {tok} -> rc=0x{rc:04X} (old S5_DK.BIN without PHYS_KEY?)")
+        print(f"[OK] {tok:<14} bank={bank} mask=0x{mask:08X} hold={hold} ms (pending: {par[0] if par else '?'})")
+        if not args.no_wait:
+            time.sleep((hold + 80) / 1000.0 + max(0, args.gap) / 1000.0)
+
+    if args.wait_idle:
+        deadline = time.monotonic() + retry_timeout
+        while True:
+            rc, par, _ = ptp.transact(OP_PHYS_KEY, (PHYS_KEY_CTRL_BANK, 0, 0))
+            if rc != PTP_RC_OK:
+                raise SystemExit(f"[FAIL] PHYS_KEY wait-idle -> rc=0x{rc:04X}")
+            pend = par[0] if par else 0
+            if pend == 0:
+                print("[OK] Remote physical key queue drained (pending=0)")
+                break
+            if time.monotonic() >= deadline:
+                raise SystemExit(f"[FAIL] PHYS_KEY wait-idle timed out (pending={pend})")
+            time.sleep(0.05)
+
+
 def cmd_screen(ptp: S5PtpClient, args: argparse.Namespace) -> None:
     try:
         from PIL import Image  # type: ignore
@@ -741,6 +857,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_key = sub.add_parser("key", help="Inject synthetic UI key (up/down/left/right/center/back/open/close)")
     p_key.add_argument("key", help="Key name or integer S5_UI_KEY_* code")
 
+    p_prs = sub.add_parser("press", help="Press stock camera physical keys remotely (0x9D0C PHYS_KEY)")
+    p_prs.add_argument("keys", nargs="*", help="name[:hold_ms] or bank:mask[:hold_ms]; e.g. menu down set shutter:300")
+    p_prs.add_argument("--hold", type=int, default=60, help="Default hold time in ms (default 60)")
+    p_prs.add_argument("--gap", type=int, default=150, help="Extra pause between keys in ms (default 150)")
+    p_prs.add_argument("--no-wait", action="store_true", help="Queue keys immediately without host sleep between keys")
+    p_prs.add_argument("--wait-idle", action="store_true", help="Poll camera until remote physical key queue drains to 0")
+    p_prs.add_argument("--pending", action="store_true", help="Query number of pending queued physical keys")
+    p_prs.add_argument("--flush", action="store_true", help="Safely abort/flush remote physical key queue (releases held key)")
+    p_prs.add_argument("--retry-timeout", type=float, default=10.0, help="Max wait seconds for DeviceBusy / --wait-idle")
+
     p_scr = sub.add_parser("screen", help="Capture live 960x640 RGBA8888 OSD framebuffer to PNG")
     p_scr.add_argument("out", help="Output PNG path")
     p_scr.add_argument("--fb", type=int, choices=(0, 1), default=0, help="Framebuffer index (0 or 1)")
@@ -771,6 +897,7 @@ def main() -> None:
             "log": cmd_log,
             "mem": cmd_mem,
             "key": cmd_key,
+            "press": cmd_press,
             "screen": cmd_screen,
             "put": cmd_put,
             "get": cmd_get,

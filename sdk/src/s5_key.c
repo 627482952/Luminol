@@ -14,6 +14,7 @@
 #include "s5_ui_abi.h"
 #include "s5_kv_abi.h"
 #include "s5_sdk.h"
+#include "common/s5_bits.h"
 
 #define S5_VA_GUI_SCREEN_ID    0x08A9288Cu
 #define S5_GUI_SCREEN_LIVEVIEW 0x1001u
@@ -48,6 +49,21 @@ typedef struct {
 static S5KeySlot       s_slots[S5_KEY_MAX_HOOKS];
 static S5KeyActionSlot s_actions[S5_KEY_MAX_ACTIONS];
 static int32_t         s_loading_owner = -1;
+typedef struct {
+    uint8_t  bank;
+    uint8_t  rsv;
+    uint16_t hold;
+    uint32_t mask;
+} S5KeyRemote;
+static S5KeyRemote       s_rk_q[S5_KEY_REMOTE_QUEUE];
+static volatile uint32_t s_rk_head;       /* SPSC producer (USB PTP / DevLink) */
+static volatile uint32_t s_rk_tail;       /* SPSC consumer (uiTSK heartbeat) */
+static volatile uint8_t  s_rk_abort;      /* async safe-abort request flag */
+static uint8_t           s_rk_time_init;  /* 0 until first remote step sent */
+static S5KeyRemote       s_rk_cur;
+static uint32_t          s_rk_phase;      /* 0 idle, 1 holding, 2 gap */
+static uint32_t          s_rk_cnt;
+static uint32_t          s_rk_last_ms;
 static uint32_t        s_next_order    = 1u;
 static uint32_t        s_fb_ms         = 0u;
 
@@ -255,6 +271,11 @@ void s5_key_init(void) {
     key_zero_bytes(s_actions, sizeof(s_actions));
     key_zero_bytes(&s_last_cap, sizeof(s_last_cap));
     s_loading_owner        = -1;
+    s_rk_head = s_rk_tail  = 0u;
+    s_rk_abort             = 0u;
+    s_rk_time_init         = 0u;
+    s_rk_phase = s_rk_cnt  = 0u;
+    s_rk_last_ms           = 0u;
     s_next_order           = 1u;
     s_fb_ms                = 0u;
     s_prev_switch_init     = 0u;
@@ -1043,4 +1064,176 @@ int s5_key_get_last_capture(S5KeyCaptureInfo *out_cap) {
         return S5_ERR_INVAL;
     *out_cap = s_last_cap;
     return S5_OK;
+}
+
+/* ---- Remote physical key injection (SPSC: producer=DevLink, consumer=uiTSK heartbeat) ---- */
+
+#define VA_KEY_MSG_HANDLER 0x06642D22u
+#define VA_KEY_LATCHED_PKT 0x08CA967Cu
+#define S5_KEY_PKT_BYTES   0x58u
+typedef void (*key_msg_handler_fn)(uint32_t from_latch, void *pkt);
+
+#ifdef S5_HOST_TEST
+#define S5_KEY_TEST_REMOTE_CAP 64u
+static uint8_t  s_test_latched[S5_KEY_PKT_BYTES];
+static uint8_t  s_test_remote_log[S5_KEY_TEST_REMOTE_CAP][S5_KEY_PKT_BYTES];
+static uint32_t s_test_remote_cnt = 0u;
+
+void s5_key_test_remote_reset(const uint8_t *latched_88b) {
+    key_zero_bytes(s_test_latched, sizeof(s_test_latched));
+    if (latched_88b) {
+        for (uint32_t i = 0u; i < S5_KEY_PKT_BYTES; ++i)
+            s_test_latched[i] = latched_88b[i];
+    }
+    s_test_remote_cnt = 0u;
+}
+
+uint32_t s5_key_test_remote_get(uint8_t (*out_pkts)[S5_KEY_PKT_BYTES], uint32_t max_pkts) {
+    uint32_t n = s_test_remote_cnt;
+    if (out_pkts && max_pkts > 0u) {
+        uint32_t copy_n = (n < max_pkts) ? n : max_pkts;
+        for (uint32_t i = 0u; i < copy_n; ++i) {
+            for (uint32_t j = 0u; j < S5_KEY_PKT_BYTES; ++j)
+                out_pkts[i][j] = s_test_remote_log[i][j];
+        }
+    }
+    return n;
+}
+#endif
+
+int s5_key_remote_press(uint32_t bank, uint32_t mask, uint32_t hold_polls) {
+    if (bank > S5_KEY_BANK_B2 || mask == 0u)
+        return S5_ERR_INVAL;
+    uint32_t h = s_rk_head;
+    uint32_t t = s_rk_tail;
+    s5_dmb_sy();
+    if ((uint32_t)(h - t) >= S5_KEY_REMOTE_QUEUE)
+        return S5_ERR_BUSY;
+    S5KeyRemote *e = &s_rk_q[h % S5_KEY_REMOTE_QUEUE];
+    e->bank = (uint8_t)bank;
+    e->rsv  = 0u;
+    e->hold = (uint16_t)(hold_polls > S5_KEY_REMOTE_MAX_POLLS ? S5_KEY_REMOTE_MAX_POLLS : hold_polls);
+    e->mask = mask;
+    s5_dmb_sy();
+    s_rk_head = h + 1u;
+    return S5_OK;
+}
+
+void s5_key_remote_abort(void) {
+    s_rk_abort = 1u;
+    s5_dmb_sy();
+}
+
+uint32_t s5_key_remote_pending(void) {
+    uint32_t h = s_rk_head;
+    uint32_t t = s_rk_tail;
+    s5_dmb_sy();
+    return (uint32_t)(h - t) + (s_rk_phase != 0u ? 1u : 0u);
+}
+
+static void key_remote_send(uint32_t held, uint32_t trig, uint32_t rel) {
+    uint32_t pkt[S5_KEY_PKT_BYTES / 4u];
+#ifdef S5_HOST_TEST
+    const uint8_t *src_b = s_test_latched;
+    uint8_t *dst_b = (uint8_t *)pkt;
+    for (uint32_t i = 0u; i < S5_KEY_PKT_BYTES; ++i)
+        dst_b[i] = src_b[i];
+#else
+    const volatile uint32_t *src = (const volatile uint32_t *)(uintptr_t)VA_KEY_LATCHED_PKT;
+    for (uint32_t i = 0u; i < S5_KEY_PKT_BYTES / 4u; ++i)
+        pkt[i] = src[i];
+#endif
+    /* Preserve latched held/switch/dial levels, drop stale edges and dial deltas */
+    for (uint32_t b = 0u; b < 3u; ++b) {
+        pkt[b * 4u + 1u] = 0u;
+        pkt[b * 4u + 2u] = 0u;
+        pkt[b * 4u + 3u] = 0u;
+    }
+    pkt[19] = 0u;
+    uint8_t *pb = (uint8_t *)pkt;
+    pb[0x3Fu] = 0u;
+    pb[0x41u] = 0u;
+    pb[0x42u] = 0u;
+
+    uint32_t b = (uint32_t)s_rk_cur.bank * 4u;
+    uint32_t m = s_rk_cur.mask;
+    if (held) pkt[b] |= m; else pkt[b] &= ~m;
+    if (trig) {
+        pkt[b + 1u] |= m;
+        /* Hardware-exact signed int8_t detent deltas verified in V2.90 0x0664A344/A44E/A6CC:
+         * right/CW = +1 (0x01), left/CCW = -1 (0xFF). */
+        if (s_rk_cur.bank == S5_KEY_BANK_B0) {
+            if (m & 0x08000000u)      pb[0x3Fu] = (uint8_t)1;
+            else if (m & 0x04000000u) pb[0x3Fu] = (uint8_t)-1;
+        } else if (s_rk_cur.bank == S5_KEY_BANK_B1) {
+            if (m & 0x00000002u)      pb[0x41u] = (uint8_t)1;
+            else if (m & 0x00000001u) pb[0x41u] = (uint8_t)-1;
+            if (m & 0x00000008u)      pb[0x42u] = (uint8_t)1;
+            else if (m & 0x00000004u) pb[0x42u] = (uint8_t)-1;
+        }
+    }
+    if (rel) pkt[b + 3u] |= m;
+
+#ifdef S5_HOST_TEST
+    /* Mirror stock 0x06642D22 tail writeback to latched packet buffer */
+    for (uint32_t i = 0u; i < S5_KEY_PKT_BYTES; ++i)
+        s_test_latched[i] = pb[i];
+    if (s_test_remote_cnt < S5_KEY_TEST_REMOTE_CAP) {
+        for (uint32_t i = 0u; i < S5_KEY_PKT_BYTES; ++i)
+            s_test_remote_log[s_test_remote_cnt][i] = pb[i];
+        s_test_remote_cnt++;
+    }
+#else
+    ((key_msg_handler_fn)(uintptr_t)(VA_KEY_MSG_HANDLER | 1u))(0u, pkt);
+#endif
+}
+
+void s5_key_remote_tick(uint32_t now_ms) {
+    if (s_rk_abort) {
+        s_rk_abort = 0u;
+        s5_dmb_sy();
+        /* Drop all unstarted queued keys; if mid-hold, force immediate clean release */
+        s_rk_tail = s_rk_head;
+        s5_dmb_sy();
+        if (s_rk_phase == 1u) {
+            s_rk_cnt = 0u;
+        } else {
+            s_rk_phase = 0u;
+            s_rk_cnt   = 0u;
+            return;
+        }
+    }
+    if (s_rk_phase == 0u && s_rk_tail == s_rk_head)
+        return;
+    if (s_rk_time_init && (uint32_t)(now_ms - s_rk_last_ms) < S5_KEY_REMOTE_STEP_MS)
+        return;
+    s_rk_time_init = 1u;
+    s_rk_last_ms   = now_ms;
+
+    if (s_rk_phase == 0u) {
+        uint32_t t = s_rk_tail;
+        s5_dmb_sy();
+        s_rk_cur = s_rk_q[t % S5_KEY_REMOTE_QUEUE];
+        s5_dmb_sy();
+        s_rk_tail  = t + 1u;
+        s_rk_cnt   = s_rk_cur.hold;
+        s_rk_phase = 1u;
+        key_remote_send(1u, 1u, 0u);
+        return;
+    }
+    if (s_rk_phase == 1u) {
+        if (s_rk_cnt > 0u) {
+            --s_rk_cnt;
+            key_remote_send(1u, 0u, 0u);
+        } else {
+            key_remote_send(0u, 0u, 1u);
+            s_rk_cnt   = 3u;
+            s_rk_phase = 2u;
+        }
+        return;
+    }
+    if (s_rk_cnt > 0u)
+        --s_rk_cnt;
+    if (s_rk_cnt == 0u)
+        s_rk_phase = 0u;
 }
