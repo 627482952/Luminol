@@ -1351,6 +1351,29 @@ static void lab_keep_awake_if_transferring(uint32_t now) {
 #endif
 }
 
+/* MT6630 BLE open retry: right after power-up /dev/stpbt sometimes fails to open
+ * (S5_BT_ERR_OPEN_STPBT / INIT_HCI) and only a later attempt succeeds. Retry every 3 s, 10 times.
+ * Never retried when stock BT is busy or s5netd is absent. */
+#define LAB_BLE_RETRY_MS          3000u
+#define LAB_BLE_RETRY_MAX         10u
+static uint32_t s_ble_retry_ms;
+static uint8_t  s_ble_retries;
+
+static void lab_ble_retry_open(uint32_t hw) {
+    if (!s_ble.bt_active || !s_api || !s_api->bt_get_status || !s_api->bt_set_enabled) {
+        s_ble_retries = 0u;
+        return;
+    }
+    S5BtStatus st;
+    if (s_api->bt_get_status(&st) != 0) return;
+    if (st.ready) { s_ble_retries = 0u; return; }
+    if (st.last_err != S5_BT_ERR_OPEN_STPBT && st.last_err != S5_BT_ERR_INIT_HCI) return;
+    if (s_ble_retries >= LAB_BLE_RETRY_MAX || (hw - s_ble_retry_ms) < LAB_BLE_RETRY_MS) return;
+    s_ble_retry_ms = hw;
+    s_ble_retries++;
+    (void)s_api->bt_set_enabled(1, S5_BT_FLAG_FORCE_WMT);
+}
+
 static void lab_hook_heartbeat(void) {
     if (s_next_heartbeat) s_next_heartbeat();
     if ((!s_enable_lab && !s_enable_ap && !s_ble.bt_active) || s_deinited) return;
@@ -1406,6 +1429,7 @@ static void lab_hook_heartbeat(void) {
 
     lab_keep_awake_if_transferring(hw);
     lab_persist_pair_if_dirty();
+    lab_ble_retry_open(hw);
     if (s_enable_lab)
         lab_ensure_hooks();
 
@@ -1661,6 +1685,7 @@ static void lab_set_enable(void *ctx, int32_t new_val) {
 static void lab_set_ble(void *ctx, int32_t new_val) {
     (void)ctx;
     int want = new_val ? 1 : 0;
+    s_ble_retries = 0u;
     int from_ui = (s_api && s_api->ui_is_open && s_api->ui_is_open()) ? 1 : 0;
     if (want) {
         s_ble.sd2_present = (uint8_t)lab_probe_sd_present('B');
