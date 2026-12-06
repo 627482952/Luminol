@@ -55,6 +55,10 @@ void *memset(void *dst, int c, size_t n) {
 #define FOURCC_LLAB                 0x42414C4Cu /* "LLAB" */
 #define VA_UI_HEARTBEAT_CALL        0x06475E62u /* uiTSK periodic BL 0x06832C1C (~100 Hz) */
 #define VA_RTOS_SYSTIM_MS           0x08AB6394u /* 1,000 Hz 1 ms monotonic SYSTIM counter */
+#define VA_FW_PHYS_KEY_GATE         0x066BFD22u /* int  s5_fw_phys_key_gate(void): 0=normal, 1=power-off/busy */
+#define VA_FW_ECO_TIMER_RESET       0x06844DD4u /* void s5_fw_eco_timer_reset(void): stateless Economy timer reset */
+#define VA_FW_ECO_5MIN_RESET        0x066BE4AEu /* void s5_fw_eco_5min_reset(void): companion 5-min timer reset */
+#define LAB_KEEP_AWAKE_GRACE_MS     20000u      /* 20s grace window (covers 14.5s iOS offline pause & burst gaps) */
 
 /* Verified DC-S5 V2.90 09_postboot5.bin (base 0x07F07000) hook & literal addresses */
 #define VA_PB5_PID_CALL_A           0x07F75902u /* bl 0x07F75DE4 (stock: 00 f0 6f fa) */
@@ -163,10 +167,12 @@ static usb_out_done_fn  s_next_usb_out   = 0;
 static heartbeat_fn     s_next_heartbeat = 0;
 
 /* User switches (default OFF = strict zero overhead; BLE reflects live s_ble.bt_active) */
-static int32_t          s_enable_lab     = 0;
-static int32_t          s_enable_ap      = 0;
-static int32_t          s_ap_5g          = 1;
-static int32_t          s_ap_wpa2        = 0;
+static int32_t          s_enable_lab      = 0;
+static int32_t          s_enable_ap       = 0;
+static int32_t          s_ap_5g           = 1;
+static uint8_t          s_ap_active_wpa2  = 0u;
+static uint8_t          s_ap_wait_restart = 0u;
+static uint32_t         s_ap_req_ms       = 0u;
 
 static uint8_t          s_deinited       = 0u;
 static uint8_t          s_ap_net_held    = 0u;
@@ -176,6 +182,7 @@ static uint8_t          s_has_saved_uuid = 0u;
 static uint8_t          s_saved_uuid[16];
 static char             s_saved_phone[36];
 static uint32_t         s_hb_last_ms     = 0u;
+static uint32_t         s_ptp_last_ms    = 0u;
 
 /* Sub-module states */
 static LabBleState      s_ble;
@@ -218,9 +225,6 @@ static uint16_t         s_ev_code        = 0u;
 static uint32_t         s_ev_j10         = 0u;
 static uint32_t         s_ev_j11         = 0u;
 static uint32_t         s_ev_j12         = 0u;
-
-/* Telemetry counters (visible in Luminol UI & QEMU verification) */
-static uint32_t         s_ptp_cmds       = 0u;
 
 /* ============================================================================
  * Low-Level USB PTP Transport Helpers (matches verified s5_devlink.c ABI)
@@ -788,7 +792,7 @@ static void lab_handle_ptp_msg(S5PtpMsg *msg) {
             return;
         }
 
-        s_ptp_cmds++;
+        s_ptp_last_ms = lab_now_ms();
         s_active_op   = op;
         s_cmd_snap    = *cmd;
         s_rx_off      = 0u;
@@ -885,14 +889,14 @@ static void lab_handle_ptp_msg(S5PtpMsg *msg) {
             return;
 
         case 0x9911u: /* LumixGallerySetCurrentSD: 1=SD1(0), 2=SD2(1) */
-            s_gal.cur_slot    = (s_cmd_snap.param[0] == 2u) ? 1u : 0u;
-            s_gal.ui_cur_slot = s_gal.cur_slot;
-            s_gal.scanned_slot = 0xFFu;
+            s_gal.ui_cur_slot = (s_cmd_snap.param[0] == 2u) ? 1u : 0u;
+            lab_gal_bind_slot(&s_gal, s_gal.ui_cur_slot);
             lab_reply_now(S5_PTP_RC_OK, 0, 0u);
             return;
 
         case 0x9912u: { /* LumixGalleryGetListCount (param[1..2] = optional YYYYMMDD filter) */
             if (!pay) { lab_reply_now(S5_PTP_RC_GENERAL_ERROR, 0, 0u); return; }
+            lab_gal_bind_slot(&s_gal, s_gal.ui_cur_slot);
             uint32_t cnt = lab_gal_count_filtered(&s_gal, s_cmd_snap.param[1], s_cmd_snap.param[2]);
             s5_wr_u32le(pay, cnt);
             lab_send_data_in_single(4u, S5_PTP_RC_OK, 0, 0u);
@@ -900,6 +904,7 @@ static void lab_handle_ptp_msg(S5PtpMsg *msg) {
         }
         case 0x9913u: { /* LumixGalleryGetInfoList (601 B/entry; param[3..4] = optional YYYYMMDD) */
             if (!pay) { lab_reply_now(S5_PTP_RC_GENERAL_ERROR, 0, 0u); return; }
+            lab_gal_bind_slot(&s_gal, s_gal.ui_cur_slot);
             uint32_t n = lab_gal_build_info_list(&s_gal, s_cmd_snap.param[0],
                                                  s_cmd_snap.param[1],
                                                  s_cmd_snap.param[3], s_cmd_snap.param[4],
@@ -909,6 +914,7 @@ static void lab_handle_ptp_msg(S5PtpMsg *msg) {
         }
         case 0x9931u: { /* LumixSelectTransferGetInfoList (596 B/entry) */
             if (!pay) { lab_reply_now(S5_PTP_RC_GENERAL_ERROR, 0, 0u); return; }
+            lab_gal_bind_slot(&s_gal, s_gal.ui_cur_slot);
             uint32_t n = lab_gal_build_info_list(&s_gal, s_cmd_snap.param[0],
                                                  s_cmd_snap.param[1],
                                                  s_cmd_snap.param[3], s_cmd_snap.param[4],
@@ -935,7 +941,6 @@ static void lab_handle_ptp_msg(S5PtpMsg *msg) {
             return;
         }
         case 0x9916u: { /* LumixGalleryGetObjectStart */
-            lab_gal_scan(&s_gal, 0);
             const LabGalItem *it = lab_gal_find(&s_gal, s_cmd_snap.param[0]);
             if (!it) { lab_reply_now(S5_PTP_RC_OBJ_NOT_FOUND, 0, 0u); return; }
             /* A6/r.java:2349 & LlcService.java:1442:
@@ -1064,7 +1069,7 @@ static void lab_handle_ptp_msg(S5PtpMsg *msg) {
         if (s_next_ptp) s_next_ptp(msg);
         if (do_c221) lab_send_event_c221(j10);
         if (do_c222) {
-            uint32_t hw = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
+            uint32_t hw = lab_now_ms();
             if (hw != 0u && m10 == 1u) {
                 /* Real HW: delay 0xC222(1) ~450 ms so CameraGalleryActivity finishes
                  * onCreate/registerReceiver (MainActivity.I ignores it if on CameraFragment!) */
@@ -1124,6 +1129,7 @@ static uint32_t lab_hook_usb_out_done(void) {
     usb_set_state_fn  set_state  = (usb_set_state_fn)(uintptr_t)(VA_PB5_USB_SET_STATE | 1u);
 
     uint32_t actual = get_actual(1u);
+    s_ptp_last_ms = lab_now_ms();
     volatile uint32_t *st = (volatile uint32_t *)(uintptr_t)VA_PB5_USB_OUT_STATE;
     volatile uint16_t *p_last = (volatile uint16_t *)(uintptr_t)(VA_PB5_USB_OUT_STATE + 0x20u);
 
@@ -1298,11 +1304,58 @@ static int lab_apply_ap(int enable);
  *   3. Fires delayed 0xC222(j10=1) mode-change event after 0x9918(1).
  *   4. Route C BLE->Wi-Fi handoff: handles ACTION_MODE writes, starts ap0 + HTTPS :443,
  *      and sends AP_STATE=0x01 notification as soon as ap0 (192.168.54.1) is up. */
+/* Stateless anti-sleep predicate: returns 1 while Wi-Fi HTTP/DMA, BLE->AP handoff,
+ * or USB-C PTP transfer is active (plus a 20s grace window). Once idle, returns 0 so
+ * the user's normal Auto LVF/Monitor Off & Sleep Mode timers count down unmodified. */
+static int lab_is_transfer_active(uint32_t now) {
+    if (s_http && s_http->running) {
+        if (s_http->dma_inflight || s_http->lut_rx_active) return 1;
+        for (uint32_t i = 0u; i < LAB_HTTP_MAX_CONNS; ++i) {
+            const LabHttpSlot *sl = &s_http->slots[i];
+            if (sl->active && (sl->tx_mode != LAB_HTTP_TX_IDLE ||
+                               sl->tls.tx_pending || sl->rx_len > 0u))
+                return 1;
+        }
+        if (now != 0u && s_http->last_activity_ms != 0u &&
+            (uint32_t)(now - s_http->last_activity_ms) < LAB_KEEP_AWAKE_GRACE_MS)
+            return 1;
+    }
+    if (s_ble.ap_req_pending || s_ap_wait_restart) return 1;
+    if (s_enable_ap && s_ble.ble_connected && !s_ble.ap_notified &&
+        now != 0u && s_ap_req_ms != 0u &&
+        (uint32_t)(now - s_ap_req_ms) < LAB_KEEP_AWAKE_GRACE_MS)
+        return 1;
+    if (s_enable_lab) {
+        if (s_active_op != 0u || s_phase != LAB_PH_IDLE || s_tx_fd_open || s_lut.up_pending)
+            return 1;
+        if (now != 0u && s_ptp_last_ms != 0u &&
+            (uint32_t)(now - s_ptp_last_ms) < LAB_KEEP_AWAKE_GRACE_MS)
+            return 1;
+    }
+    return 0;
+}
+
+static void lab_keep_awake_if_transferring(uint32_t now) {
+#ifndef S5_HOST_TEST
+    if (!lab_is_transfer_active(now)) return;
+    typedef int  (*phys_key_gate_fn)(void);
+    typedef void (*eco_reset_fn)(void);
+    /* Only kick Economy timers in normal running state (phys_key_gate==0);
+     * NEVER interferes with physical power switch OFF, low battery, or overheat. */
+    if (((phys_key_gate_fn)(uintptr_t)(VA_FW_PHYS_KEY_GATE | 1u))() == 0) {
+        ((eco_reset_fn)(uintptr_t)(VA_FW_ECO_TIMER_RESET | 1u))();
+        ((eco_reset_fn)(uintptr_t)(VA_FW_ECO_5MIN_RESET  | 1u))();
+    }
+#else
+    (void)now;
+#endif
+}
+
 static void lab_hook_heartbeat(void) {
     if (s_next_heartbeat) s_next_heartbeat();
     if ((!s_enable_lab && !s_enable_ap && !s_ble.bt_active) || s_deinited) return;
 
-    uint32_t hw = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
+    uint32_t hw = lab_now_ms();
 
     /* Fire delayed 0xC222(j10=1) promptly once ~450 ms elapses after 0x9918(1) */
     if (s_c222_armed && hw != 0u && (int32_t)(hw - s_c222_fire_ms) >= 0) {
@@ -1330,15 +1383,19 @@ static void lab_hook_heartbeat(void) {
         s_ble.wifi_5g_en = s_ap_5g ? 1u : 0u;
     }
 
-    /* Route C: phone wrote BLE ACTION_MODE -> immediately spin up ap0 + HTTPS :443 */
+    /* Route C: phone wrote BLE ACTION_MODE -> immediately spin up ap0 + HTTPS :443
+     * (also restart AP if active WPA2/WPA3 mode differs from peer's auto-detected requirement). */
     if (s_ble.ap_req_pending) {
         s_ble.ap_req_pending = 0u;
-        if (!s_enable_ap) {
+        uint8_t want_wpa2 = (s_ble.wpa2_requested || lab_ble_is_apple_name(s_ble.paired_phone)) ? 1u : 0u;
+        if (!s_enable_ap || want_wpa2 != s_ap_active_wpa2) {
             if (lab_apply_ap(1) == 0) {
                 s_enable_ap = 1;
-                if (s_api && s_api->ui_is_open && s_api->ui_is_open())
-                    s_api->ui_invalidate();
+            } else {
+                s_enable_ap = 0;
             }
+            if (s_api && s_api->ui_is_open && s_api->ui_is_open())
+                s_api->ui_invalidate();
         } else if (!s_http) {
             s_http = lab_http_start(s_api, &s_gal, &s_lut);
         }
@@ -1347,6 +1404,7 @@ static void lab_hook_heartbeat(void) {
     if (hw != 0u && (hw - s_hb_last_ms) < 500u) return;
     s_hb_last_ms = hw;
 
+    lab_keep_awake_if_transferring(hw);
     lab_persist_pair_if_dirty();
     if (s_enable_lab)
         lab_ensure_hooks();
@@ -1359,11 +1417,12 @@ static void lab_hook_heartbeat(void) {
             /* Plain DEVKIT_BASE auto-fuse tripped: cleanly roll back wireless toggles */
             if (s_enable_ap || s_ap_net_held || s_ble.bt_active || s_ble.net_held) {
                 lab_http_stop(&s_http);
-                s_enable_ap      = 0;
-                s_ap_net_held    = 0u;
-                s_ble_manual     = 0u;
-                s_ble.bt_active  = 0u;
-                s_ble.net_held   = 0u;
+                s_enable_ap       = 0;
+                s_ap_net_held     = 0u;
+                s_ap_wait_restart = 0u;
+                s_ble_manual      = 0u;
+                s_ble.bt_active   = 0u;
+                s_ble.net_held    = 0u;
                 s_ble.ble_connected = 0u;
                 s_ble.ap_notified   = 0u;
                 if (s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
@@ -1376,8 +1435,28 @@ static void lab_hook_heartbeat(void) {
                 if (s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
                     s_api->ui_invalidate();
             }
-            if (s_enable_ap && s_ble.ble_connected && !s_ble.ap_notified && nst.wifi_up)
-                lab_ble_notify_ap_ready(&s_ble);
+            if (s_enable_ap && s_ble.ble_connected && !s_ble.ap_notified && nst.wifi_up) {
+                int ap_ready = 1;
+#ifndef S5_HOST_TEST
+                const volatile S5NetShmHdr *sh = (const volatile S5NetShmHdr *)(uintptr_t)S5_NET_SHM_PHYS_ADDR;
+                if (sh->magic == S5_NET_SHM_MAGIC) {
+                    uint8_t ast  = sh->ap_state;
+                    uint8_t asec = sh->ap_sec;
+                    uint8_t abnd = sh->ap_band;
+                    if (s_ap_wait_restart) {
+                        int sec_ok  = s_ap_active_wpa2 ? (asec == 1u) : (asec >= 2u);
+                        int band_ok = (abnd == (s_ap_5g ? 5u : 2u));
+                        if (ast != 2u || (sec_ok && band_ok) ||
+                            (hw != 0u && (hw - s_ap_req_ms) >= 3500u)) {
+                            s_ap_wait_restart = 0u;
+                        }
+                    }
+                    if (s_ap_wait_restart || ast == 1u || ast == 3u) ap_ready = 0;
+                }
+#endif
+                if (ap_ready)
+                    lab_ble_notify_ap_ready(&s_ble);
+            }
         }
     }
 }
@@ -1400,7 +1479,11 @@ static int lab_apply_ap_ex(int enable, int preserve_ble) {
         s5_gatt_memset(&req, 0u, (uint32_t)sizeof(req));
         req.mode    = S5_NET_WIFI_MODE_AP;
         req.channel = s_ap_5g ? 36u : 6u;
-        if (s_ap_wpa2 || s_ble.wpa2_requested) req.flags |= S5_NET_WIFI_F_WPA2_ONLY;
+        uint8_t want_wpa2 = (s_ble.wpa2_requested || lab_ble_is_apple_name(s_ble.paired_phone)) ? 1u : 0u;
+        if (want_wpa2) req.flags |= S5_NET_WIFI_F_WPA2_ONLY;
+        s_ap_wait_restart = s_enable_ap ? 1u : 0u;
+        s_ap_req_ms       = lab_now_ms();
+        s_ap_active_wpa2  = want_wpa2;
         req.ipv4_be = 0x0136A8C0u; /* 192.168.54.1 */
         lab_copy_str(req.ssid, sizeof(req.ssid), s_ble.wifi_ssid, 15u);
         lab_copy_str(req.psk,  sizeof(req.psk),  s_ble.wifi_psk, 11u);
@@ -1452,6 +1535,7 @@ static int lab_apply_ap(int enable) {
 static void lab_restore_all(void) {
     s_c222_armed    = 0u;
     s_ev_deferred   = 0u;
+    s_ptp_last_ms   = 0u;
     lab_close_tx_stream();
     lab_lut_cancel_upload(&s_lut);
     lab_http_stop(&s_http);
@@ -1665,26 +1749,6 @@ static void lab_set_ap_5g(void *ctx, int32_t new_val) {
     }
 }
 
-static void lab_set_ap_wpa2(void *ctx, int32_t new_val) {
-    (void)ctx;
-    s_ap_wpa2 = new_val ? 1 : 0;
-    /* Explicit user OSD toggle overrides any sticky BLE_CTRL_S WPA2 hint */
-    if (!s_ap_wpa2)
-        s_ble.wpa2_requested = 0u;
-    int ap_ok = 1;
-    if (s_enable_ap && lab_apply_ap(1) != 0) {
-        s_enable_ap = 0;
-        ap_ok = 0;
-    }
-    if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
-        s_api->ui_invalidate();
-        if (!ap_ok)
-            s_api->ui_toast("加密切换失败，热点已关闭", 1800u);
-        else
-            s_api->ui_toast(s_ap_wpa2 ? "已切至 WPA2-PSK (iPhone兼容)" : "已切至 WPA3-SAE (自动)", 1600u);
-    }
-}
-
 static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     if (!buf || cap < 8u) return;
@@ -1696,71 +1760,56 @@ static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
     if (!s_enable_lab && !s_enable_ap && !s_ble.bt_active) {
         S5NetStatus nst;
         if (s_api && s_api->net_get_status && s_api->net_get_status(&nst) == S5_NET_ERR_NO_DAEMON) {
-            lab_append_str(buf, &p, cap, "普通底座(仅USB-C，无线需NET底包)");
+            lab_append_str(buf, &p, cap, "仅USB-C(需NET底包)");
             return;
         }
         if (s_ble.paired_phone[0]) {
-            lab_append_str(buf, &p, cap, "待机 | 已配对:");
+            lab_append_str(buf, &p, cap, "待机 | ");
             lab_append_str(buf, &p, cap, s_ble.paired_phone);
         } else {
-            lab_append_str(buf, &p, cap, "关闭 (PID 0x2382 DevLink)");
+            lab_append_str(buf, &p, cap, "未启用");
         }
         return;
     }
     if (s_enable_lab)
-        lab_append_str(buf, &p, cap, "DC-S9 2387");
+        lab_append_str(buf, &p, cap, "USB-C");
     if (s_enable_ap) {
         S5NetStatus nst;
-        if (s_api && s_api->net_get_status && s_api->net_get_status(&nst) == 0) {
-            if (!nst.linux_ready) {
-                lab_append_str(buf, &p, cap, p ? " | 等待CPU3桥接(需NET底包)" : "等待CPU3桥接(需NET底包)");
-            } else if (nst.wifi_up) {
-                uint8_t ab = 0u, ac = 0u, abw = 0u, asec = 0u;
+        int got_net = (s_api && s_api->net_get_status && s_api->net_get_status(&nst) == 0);
+        uint8_t ab = 0u, ac = 0u, asec = 0u, ast = 0u;
 #ifndef S5_HOST_TEST
-                const volatile S5NetShmHdr *sh = (const volatile S5NetShmHdr *)(uintptr_t)S5_NET_SHM_PHYS_ADDR;
-                if (sh->magic == S5_NET_SHM_MAGIC) {
-                    ab   = sh->ap_band;
-                    ac   = sh->ap_channel;
-                    abw  = sh->ap_bw_mhz;
-                    asec = sh->ap_sec;
-                }
+        const volatile S5NetShmHdr *sh = (const volatile S5NetShmHdr *)(uintptr_t)S5_NET_SHM_PHYS_ADDR;
+        if (sh->magic == S5_NET_SHM_MAGIC) {
+            ab   = sh->ap_band;
+            ac   = sh->ap_channel;
+            asec = sh->ap_sec;
+            ast  = sh->ap_state;
+        }
 #endif
-                lab_append_str(buf, &p, cap, p ? " | AP " : "AP ");
-                if (ab == 5u || ab == 2u) {
-                    lab_append_str(buf, &p, cap, (ab == 5u) ? "5G ch" : "2.4G ch");
-                    lab_append_u32(buf, &p, cap, ac);
-                    if (abw > 0u) {
-                        lab_append_str(buf, &p, cap, " ");
-                        lab_append_u32(buf, &p, cap, abw);
-                        lab_append_str(buf, &p, cap, "M");
-                    }
-                    if (asec == 1u)      lab_append_str(buf, &p, cap, " W2");
-                    else if (asec == 3u) lab_append_str(buf, &p, cap, " W3");
-                } else {
-                    lab_append_str(buf, &p, cap, "就绪");
-                }
+        if (got_net && !nst.linux_ready) {
+            lab_append_str(buf, &p, cap, p ? " | 等待NET服务..." : "等待NET服务...");
+        } else if (got_net && nst.wifi_up) {
+            if (p) lab_append_str(buf, &p, cap, " | ");
+            if (ab == 5u || ab == 2u) {
+                lab_append_str(buf, &p, cap, (ab == 5u) ? "5G ch" : "2.4G ch");
+                lab_append_u32(buf, &p, cap, ac);
+                if (asec == 1u)      lab_append_str(buf, &p, cap, " WPA2");
+                else if (asec >= 2u) lab_append_str(buf, &p, cap, " WPA3");
             } else {
-                const volatile S5NetShmHdr *shm = (const volatile S5NetShmHdr *)(uintptr_t)S5_NET_SHM_PHYS_ADDR;
-                uint8_t ast = (shm->magic == S5_NET_SHM_MAGIC) ? shm->ap_state : 0u;
-                lab_append_str(buf, &p, cap, (ast == 3u)
-                    ? (p ? " | AP启动失败" : "AP启动失败")
-                    : (p ? " | AP启动中" : "AP启动中..."));
+                lab_append_str(buf, &p, cap, "热点就绪");
             }
         } else {
-            const volatile S5NetShmHdr *shm = (const volatile S5NetShmHdr *)(uintptr_t)S5_NET_SHM_PHYS_ADDR;
-            uint8_t ast = (shm->magic == S5_NET_SHM_MAGIC) ? shm->ap_state : 0u;
             lab_append_str(buf, &p, cap, (ast == 3u)
-                ? (p ? " | AP启动失败" : "AP启动失败")
-                : (p ? " | AP启动中" : "AP启动中..."));
+                ? (p ? " | 热点启动失败" : "热点启动失败")
+                : (p ? " | 热点启动中..." : "热点启动中..."));
         }
-        /* Show compact BLE state alongside AP so BLE connection / busy errors are never hidden */
         if (s_ble.bt_active) {
             S5BtStatus bst;
             if (s_ble.ble_connected) {
-                lab_append_str(buf, &p, cap, " | BLE连");
+                lab_append_str(buf, &p, cap, " | BLE已连");
             } else if (s_api && s_api->bt_get_status && s_api->bt_get_status(&bst) == 0) {
                 if (bst.ready && bst.advertising)
-                    lab_append_str(buf, &p, cap, s_ble.adv_pairing ? " | BLE(03)" : " | BLE(00)");
+                    lab_append_str(buf, &p, cap, s_ble.adv_pairing ? " | BLE配对" : " | BLE回连");
                 else if (bst.last_err == S5_BT_ERR_BUSY)
                     lab_append_str(buf, &p, cap, " | 蓝牙忙");
             }
@@ -1770,7 +1819,7 @@ static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
         int lready = (s_api && s_api->net_get_status && s_api->net_get_status(&nst) == 0 && nst.linux_ready);
         S5BtStatus bst;
         if (!lready) {
-            lab_append_str(buf, &p, cap, p ? " | 等待CPU3桥接(需NET底包)" : "等待CPU3桥接(需NET底包)");
+            lab_append_str(buf, &p, cap, p ? " | 等待NET服务..." : "等待NET服务...");
         } else if (s_ble.ble_connected) {
             lab_append_str(buf, &p, cap, p ? " | BLE已连" : "BLE已连");
             if (s_ble.paired_phone[0]) {
@@ -1779,18 +1828,17 @@ static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
             }
         } else if (s_api && s_api->bt_get_status && s_api->bt_get_status(&bst) == 0) {
             if (bst.ready && bst.advertising) {
-                if (s_ble.adv_pairing)
-                    lab_append_str(buf, &p, cap, p ? " | BLE配对广播(03)" : "BLE配对广播(03)");
-                else
-                    lab_append_str(buf, &p, cap, p ? " | BLE回连广播(00)" : "BLE回连广播(00)");
+                lab_append_str(buf, &p, cap, s_ble.adv_pairing
+                    ? (p ? " | BLE配对中" : "BLE配对中")
+                    : (p ? " | BLE等待回连" : "BLE等待回连"));
             } else if (bst.ready) {
                 lab_append_str(buf, &p, cap, p ? " | BLE就绪" : "BLE就绪");
             } else if (bst.last_err == S5_BT_ERR_BUSY) {
-                lab_append_str(buf, &p, cap, p ? " | 请关闭原厂蓝牙" : "请关闭原厂蓝牙");
+                lab_append_str(buf, &p, cap, p ? " | 请关原厂蓝牙" : "请关原厂蓝牙");
             } else if (bst.last_err != 0) {
                 lab_append_str(buf, &p, cap, p ? " | BLE失败" : "BLE失败");
             } else {
-                lab_append_str(buf, &p, cap, p ? " | 启动MT6630..." : "启动MT6630...");
+                lab_append_str(buf, &p, cap, p ? " | 蓝牙启动中..." : "蓝牙启动中...");
             }
         } else {
             lab_append_str(buf, &p, cap, p ? " | BLE配对中" : "BLE配对中");
@@ -1803,23 +1851,9 @@ static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
     }
 }
 
-static void lab_fmt_telemetry(void *ctx, char *buf, uint32_t cap) {
-    (void)ctx;
-    if (!buf || cap < 8u) return;
-    uint32_t p = 0u;
-    buf[0] = '\0';
-    lab_append_str(buf, &p, cap, "PTP:");
-    lab_append_u32(buf, &p, cap, s_ptp_cmds);
-    lab_append_str(buf, &p, cap, " HTTPS:");
-    lab_append_u32(buf, &p, cap, s_http ? s_http->req_count : 0u);
-    lab_append_str(buf, &p, cap, " LUT:");
-    lab_append_u32(buf, &p, cap, s_lut.uploads_ok);
-    lab_append_str(buf, &p, cap, " 图:");
-    lab_append_u32(buf, &p, cap, s_gal.files_sent);
-}
-
 static void lab_do_clear_pair(void) {
     s_ble.has_paired_uuid = 0u;
+    s_ble.wpa2_requested  = 0u;
     s_ble.step_mask       = 0u;
     s_ble.paired_phone[0] = '\0';
     for (uint32_t i = 0u; i < 16u; ++i) s_ble.paired_uuid[i] = 0u;
@@ -1893,10 +1927,14 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_next_usb_evt   = 0;
     s_next_usb_out   = 0;
     s_next_heartbeat = 0;
-    s_enable_ap      = 0;
-    s_ap_net_held    = 0u;
-    s_ble_manual     = 0u;
+    s_enable_ap       = 0;
+    s_ap_net_held     = 0u;
+    s_ap_active_wpa2  = 0u;
+    s_ap_wait_restart = 0u;
+    s_ap_req_ms       = 0u;
+    s_ble_manual      = 0u;
     s_hb_last_ms     = 0u;
+    s_ptp_last_ms    = 0u;
     s_fire_c221_next = 0u;
     s_fire_c222_next = 0u;
     s_c222_armed     = 0u;
@@ -1952,7 +1990,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         return -10;
     }
 
-    static const S5UiItemSpec items[9] = {
+    static const S5UiItemSpec items[7] = {
         {
             .plugin_fourcc = FOURCC_LLAB, .item_id = 1u, .kind = S5_UI_TOGGLE,
             /* Persisted directly via "en_lab" KV (single source of truth; avoids UI_FLAG_PERSIST race) */
@@ -1970,20 +2008,14 @@ int s5_plugin_init(const S5CoreApi *api) {
         {
             .plugin_fourcc = FOURCC_LLAB, .item_id = 6u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "独立热点 (ap0)",
+            .label = "独立热点",
             .ctx = &s_enable_ap, .get_val = lab_get_i32, .set_val = lab_set_ap,
         },
         {
             .plugin_fourcc = FOURCC_LLAB, .item_id = 7u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "5GHz高速热点 (ac)",
+            .label = "5GHz高速热点",
             .ctx = &s_ap_5g, .get_val = lab_get_i32, .set_val = lab_set_ap_5g,
-        },
-        {
-            .plugin_fourcc = FOURCC_LLAB, .item_id = 9u, .kind = S5_UI_TOGGLE,
-            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "WPA2兼容模式 (iPhone)",
-            .ctx = &s_ap_wpa2, .get_val = lab_get_i32, .set_val = lab_set_ap_wpa2,
         },
         {
             .plugin_fourcc = FOURCC_LLAB, .item_id = 8u, .kind = S5_UI_INFO,
@@ -1995,15 +2027,8 @@ int s5_plugin_init(const S5CoreApi *api) {
             .plugin_fourcc = FOURCC_LLAB, .item_id = 3u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 500u,
-            .label = "连接与配对状态",
+            .label = "运行状态",
             .format_val = lab_fmt_status,
-        },
-        {
-            .plugin_fourcc = FOURCC_LLAB, .item_id = 4u, .kind = S5_UI_INFO,
-            .flags = S5_UI_FLAG_LIVE,
-            .refresh_ms = 500u,
-            .label = "传输遥测",
-            .format_val = lab_fmt_telemetry,
         },
         {
             .plugin_fourcc = FOURCC_LLAB, .item_id = 5u, .kind = S5_UI_ACTION,
@@ -2011,7 +2036,7 @@ int s5_plugin_init(const S5CoreApi *api) {
             .on_action = lab_act_clear_pair,
         },
     };
-    for (uint32_t i = 0u; i < 9u; ++i) {
+    for (uint32_t i = 0u; i < 7u; ++i) {
         if (api->ui_register_item(l1, &items[i]) < 0) {
             lab_deinit();
             return -11;

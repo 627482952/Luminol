@@ -216,6 +216,24 @@ static int lab_ble_hci_tx(void *io_ctx, const uint8_t *pkt, uint32_t len) {
     return b->api->bt_hci_send(pkt, len);
 }
 
+static inline char lab_ble_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+static int lab_ble_is_apple_name(const char *s) {
+    if (!s) return 0;
+    for (uint32_t i = 0u; s[i]; ++i) {
+        if (lab_ble_lower(s[i]) == 'i' && lab_ble_lower(s[i + 1u]) == 'p') {
+            if (lab_ble_lower(s[i + 2u]) == 'a' && lab_ble_lower(s[i + 3u]) == 'd')
+                return 1;
+            if (lab_ble_lower(s[i + 2u]) == 'h' && lab_ble_lower(s[i + 3u]) == 'o' &&
+                lab_ble_lower(s[i + 4u]) == 'n' && lab_ble_lower(s[i + 5u]) == 'e')
+                return 1;
+        }
+    }
+    return 0;
+}
+
 static int lab_ble_on_read(void *user_ctx, uint16_t char_id, uint8_t *out, uint32_t cap) {
     LabBleState *b = (LabBleState *)user_ctx;
     if (!b || !out) return 0;
@@ -231,7 +249,8 @@ static int lab_ble_on_read(void *user_ctx, uint16_t char_id, uint8_t *out, uint3
         return 5;
     }
     if (char_id == LAB_CH_CAM_FM_VERSION && cap >= 3u) {
-        s5_gatt_memcpy(out, "2.0", 3u);
+        /* M1.java:225-245 parses CAMERA_FM_VERSION as decimal int: DC-S9 uses (v>>8).(v&0x7F) -> "512" = 0x0200 = "2.0" */
+        s5_gatt_memcpy(out, "512", 3u);
         return 3;
     }
     if (char_id == LAB_CH_FUNCTION_LEVEL && cap >= 1u) {
@@ -332,7 +351,16 @@ static void lab_ble_on_write(void *user_ctx, uint16_t char_id, const uint8_t *da
             }
             b->paired_phone[flen] = '\0';
             b->step_mask |= 0x08u;
-            if (b->api && b->api->log_str) b->api->log_str("[lab] BLE W:name OK\n");
+            /* Apple iOS/iPadOS Wi-Fi + MT6630 ieee80211w=1 (MFP) triggers 245ms first-segment
+             * TCP stalls (81-96% drops vs 0% on WPA2-PSK ieee80211w=0); auto-select 5GHz VHT80
+             * WPA2-PSK whenever an iPhone/iPad identifies itself over BLE FRIENDLY_NAME. */
+            if (lab_ble_is_apple_name(b->paired_phone)) {
+                b->wpa2_requested = 1u;
+                if (b->api && b->api->log_str) b->api->log_str("[lab] BLE W:name OK (iOS->WPA2)\n");
+            } else {
+                b->wpa2_requested = 0u;
+                if (b->api && b->api->log_str) b->api->log_str("[lab] BLE W:name OK\n");
+            }
         }
     } else if ((char_id == LAB_CH_SET_WIFI_BAND || char_id == LAB_CH_WIFI_BAND) && len >= 1u) {
         if (data[0] == 0x01u || data[0] == 0x02u) {
