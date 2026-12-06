@@ -186,7 +186,7 @@ typedef struct {
 #define S5_NET_WIFI_MODE_AP       1u
 
 /* S5NetWifiCtrlReq.flags */
-#define S5_NET_WIFI_F_WPA2_ONLY   (1u << 0) /* Force stock WPA2-PSK instead of auto WPA3-SAE */
+#define S5_NET_WIFI_F_WPA2_ONLY   (1u << 0)  /* Force WPA2-PSK (ieee80211w=0) instead of auto WPA3-SAE */
 
 typedef struct {
     uint8_t  mode;          /* S5_NET_WIFI_MODE_* */

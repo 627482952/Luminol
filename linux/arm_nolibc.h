@@ -85,6 +85,7 @@
 #define TCP_KEEPIDLE      4
 #define TCP_KEEPINTVL     5
 #define TCP_KEEPCNT       6
+#define TCP_QUICKACK      12
 #define TCP_USER_TIMEOUT  18
 #define MSG_DONTWAIT      0x0040
 #define MSG_NOSIGNAL      0x4000

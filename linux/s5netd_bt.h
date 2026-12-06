@@ -70,6 +70,7 @@ static void bt_run_helper(const char *path, char *const argv[], int allow_abort)
                 (void)sys_wait4(pid, &st, 0, 0);
                 break;
             }
+            s5netd_bump_teardown_ticks();
             sys_sleep_ms(20u);
         }
     }

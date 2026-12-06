@@ -38,7 +38,7 @@ typedef struct {
     uint8_t        rx_eof;
     uint8_t        close_pending;
     uint8_t        owner_lid;
-    uint8_t        pad_c;
+    uint8_t        pad;
     int32_t        close_reason;
     uint32_t       tx_stall_ms;
     uint32_t       tx_off;
@@ -56,8 +56,9 @@ typedef struct {
 
 static uint8_t s_inbound_cursor = 0u;
 
-static volatile int          s_sigterm    = 0;
-static volatile S5NetShmHdr *s_active_hdr = 0;
+static volatile int          s_sigterm      = 0;
+static volatile S5NetShmHdr *s_active_hdr   = 0;
+static volatile S5NetShmHdr *s_teardown_hdr = 0;
 
 static void on_sigterm(int sig) { (void)sig; s_sigterm = 1; }
 
@@ -119,6 +120,14 @@ static void k_strncpy(char *dst, const char *src, uint32_t cap) {
 
 static inline void dmb_sy(void) {
     __asm__ volatile("dmb sy" ::: "memory");
+}
+
+static inline void s5netd_bump_teardown_ticks(void) {
+    volatile S5NetShmHdr *h = s_teardown_hdr;
+    if (h) {
+        h->linux_ticks = h->linux_ticks + 1u;
+        dmb_sy();
+    }
 }
 
 static int zc_rx_has_free(volatile uint8_t *shm) {
@@ -470,6 +479,13 @@ static void set_tcp_keepalive(int fd) {
     (void)sys_setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
     (void)sys_setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
     (void)sys_setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &uto, sizeof(uto));
+}
+
+static void apply_tcp_quickack(int fd) {
+    if (fd >= 0) {
+        int one = 1;
+        (void)sys_setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+    }
 }
 
 static void conn_try_flush_closed(volatile uint8_t *shm, uint32_t cid) {
@@ -1067,6 +1083,7 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
     bt_close_dev(0, 0);
     s_zc_rx_cursor = 0u;
     s_inbound_cursor = 0u;
+    s_teardown_hdr = 0;
     s_active_hdr = hdr;
     refresh_entropy(shm);
     hdr->linux_ready = 1u;
@@ -1170,7 +1187,7 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
         hdr->linux_ticks = ++tick_cnt;
         if (!any_phys) {
             uint32_t now_ms = sys_mono_ms();
-            if ((now_ms - last_probe_ms) >= 4000u) {
+            if ((uint32_t)(now_ms - last_probe_ms) >= 4000u) {
                 last_probe_ms = now_ms;
                 probe_wifi_status(shm, 0);
             }
@@ -1226,6 +1243,7 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
                     } else {
                         int sndbuf = 262144; /* 256 KiB -> 512 KiB kernel; safe across 8 conns on 47 MiB CPU3 */
                         set_tcp_keepalive(cfd);
+                        apply_tcp_quickack(cfd);
                         (void)sys_setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
                         set_nonblock(cfd);
                         s_conns[free_cid].fd = cfd;
@@ -1284,6 +1302,7 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
                                                                (uint32_t)zslot * S5_NET_ZC_SLOT_SIZE);
                             int32_t nr = sys_read(s_conns[cid].fd, dst, S5_NET_ZC_SLOT_SIZE);
                             if (nr > 0) {
+                                apply_tcp_quickack(s_conns[cid].fd);
                                 S5NetZcDesc desc;
                                 desc.slot_id      = (uint16_t)zslot;
                                 desc.len          = (uint16_t)nr;
@@ -1318,6 +1337,7 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
                         } else if (cur_free >= 4096u + (uint32_t)sizeof(S5NetFrameHdr) + S5_NET_MAX_FRAME_PAYLOAD) {
                             int32_t nr = sys_read(s_conns[cid].fd, s_frame_tmp, S5_NET_MAX_FRAME_PAYLOAD);
                             if (nr > 0) {
+                                apply_tcp_quickack(s_conns[cid].fd);
                                 (void)shm_push_rx(shm, S5_NET_MSG_RECV_DATA, (int32_t)cid, s_frame_tmp, (uint16_t)nr);
                                 if ((uint32_t)nr < S5_NET_MAX_FRAME_PAYLOAD) break;
                             } else {
@@ -1409,8 +1429,12 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
         }
     }
 
-    /* Clean teardown back to strict 0-overhead blocking kernel sleep & stock kernel state */
-    s_active_hdr = 0;
+    /* Clean teardown back to strict 0-overhead blocking kernel sleep & stock kernel state.
+     * Keep bumping hdr->linux_ticks during helper waits so RTOS never misclassifies an
+     * active >2s teardown as a frozen dram_sleep stale linux_ready! */
+    s_active_hdr   = 0;
+    s_teardown_hdr = hdr;
+    s5netd_bump_teardown_ticks();
     wifi_ctrl_teardown();
     hdr->wifi_up = 0u; hdr->ipv4_be = 0u; hdr->if_name[0] = '\0';
     hdr->ap_band = 0u; hdr->ap_channel = 0u; hdr->ap_bw_mhz = 0u; hdr->ap_sec = 0u;
@@ -1426,6 +1450,7 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
     s_dma_buf_busy = 0u;
     wifi_unload_sae_module();
     wifi_wmt_full_teardown();
+    s_teardown_hdr = 0;
     hdr->linux_ready = 0u;
     dmb_sy();
     (void)sys_munmap(map, shm_size);
@@ -1458,7 +1483,12 @@ static void publish_boot_marker(void) {
     if (fd < 0) return;
     void *pg = sys_mmap_phys(4096u, PROT_READ | PROT_WRITE, MAP_SHARED,
                              fd, S5_NET_SHM_PHYS_ADDR);
-    if ((uintptr_t)pg < 0xFFFFF000u) {
+    if (pg != MAP_FAILED) {
+        volatile S5NetShmHdr *bh = (volatile S5NetShmHdr *)pg;
+        /* Clear stale linux_ready retained in DRAM across dram_sleep when RTOS is idle */
+        dmb_sy();
+        if (bh->magic == S5_NET_SHM_MAGIC && bh->rtos_enabled == 0u && bh->linux_ready != 0u)
+            bh->linux_ready = 0u;
         *(volatile uint32_t *)((volatile uint8_t *)pg + S5_NET_BOOT_MARKER_OFF) = S5_NET_BOOT_MARKER_MAGIC;
         dmb_sy();
         (void)sys_munmap(pg, 4096u);

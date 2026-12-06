@@ -22,6 +22,7 @@
 
 #define S5_WIFI_HOSTAPD_CONF      "/tmp/s5_hostapd.conf"
 #define S5_WIFI_HOSTAPD_PID       "/tmp/s5_hostapd.pid"
+#define S5_WIFI_HOSTAPD_ENT       "/tmp/s5_hapd.ent"
 #define S5_WIFI_HOSTAPD_SAE_BIN   "/usr/pvc/bin/hostapd_sae"
 #define S5_WIFI_SAE_KO_PATH       "/usr/pvc/bin/s5_sae.ko"
 #define S5_WIFI_SAE_SYSFS         "/sys/module/s5_sae/initstate"
@@ -29,7 +30,7 @@
 #define S5_WIFI_DHCPD_LEASES      "/tmp/s5_dhcpd.leases"
 #define S5_WIFI_DHCPD_PID         "/tmp/s5_dhcpd.pid"
 
-static uint8_t s_wifi_ap_owned = 0u;
+static uint8_t  s_wifi_ap_owned = 0u;
 
 static void wifi_append_str(char *buf, uint32_t *pos, uint32_t cap, const char *s) {
     while (s && *s && *pos + 1u < cap) buf[(*pos)++] = *s++;
@@ -152,12 +153,14 @@ static void wifi_kill_pidfile(const char *pid_path) {
         (void)sys_kill(pid, SIGTERM);
         for (int i = 0; i < 6; ++i) {
             if (sys_kill(pid, 0) != 0) break;
+            s5netd_bump_teardown_ticks();
             sys_sleep_ms(30u);
         }
         if (sys_kill(pid, 0) == 0) {
             (void)sys_kill(pid, SIGKILL);
             for (int i = 0; i < 5; ++i) {
                 if (sys_kill(pid, 0) != 0) break;
+                s5netd_bump_teardown_ticks();
                 sys_sleep_ms(20u);
             }
         }
@@ -199,7 +202,9 @@ static void wifi_wmt_full_teardown(void) {
         char *av_wdown[4] = { "/sbin/ifconfig", "wlan0", "down", 0 };
         bt_run_helper("/sbin/ifconfig", av_wdown, 0);
         wifi_write_wmt("0", 1u);
+        s5netd_bump_teardown_ticks();
         sys_sleep_ms(150u);
+        s5netd_bump_teardown_ticks();
         char *av_stop[2] = { "/etc/init.d/netdevstop", 0 };
         bt_run_helper("/etc/init.d/netdevstop", av_stop, 0);
         s_wmt_owned = 0u;
@@ -268,17 +273,18 @@ static void wifi_write_hostapd_conf(char *conf, uint32_t cap, uint8_t ch,
     wifi_append_str(conf, &pos, cap, "\n");
     if (has_psk) {
         if (use_sae) {
-            /* Pure WPA3-SAE (ieee80211w=2): MT6630 wlan_gen3.ko::p2pFuncParseBeaconContent +
-             * rsnGenerateRSNIE only emits 1 AKM suite (AKM[0]) in Beacon/ProbeResp, so
-             * "WPA-PSK SAE" transition mode silently drops SAE from Beacon and breaks WPA3;
-             * moreover hostapd_sae v2.11 fails WPA2-PSK 4-way M2/4 on MT6630 while stock
-             * /usr/pvc/bin/hostapd v2.5-devel handles WPA2-PSK cleanly on 5GHz VHT80 & 2.4GHz. */
+            /* WPA2/WPA3 Transition Mode (wpa_key_mgmt=WPA-PSK SAE, ieee80211w=1, sae_pwe=2):
+             * Wi-Fi Alliance & Apple HT202068 standard WPA3 mode:
+             *   - s5_sae.ko captures hostapd_sae's exact 26B dual-AKM RSN IE (PSK+SAE,
+             *     MFPC=1) + 3B RSNXE (H2E) and emits them verbatim in Beacon & ProbeResp,
+             *     while protecting broadcast CCMP GTK from MT6630 IGTK WTBL clobber.
+             *   - Runs at full 5GHz VHT80 (80MHz, 433 Mbps) on hostapd_sae v2.11. */
             wifi_append_str(conf, &pos, cap,
                 "wpa=2\n"
-                "wpa_key_mgmt=SAE\n"
+                "wpa_key_mgmt=WPA-PSK SAE\n"
                 "rsn_pairwise=CCMP\n"
-                "ieee80211w=2\n"
-                "sae_pwe=0\n"
+                "ieee80211w=1\n"
+                "sae_pwe=2\n"
                 "sae_groups=19\n"
                 "wpa_passphrase=");
         } else {
@@ -294,17 +300,55 @@ static void wifi_write_hostapd_conf(char *conf, uint32_t cap, uint8_t ch,
     *out_pos = pos;
 }
 
+static int wifi_streq(const char *a, const char *b) {
+    while (*a && *b && *a == *b) { a++; b++; }
+    return (*a == '\0' && *b == '\0') ? 1 : 0;
+}
+
+/* Seed hostapd-2.11 21-byte entropy file ([0]=own_pool_ready=2, [1..20]=20B random)
+ * so cold-boot / mode-switch never stalls 10-15s on /dev/random starvation. */
+static void wifi_seed_hostapd_entropy(void) {
+    uint8_t ent[21];
+    ent[0] = 2u; /* MIN_READY_MARK verified against hostapd_sae random_read_entropy() */
+    uint32_t ms = sys_mono_ms();
+    for (uint32_t i = 0u; i < 20u; ++i) ent[1u + i] = (uint8_t)((ms >> ((i & 3u) * 8u)) ^ (i * 0x5Au + 0x3Cu));
+    int ufd = sys_open("/dev/urandom", O_RDONLY | O_CLOEXEC, 0);
+    if (ufd >= 0) {
+        uint8_t ur[20];
+        int32_t got = 0;
+        while (got < (int32_t)sizeof(ur)) {
+            int32_t n = sys_read(ufd, ur + got, (uint32_t)((int32_t)sizeof(ur) - got));
+            if (n > 0) got += n;
+            else if (n != -EINTR) break;
+        }
+        (void)sys_close(ufd);
+        if (got == (int32_t)sizeof(ur)) {
+            for (uint32_t i = 0u; i < 20u; ++i) ent[1u + i] ^= ur[i];
+        }
+    }
+    (void)sys_unlink(S5_WIFI_HOSTAPD_ENT);
+    (void)wifi_write_file_mode(S5_WIFI_HOSTAPD_ENT, (const char *)ent, sizeof(ent), 0600);
+}
+
 static int wifi_try_start_hostapd_bin(const char *bin, const char *conf, uint32_t len) {
     if (s5netd_should_stop()) return 0;
     (void)sys_unlink(S5_WIFI_HOSTAPD_CONF);
     if (wifi_write_file_mode(S5_WIFI_HOSTAPD_CONF, conf, len, 0600) != 0) return 0;
     (void)sys_unlink(S5_WIFI_HOSTAPD_PID);
-    char *av[6] = {
+    int is_sae_bin = wifi_streq(bin, S5_WIFI_HOSTAPD_SAE_BIN);
+    if (is_sae_bin) wifi_seed_hostapd_entropy();
+    char *av_sae[8] = {
+        (char *)bin, "-B",
+        "-e", S5_WIFI_HOSTAPD_ENT,
+        "-P", S5_WIFI_HOSTAPD_PID,
+        S5_WIFI_HOSTAPD_CONF, 0
+    };
+    char *av_stk[6] = {
         (char *)bin, "-B",
         "-P", S5_WIFI_HOSTAPD_PID,
         S5_WIFI_HOSTAPD_CONF, 0
     };
-    bt_run_helper(bin, av, 1);
+    bt_run_helper(bin, is_sae_bin ? av_sae : av_stk, 1);
     for (uint32_t w = 0u; w < 1500u; w += 100u) {
         if (s5netd_should_stop()) break;
         sys_sleep_ms(100u);
@@ -317,6 +361,7 @@ static int wifi_try_start_hostapd_bin(const char *bin, const char *conf, uint32_
     }
     wifi_kill_pidfile(S5_WIFI_HOSTAPD_PID);
     (void)sys_unlink(S5_WIFI_HOSTAPD_CONF);
+    (void)sys_unlink(S5_WIFI_HOSTAPD_ENT);
     return 0;
 }
 
@@ -338,6 +383,7 @@ static void wifi_ctrl_teardown(void) {
     /* Do NOT write "0" to /dev/wmtWifi here: powering off MT6630 mid-session
      * breaks subsequent ap0 restarts/band switches and drops active BLE! */
     (void)sys_unlink(S5_WIFI_HOSTAPD_CONF);
+    (void)sys_unlink(S5_WIFI_HOSTAPD_ENT);
     (void)sys_unlink(S5_WIFI_DHCPD_CONF);
     (void)sys_unlink(S5_WIFI_DHCPD_LEASES);
     s_wifi_ap_owned = 0u;
@@ -411,11 +457,14 @@ static void wifi_ctrl_start_ap(S5NetShmHdr *hdr, const S5NetWifiCtrlReq *req) {
         return;
     }
 
-    /* 2.5 Always load companion s5_sae.ko when present (decoupled from WPA3-SAE!) */
+    /* 2.5 Always load companion s5_sae.ko when present (decoupled from WPA3-SAE!).
+     *     Use hostapd_sae v2.11 for BOTH WPA2/WPA3 Transition Mode AND WPA2-PSK 5GHz VHT80
+     *     (stock /usr/pvc/bin/hostapd v2.5 lacks CONFIG_IEEE80211AC so it drops to 20MHz!),
+     *     with stock /usr/pvc/bin/hostapd retained as automatic fallback. */
     int sae_ko_ready = bt_file_exists(S5_WIFI_SAE_KO_PATH) ? wifi_ensure_sae_module() : 0;
     int has_hapd_sae = bt_file_exists(S5_WIFI_HOSTAPD_SAE_BIN);
     int use_sae      = has_psk && !(req->flags & S5_NET_WIFI_F_WPA2_ONLY) && sae_ko_ready && has_hapd_sae;
-    const char *hapd_bin = use_sae ? S5_WIFI_HOSTAPD_SAE_BIN : "/usr/pvc/bin/hostapd";
+    const char *hapd_bin = (has_hapd_sae && sae_ko_ready) ? S5_WIFI_HOSTAPD_SAE_BIN : "/usr/pvc/bin/hostapd";
 
     /* 3. Write /tmp/s5_hostapd.conf & start hostapd (5GHz VHT80 -> 5GHz 11n -> 2.4GHz HT20)
      *    and record the ACTUAL band/channel/bandwidth/security into s_ap_act_* for SHM! */
@@ -434,23 +483,25 @@ static void wifi_ctrl_start_ap(S5NetShmHdr *hdr, const S5NetWifiCtrlReq *req) {
         started = wifi_try_start_hostapd_bin(hapd_bin, conf, pos);
         if (started) {
             act_band = 5u; act_ch = c5; act_bw = 80u;
-            act_sec = !has_psk ? 0u : (use_sae ? 3u : 1u);
-        } else if (!s5netd_should_stop()) {
-            /* Tier 2: 5GHz 802.11n (still 5GHz zero BLE interference) */
+            act_sec = !has_psk ? 0u : (use_sae ? 2u : 1u);
+        }
+        if (!started && !s5netd_should_stop()) {
+            /* Tier 2: 5GHz 802.11n (fallback to stock hostapd when WPA2-only) */
+            const char *t2_bin = use_sae ? hapd_bin : "/usr/pvc/bin/hostapd";
             wifi_write_hostapd_conf(conf, sizeof(conf), c5, 1, ssid, req->psk, has_psk, use_sae, &pos);
-            started = wifi_try_start_hostapd_bin(hapd_bin, conf, pos);
+            started = wifi_try_start_hostapd_bin(t2_bin, conf, pos);
             if (started) {
                 act_band = 5u; act_ch = c5; act_bw = 20u;
-                act_sec = !has_psk ? 0u : (use_sae ? 3u : 1u);
+                act_sec = !has_psk ? 0u : (use_sae ? 2u : 1u);
             }
         }
     }
     if (!started && !s5netd_should_stop() && use_sae) {
-        /* Tier 3: 2.4GHz HT20 WPA3-SAE */
+        /* Tier 3: 2.4GHz HT20 WPA2/WPA3-Transition */
         uint8_t c2 = want_5g ? 6u : ch;
         wifi_write_hostapd_conf(conf, sizeof(conf), c2, 0, ssid, req->psk, 1, 1, &pos);
         started = wifi_try_start_hostapd_bin(hapd_bin, conf, pos);
-        if (started) { act_band = 2u; act_ch = c2; act_bw = 20u; act_sec = 3u; }
+        if (started) { act_band = 2u; act_ch = c2; act_bw = 20u; act_sec = 2u; }
     }
     if (!started && !s5netd_should_stop()) {
         /* Tier 4: 2.4GHz HT20 WPA2-PSK (stock hostapd fallback) */

@@ -359,17 +359,29 @@ int s5_net_set_enabled(int enable) {
             s_net.no_daemon = 0u;
         }
 #ifndef S5_HOST_TEST
-        /* Never zero active SHM while CPU3 is still tearing down a previous session */
+        /* Never zero active SHM while CPU3 is still tearing down a previous session.
+         * However, across dram_sleep (auto-sleep) DRAM can retain stale linux_ready=1
+         * with frozen linux_ticks after CPU3 suspended/restarted; recover cleanly after
+         * the 2s wait if rtos_enabled==0, linux_ticks never moved, and stock netmw is off. */
         net_dmb();
         if (hdr->magic == S5_NET_SHM_MAGIC && hdr->linux_ready != 0u) {
+            uint32_t ticks0 = hdr->linux_ticks;
             for (uint32_t w = 0u; w < 100u && hdr->linux_ready != 0u; ++w) {
                 (void)s5_fw_rtos_dly_tsk(20u);
                 net_dmb();
             }
             if (hdr->linux_ready != 0u) {
-                if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
-                s5_log_str("[net] enable busy: CPU3 still tearing down\n");
-                return S5_NET_ERR_BUSY;
+                if (hdr->rtos_enabled == 0u && hdr->linux_ticks == ticks0 &&
+                    s_net.mt6630_hw_on == 0u &&
+                    *(const volatile uint32_t *)(uintptr_t)S5_VA_NETMW_PWR_REFMASK == 0u) {
+                    s5_log_str("[net] recovering stale linux_ready after sleep\n");
+                    hdr->linux_ready = 0u;
+                    net_dmb();
+                } else {
+                    if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
+                    s5_log_str("[net] enable busy: CPU3 still tearing down\n");
+                    return S5_NET_ERR_BUSY;
+                }
             }
         }
 #endif
