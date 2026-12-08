@@ -180,7 +180,7 @@ def truncate_utf8(text: str, max_bytes: int = 23) -> bytes:
 
 
 def load_cube_or_vlt(path: Path) -> tuple[int, list[tuple[float, float, float]], str]:
-    """Parse Adobe .CUBE (9/17/33/65, with optional LUT_1D_SIZE / DOMAIN_MIN / DOMAIN_MAX) or Panasonic .VLT (17^3 0..4095)."""
+    """Parse Adobe .CUBE (9/17/33/65, with optional LUT_1D_SIZE / DOMAIN_MIN / DOMAIN_MAX) or Panasonic .VLT (12-bit RGB, default 17^3)."""
     text = path.read_text(encoding="utf-8", errors="ignore")
     title = path.stem[:20]
     lut_n = 17
@@ -202,7 +202,6 @@ def load_cube_or_vlt(path: Path) -> tuple[int, list[tuple[float, float, float]],
             continue
         if upper.startswith("VLT_"):
             is_vlt = True
-            lut_n = 17
             continue
         if upper.startswith("LUT_1D_SIZE"):
             parts = line.split()
