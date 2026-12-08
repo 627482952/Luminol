@@ -905,6 +905,44 @@ static void sfx_act_restore_cur(void *ctx) {
  * ============================================================================ */
 
 static S5CoreApi s_api_store;
+static uint8_t   s_unloading = 0u;
+static uint8_t   s_boot_hydrate_pending = 0u;
+
+static void sfx_boot_hydrate_cb(void *ctx) {
+    (void)ctx;
+    s_boot_hydrate_pending = 0u;
+    if (s_unloading || !s_api) return;
+    uint32_t loaded = 0u;
+    uint32_t mask = s_slot_mask;
+    for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i) {
+        if (s_unloading) return;
+        if (mask & (1u << i)) {
+            if (sfx_load_slot_sd(i, 1) == 0)
+                loaded++;
+            else
+                s_slot_mask &= ~(1u << i);
+        }
+    }
+    if (!s_unloading && s_auto_load) {
+        if (sfx_load_all_sd_ex(0, 1) > 0)
+            loaded++;
+    }
+    if (loaded > 0u && s_api && s_api->ui_is_open && s_api->ui_is_open())
+        s_api->ui_invalidate();
+}
+
+static void sfx_on_config_ready(const S5PluginCtx *ctx) {
+    (void)ctx;
+    if (s_unloading || !s_api) return;
+    if ((s_slot_mask != 0u || s_auto_load) && !s_boot_hydrate_pending) {
+        if (s_api->sched_post_deferred &&
+            s_api->sched_post_deferred(0u, S5_SCHED_PRIO_LOW, sfx_boot_hydrate_cb, 0) == 0) {
+            s_boot_hydrate_pending = 1u;
+        } else {
+            sfx_boot_hydrate_cb(0);
+        }
+    }
+}
 
 static int sfx_on_register(const S5PluginCtx *ctx) {
     if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
@@ -912,12 +950,14 @@ static int sfx_on_register(const S5PluginCtx *ctx) {
     const S5CoreApi *api = &s_api_store;
     s_api = api;
     s_kv  = api->kv_open_self();
+    s_unloading = 0u;
+    s_boot_hydrate_pending = 0u;
 
     /* 1. Snapshot stock 28-slot sound table (silence & PCM allocated lazily via Core DRAM heap) */
     sfx_snapshot_stock();
 
-    /* 1B. Restore persisted settings & per-slot custom WAVs from unified A/B KV
-     *     (works identically on cold boot, warm reboot, AND DevLink hot-reload!) */
+    /* 1B. Restore pure-RAM persisted flags from unified A/B KV (0 SD I/O on boot critical path!
+     *     Persisted custom WAVs & auto-load scan are hydrated off-path via s5_sched in on_config_ready.) */
     if (s_kv != S5_KV_INVALID_HANDLE) {
         int32_t v = 0;
         if (api->kv_get_i32(s_kv, "_ui.1", &v) == S5_KV_OK)
@@ -925,17 +965,8 @@ static int sfx_on_register(const S5PluginCtx *ctx) {
         if (api->kv_get_i32(s_kv, "_ui.2", &v) == S5_KV_OK)
             s_auto_load = v ? 1 : 0;
         uint32_t saved_mask = 0u;
-        if (api->kv_get_u32(s_kv, "slots", &saved_mask) == S5_KV_OK) {
+        if (api->kv_get_u32(s_kv, "slots", &saved_mask) == S5_KV_OK)
             s_slot_mask = saved_mask & ((1u << SFX_SLOT_COUNT) - 1u);
-            for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i) {
-                if (s_slot_mask & (1u << i)) {
-                    if (sfx_load_slot_sd(i, 1) != 0)
-                        s_slot_mask &= ~(1u << i);
-                }
-            }
-        }
-        if (s_auto_load)
-            (void)sfx_load_all_sd_ex(0, 1);
         if (s_mute_focus) {
             for (uint32_t id = 1u; id <= 3u; ++id)
                 sfx_sync_slot_hw(id);
@@ -1036,6 +1067,8 @@ static int sfx_on_register(const S5PluginCtx *ctx) {
 
 static void sfx_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
     (void)ctx;
+    s_unloading = 1u;
+    s_boot_hydrate_pending = 0u;
     sfx_restore_all_stock_ram(reason == S5_DEINIT_UNLOAD ? 1 : 0);
 }
 
@@ -1045,7 +1078,7 @@ static const S5PluginDesc g_sfx_desc = {
     .name            = "sfx",
     .flags           = S5_PLG_FLAG_NONE,
     .on_register     = sfx_on_register,
-    .on_config_ready = 0,
+    .on_config_ready = sfx_on_config_ready,
     .on_deinit       = sfx_deinit_v3,
 };
 

@@ -2278,6 +2278,13 @@ static int host_dir_test_cb(const S5DirEntry *e, void *ctx) {
     return 1;
 }
 
+static int host_dir_recurse_cb(const S5DirEntry *e, void *ctx) {
+    (void)e;
+    int *rc_out = (int *)ctx;
+    *rc_out = s5_dir_list("A:\\MODS", host_dir_test_cb, 0);
+    return 1;
+}
+
 static void test_dir_list(void) {
     vsd_reset();
     v_find_close_calls = 0u;
@@ -2316,7 +2323,10 @@ static void test_dir_list(void) {
     assert(s5_dir_list("B:\\", host_dir_test_cb, &c) == 1);
     assert(v_find_close_calls == 6u);
 
-    /* 6. Strict FAT32 8.3 & bounds rejection */
+    /* 6. Strict FAT32 8.3 & bounds rejection + recursion guard */
+    int rec_rc = 0;
+    assert(s5_dir_list("A:\\", host_dir_recurse_cb, &rec_rc) == 3);
+    assert(rec_rc == S5_ERR_BUSY);
     assert(s5_dir_list(NULL, host_dir_test_cb, &c) == S5_ERR_INVAL);
     assert(s5_dir_list("A:\\", NULL, &c) == S5_ERR_INVAL);
     assert(s5_dir_list("C:\\", host_dir_test_cb, &c) == S5_ERR_INVAL);
@@ -3712,11 +3722,41 @@ static void test_sched_and_sync(void) {
     mock_pc_owners_reset();
     mock_pc_owner_add((uintptr_t)sched_rt_plugin_timer, 5);
     mock_pc_owner_add((uintptr_t)sched_rt_plugin_job,   5);
-    assert(s5_sched_add_timer(100u, sched_rt_plugin_timer, 0) != S5_SCHED_INVALID_HANDLE);
+    S5SchedHandle rt_t = s5_sched_add_timer(100u, sched_rt_plugin_timer, 0);
+    assert(rt_t != S5_SCHED_INVALID_HANDLE);
     assert(s5_sched_post_deferred(500u, S5_SCHED_PRIO_LOW, sched_rt_plugin_job, 0) == S5_OK);
+
+    /* P2-8: Cross-plugin owner isolation on del_timer / set_timer_enabled + 24-slot capacity */
+    s5_sched_set_loading_owner(2);
+    assert(s5_sched_set_timer_enabled(rt_t, 0) == S5_ERR_INVAL);
+    assert(s5_sched_del_timer(rt_t)            == S5_ERR_INVAL);
+    s5_sched_set_loading_owner(5);
+    assert(s5_sched_set_timer_enabled(rt_t, 0) == S5_OK);
+    assert(s5_sched_set_timer_enabled(rt_t, 1) == S5_OK);
+    s5_sched_set_loading_owner(-1);
     assert(s5_sched_release_owner(5) == 2u); /* Both runtime-registered items reclaimed cleanly! */
+    assert(S5_SCHED_MAX_TIMERS == 24u);
+    for (uint32_t ti = 0u; ti < S5_SCHED_MAX_TIMERS; ++ti) {
+        assert(s5_sched_add_timer(100u, sched_rt_plugin_timer, 0) != S5_SCHED_INVALID_HANDLE);
+    }
+    assert(s5_sched_add_timer(100u, sched_rt_plugin_timer, 0) == S5_SCHED_INVALID_HANDLE);
+    assert(s5_sched_release_owner(5) == S5_SCHED_MAX_TIMERS);
     mock_pc_owners_reset();
     s5_sched_shutdown();
+
+    /* P2-11: s5_log_str caps single write length to 256 B under IRQ spinlock */
+    {
+        char big[400];
+        memset(big, 'Z', sizeof(big) - 1u);
+        big[sizeof(big) - 1u] = '\0';
+        uint32_t seq0 = 0u, seq1 = 0u;
+        char before[4096], after[4096];
+        uint32_t n0 = s5_log_read_linear(before, sizeof(before), &seq0);
+        s5_log_str(big);
+        uint32_t n1 = s5_log_read_linear(after, sizeof(after), &seq1);
+        assert(seq1 == seq0 + 1u);
+        assert(n1 >= n0 && (n1 - n0) <= 256u);
+    }
 
     /* 3. Verify ABI v3 Service Registry (Core protection, peer isolation, consumer borrow guard) */
     s5_service_init();
@@ -3740,11 +3780,13 @@ static void test_sched_and_sync(void) {
     assert(s5_service_query(0x314D5544u, 2u)  == &k_plg_svc);
     assert(s5_service_has_consumers(2) == (1u << 3));
 
-    /* Plugin 2 cannot unregister while Plugin 3 holds a borrowed vtable pointer */
+    /* Plugin 2 cannot unregister OR atomic-try-release while Plugin 3 holds a borrowed vtable pointer */
     s5_service_set_loading_owner(2);
     assert(s5_service_unregister(0x314D5544u) == S5_ERR_BUSY);
+    assert(s5_service_try_release_owner(2)    == S5_ERR_BUSY);
+    assert(s5_service_query(0x314D5544u, 2u)  == &k_plg_svc); /* Still intact after BUSY! */
 
-    /* Unloading consumer Plugin 3 clears its borrow bit -> Plugin 2 can now cleanly release */
+    /* Unloading consumer Plugin 3 clears its borrow bit -> Plugin 2 atomic try-release succeeds */
     s5_service_release_consumer(3);
     assert(s5_service_has_consumers(2) == 0u);
 
@@ -3759,7 +3801,7 @@ static void test_sched_and_sync(void) {
     mock_pc_owners_reset();
 
     assert(s5_service_count() == 2u);
-    assert(s5_service_release_owner(2) == 1u);
+    assert(s5_service_try_release_owner(2) == S5_OK);
     assert(s5_service_query(0x314D5544u, 1u) == 0);
     assert(s5_service_query(S5_SVC_SYS, 1u) == &k_core_svc);
     s5_service_set_loading_owner(-1);

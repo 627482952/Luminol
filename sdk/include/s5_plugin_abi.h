@@ -48,6 +48,7 @@
 #define S5_PLG_ERR_RELOC          5u
 #define S5_PLG_ERR_INIT           6u
 #define S5_PLG_UNLOADED           7u
+#define S5_PLG_QUIESCING          8u
 
 /* Streaming File I/O flags & seek origins (compatible with Panasonic FS whence 1/2/4) */
 #ifndef S5_FOPEN_READ
@@ -272,7 +273,9 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
     const S5PhotoSvc *ph    = (const S5PhotoSvc *)ctx->query_service(S5_SVC_PHOTO, 1u);
     const S5NetSvc   *net   = (const S5NetSvc *)ctx->query_service(S5_SVC_NET, 1u);
     const S5BtSvc    *bt    = (const S5BtSvc *)ctx->query_service(S5_SVC_BT, 1u);
-    if (!sys || !hk) return -2;
+    if (!sys || sys->struct_size < (uint32_t)sizeof(S5SysSvc) ||
+        !hk  || hk->struct_size  < (uint32_t)sizeof(S5HookSvc))
+        return -2;
 
     out->dcache_clean = sys->dcache_clean; out->dcache_clean_inv = sys->dcache_clean_inv;
     out->icache_sync_smp = sys->icache_sync_smp; out->yield_ms = sys->yield_ms;
@@ -282,19 +285,21 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
     out->hook_bl = hk->hook_bl; out->hook_inline = hk->hook_inline;
     out->hook_remove = hk->hook_remove; out->hook_active_count = hk->hook_active_count;
 
-    if (sched) {
+    if (sched && sched->struct_size >= (uint32_t)sizeof(S5SchedSvc)) {
         out->sched_add_timer = sched->add_timer; out->sched_del_timer = sched->del_timer;
         out->sched_set_timer_enabled = sched->set_timer_enabled;
         out->sched_post_deferred = sched->post_deferred; out->sched_get_stats = sched->get_stats;
     }
-    if (hp) { out->heap_alloc = hp->alloc; out->heap_free = hp->free; out->heap_get_stats = hp->get_stats; }
-    if (fs) {
+    if (hp && hp->struct_size >= (uint32_t)sizeof(S5HeapSvc)) {
+        out->heap_alloc = hp->alloc; out->heap_free = hp->free; out->heap_get_stats = hp->get_stats;
+    }
+    if (fs && fs->struct_size >= (uint32_t)sizeof(S5FsSvc)) {
         out->file_read_all = fs->read_all; out->file_write_all = fs->write_all;
         out->file_open = fs->open; out->file_read = fs->read; out->file_write = fs->write;
         out->file_seek = fs->seek; out->file_close = fs->close;
         out->dir_list = fs->dir_list; out->file_validate_83 = fs->validate_83;
     }
-    if (kv) {
+    if (kv && kv->struct_size >= (uint32_t)sizeof(S5KvSvc)) {
         out->kv_open_self = kv->open_self; out->kv_mod_name = kv->mod_name;
         out->kv_get_i32 = kv->get_i32; out->kv_set_i32 = kv->set_i32;
         out->kv_get_u32 = kv->get_u32; out->kv_set_u32 = kv->set_u32;
@@ -304,7 +309,7 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->kv_exists = kv->exists; out->kv_del = kv->del;
         out->kv_clear_self = kv->clear_self; out->kv_flush = kv->flush;
     }
-    if (ui) {
+    if (ui && ui->struct_size >= (uint32_t)sizeof(S5UiSvc)) {
         out->gfx_rect_rgba8 = ui->gfx_rect_rgba8; out->gfx_fill_rrect = ui->gfx_fill_rrect;
         out->gfx_draw_text = ui->gfx_draw_text; out->gfx_measure_text = ui->gfx_measure_text;
         out->fw_egl_query_surface = ui->fw_egl_query_surface; out->fw_commit_ui = ui->fw_commit_ui;
@@ -316,7 +321,7 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->ui_show_dialog = ui->show_dialog; out->ui_close_dialog = ui->close_dialog;
         out->ui_is_open = ui->is_open; out->ui_open = ui->open; out->ui_close = ui->close;
     }
-    if (key) {
+    if (key && key->struct_size >= (uint32_t)sizeof(S5KeySvc)) {
         out->key_register = key->register_hook; out->key_unregister = key->unregister_hook;
         out->key_set_active = key->set_active; out->key_get_screen_state = key->get_screen_state;
         out->key_get_desc = key->get_desc; out->key_desc_count = key->desc_count;
@@ -326,12 +331,12 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->key_learn_start = key->learn_start; out->key_learn_cancel = key->learn_cancel;
         out->key_get_last_capture = key->get_last_capture;
     }
-    if (ph) {
+    if (ph && ph->struct_size >= (uint32_t)sizeof(S5PhotoSvc)) {
         out->photo_register = ph->register_effect; out->photo_unregister = ph->unregister_effect;
         out->photo_set_active = ph->set_active; out->photo_notify_cfg_changed = ph->notify_cfg_changed;
         out->photo_get_dag_stats = ph->get_dag_stats; out->photo_set_exif = ph->set_exif;
     }
-    if (net) {
+    if (net && net->struct_size >= (uint32_t)sizeof(S5NetSvc)) {
         out->net_set_enabled = net->set_enabled; out->net_is_enabled = net->is_enabled;
         out->net_get_status = net->get_status; out->net_tcp_listen = net->tcp_listen;
         out->net_tcp_unlisten = net->tcp_unlisten; out->net_tcp_connect = net->tcp_connect;
@@ -343,7 +348,7 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->net_zc_rx_retain = net->zc_rx_retain; out->net_zc_rx_release = net->zc_rx_release;
         out->net_wifi_ctrl = net->wifi_ctrl; out->net_send_phys = net->send_phys;
     }
-    if (bt) {
+    if (bt && bt->struct_size >= (uint32_t)sizeof(S5BtSvc)) {
         out->bt_set_enabled = bt->set_enabled; out->bt_get_status = bt->get_status;
         out->bt_register_cb = bt->register_cb; out->bt_unregister_cb = bt->unregister_cb;
         out->bt_hci_send = bt->hci_send; out->bt_scan_start = bt->scan_start;

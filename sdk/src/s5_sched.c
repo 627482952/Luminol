@@ -53,6 +53,17 @@ static int8_t sched_resolve_owner(const void *cb_ptr) {
     return (int8_t)s_loading_owner;
 }
 
+static int8_t sched_resolve_caller(uintptr_t caller_pc) {
+    if (caller_pc != 0u) {
+        int32_t by_pc = s5_plugin_find_owner_by_pc(caller_pc & ~(uintptr_t)1u);
+        if (by_pc >= 0) return (int8_t)by_pc;
+#ifndef S5_HOST_TEST
+        return (int8_t)-1;
+#endif
+    }
+    return (int8_t)s_loading_owner;
+}
+
 int s5_sched_is_busy(void) {
     s5_sync_dmb();
     return (s_tick_busy.busy != 0u || s_cb_depth != 0u) ? 1 : 0;
@@ -169,8 +180,14 @@ S5SchedHandle s5_sched_add_timer(uint32_t interval_ms, s5_sched_timer_cb cb, voi
 int s5_sched_del_timer(S5SchedHandle h) {
     if (h < 0 || (uint32_t)h >= S5_SCHED_MAX_TIMERS)
         return S5_ERR_INVAL;
+    uintptr_t caller_pc = (uintptr_t)__builtin_return_address(0);
+    int8_t caller = sched_resolve_caller(caller_pc);
     s5_mutex_lock(&s_sched_lock);
     if (!s_timers[h].used) {
+        s5_mutex_unlock(&s_sched_lock);
+        return S5_ERR_INVAL;
+    }
+    if (caller >= 0 && s_timers[h].owner_slot != caller) {
         s5_mutex_unlock(&s_sched_lock);
         return S5_ERR_INVAL;
     }
@@ -185,10 +202,16 @@ int s5_sched_del_timer(S5SchedHandle h) {
 int s5_sched_set_timer_enabled(S5SchedHandle h, int enabled) {
     if (h < 0 || (uint32_t)h >= S5_SCHED_MAX_TIMERS)
         return S5_ERR_INVAL;
+    uintptr_t caller_pc = (uintptr_t)__builtin_return_address(0);
+    int8_t caller = sched_resolve_caller(caller_pc);
     uint32_t base_ms = s5_sys_tick_ms();
     s5_mutex_lock(&s_sched_lock);
     if (base_ms == 0u) base_ms = s_stats.last_tick_ms;
     if (!s_timers[h].used) {
+        s5_mutex_unlock(&s_sched_lock);
+        return S5_ERR_INVAL;
+    }
+    if (caller >= 0 && s_timers[h].owner_slot != caller) {
         s5_mutex_unlock(&s_sched_lock);
         return S5_ERR_INVAL;
     }

@@ -91,6 +91,29 @@ void s5_service_release_consumer(int32_t consumer_slot) {
     s5_mutex_unlock(&s_svc_lock);
 }
 
+int s5_service_try_release_owner(int32_t owner_slot) {
+    if (owner_slot < 0 || (uint32_t)owner_slot >= S5_PLUGIN_MAX_COUNT)
+        return S5_OK;
+    uint32_t self_bit = 1u << (uint32_t)owner_slot;
+    s5_mutex_lock(&s_svc_lock);
+    for (uint32_t i = 0u; i < S5_SVC_MAX_COUNT; ++i) {
+        if (s_svcs[i].used && (int32_t)s_svcs[i].owner_slot == owner_slot &&
+            (s_svcs[i].consumer_mask & ~self_bit) != 0u) {
+            s5_mutex_unlock(&s_svc_lock);
+            return S5_ERR_BUSY;
+        }
+    }
+    for (uint32_t i = 0u; i < S5_SVC_MAX_COUNT; ++i) {
+        if (s_svcs[i].used && (int32_t)s_svcs[i].owner_slot == owner_slot) {
+            s_svcs[i].used          = 0u;
+            s_svcs[i].vtable        = 0;
+            s_svcs[i].consumer_mask = 0u;
+        }
+    }
+    s5_mutex_unlock(&s_svc_lock);
+    return S5_OK;
+}
+
 uint32_t s5_service_release_owner(int32_t owner_slot) {
     if (owner_slot < 0) return 0u;
     uint32_t removed = 0u;

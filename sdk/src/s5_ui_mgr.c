@@ -292,9 +292,10 @@ static void ui_release_heap_tables(void) {
     S5UiPageSlot *old_pages = (s_pages_on_heap && s_pages && s_pages != s_pages_inline) ? s_pages : 0;
     S5UiItemSlot *old_items = (s_items_on_heap && s_items && s_items != s_items_inline) ? s_items : 0;
 
-    /* Reset pointers & capacities back to static inline tables FIRST before freeing heap! */
+    /* Shrink capacities FIRST with release barrier, then switch pointers back to static inline tables! */
     s_page_cap      = S5_UI_INLINE_PAGES;
     s_item_cap      = S5_UI_INLINE_ITEMS;
+    s5_dmb_sy();
     s_pages         = s_pages_inline;
     s_items         = s_items_inline;
     s_pages_on_heap = 0u;
@@ -303,9 +304,12 @@ static void ui_release_heap_tables(void) {
 
     if (old_pages || old_items) {
 #ifndef S5_HOST_TEST
-        /* Drain any in-flight EGL render pass before releasing dynamic UI backing memory */
-        for (uint32_t w = 0u; s5_ui_is_rendering() && w < 200u; w += 2u)
+        /* Drain any in-flight EGL render pass OR UI callback before releasing dynamic backing memory */
+        for (uint32_t w = 0u; (s5_ui_is_rendering() || s5_ui_is_cb_active()) && w < 200u; w += 2u)
             s5_yield_ms(2u);
+        /* Safety-first: if a render pass or callback is still active after timeout, skip free (benign leak > UAF) */
+        if (s5_ui_is_rendering() || s5_ui_is_cb_active())
+            return;
 #endif
         S5HeapStats hs;
         s5_heap_get_stats(&hs);
@@ -314,6 +318,22 @@ static void ui_release_heap_tables(void) {
             if (old_items) s5_heap_free(old_items);
         }
     }
+}
+
+/* Acquire-paired table readers: pairs with ui_promote_*() release barriers so any reader
+ * observing the promoted capacity is guaranteed to observe the promoted heap pointer. */
+static inline uint32_t ui_load_pages(S5UiPageSlot **out_ptr) {
+    uint32_t cap = *(const volatile uint32_t *)&s_page_cap;
+    s5_dmb_sy();
+    *out_ptr = *(S5UiPageSlot *const volatile *)&s_pages;
+    return cap;
+}
+
+static inline uint32_t ui_load_items(S5UiItemSlot **out_ptr) {
+    uint32_t cap = *(const volatile uint32_t *)&s_item_cap;
+    s5_dmb_sy();
+    *out_ptr = *(S5UiItemSlot *const volatile *)&s_items;
+    return cap;
 }
 
 static int8_t ui_resolve_owner(uintptr_t caller_pc, const void *hint_ptr) {
@@ -373,12 +393,15 @@ static int ui_promote_items(void) {
 /* ========================= NAV & ITEM FILTERING ========================= */
 
 static int ui_item_is_visible_slot(uint32_t idx) {
-    if (idx >= s_item_cap || !s_items[idx].used) return 0;
-    if (s_items[idx].spec.is_visible) {
+    S5UiItemSlot *items = 0;
+    uint32_t icap = ui_load_items(&items);
+    if (idx >= icap || !items[idx].used) return 0;
+    if (items[idx].spec.is_visible) {
         s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
         s5_dmb_sy();
-        int vis = s_items[idx].used && s_items[idx].spec.is_visible
-                  ? (s_items[idx].spec.is_visible(s_items[idx].spec.ctx) ? 1 : 0) : 0;
+        icap = ui_load_items(&items);
+        int vis = (idx < icap && items[idx].used && items[idx].spec.is_visible)
+                  ? (items[idx].spec.is_visible(items[idx].spec.ctx) ? 1 : 0) : 0;
         s5_dmb_sy();
         s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
         return vis;
@@ -388,10 +411,14 @@ static int ui_item_is_visible_slot(uint32_t idx) {
 
 uint32_t s5_ui_collect_visible_items(S5UiHandle page, S5UiHandle *out_ids, uint32_t max_ids) {
     uint32_t n = 0u;
-    if (page < 0 || (uint32_t)page >= s_page_cap || !s_pages[page].used)
+    S5UiPageSlot *pages = 0;
+    S5UiItemSlot *items = 0;
+    uint32_t pcap = ui_load_pages(&pages);
+    if (page < 0 || (uint32_t)page >= pcap || !pages[page].used)
         return 0u;
-    for (uint32_t i = 0u; i < s_item_cap && n < max_ids; ++i) {
-        if (s_items[i].used && (S5UiHandle)s_items[i].page_id == page && ui_item_is_visible_slot(i)) {
+    uint32_t icap = ui_load_items(&items);
+    for (uint32_t i = 0u; i < icap && n < max_ids; ++i) {
+        if (items[i].used && (S5UiHandle)items[i].page_id == page && ui_item_is_visible_slot(i)) {
             if (out_ids) out_ids[n] = (S5UiHandle)i;
             n++;
         }
@@ -400,8 +427,10 @@ uint32_t s5_ui_collect_visible_items(S5UiHandle page, S5UiHandle *out_ids, uint3
 }
 
 static int ui_page_has_any_item(S5UiHandle page) {
-    for (uint32_t i = 0u; i < s_item_cap; ++i) {
-        if (s_items[i].used && (S5UiHandle)s_items[i].page_id == page)
+    S5UiItemSlot *items = 0;
+    uint32_t icap = ui_load_items(&items);
+    for (uint32_t i = 0u; i < icap; ++i) {
+        if (items[i].used && (S5UiHandle)items[i].page_id == page)
             return 1;
     }
     return 0;
@@ -409,12 +438,14 @@ static int ui_page_has_any_item(S5UiHandle page) {
 
 static uint32_t ui_collect_l2_tabs(S5UiHandle l1_page, S5UiHandle *out_ids, uint32_t max_ids) {
     uint32_t n = 0u;
-    if (l1_page < 0 || (uint32_t)l1_page >= s_page_cap || !s_pages[l1_page].used)
+    S5UiPageSlot *pages = 0;
+    uint32_t pcap = ui_load_pages(&pages);
+    if (l1_page < 0 || (uint32_t)l1_page >= pcap || !pages[l1_page].used)
         return 0u;
-    for (uint32_t p = 1u; p < s_page_cap && n < max_ids; ++p) {
-        if (s_pages[p].used &&
-            s_pages[p].level == S5_UI_PAGE_LEVEL_L2 &&
-            s_pages[p].parent_page == (int8_t)l1_page) {
+    for (uint32_t p = 1u; p < pcap && n < max_ids; ++p) {
+        if (pages[p].used &&
+            pages[p].level == S5_UI_PAGE_LEVEL_L2 &&
+            pages[p].parent_page == (int8_t)l1_page) {
             if (out_ids) out_ids[n] = (S5UiHandle)p;
             n++;
         }
@@ -424,26 +455,28 @@ static uint32_t ui_collect_l2_tabs(S5UiHandle l1_page, S5UiHandle *out_ids, uint
 
 static uint32_t ui_collect_l1_tabs(S5UiHandle *out_ids, uint32_t max_ids) {
     uint32_t n = 0u;
+    S5UiPageSlot *pages = 0;
+    uint32_t pcap = ui_load_pages(&pages);
     /* 1. Plugin-registered L1 tabs first (strict LIST.TXT order!) */
-    for (uint32_t p = 1u; p < s_page_cap && n < max_ids; ++p) {
-        if (!s_pages[p].used || s_pages[p].level != S5_UI_PAGE_LEVEL_L1)
+    for (uint32_t p = 1u; p < pcap && n < max_ids; ++p) {
+        if (!pages[p].used || pages[p].level != S5_UI_PAGE_LEVEL_L1)
             continue;
-        if (s_pages[p].plugin_fourcc == S5_UI_FOURCC_SYS)
+        if (pages[p].plugin_fourcc == S5_UI_FOURCC_SYS)
             continue;
         if (out_ids) out_ids[n] = (S5UiHandle)p;
         n++;
     }
     /* 2. Legacy S5_UI_PAGE_ROOT (slot 0, "插件功能") ONLY if plugins registered items/L2 under it */
-    if (n < max_ids && s_pages[0].used && s_pages[0].level == S5_UI_PAGE_LEVEL_L1 &&
+    if (n < max_ids && pcap > 0u && pages[0].used && pages[0].level == S5_UI_PAGE_LEVEL_L1 &&
         (ui_page_has_any_item(0) || ui_collect_l2_tabs(0, 0, 1u) > 0u)) {
         if (out_ids) out_ids[n] = (S5UiHandle)0;
         n++;
     }
     /* 3. Built-in system L1 tabs ("全局设置") always last */
-    for (uint32_t p = 1u; p < s_page_cap && n < max_ids; ++p) {
-        if (!s_pages[p].used || s_pages[p].level != S5_UI_PAGE_LEVEL_L1)
+    for (uint32_t p = 1u; p < pcap && n < max_ids; ++p) {
+        if (!pages[p].used || pages[p].level != S5_UI_PAGE_LEVEL_L1)
             continue;
-        if (s_pages[p].plugin_fourcc != S5_UI_FOURCC_SYS)
+        if (pages[p].plugin_fourcc != S5_UI_FOURCC_SYS)
             continue;
         if (out_ids) out_ids[n] = (S5UiHandle)p;
         n++;
@@ -539,16 +572,18 @@ void s5_ui_format_item_value(S5UiHandle item, char *buf, uint32_t max_len, int *
     if (out_is_active) *out_is_active = 0;
     if (!buf || max_len == 0u) return;
     buf[0] = '\0';
-    if (item < 0 || (uint32_t)item >= s_item_cap) return;
 
     s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
     s5_dmb_sy();
-    if (!s_items[item].used) {
+    S5UiItemSlot *items = 0;
+    uint32_t icap = ui_load_items(&items);
+    if (item < 0 || (uint32_t)item >= icap || !items[item].used) {
+        s5_dmb_sy();
         s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
         return;
     }
 
-    const S5UiItemSpec *sp = &s_items[item].spec;
+    const S5UiItemSpec *sp = &items[item].spec;
     int32_t val = sp->get_val ? sp->get_val(sp->ctx) : 0;
 
     if (sp->format_val) {
@@ -2713,6 +2748,9 @@ void s5_ui_init(void) {
     g_ui_state.page_count = 1u;
     g_ui_state.nav_depth = 1u;
     s_nav[0].page = S5_UI_PAGE_ROOT;
+#ifndef S5_HOST_TEST
+    s5_ui_render_reset();
+#endif
 }
 
 void s5_ui_install_hooks(void) {
@@ -2746,9 +2784,11 @@ void s5_ui_shutdown(void) {
 }
 
 const char *s5_ui_get_page_title(S5UiHandle page) {
-    if (page < 0 || (uint32_t)page >= s_page_cap || !s_pages[page].used)
+    S5UiPageSlot *pages = 0;
+    uint32_t pcap = ui_load_pages(&pages);
+    if (page < 0 || (uint32_t)page >= pcap || !pages[page].used)
         return "";
-    return s_pages[page].title ? s_pages[page].title : "";
+    return pages[page].title ? pages[page].title : "";
 }
 
 S5UiHandle s5_ui_get_current_page(void) {
@@ -2826,9 +2866,11 @@ void s5_ui_get_rail_view(S5UiRailView *out_view) {
 }
 
 const S5UiItemSpec *s5_ui_get_item_spec(S5UiHandle item) {
-    if (item < 0 || (uint32_t)item >= s_item_cap || !s_items[item].used)
+    S5UiItemSlot *items = 0;
+    uint32_t icap = ui_load_items(&items);
+    if (item < 0 || (uint32_t)item >= icap || !items[item].used)
         return 0;
-    return &s_items[item].spec;
+    return &items[item].spec;
 }
 
 const char *s5_ui_get_active_toast(void) {

@@ -10,7 +10,7 @@ Built strictly on top of lumix-s5-safe-updater's S5___V29_SAFE_UPDATER.bin:
   - SD Card Deployment:
       A:\\S5_DK.BIN           (Stage-2 Core Runtime: Chained Hook Engine + Explicit LIST.TXT Loader)
       A:\\MODS\\LIST.TXT       (Strict explicit startup & chained hook execution order)
-      A:\\MODS\\*.s5p          (Independent relocatable "S5P1" plugins; unlisted files NEVER load!)
+      A:\\MODS\\*.s5p          (Independent relocatable "S5P3" plugins; unlisted files NEVER load!)
 """
 
 from __future__ import annotations
@@ -249,6 +249,7 @@ def compile_and_link(arm_bin: Path | None, srcs: list[Path], syms_obj: Path | No
         *cpu_flags, "-mthumb", "-mno-unaligned-access",
         "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
         "-ffunction-sections", "-fdata-sections", "-fstack-usage",
+        "-fno-optimize-sibling-calls",
         "-Wall", "-Wextra", "-Werror", "-Os",
         "-I", str(DEVKIT_ROOT / "loader"),
         "-I", str(DEVKIT_ROOT / "sdk" / "include"),

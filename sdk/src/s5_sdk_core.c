@@ -511,6 +511,8 @@ static uint32_t dir_rd32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static volatile uint32_t s_dir_list_busy = 0u;
+
 static int dir_fw_cb(const uint8_t *raw128, const uintptr_t *info) {
     if (!raw128 || !info || !info[1]) return 0;
     S5DirBridge *br = (S5DirBridge *)info[1];
@@ -544,7 +546,8 @@ static int dir_fw_cb(const uint8_t *raw128, const uintptr_t *info) {
     ent.second = dir_rd16(raw128 + 0x66u);
     br->count++;
     /* Release s_fs_io_lock while executing user callback so callbacks can safely
-     * open/read files or recurse s5_dir_list() without self-deadlocking! */
+     * open/read files without self-deadlocking; recursive s5_dir_list() is rejected
+     * with S5_ERR_BUSY via s_dir_list_busy! */
     fs_io_unlock();
     int cont = br->cb(&ent, br->ctx) ? 1 : 0;
     fs_io_lock();
@@ -593,10 +596,15 @@ int s5_dir_list(const char *dir_path, s5_dir_cb cb, void *ctx) {
     const char *rel = 0;
     uint16_t flag = 0u;
     fs_io_lock();
+    if (s_dir_list_busy) {
+        fs_io_unlock();
+        return S5_ERR_BUSY;
+    }
     if (s5_fw_fs_parse_path(pat, &drv, &rel, &flag) != 0u) {
         fs_io_unlock();
         return S5_ERR_IO;
     }
+    s_dir_list_busy = 1u;
     S5DirBridge br;
     br.cb    = cb;
     br.ctx   = ctx;
@@ -612,6 +620,7 @@ int s5_dir_list(const char *dir_path, s5_dir_cb cb, void *ctx) {
 
     uint32_t rc = s5_fw_fs_find_first(drv, &spec, &hnd, 0, &found, 0, &extra);
     (void)s5_fw_fs_find_close(hnd, extra);
+    s_dir_list_busy = 0u;
     fs_io_unlock();
 
     if (rc != 0u && rc != 0xA508u) return S5_ERR_IO;
@@ -658,8 +667,9 @@ typedef struct {
     uint32_t seq;
 } S5RingLogHdr;
 
-#define S5_RING_LOG_MAGIC 0x474C3553u /* "S5LG" */
-#define S5_RING_LOG_CAP   4096u
+#define S5_RING_LOG_MAGIC   0x474C3553u /* "S5LG" */
+#define S5_RING_LOG_CAP     4096u
+#define S5_RING_LOG_MAX_MSG 256u        /* Bound IRQ spinlock hold time (< 20 us) */
 
 #ifdef S5_HOST_TEST
 static uint8_t s_host_ring[sizeof(S5RingLogHdr) + S5_RING_LOG_CAP];
@@ -684,7 +694,7 @@ void s5_log_str(const char *msg) {
     uint32_t h0 = hdr->head % S5_RING_LOG_CAP;
     uint32_t h = h0;
     uint32_t written = 0u;
-    while (*msg) {
+    while (*msg && written < S5_RING_LOG_MAX_MSG) {
         body[h] = (uint8_t)(*msg++);
         h = (h + 1u) % S5_RING_LOG_CAP;
         written++;

@@ -13,7 +13,7 @@
  *   0x070F8000..0x070F9FFF (  8 KB) : LOCKED — lumix-s5-safe-updater In-Camera Gate v2.1 (5,224 B)
  *   0x070FA000..0x070FBFFF (  8 KB) : Stage-1 Minimal Bootstrapper (ZERO hardcoded feature hooks!)
  *   0x070FC000..0x070FFFFF ( 16 KB) : S5BootstrapEnv (+0x0000), Spinlock (+0x0100), 14KB DMA (+0x0400)
- *   0x07100000..0x0713FFFF (256 KB) : Hot-pluggable SD module A:\S5_DK.BIN (~37KB payload + ~84KB bss, official FDL font)
+ *   0x07100000..0x0713FFFF (256 KB) : Hot-pluggable SD module A:\S5_DK.BIN (~80KB payload + ~49KB bss, official FDL font)
  *   0x07140000..0x071BFFFF (512 KB) : Plugin Arena 1 (contiguous RWX reclaimed from 1MB Core slot tail)
  *   0x071C0000..0x071FFFFF (256 KB) : DevLink USB-C PTP RX staging buffer (exclusive, non-arena)
  *   0x07200000..0x07201FFF (  8 KB) : Reserved App/UI shared runtime state (unused, cleared at build)
@@ -70,7 +70,7 @@ typedef struct {
 typedef struct {
     uint32_t magic;            /* +0x00: S5_DK_ENV_MAGIC ("SDK3") */
     uint16_t abi_major;        /* +0x04: 3 */
-    uint16_t abi_minor;        /* +0x06: 0 */
+    uint16_t abi_minor;        /* +0x06: S5_DK_ABI_MINOR (1) */
     uint32_t struct_size;      /* +0x08: sizeof(S5BootstrapEnv) */
     uint8_t  loaded;           /* +0x0C: 1 once S5_DEVKIT.BIN init succeeded */
     uint8_t  safe_mode;        /* +0x0D: 1 if boot-loop breaker tripped -> stock only */

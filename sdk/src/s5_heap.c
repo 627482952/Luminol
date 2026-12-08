@@ -3,7 +3,7 @@
  * Wholesale 16 MiB Bank-0 Cached slab from Panasonic's 1.75 GiB unified DRAM
  * allocator (0x067E2E80 / 0x067E2F40 / 0x067E30C8 / 0x067E310C), with automatic
  * warm-reboot leak guard @ S5_APP_STATE_ADDR (0x07200000) and transparent fallback
- * to the verified 4.92 MiB 07_postboot3 tail cave (0x079FC000..0x07EE6FFF).
+ * to the verified 4.53 MiB 07_postboot3 tail cave (0x07A60000..0x07EE6FFF).
  */
 #include "s5_heap_abi.h"
 #include "s5_plugin_abi.h"
@@ -237,12 +237,12 @@ static int heap_ensure_backend_unlocked(void) {
         }
     }
 
-    /* 2. Fallback backend: verified 4.92 MiB 07_postboot3 tail cave (QEMU / early-boot / OOM) */
+    /* 2. Fallback backend: verified 4.53 MiB 07_postboot3 tail cave (QEMU / early-boot / OOM) */
     if (*(const volatile uint32_t *)(uintptr_t)S5_PB3_BASE_ADDR == S5_PB3_LOAD_MAGIC) {
         s_stats.backend         = S5_HEAP_BACKEND_PB3_CAVE;
         s_stats.official_handle = 0u;
         heap_reset_tables_unlocked(S5_PB3_FALLBACK_ADDR, S5_PB3_FALLBACK_SIZE);
-        s5_log_str("[heap] using 4.92M PB3 cave fallback pool\n");
+        s5_log_str("[heap] using 4.53M PB3 cave fallback pool\n");
         return 1;
     }
 

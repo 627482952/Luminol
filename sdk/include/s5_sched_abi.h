@@ -16,7 +16,7 @@
 typedef int32_t S5SchedHandle;
 #define S5_SCHED_INVALID_HANDLE  ((S5SchedHandle)-1)
 
-#define S5_SCHED_MAX_TIMERS      16u
+#define S5_SCHED_MAX_TIMERS      24u
 #define S5_SCHED_MAX_JOBS        32u
 #define S5_SCHED_BUDGET_MS       4u
 

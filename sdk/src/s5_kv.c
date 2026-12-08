@@ -446,6 +446,10 @@ static int kv_decode_wire_unlocked(const uint8_t *buf, uint32_t len) {
 
         uint8_t is_sys = ((mflags & S5_KV_MOD_FLAG_SYSTEM) != 0u || kv_streq(mname, S5_KV_SYS_MOD_NAME)) ? 1u : 0u;
         int32_t midx = kv_find_or_create_mod_unlocked(mname, is_sys);
+        if (midx < 0) {
+            kv_reset_ram_store();
+            return -1;
+        }
 
         for (uint32_t r = 0u; r < kv_cnt; ++r) {
             uint8_t klen = buf[off + 0u];
@@ -458,8 +462,10 @@ static int kv_decode_wire_unlocked(const uint8_t *buf, uint32_t len) {
             key[klen] = '\0';
             off += klen;
 
-            if (midx >= 0)
-                (void)kv_put_unlocked(midx, key, klen, vtype, buf + off, vlen, 0);
+            if (kv_put_unlocked(midx, key, klen, vtype, buf + off, vlen, 0) != S5_KV_OK) {
+                kv_reset_ram_store();
+                return -1;
+            }
             off += vlen;
         }
     }

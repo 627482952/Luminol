@@ -539,20 +539,26 @@ def main() -> None:
             vq.enable_normal_mmu(g, trap=RET_TRAP)
             vg_p2 = vq.OpenVGCanvas(960, 640)
             h, _c, _cv = vq.make_hle(vsd_persist, vg_p2)
-            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
+            for a in list(h) + [0x064759CA, 0x06475E66, 0x06642F60, 0x0685942E]:
                 g.bp(a)
 
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
 
+            # Focus mute is pure-RAM and active immediately; custom WAVs hydrate off-path via s5_sched!
             sil2 = read_sound_entry(g, 1)[1]
             assert HEAP_PB3_LO <= sil2 < HEAP_PB3_HI and (sil2 & 127) == 0, "Cold reboot lost focus mute setting!"
             assert read_sound_entry(g, 2)[1] == sil2
             assert read_sound_entry(g, 3)[1] == sil2
             assert g.rmem(sil2, SFX_SILENCE_BYTES) == b"\x00" * SFX_SILENCE_BYTES
+            assert read_sound_entry(g, 20) == stock_entries[20], "Boot path unexpectedly loaded SD WAV synchronously!"
+
+            # Pump uiTSK heartbeat (0x06475E62) to run deferred sfx_boot_hydrate_cb
+            for _ in range(3):
+                vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             e20_reboot = read_sound_entry(g, 20)
             assert HEAP_PB3_LO <= e20_reboot[1] < HEAP_PB3_HI and e20_reboot[1] != sil2, (
-                f"Cold reboot lost custom Slot 20 WAV! entry={e20_reboot}"
+                f"Cold reboot deferred hydration lost custom Slot 20 WAV! entry={e20_reboot}"
             )
             print(
                 "[PASS] QEMU Test 6 (Cold-Reboot KV Persistence): direct power-off focus mute + per-slot WAV "

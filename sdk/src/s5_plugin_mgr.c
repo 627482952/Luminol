@@ -1,10 +1,10 @@
-/* Strictly Explicit LIST.TXT Multi-Plugin Relocatable Loader ("S5P1")
+/* Strictly Explicit LIST.TXT Multi-Plugin Relocatable Loader ("S5P3")
  *
  * Rules enforced:
  *   1. Reads ONLY A:\MODS\LIST.TXT (fallback B:\MODS\LIST.TXT).
  *   2. NEVER auto-scans directories: a .s5p file NOT listed in LIST.TXT is NEVER loaded!
  *   3. Loads, relocates (R_ARM_ABS32), CRC32-verifies, I-Cache-syncs, and calls
- *      s5_plugin_init(core_api) in the EXACT line order of LIST.TXT.
+ *      s5_plugin_entry() -> on_register(ctx) in the EXACT line order of LIST.TXT.
  *   4. A corrupted/missing entry is recorded as failed and skipped without blocking valid mods.
  *   5. 3-Segment Best-Fit Coalescing Free-Span Allocator (zero-malloc, zero middle-hole leaks
  *      on DevLink hot-unload / hot-reload). Reuses Core's 16 KiB 64B-aligned DMA buffer.
@@ -196,13 +196,45 @@ static void plg_init_ctx(S5PluginCtx *ctx, int32_t slot, const char *name) {
     ctx->unregister_service = s5_service_unregister;
 }
 
+static void plg_release_all_owners(int32_t slot, uint32_t *out_removed_hooks) {
+    (void)s5_service_release_owner(slot);
+    s5_service_release_consumer(slot);
+    (void)s5_sched_release_owner(slot);
+    s5_net_release_owner(slot);
+    s5_key_release_owner(slot);
+    s5_photo_release_owner(slot);
+    s5_ui_rollback_owner(slot);
+    uint32_t removed_hooks = s5_hook_remove_owner(slot);
+    if (out_removed_hooks)
+        *out_removed_hooks = removed_hooks;
+}
+
 static int plg_validate_desc(const S5PluginDesc *desc, uint32_t load_base, uint32_t payload_size) {
     if (!desc) return 0;
-    uintptr_t p = (uintptr_t)desc;
-    if (p < (uintptr_t)load_base || p + sizeof(S5PluginDesc) > (uintptr_t)(load_base + payload_size))
+    uintptr_t base = (uintptr_t)load_base;
+    uintptr_t end  = (uintptr_t)(load_base + payload_size);
+    uintptr_t p    = (uintptr_t)desc;
+    if (p < base || p + sizeof(S5PluginDesc) > end)
         return 0;
     if (desc->magic != S5_PLUGIN_DESC_MAGIC || desc->abi_major != S5_PLUGIN_ABI_MAJOR || !desc->on_register)
         return 0;
+    if (desc->name) {
+        uintptr_t np = (uintptr_t)desc->name;
+        if (np < base || np >= end)
+            return 0;
+        uint32_t max_scan = S5_PLUGIN_NAME_MAX;
+        if ((uintptr_t)(end - np) < (uintptr_t)max_scan)
+            max_scan = (uint32_t)(end - np);
+        int found_nul = 0;
+        for (uint32_t i = 0u; i < max_scan; ++i) {
+            if (desc->name[i] == '\0') {
+                found_nul = 1;
+                break;
+            }
+        }
+        if (!found_nul)
+            return 0;
+    }
     return 1;
 }
 
@@ -402,13 +434,10 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
         s5_log_str(pl);
     }
     if (rc != 0) {
-        (void)s5_service_release_owner((int32_t)slot_idx);
-        s5_service_release_consumer((int32_t)slot_idx);
-        (void)s5_sched_release_owner((int32_t)slot_idx);
-        s5_key_release_owner((int32_t)slot_idx);
-        s5_photo_release_owner((int32_t)slot_idx);
-        (void)s5_hook_remove_owner((int32_t)slot_idx);
-        s5_ui_rollback_owner((int32_t)slot_idx);
+        uint32_t removed_hooks = 0u;
+        plg_release_all_owners((int32_t)slot_idx, &removed_hooks);
+        if (removed_hooks > 0u)
+            s5_yield_ms(40u);
         (void)s5_heap_free_owner((int32_t)slot_idx);
         s_slot_meta[slot_idx].active     = 0u;
         s_slot_meta[slot_idx].desc       = 0;
@@ -426,6 +455,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
 }
 
 int s5_plugin_mgr_load_list(void) {
+    s5_mutex_lock(&s_plg_lock);
 
     static const char *const LIST_PATHS[2] = { "A:\\MODS\\LIST.TXT", "B:\\MODS\\LIST.TXT" };
     uint32_t list_fd = 0u;
@@ -444,6 +474,7 @@ int s5_plugin_mgr_load_list(void) {
     if (found_drv < 0) {
         g_plugin_ledger.list_found = 0u;
         (void)s5_kv_prune_disabled(0, 0u);
+        s5_mutex_unlock(&s_plg_lock);
         return 0;
     }
 
@@ -515,7 +546,7 @@ int s5_plugin_mgr_load_list(void) {
     uint32_t ms_list_rd = s5_sys_tick_ms() - t_list0;
 
     /* Strategy A: Immediately delete all saved user data for mods NOT listed in LIST.TXT
-     * (and atomically scrub both A/B slots on SD) BEFORE plugins run s5_plugin_init()! */
+     * (and atomically scrub both A/B slots on SD) BEFORE plugins run on_register()! */
     uint32_t t_pr0 = s5_sys_tick_ms();
     (void)s5_kv_prune_disabled(enabled_ptrs, g_plugin_ledger.listed_count);
     uint32_t ms_prune = s5_sys_tick_ms() - t_pr0;
@@ -540,7 +571,9 @@ int s5_plugin_mgr_load_list(void) {
     }
 
     plg_recalc_ledger_counts();
-    return (int)g_plugin_ledger.loaded_count;
+    int loaded = (int)g_plugin_ledger.loaded_count;
+    s5_mutex_unlock(&s_plg_lock);
+    return loaded;
 }
 
 /* ============================================================================
@@ -597,59 +630,58 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
     S5PluginRecord *rec = &g_plugin_ledger.records[slot];
 
     if (m->active) {
-        /* 0. Refuse to unload a provider plugin while other live plugins hold its service vtable! */
-        if (s5_service_has_consumers((int32_t)slot) != 0u)
-            return S5_ERR_BUSY;
+        if (rec->status != S5_PLG_QUIESCING) {
+            /* 0. Atomically verify no other live plugin borrows our services & detach them
+             *    under ONE s_svc_lock acquisition (zero TOCTOU vs concurrent query_service). */
+            if (s5_service_try_release_owner((int32_t)slot) != S5_OK)
+                return S5_ERR_BUSY;
 
-        /* 1. Detach Service/Sched/Key/Photo/Net/BT hooks, UI items/pages/HUDs, and hooks FIRST */
-        (void)s5_service_release_owner((int32_t)slot);
-        s5_service_release_consumer((int32_t)slot);
-        (void)s5_sched_release_owner((int32_t)slot);
-        s5_key_release_owner((int32_t)slot);
-        s5_photo_release_owner((int32_t)slot);
-        s5_ui_rollback_owner((int32_t)slot);
-        (void)s5_hook_remove_owner((int32_t)slot);
+            /* 1. Detach Sched/Net/BT/Key/Photo/UI/Hooks FIRST so no new callbacks can enter */
+            (void)s5_sched_release_owner((int32_t)slot);
+            s5_net_release_owner((int32_t)slot);
+            s5_key_release_owner((int32_t)slot);
+            s5_photo_release_owner((int32_t)slot);
+            s5_ui_rollback_owner((int32_t)slot);
+            (void)s5_hook_remove_owner((int32_t)slot);
 
-        /* 2. Wait for any in-flight UI render pass, UI callback, or s5_sched callback to finish */
-        for (uint32_t wait_ms = 0u;
-             (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_sched_is_busy()) && wait_ms < 2000u;
-             wait_ms += 2u) {
-            s5_yield_ms(2u);
-        }
-        s5_yield_ms(40u);
-
-        /* 3. Invoke optional plugin on_deinit(UNLOAD) to abort/drain workers & restore firmware tables */
-        int ran_deinit = 0;
-        if (m->desc && m->desc->on_deinit) {
-            const S5PluginDesc *d = m->desc;
-            m->desc = 0;
-            d->on_deinit(&m->ctx, S5_DEINIT_UNLOAD);
-            ran_deinit = 1;
-        }
-
-        /* 3A0. Sweep any remaining hooks / services / sched / net / BT / key callbacks left over */
-        (void)s5_service_release_owner((int32_t)slot);
-        s5_service_release_consumer((int32_t)slot);
-        (void)s5_sched_release_owner((int32_t)slot);
-        s5_net_release_owner((int32_t)slot);
-        s5_key_release_owner((int32_t)slot);
-        uint32_t late_hooks = s5_hook_remove_owner((int32_t)slot);
-        if (ran_deinit || late_hooks > 0u)
+            /* 2. Wait for any in-flight UI render pass, UI callback, or s5_sched callback to finish */
+            for (uint32_t wait_ms = 0u;
+                 (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_sched_is_busy()) && wait_ms < 2000u;
+                 wait_ms += 2u) {
+                s5_yield_ms(2u);
+            }
             s5_yield_ms(40u);
 
-        /* 3A. Final quiescence barrier: never reclaim/zero code if a UI or sched callback is still live! */
+            /* 3. Invoke optional plugin on_deinit(UNLOAD) to abort/drain workers & restore firmware tables */
+            int ran_deinit = 0;
+            if (m->desc && m->desc->on_deinit) {
+                const S5PluginDesc *d = m->desc;
+                m->desc = 0;
+                d->on_deinit(&m->ctx, S5_DEINIT_UNLOAD);
+                ran_deinit = 1;
+            }
+
+            /* 3A0. Sweep any remaining hooks / services / sched / net / BT / key callbacks left over */
+            uint32_t late_hooks = 0u;
+            plg_release_all_owners((int32_t)slot, &late_hooks);
+            if (ran_deinit || late_hooks > 0u)
+                s5_yield_ms(40u);
+        }
+
+        /* 3A. Final quiescence barrier: never reclaim/zero/reuse code if a UI or sched callback is still live! */
         for (uint32_t wait_ms = 0u;
              (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_sched_is_busy()) && wait_ms < 500u;
              wait_ms += 2u) {
             s5_yield_ms(2u);
         }
         if (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_sched_is_busy()) {
-            m->active = 0u;
+            /* Keep m->active=1 and arena intact (QUIESCING) so late callbacks NEVER execute
+             * zeroed or overwritten memory. Caller receives S5_ERR_BUSY and may retry later. */
+            rec->status = S5_PLG_QUIESCING;
             s5_dmb_sy();
-            rec->status = S5_PLG_UNLOADED;
             plg_recalc_ledger_counts();
             s5_ui_invalidate();
-            return S5_ERR_INVAL;
+            return S5_ERR_BUSY;
         }
 
         /* 3B. Auto-reclaim any remaining managed DRAM heap blocks owned by this plugin */
@@ -704,7 +736,7 @@ static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_
         if (c == '/' || c == '\\' || c == ':') return (int)S5_PLG_ERR_HDR;
     }
 
-    /* Step 1: Parse & verify entire S5P1 header + CRC32 BEFORE unloading any live plugin! */
+    /* Step 1: Parse & verify entire S5P3 header + CRC32 BEFORE unloading any live plugin! */
     S5PluginHeader hdr;
     __builtin_memcpy(&hdr, s5p_buf, sizeof(hdr));
     if (hdr.magic != S5_PLUGIN_HDR_MAGIC ||
@@ -757,7 +789,7 @@ static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_
             free_slot = (int)g_plugin_ledger.listed_count++;
         } else {
             for (uint32_t i = 0u; i < S5_PLUGIN_MAX_COUNT; ++i) {
-                if (g_plugin_ledger.records[i].status == S5_PLG_UNLOADED) {
+                if (g_plugin_ledger.records[i].status == S5_PLG_UNLOADED && !s_slot_meta[i].active) {
                     free_slot = (int)i;
                     break;
                 }
@@ -768,14 +800,20 @@ static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_
         slot = (uint32_t)free_slot;
     }
 
-    /* Step 3: Cleanly unload old instance (preserving its RAM slot if large enough,
-     * else returning & coalescing the old span with zero leak!) */
-    int can_reuse = (s_slot_meta[slot].load_base != 0u && s_slot_meta[slot].alloc_size >= need_bytes);
+    /* Step 3: Cleanly unload old instance (preserving its RAM slot ONLY after complete
+     * quiescence if large enough, else returning & coalescing the old span with zero leak!) */
+    int can_reuse = (s_slot_meta[slot].load_base != 0u &&
+                     s_slot_meta[slot].alloc_size >= need_bytes &&
+                     (s_slot_meta[slot].active || g_plugin_ledger.records[slot].status == S5_PLG_UNLOADED));
     if (s_slot_meta[slot].active || existing_slot >= 0) {
         int urc = plg_unload_slot_internal(slot, can_reuse);
         if (urc != S5_OK)
             return urc;
     }
+    if (s_slot_meta[slot].active || g_plugin_ledger.records[slot].status == S5_PLG_QUIESCING)
+        return S5_ERR_BUSY;
+    if (can_reuse && (s_slot_meta[slot].load_base == 0u || s_slot_meta[slot].alloc_size < need_bytes))
+        can_reuse = 0;
 
     uint32_t load_base  = 0u;
     uint32_t alloc_size = need_bytes;
@@ -839,14 +877,8 @@ static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_
     if (out_init_rc) *out_init_rc = rc;
 
     if (rc != 0) {
-        (void)s5_service_release_owner((int32_t)slot);
-        s5_service_release_consumer((int32_t)slot);
-        (void)s5_sched_release_owner((int32_t)slot);
-        s5_net_release_owner((int32_t)slot);
-        s5_key_release_owner((int32_t)slot);
-        s5_photo_release_owner((int32_t)slot);
-        uint32_t removed_hooks = s5_hook_remove_owner((int32_t)slot);
-        s5_ui_rollback_owner((int32_t)slot);
+        uint32_t removed_hooks = 0u;
+        plg_release_all_owners((int32_t)slot, &removed_hooks);
         if (removed_hooks > 0u)
             s5_yield_ms(40u);
         (void)s5_heap_free_owner((int32_t)slot);

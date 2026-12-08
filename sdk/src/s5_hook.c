@@ -610,11 +610,14 @@ static int hook_remove_unlocked(S5HookId id) {
         s_nodes[prev].next_node = next;
         write_next_slot(s_nodes[prev].next_fn_slot, after_target);
     } else {
-        /* Removing HEAD node! */
-        s->head_node = next;
+        /* Removing HEAD node! Retarget site BEFORE mutating head so a failed
+         * trampoline/range update leaves the old head node intact and callable. */
         if (next >= 0) {
-            (void)site_retarget_head(s, s_nodes[next].replacement);
+            int rrc = site_retarget_head(s, s_nodes[next].replacement);
+            if (rrc != S5_HOOK_OK)
+                return rrc;
         }
+        s->head_node = next;
     }
 
     if (next >= 0) {

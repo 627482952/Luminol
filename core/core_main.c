@@ -428,7 +428,6 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     g_core_state.rc_ch4_firewall  = s5_hook_inline(VA_CH4_PROTECTED,     (void *)dummy_stub, &tmp_id, &tmp_next);
     g_core_state.rc_gate_firewall = s5_hook_inline(VA_SAFE_UPDATER_GATE, (void *)dummy_stub, &tmp_id, &tmp_next);
 
-    s5_devlink_init();
     uint32_t ms_sub = s5_sys_tick_ms() - t_sub0;
 
     /* 1. Load plugins explicitly listed in LIST.TXT (Stage 1: on_register) */
@@ -442,8 +441,9 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     s5_plugin_notify_config_ready();
     uint32_t ms_cfg = s5_sys_tick_ms() - t_cfg0;
 
-    /* 3. Install pure-C dynamic UI hooks & power-off teardown hook */
+    /* 3. Install DevLink USB-C PTP hook (after boot plugin load & config-ready!), UI hooks & power-off hook */
     uint32_t t_hk0 = s5_sys_tick_ms();
+    s5_devlink_init();
     s5_ui_install_hooks();
     (void)s5_hook_inline(VA_POWER_OFF_DRAM_SLEEP, (void *)core_hook_power_off,
                          &s_hk_power_off, (void **)&s_next_power_off);
