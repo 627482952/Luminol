@@ -1480,7 +1480,15 @@ def main() -> None:
                             lines.append(f"{r12} {g12} {b12}\n")
                 return "".join(lines).encode("ascii")
 
-            sd["A:\\LUT\\008.VLT"] = make_vlt33_ordered_bytes(bake_s5l.preset_fuji_nc)
+            vlt33_ordered = make_vlt33_ordered_bytes(bake_s5l.preset_fuji_nc)
+            vlt33_path = td_path / "008.VLT"
+            vlt33_path.write_bytes(vlt33_ordered)
+            host_grid, host_triplets, _ = bake_s5l.load_cube_or_vlt(vlt33_path)
+            assert host_grid == 33 and len(host_triplets) == 33 ** 3, (
+                f"PC baker misread the 33^3 VLT as {host_grid}^3 ({len(host_triplets)} nodes)"
+            )
+
+            sd["A:\\LUT\\008.VLT"] = vlt33_ordered
             key(b1=0x01)  # 9 -> 8 (A:\LUT\008.VLT updated 33^3)
             cache_vlt33 = sd.get("A:\\LUT\\CACHE\\008V.S5L")
             assert cache_vlt33 is not None and len(cache_vlt33) == bake_s5l.S5L33_TOTAL_SIZE, (
