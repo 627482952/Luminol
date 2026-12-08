@@ -563,6 +563,7 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
 
     int16_t *dst = (int16_t *)(void *)dst_raw;
     uint32_t actual_out = 0u;
+    uint32_t read_frames = 0u;
 
     if (wi.sample_rate == SFX_TARGET_RATE) {
         for (uint32_t i = 0u; i < out_samples; ++i) {
@@ -570,12 +571,12 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
             if (!wr_read_mono_frame(&wr, wi.channels, &smp)) break;
             dst[actual_out++] = smp;
         }
+        read_frames = actual_out;
     } else {
         uint32_t step_fp = mul_div_u32(wi.sample_rate, 65536u, SFX_TARGET_RATE);
         uint64_t pos_fp  = 0u; /* A valid clip can exceed 65,535 input frames. */
         int16_t s0 = 0, s1 = 0;
         uint32_t cur_idx = 0u;
-        uint32_t read_frames = 0u;
 
         if (wr_read_mono_frame(&wr, wi.channels, &s0)) {
             read_frames = 1u;
@@ -584,7 +585,7 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
             } else {
                 s1 = s0;
             }
-            for (uint32_t i = 0u; i < out_samples; ++i) {
+            for (uint32_t i = 0u; i < out_samples && !wr.eof; ++i) {
                 uint32_t f0   = (uint32_t)(pos_fp >> 16);
                 uint32_t frac = (uint32_t)pos_fp & 0xFFFFu;
                 while (cur_idx < f0) {
@@ -602,9 +603,12 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
             }
         }
     }
+    /* Downsampling can leave trailing input frames unread. Verify the rest of the data chunk. */
+    int data_complete = actual_out == out_samples && !wr.eof &&
+                        wr_skip(&wr, wi.data_bytes - read_frames * frame_bytes);
     sfx_close_fd(fd);
 
-    if (actual_out == 0u) {
+    if (!data_complete) {
         s_api->heap_free(dst_raw);
         return -4;
     }
