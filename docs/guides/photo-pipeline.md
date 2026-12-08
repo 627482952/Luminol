@@ -17,7 +17,7 @@ Luminol 将全部底层钩子与规划下沉至 **`S5_DK.BIN` Core 照片管线�
 | [`s5_photo_abi.h`](../../sdk/include/s5_photo_abi.h) / [`s5_photo.c`](../../sdk/src/s5_photo.c) | **Core 级统一照片管线服务**：管理 4 个共有底层 Hook、`dag_serialize_refcount`、CH 0/1 票据锁、MMU 映射、8 槽 LRU 与 JPEG EXIF `Software` 注入 | 上层插件只需 `api->photo_register(&spec)` 传入 `ctx + process(ctx, pass)`，在回调中可选调用 `pass->set_exif(pass, note)`（或 `api->photo_set_exif(h, note)`）写入滤镜/处理标注，**100% 感知不到 DAG/CDU/IFD 地址与参数**；多插件不重复扫描，全部关闭时 0 开销退回原厂并行；热卸载自动排空并回收 |
 | [`common/s5_photo_cdu.h`](../../sdk/include/common/s5_photo_cdu.h) | Still DAG Kahn 拓扑重排 + `S5CduTracker` + MC801 MMU 翻译/行指纹纯内联库 | 被 Core 照片服务与宿主测试直接复用；输出零开销 `S5PhotoSlice` 数组，像素循环 **0 次间接回调开销** |
 | [`common/s5_lv_lut.h`](../../sdk/include/common/s5_lv_lut.h) | Live View 9³ `0xBEEF` 硬件 3D-LUT 三钩状态机 + 抑制态延迟推送 + 回放 AVIO 抑制 | 仅在状态切换/VSync 触发；集成 `S5LvMockHw` 支持宿主白盒验证 |
-| [`common/s5_smp_pool.h`](../../sdk/include/common/s5_smp_pool.h) | Core 0/1/2 uITRON 绑核工作池 + `pri + 4` 降权 + Dekker 无死锁屏障 + 热卸载退出 | 传静态 `.bss` 栈跳过内核堆分配；16 行动态 work-stealing 粒度（24MP 仅 250 次分片），空闲 0% CPU |
+| [`common/s5_smp_pool.h`](../../sdk/include/common/s5_smp_pool.h) | Core 0/1/2 uITRON 绑核工作池 + 空闲优先级 `222` 瞬态 `ext_tsk()` 工作线程 + Dekker 无死锁屏障 + 热卸载零残留退出 | 传静态 `.bss` 栈跳过内核堆分配；16 行动态 work-stealing 粒度（24MP 仅 250 次分片），空闲 0% CPU 且无长驻 TCB |
 
 ---
 
@@ -86,9 +86,9 @@ LUT17 用 `S5_PHOTO_FLAG_96MP_JPEG` 接收 3:2 XL，用 `S5_PHOTO_FLAG_HIGHRES_J
 - 在回放 / Auto Review HOLD（`[0x08AA0CA7] == 2`）下，若 Slot 1 残留自定义 `0xBEEF` 或放任原厂 AVIO V-Log View Assist 开启，会对已经直出烘焙的 JPEG 再叠一层硬件 LUT，且在回放放大/缩小时触发 AVIO 3D-LUT 反复 ON/OFF 抖动。
 - `s5_lv_lut_on_apply()` 在 `disp_mode == 2` 时强制恢复原厂 Slot 1 指针；当插件启用了直出烘焙（`suppress_playback_va != 0`）时，将回放调用参数压制为 `(0, 0, 0)`。
 
-### 8. SMP 多核工作线程优先级避让 `[实机]`
+### 8. SMP 多核工作线程优先级避让与瞬态退出 `[实机]`
 - 连拍后 Core 1/2 后台烘焙若与主拍照任务同优先级，会抢占 GUI 刷新与回放缩放任务。
-- `s5_smp_pool_init(..., pri_delta=4u)` 自动将工作线程设为 `pri + 4`（uITRON 数值越大优先级越低），保证相机空闲时跑满 3 核，有交互操作时即时让权。
+- `s5_smp_pool` 采用原生未占用的低优先级 **`222`**（uITRON 数值越大优先级越低）瞬态 `ext_tsk()` 工作线程（经 `0x0653A218 -> 0x065B6480` 干净退出，配合 Core-0 16 ms 礼让），保证相机空闲时跑满 3 核，有交互操作时即时让权且卸载零 TCB 残留。
 
 ---
 

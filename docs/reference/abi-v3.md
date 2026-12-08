@@ -141,7 +141,7 @@ UI 注册接口（`add_l1_tab` / `add_l2_tab` / `create_page` / `register_item` 
 | **`cinhud.s5p`** | 可选 | **电影录制监控 HUD**：基于 `ui_register_hud()` + 1 处轻量 `0x06475E62` 心跳钩子（拍照待机空闲时暂停 2 Hz GPU 重绘省电）提供录制红框指示、多画幅辅助线（自适应 3:2 Open Gate / 4:3 变形 / 17:9 C4K / 16:9，带 `vw/vh < 64` 护栏）与**顶部状态栏**（默认顶部，可选底部；含电池电压、主板 NTC Table-B 实时温度、高温 `HOT` 告警、10h+ 录制计时与自动隐藏），`Zero-FPU` 极简 `.bss` |
 | **`dualiso.s5p`** | 可选 | **手动双原生 ISO 锁定**：基于无锁 32-bit ARMv7 `LDREX/STREX` 原子 CAS 直接操作 4B 对齐 `0x063029D0`（仅改 `[7:4]`/`[15:12]`，完整保留原厂动态低半字节 `[3:0]`/`[11:8]` 与高 16 位；`AUTO` 态零写入），在机内切换低/高双原生 ISO 增益档位并提供同时监测 `LV` (`0x08B442BA`) 与 `Rec` (`0x08B442E6`) 电路失配的 `LOW!H`/`HIGH!L` 角标告警，支持热卸载与 `dram_sleep` 无损原子还原 |
 | **`netssh.s5p`** | 可选 | **轻量级 S5Wire v2.0 无线调试服务**（详见 [`docs/reference/net-and-bt.md`](net-and-bt.md)）：复用 `s5_net`/`s5_bt` 跨核桥接（需 `S5___V29_DEVKIT_NET.bin`），提供 AP/局域网高速文件传输（`get_file`/`send_file`/`crc32`）、在线内存读写与 49 区间红线热补丁（`mem_read`/`peek`/`mem_dump`/`patch`/`patch_undo`）、固件探针/安全 RPC（`trace_add`/`call`）、蓝牙扫描/广播调试、跨会话认证防爆破退避锁定（`A:\SSH.CFG` 512 B）与安全冷重启，支持热卸载与关机全量清理 |
-| **`lumixlab.s5p`** | 可选 | **官方 LUMIX Lab App v3.1.0 零修改兼容层**：零改写 EEPROM，按机身 `eep_adj` 派生稳定 SSID/PSK/序列号，提供 37 特征完整 BLE GATT 配对/控制、USB-C PTP 有线隧道与独立 2.4/5 GHz Wi-Fi 热点（内置 BearSSL 自签名 TLS 1.2 HTTPS `:443` + `AuthToken` 鉴权）；支持图库浏览（含 `.JPG`/`.RW2`/`.HSP`/`.MP4`/`.MOV` 缩略图与原片）、远程照片格调同步以及 LUT 双向传输直写 `A:\LUT\` 并联动 `lut17.s5p` 热刷新（需 `S5___V29_DEVKIT_NET.bin`） |
+| **`lumixlab.s5p`** | 可选 | **官方 LUMIX Lab App v3.1.0 零修改兼容层**：零改写 EEPROM，按机身 `eep_adj` 派生稳定 SSID/PSK/序列号，提供 **44 特征（37 活跃 + 7 iOS 占位）** 完整 BLE GATT 配对/控制、USB-C PTP 有线隧道（`"DC-S9"` PID `0x2387`）与独立 2.4/5 GHz Wi-Fi 热点（内置 **100% 自研零依赖 TLS 1.2** `0xCCA9` 自签名 HTTPS `:443` + 17 项 REST 接口 + `AuthToken` 鉴权）；支持图库浏览（含 `.JPG`/`.RW2`/`.HSP`/`.MP4`/`.MOV` 缩略图与原片）、远程照片格调同步以及 LUT 双向传输直写 `A:\LUT\` 并联动 `lut17.s5p` 热刷新（需 `S5___V29_DEVKIT_NET.bin`） |
 | **`spktr.s5p`** | 可选（Beta） | **SpektraFilm 81 波长物理胶片模拟引擎（Beta 测试版，与 `lut17.s5p` 互斥，需 `A:\SPK\` v2 资产包）**：完整移植 81 波长胶片/放大机/相纸/扫描仪物理模型（20 款胶卷 × 8 款相纸、CIECAM16-UCS 色域压缩、乳剂散射/光晕/3×3 染料云颗粒/USM/光学柔光镜），接入 CoreApi 照片处理管线（CDU NV16/NV12 + Still DAG + EXIF `0x0131`/`0x010E`）、10-bit HLG `.HSP`（`yc_compress=0`）管线、9³ 硬件 Live View 监看（含回放抑制）、3 核 SMP + NEON 向量化、v2 JSON 配方库与未开启 V-Log 实时 HUD/Toast 提醒；`~4.3 MiB` 大缓冲按需经 `api->heap_alloc()` 托管，支持热卸载与 `dram_sleep` 完整清理 |
 | **`lidareye.s5p`** | 可选（不稳定测试版） | **LidarEye S5D 激光对焦解锁（不稳定测试版，待实机联调）**：链式 BL 挂接 `09_postboot5` 唯一调用点 `0x07F6163E`（`bl 0x07F60C68`），绕过 `0x07F60C80..0x07F60C96` 的 S5D 机型门禁，将 USB-C PTP `0x9416` 下的 `0x03010031`/`0x03010032` 直接转发至 `03_program @ 0x065D2710`（`cat=4, cmd=0x68/0x69`）；并可选仅重定向 `09_postboot5` 内 5 处常量池指针（`0x07F70134/07F74174/07F80768/07F80C5C/07F810A0`）至只读影子块实现零改 `eep_fix` 的 USB/PTP `DC-S5D` 型号伪装，提供实时指令计数/参数遥测与热卸载/关机全量还原 |
 | **`neontst.s5p`** | 自测专用 | Cortex-A7 4 核 VFPv4-D32 + NEONv2 寄存器保存/恢复与 `~478 KiB` 多段竞技场压力测试，写入 `A:\NEON.LOG`（实机 `15/15 PASS`） |
@@ -151,7 +151,7 @@ UI 注册接口（`add_l1_tab` / `add_l2_tab` / `create_page` / `register_item` 
 ## 6. 5 道 PC 端静态防变砖红线门禁
 
 每次执行 `build_devkit.py` 自动串行通过以下 5 关，任一失败即中止构建：
-1. **Gate 1 — 注册表指纹核验**：20 处 Hook 位点原厂字节与官方 `S5___V29.bin` 100% 匹配。
+1. **Gate 1 — 注册表指纹核验**：`registry/s5_v29.json` 全部 **30 处 Hook 位点**（及 97 符号 + 19 变量）原厂字节与官方 `S5___V29.bin` 100% 匹配。
 2. **Gate 2 — 保护区越界审计**：全部 ROM 补丁严格避开 48/49 个核心保护区（含通道 4、校准、RTOS 内核）。
 3. **Gate 3 — 二进制代码卫生审计**：强制校验 `Zero-FPU`（Core/Loader 零浮点指令）、`Zero-ARM-BLX`、`max_stack <= 1,024 B` 及槽位体积上限。
 4. **Gate 4 — Safe-Updater v2.1 全量审计**：调用 `safe-updater/tools/verify_s5_v29_flash_safety.mjs --strict` 校验全部 48 分区、23 硬锁分区、外层 CRC32 与 `0x070F8000` 门禁哈希。
