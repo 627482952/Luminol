@@ -356,7 +356,7 @@ static void core_write_diag_log(volatile S5BootstrapEnv *env) {
     core_append_str(log, &pos, sizeof(log), " hk=");
     core_append_hex8(log, &pos, sizeof(log), s5_hook_active_count());
     core_append_str(log, &pos, sizeof(log), " ui=");
-    core_append_hex8(log, &pos, sizeof(log), g_ui_state.item_count);
+    core_append_hex8(log, &pos, sizeof(log), g_ui_state.total_item_count);
     core_append_str(log, &pos, sizeof(log), " pb1=");
     core_append_hex8(log, &pos, sizeof(log), *(const volatile uint32_t *)(uintptr_t)0x073636F2u);
     core_append_str(log, &pos, sizeof(log), " om=");
@@ -449,7 +449,7 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
                          &s_hk_power_off, (void **)&s_next_power_off);
     uint32_t ms_hk = s5_sys_tick_ms() - t_hk0;
 
-    g_core_state.ui_item_count = g_ui_state.item_count;
+    g_core_state.ui_item_count = g_ui_state.total_item_count;
     g_core_state.ui_page_count = g_ui_state.page_count;
     g_core_state.ui_hud_count  = g_ui_state.hud_count;
 

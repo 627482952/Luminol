@@ -122,7 +122,7 @@ static const uint32_t C_TOAST_BG[4]     = { 0x3DF0F0F1u, 0x3E000000u, 0x3E141415
 
 static volatile uint32_t s_render_busy = 0u;
 static int32_t           s_cur_surf_h = 640;
-static S5UiHandle        s_render_vis_ids[S5_UI_MAX_ITEMS];
+static S5UiHandle        s_render_vis_ids[S5_UI_PAGE_MAX_VIS];
 static S5UiRailView      s_render_rail;
 
 #ifndef S5_HOST_TEST
@@ -1346,7 +1346,7 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     s5_ui_get_nav_view(&cursor, &scroll_top, nav_stack, &depth);
     S5UiHandle cur_page = nav_stack[depth - 1u];
 
-    uint32_t total_items = s5_ui_collect_visible_items(cur_page, s_render_vis_ids, S5_UI_MAX_ITEMS);
+    uint32_t total_items = s5_ui_collect_visible_items(cur_page, s_render_vis_ids, S5_UI_PAGE_MAX_VIS);
 
     /* 1. Fixed Full-Screen Pure Black Backdrop via hardware vgClear()
      *    (ignores mask, blend & matrices — 100.0% opaque coverage on every frame!) */

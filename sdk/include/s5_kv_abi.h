@@ -28,11 +28,11 @@
 #define S5_KV_NAME_MAX         32u          /* max 31 chars + NUL */
 #define S5_KV_KEY_MAX          32u          /* max 31 chars + NUL */
 #define S5_KV_MAX_MODS         25u          /* 24 plugins + 1 __core__ */
-#define S5_KV_MAX_ENTRIES      160u         /* total KV entries across all mods */
-#define S5_KV_POOL_BYTES       16384u       /* 16 KB static value arena */
+#define S5_KV_MAX_ENTRIES      384u         /* total KV entries across all mods (lazily heap-backed) */
+#define S5_KV_POOL_BYTES       32768u       /* 32 KiB lazy heap value arena */
 #define S5_KV_MOD_QUOTA        4096u        /* 4 KB per-mod value quota */
 #define S5_KV_MAX_VAL_BYTES    1024u        /* max single value length */
-#define S5_KV_WIRE_BUF_BYTES   24576u       /* 24 KB worst-case wire buffer */
+#define S5_KV_WIRE_BUF_BYTES   49152u       /* 48 KiB transient wire buffer */
 
 typedef int32_t S5KvHandle;
 #define S5_KV_INVALID_HANDLE   ((S5KvHandle)-1)

@@ -3692,6 +3692,46 @@ static void test_sched_and_sync(void) {
     assert(s5_service_query(S5_SVC_SYS, 1u) == &k_core_svc);
     s5_service_set_loading_owner(-1);
     s5_service_shutdown();
+
+    /* 4. Verify UI hybrid inline->heap promotion (>16 pages & >32 items -> up to 64/512) & KV 240+ entries */
+    s5_heap_init();
+    s5_ui_init();
+    s5_ui_set_loading_owner(1);
+    S5UiHandle last_pg = S5_UI_INVALID_HANDLE;
+    for (uint32_t p = 0u; p < 24u; ++p) {
+        last_pg = s5_ui_add_l1_tab("Tab", 0x54414200u + p);
+        assert(last_pg >= 0);
+    }
+    assert(g_ui_state.page_count == 25u); /* root + 24 promoted pages */
+    for (uint32_t it = 0u; it < 280u; ++it) {
+        S5UiItemSpec sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.plugin_fourcc = 0x54414200u;
+        sp.item_id = (uint16_t)(it + 1u);
+        sp.kind = S5_UI_INFO;
+        sp.label = "Item";
+        assert(s5_ui_register_item(last_pg, &sp) >= 0);
+    }
+    assert(g_ui_state.total_item_count == 280u);
+    assert(g_ui_state.item_count == 255u); /* saturated legacy uint8_t mirror */
+    s5_ui_rollback_owner(1);
+    assert(g_ui_state.page_count == 1u && g_ui_state.total_item_count == 0u && g_ui_state.item_count == 0u);
+    s5_ui_shutdown();
+
+    vsd_reset();
+    s5_kv_init(0u);
+    S5KvHandle kh = s5_kv_open_internal("scale_mod", 1u);
+    assert(kh != S5_KV_INVALID_HANDLE);
+    for (uint32_t e = 0u; e < 240u; ++e) {
+        char k[16];
+        snprintf(k, sizeof(k), "k_%u", e);
+        assert(s5_kv_set_i32(kh, k, (int32_t)(e * 7u)) == S5_KV_OK);
+    }
+    assert(g_kv_state.entry_count == 240u);
+    int32_t kv_v = 0;
+    assert(s5_kv_get_i32(kh, "k_239", &kv_v) == S5_KV_OK && kv_v == (int32_t)(239u * 7u));
+    s5_kv_shutdown();
+    s5_heap_shutdown();
 }
 
 int main(void) {

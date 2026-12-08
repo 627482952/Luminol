@@ -23,6 +23,7 @@
 #include "s5_key_abi.h"
 #include "s5_plugin_abi.h"
 #include "s5_kv_abi.h"
+#include "s5_heap_abi.h"
 #include "s5_sched_abi.h"
 #include "s5_sdk.h"
 #include "common/s5_bits.h"
@@ -90,10 +91,19 @@ typedef struct {
 S5UiRuntimeState g_ui_state;
 S5UiDiagState    g_ui_diag;
 
-static S5UiPageSlot s_pages[S5_UI_MAX_PAGES];
-static S5UiItemSlot s_items[S5_UI_MAX_ITEMS];
-static S5UiHudSlot  s_huds[S5_UI_MAX_HUDS];
-static S5UiNavFrame s_nav[S5_UI_NAV_DEPTH];
+#define S5_UI_INLINE_PAGES 16u
+#define S5_UI_INLINE_ITEMS 32u
+
+static S5UiPageSlot  s_pages_inline[S5_UI_INLINE_PAGES];
+static S5UiItemSlot  s_items_inline[S5_UI_INLINE_ITEMS];
+static S5UiPageSlot *s_pages         = s_pages_inline;
+static S5UiItemSlot *s_items         = s_items_inline;
+static uint32_t      s_page_cap      = S5_UI_INLINE_PAGES;
+static uint32_t      s_item_cap      = S5_UI_INLINE_ITEMS;
+static uint8_t       s_pages_on_heap = 0u;
+static uint8_t       s_items_on_heap = 0u;
+static S5UiHudSlot   s_huds[S5_UI_MAX_HUDS];
+static S5UiNavFrame  s_nav[S5_UI_NAV_DEPTH];
 #ifndef S5_HOST_TEST
 #define S5_UI_DIAG_BUF_CAP  3072u
 static uint32_t     s_last_diag_flush_ms = 0u;
@@ -134,7 +144,9 @@ static S5UiHandle     s_sys_l2_plgs   = S5_UI_INVALID_HANDLE;
 static S5UiHandle     s_sys_l2_keymap = S5_UI_INVALID_HANDLE;
 static char           s_act_labels[S5_KEY_MAX_ACTIONS][32];
 
-static S5UiHandle     s_mgr_vis_ids[S5_UI_MAX_ITEMS];
+static S5UiHandle     s_mgr_vis_ids[S5_UI_PAGE_MAX_VIS];
+static S5UiHandle     s_mgr_l1_ids[S5_UI_MAX_PAGES];
+static S5UiHandle     s_mgr_l2_ids[S5_UI_MAX_PAGES];
 static char           s_plg_dlg_msg[S5_UI_DIALOG_MSG_MAX];
 static char           s_key_learn_msg[S5_UI_DIALOG_MSG_MAX];
 static char           s_key_toast_buf[S5_UI_TOAST_MAX];
@@ -269,10 +281,76 @@ static void ui_commit_now(int force) {
     s5_fw_commit_ui();
 }
 
+/* ========================= DYNAMIC TWO-TIER TABLE MANAGEMENT ========================= */
+
+static void ui_set_total_items(uint32_t total) {
+    g_ui_state.total_item_count = total;
+    g_ui_state.item_count = (total > 255u) ? 255u : (uint8_t)total;
+}
+
+static void ui_release_heap_tables(void) {
+    S5HeapStats hs;
+    s5_heap_get_stats(&hs);
+    if (hs.alloc_count != 0u) {
+        if (s_pages_on_heap && s_pages && s_pages != s_pages_inline)
+            s5_heap_free(s_pages);
+        if (s_items_on_heap && s_items && s_items != s_items_inline)
+            s5_heap_free(s_items);
+    }
+    s_pages         = s_pages_inline;
+    s_items         = s_items_inline;
+    s_page_cap      = S5_UI_INLINE_PAGES;
+    s_item_cap      = S5_UI_INLINE_ITEMS;
+    s_pages_on_heap = 0u;
+    s_items_on_heap = 0u;
+}
+
+static int ui_promote_pages(void) {
+    if (s_pages_on_heap || s_page_cap >= S5_UI_MAX_PAGES)
+        return 0;
+    uint32_t bytes = S5_UI_MAX_PAGES * (uint32_t)sizeof(S5UiPageSlot);
+    S5UiPageSlot *buf = (S5UiPageSlot *)s5_heap_alloc_for_owner(bytes, 8u, -1);
+    if (!buf)
+        return 0;
+    uint8_t *dst = (uint8_t *)buf;
+    const uint8_t *src = (const uint8_t *)s_pages;
+    uint32_t copy_bytes = s_page_cap * (uint32_t)sizeof(S5UiPageSlot);
+    for (uint32_t i = 0u; i < copy_bytes; ++i) dst[i] = src[i];
+    for (uint32_t i = copy_bytes; i < bytes; ++i) dst[i] = 0u;
+    s5_dmb_sy();
+    s_pages = buf;
+    s5_dmb_sy();
+    s_page_cap = S5_UI_MAX_PAGES;
+    s_pages_on_heap = 1u;
+    s5_dmb_sy();
+    return 1;
+}
+
+static int ui_promote_items(void) {
+    if (s_items_on_heap || s_item_cap >= S5_UI_MAX_ITEMS)
+        return 0;
+    uint32_t bytes = S5_UI_MAX_ITEMS * (uint32_t)sizeof(S5UiItemSlot);
+    S5UiItemSlot *buf = (S5UiItemSlot *)s5_heap_alloc_for_owner(bytes, 8u, -1);
+    if (!buf)
+        return 0;
+    uint8_t *dst = (uint8_t *)buf;
+    const uint8_t *src = (const uint8_t *)s_items;
+    uint32_t copy_bytes = s_item_cap * (uint32_t)sizeof(S5UiItemSlot);
+    for (uint32_t i = 0u; i < copy_bytes; ++i) dst[i] = src[i];
+    for (uint32_t i = copy_bytes; i < bytes; ++i) dst[i] = 0u;
+    s5_dmb_sy();
+    s_items = buf;
+    s5_dmb_sy();
+    s_item_cap = S5_UI_MAX_ITEMS;
+    s_items_on_heap = 1u;
+    s5_dmb_sy();
+    return 1;
+}
+
 /* ========================= NAV & ITEM FILTERING ========================= */
 
 static int ui_item_is_visible_slot(uint32_t idx) {
-    if (idx >= S5_UI_MAX_ITEMS || !s_items[idx].used) return 0;
+    if (idx >= s_item_cap || !s_items[idx].used) return 0;
     if (s_items[idx].spec.is_visible) {
         s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
         s5_dmb_sy();
@@ -287,9 +365,9 @@ static int ui_item_is_visible_slot(uint32_t idx) {
 
 uint32_t s5_ui_collect_visible_items(S5UiHandle page, S5UiHandle *out_ids, uint32_t max_ids) {
     uint32_t n = 0u;
-    if (page < 0 || (uint32_t)page >= S5_UI_MAX_PAGES || !s_pages[page].used)
+    if (page < 0 || (uint32_t)page >= s_page_cap || !s_pages[page].used)
         return 0u;
-    for (uint32_t i = 0u; i < S5_UI_MAX_ITEMS && n < max_ids; ++i) {
+    for (uint32_t i = 0u; i < s_item_cap && n < max_ids; ++i) {
         if (s_items[i].used && (S5UiHandle)s_items[i].page_id == page && ui_item_is_visible_slot(i)) {
             if (out_ids) out_ids[n] = (S5UiHandle)i;
             n++;
@@ -299,7 +377,7 @@ uint32_t s5_ui_collect_visible_items(S5UiHandle page, S5UiHandle *out_ids, uint3
 }
 
 static int ui_page_has_any_item(S5UiHandle page) {
-    for (uint32_t i = 0u; i < S5_UI_MAX_ITEMS; ++i) {
+    for (uint32_t i = 0u; i < s_item_cap; ++i) {
         if (s_items[i].used && (S5UiHandle)s_items[i].page_id == page)
             return 1;
     }
@@ -308,9 +386,9 @@ static int ui_page_has_any_item(S5UiHandle page) {
 
 static uint32_t ui_collect_l2_tabs(S5UiHandle l1_page, S5UiHandle *out_ids, uint32_t max_ids) {
     uint32_t n = 0u;
-    if (l1_page < 0 || (uint32_t)l1_page >= S5_UI_MAX_PAGES || !s_pages[l1_page].used)
+    if (l1_page < 0 || (uint32_t)l1_page >= s_page_cap || !s_pages[l1_page].used)
         return 0u;
-    for (uint32_t p = 1u; p < S5_UI_MAX_PAGES && n < max_ids; ++p) {
+    for (uint32_t p = 1u; p < s_page_cap && n < max_ids; ++p) {
         if (s_pages[p].used &&
             s_pages[p].level == S5_UI_PAGE_LEVEL_L2 &&
             s_pages[p].parent_page == (int8_t)l1_page) {
@@ -324,7 +402,7 @@ static uint32_t ui_collect_l2_tabs(S5UiHandle l1_page, S5UiHandle *out_ids, uint
 static uint32_t ui_collect_l1_tabs(S5UiHandle *out_ids, uint32_t max_ids) {
     uint32_t n = 0u;
     /* 1. Plugin-registered L1 tabs first (strict LIST.TXT order!) */
-    for (uint32_t p = 1u; p < S5_UI_MAX_PAGES && n < max_ids; ++p) {
+    for (uint32_t p = 1u; p < s_page_cap && n < max_ids; ++p) {
         if (!s_pages[p].used || s_pages[p].level != S5_UI_PAGE_LEVEL_L1)
             continue;
         if (s_pages[p].plugin_fourcc == S5_UI_FOURCC_SYS)
@@ -339,7 +417,7 @@ static uint32_t ui_collect_l1_tabs(S5UiHandle *out_ids, uint32_t max_ids) {
         n++;
     }
     /* 3. Built-in system L1 tabs ("全局设置") always last */
-    for (uint32_t p = 1u; p < S5_UI_MAX_PAGES && n < max_ids; ++p) {
+    for (uint32_t p = 1u; p < s_page_cap && n < max_ids; ++p) {
         if (!s_pages[p].used || s_pages[p].level != S5_UI_PAGE_LEVEL_L1)
             continue;
         if (s_pages[p].plugin_fourcc != S5_UI_FOURCC_SYS)
@@ -391,9 +469,7 @@ static void ui_clamp_nav_top(void) {
 }
 
 static void ui_sync_active_content_page(int reset_list_cursor) {
-    S5UiHandle l1_ids[S5_UI_MAX_PAGES];
-    S5UiHandle l2_ids[S5_UI_MAX_PAGES];
-    uint32_t l1_cnt = ui_collect_l1_tabs(l1_ids, S5_UI_MAX_PAGES);
+    uint32_t l1_cnt = ui_collect_l1_tabs(s_mgr_l1_ids, S5_UI_MAX_PAGES);
     if (l1_cnt == 0u) {
         s_l1_sel = 0u; s_l1_scroll = 0u;
         s_l2_sel = 0u; s_l2_scroll = 0u;
@@ -409,14 +485,14 @@ static void ui_sync_active_content_page(int reset_list_cursor) {
 
     if (s_l1_sel >= l1_cnt) s_l1_sel = (uint8_t)(l1_cnt - 1u);
     ui_clamp_rail_scroll(s_l1_sel, l1_cnt, &s_l1_scroll);
-    S5UiHandle active_l1 = l1_ids[s_l1_sel];
+    S5UiHandle active_l1 = s_mgr_l1_ids[s_l1_sel];
 
-    uint32_t l2_cnt = ui_collect_l2_tabs(active_l1, l2_ids, S5_UI_MAX_PAGES);
+    uint32_t l2_cnt = ui_collect_l2_tabs(active_l1, s_mgr_l2_ids, S5_UI_MAX_PAGES);
     S5UiHandle content_page = active_l1;
     if (l2_cnt > 0u) {
         if (s_l2_sel >= l2_cnt) s_l2_sel = (uint8_t)(l2_cnt - 1u);
         ui_clamp_rail_scroll(s_l2_sel, l2_cnt, &s_l2_scroll);
-        content_page = l2_ids[s_l2_sel];
+        content_page = s_mgr_l2_ids[s_l2_sel];
     } else {
         s_l2_sel = 0u;
         s_l2_scroll = 0u;
@@ -440,7 +516,7 @@ void s5_ui_format_item_value(S5UiHandle item, char *buf, uint32_t max_len, int *
     if (out_is_active) *out_is_active = 0;
     if (!buf || max_len == 0u) return;
     buf[0] = '\0';
-    if (item < 0 || (uint32_t)item >= S5_UI_MAX_ITEMS) return;
+    if (item < 0 || (uint32_t)item >= s_item_cap) return;
 
     s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
     s5_dmb_sy();
@@ -523,13 +599,14 @@ void s5_ui_rollback_owner(int32_t owner_slot) {
     if (owner_slot < 0) return;
     if (g_ui_state.dialog_open)
         s5_ui_close_dialog();
-    for (uint32_t i = 0u; i < S5_UI_MAX_ITEMS; ++i) {
+    for (uint32_t i = 0u; i < s_item_cap; ++i) {
         if (s_items[i].used && s_items[i].owner_slot == (int8_t)owner_slot) {
             s_items[i].used = 0u;
-            if (g_ui_state.item_count > 0u) g_ui_state.item_count--;
+            if (g_ui_state.total_item_count > 0u)
+                ui_set_total_items(g_ui_state.total_item_count - 1u);
         }
     }
-    for (uint32_t p = 1u; p < S5_UI_MAX_PAGES; ++p) {
+    for (uint32_t p = 1u; p < s_page_cap; ++p) {
         if (s_pages[p].used && s_pages[p].owner_slot == (int8_t)owner_slot) {
             s_pages[p].used = 0u;
             if (g_ui_state.page_count > 0u) g_ui_state.page_count--;
@@ -546,7 +623,7 @@ void s5_ui_rollback_owner(int32_t owner_slot) {
     int nav_broken = 0;
     for (uint32_t d = 0u; d < g_ui_state.nav_depth && d < S5_UI_NAV_DEPTH; ++d) {
         S5UiHandle pg = s_nav[d].page;
-        if (pg < 0 || (uint32_t)pg >= S5_UI_MAX_PAGES || !s_pages[pg].used) {
+        if (pg < 0 || (uint32_t)pg >= s_page_cap || !s_pages[pg].used) {
             nav_broken = 1;
             break;
         }
@@ -570,17 +647,21 @@ void s5_ui_rollback_owner(int32_t owner_slot) {
 
 static S5UiHandle ui_alloc_page_slot(const char *title, uint32_t plugin_fourcc, int8_t parent_page, uint8_t level) {
     if (!title || !title[0]) return S5_UI_INVALID_HANDLE;
-    for (uint32_t p = 1u; p < S5_UI_MAX_PAGES; ++p) {
-        if (!s_pages[p].used) {
-            s_pages[p].used = 1u;
-            s_pages[p].owner_slot = (int8_t)s_loading_owner;
-            s_pages[p].parent_page = parent_page;
-            s_pages[p].level = level;
-            s_pages[p].plugin_fourcc = plugin_fourcc;
-            s_pages[p].title = title;
-            g_ui_state.page_count++;
-            return (S5UiHandle)p;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (uint32_t p = 1u; p < s_page_cap; ++p) {
+            if (!s_pages[p].used) {
+                s_pages[p].used = 1u;
+                s_pages[p].owner_slot = (int8_t)s_loading_owner;
+                s_pages[p].parent_page = parent_page;
+                s_pages[p].level = level;
+                s_pages[p].plugin_fourcc = plugin_fourcc;
+                s_pages[p].title = title;
+                g_ui_state.page_count++;
+                return (S5UiHandle)p;
+            }
         }
+        if (pass == 0 && !ui_promote_pages())
+            break;
     }
     return S5_UI_INVALID_HANDLE;
 }
@@ -590,7 +671,7 @@ S5UiHandle s5_ui_add_l1_tab(const char *title, uint32_t plugin_fourcc) {
 }
 
 S5UiHandle s5_ui_add_l2_tab(S5UiHandle l1_tab, const char *title) {
-    if (l1_tab < 0 || (uint32_t)l1_tab >= S5_UI_MAX_PAGES || !s_pages[l1_tab].used)
+    if (l1_tab < 0 || (uint32_t)l1_tab >= s_page_cap || !s_pages[l1_tab].used)
         return S5_UI_INVALID_HANDLE;
     if (s_pages[l1_tab].level != S5_UI_PAGE_LEVEL_L1)
         return S5_UI_INVALID_HANDLE;
@@ -603,41 +684,46 @@ S5UiHandle s5_ui_create_page(const char *title, uint32_t plugin_fourcc) {
 
 S5UiHandle s5_ui_register_item(S5UiHandle page, const S5UiItemSpec *spec) {
     if (!spec || !spec->label) return S5_UI_INVALID_HANDLE;
-    if (page < 0 || (uint32_t)page >= S5_UI_MAX_PAGES || !s_pages[page].used)
+    if (page < 0 || (uint32_t)page >= s_page_cap || !s_pages[page].used)
         return S5_UI_INVALID_HANDLE;
     if (spec->kind > S5_UI_INFO) return S5_UI_INVALID_HANDLE;
     if (spec->kind == S5_UI_SUBPAGE) {
-        if (spec->target_page <= 0 || (uint32_t)spec->target_page >= S5_UI_MAX_PAGES || !s_pages[spec->target_page].used)
+        if (spec->target_page <= 0 || (uint32_t)spec->target_page >= s_page_cap || !s_pages[spec->target_page].used)
             return S5_UI_INVALID_HANDLE;
     }
 
-    for (uint32_t i = 0u; i < S5_UI_MAX_ITEMS; ++i) {
-        if (!s_items[i].used) {
-            s_items[i].used = 1u;
-            s_items[i].owner_slot = (int8_t)s_loading_owner;
-            s_items[i].page_id = (uint8_t)page;
-            s_items[i].has_default = 0u;
-            s_items[i].default_val = 0;
-            if ((spec->flags & S5_UI_FLAG_PERSIST) && spec->get_val) {
-                s_items[i].default_val = spec->get_val(spec->ctx);
-                s_items[i].has_default = 1u;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (uint32_t i = 0u; i < s_item_cap; ++i) {
+            if (!s_items[i].used) {
+                s_items[i].used = 1u;
+                s_items[i].owner_slot = (int8_t)s_loading_owner;
+                s_items[i].page_id = (uint8_t)page;
+                s_items[i].has_default = 0u;
+                s_items[i].default_val = 0;
+                if ((spec->flags & S5_UI_FLAG_PERSIST) && spec->get_val) {
+                    s_items[i].default_val = spec->get_val(spec->ctx);
+                    s_items[i].has_default = 1u;
+                }
+                s_items[i].last_check_ms = 0u;
+                s_items[i].last_hash = 0u;
+                s_items[i].has_hash = 0u;
+                s_items[i].spec = *spec;
+                ui_set_total_items(g_ui_state.total_item_count + 1u);
+                return (S5UiHandle)i;
             }
-            s_items[i].last_check_ms = 0u;
-            s_items[i].last_hash = 0u;
-            s_items[i].has_hash = 0u;
-            s_items[i].spec = *spec;
-            g_ui_state.item_count++;
-            return (S5UiHandle)i;
         }
+        if (pass == 0 && !ui_promote_items())
+            break;
     }
     return S5_UI_INVALID_HANDLE;
 }
 
 int s5_ui_unregister_item(S5UiHandle item) {
-    if (item < 0 || (uint32_t)item >= S5_UI_MAX_ITEMS || !s_items[item].used)
+    if (item < 0 || (uint32_t)item >= s_item_cap || !s_items[item].used)
         return -1;
     s_items[item].used = 0u;
-    if (g_ui_state.item_count > 0u) g_ui_state.item_count--;
+    if (g_ui_state.total_item_count > 0u)
+        ui_set_total_items(g_ui_state.total_item_count - 1u);
     ui_clamp_nav_top();
     if (g_ui_state.visible)
         s5_ui_invalidate();
@@ -799,33 +885,31 @@ int s5_ui_is_open(void) {
 }
 
 void s5_ui_open(S5UiHandle page) {
-    S5UiHandle l1_ids[S5_UI_MAX_PAGES];
-    S5UiHandle l2_ids[S5_UI_MAX_PAGES];
-    uint32_t l1_cnt = ui_collect_l1_tabs(l1_ids, S5_UI_MAX_PAGES);
+    uint32_t l1_cnt = ui_collect_l1_tabs(s_mgr_l1_ids, S5_UI_MAX_PAGES);
 
     s_l1_sel = 0u; s_l1_scroll = 0u;
     s_l2_sel = 0u; s_l2_scroll = 0u;
     g_ui_state.nav_depth = 1u;
 
-    if (page > 0 && (uint32_t)page < S5_UI_MAX_PAGES && s_pages[page].used) {
+    if (page > 0 && (uint32_t)page < s_page_cap && s_pages[page].used) {
         if (s_pages[page].level == S5_UI_PAGE_LEVEL_L1) {
             for (uint32_t i = 0u; i < l1_cnt; ++i) {
-                if (l1_ids[i] == page) { s_l1_sel = (uint8_t)i; break; }
+                if (s_mgr_l1_ids[i] == page) { s_l1_sel = (uint8_t)i; break; }
             }
         } else if (s_pages[page].level == S5_UI_PAGE_LEVEL_L2) {
             S5UiHandle parent = (S5UiHandle)s_pages[page].parent_page;
             for (uint32_t i = 0u; i < l1_cnt; ++i) {
-                if (l1_ids[i] == parent) { s_l1_sel = (uint8_t)i; break; }
+                if (s_mgr_l1_ids[i] == parent) { s_l1_sel = (uint8_t)i; break; }
             }
-            uint32_t l2_cnt = ui_collect_l2_tabs(parent, l2_ids, S5_UI_MAX_PAGES);
+            uint32_t l2_cnt = ui_collect_l2_tabs(parent, s_mgr_l2_ids, S5_UI_MAX_PAGES);
             for (uint32_t j = 0u; j < l2_cnt; ++j) {
-                if (l2_ids[j] == page) { s_l2_sel = (uint8_t)j; break; }
+                if (s_mgr_l2_ids[j] == page) { s_l2_sel = (uint8_t)j; break; }
             }
         }
     }
 
     ui_sync_active_content_page(1);
-    if (page > 0 && (uint32_t)page < S5_UI_MAX_PAGES && s_pages[page].used &&
+    if (page > 0 && (uint32_t)page < s_page_cap && s_pages[page].used &&
         s_pages[page].level == S5_UI_PAGE_LEVEL_SUBPAGE) {
         g_ui_state.nav_depth = 2u;
         s_nav[1].page = page;
@@ -834,10 +918,10 @@ void s5_ui_open(S5UiHandle page) {
         ui_clamp_nav_top();
     }
 
-    uint32_t item_cnt = s5_ui_collect_visible_items(s_nav[g_ui_state.nav_depth - 1u].page, 0, S5_UI_MAX_ITEMS);
+    uint32_t item_cnt = s5_ui_collect_visible_items(s_nav[g_ui_state.nav_depth - 1u].page, 0, S5_UI_PAGE_MAX_VIS);
     if (item_cnt > 0u) {
         s_focus_zone = S5_UI_FOCUS_LIST;
-    } else if (l1_cnt > 0u && ui_collect_l2_tabs(l1_ids[s_l1_sel], 0, 1u) > 0u) {
+    } else if (l1_cnt > 0u && ui_collect_l2_tabs(s_mgr_l1_ids[s_l1_sel], 0, 1u) > 0u) {
         s_focus_zone = S5_UI_FOCUS_L2;
     } else {
         s_focus_zone = S5_UI_FOCUS_L1;
@@ -877,7 +961,7 @@ void s5_ui_close(int save_cfg) {
 /* ========================= INTERACTION & NAVIGATION ========================= */
 
 static void ui_adjust_item(S5UiHandle item, int dir, int is_set) {
-    if (item < 0 || (uint32_t)item >= S5_UI_MAX_ITEMS) return;
+    if (item < 0 || (uint32_t)item >= s_item_cap) return;
     s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
     s5_dmb_sy();
     if (!s_items[item].used) {
@@ -958,7 +1042,7 @@ static void ui_sys_on_reset_defaults(void *ctx);
 void s5_ui_reset_defaults(void) {
     s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
     s5_dmb_sy();
-    for (uint32_t i = 0u; i < S5_UI_MAX_ITEMS; ++i) {
+    for (uint32_t i = 0u; i < s_item_cap; ++i) {
         if (!s_items[i].used || !s_items[i].spec.set_val) continue;
         S5UiItemSpec *sp = &s_items[i].spec;
         if (!(sp->flags & S5_UI_FLAG_PERSIST)) continue;
@@ -1092,11 +1176,9 @@ int s5_ui_handle_key(uint32_t key) {
     }
     ui_sync_active_content_page(0);
 
-    S5UiHandle l1_ids[S5_UI_MAX_PAGES];
-    S5UiHandle l2_ids[S5_UI_MAX_PAGES];
-    uint32_t l1_cnt = ui_collect_l1_tabs(l1_ids, S5_UI_MAX_PAGES);
-    S5UiHandle active_l1 = (l1_cnt > 0u) ? l1_ids[s_l1_sel] : S5_UI_PAGE_ROOT;
-    uint32_t l2_cnt = ui_collect_l2_tabs(active_l1, l2_ids, S5_UI_MAX_PAGES);
+    uint32_t l1_cnt = ui_collect_l1_tabs(s_mgr_l1_ids, S5_UI_MAX_PAGES);
+    S5UiHandle active_l1 = (l1_cnt > 0u) ? s_mgr_l1_ids[s_l1_sel] : S5_UI_PAGE_ROOT;
+    uint32_t l2_cnt = ui_collect_l2_tabs(active_l1, s_mgr_l2_ids, S5_UI_MAX_PAGES);
 
     /* 2. Left Primary Vertical Rail (一级菜单) */
     if (s_focus_zone == S5_UI_FOCUS_L1) {
@@ -1154,7 +1236,7 @@ int s5_ui_handle_key(uint32_t key) {
      *    - SET / CENTER : activate / toggle / cycle / step / enter subpage
      *    - DIAL_L / R   : fine step -1 / +1 on TOGGLE / ENUM / INT */
     S5UiNavFrame *top = &s_nav[g_ui_state.nav_depth - 1u];
-    uint32_t count = s5_ui_collect_visible_items(top->page, s_mgr_vis_ids, S5_UI_MAX_ITEMS);
+    uint32_t count = s5_ui_collect_visible_items(top->page, s_mgr_vis_ids, S5_UI_PAGE_MAX_VIS);
     if (count > 0u && top->cursor >= count)
         top->cursor = count - 1u;
 
@@ -1197,7 +1279,7 @@ int s5_ui_handle_key(uint32_t key) {
 
     /* Update live hash snapshot after user mutation so next ticker doesn't double-draw */
     top = &s_nav[g_ui_state.nav_depth - 1u];
-    count = s5_ui_collect_visible_items(top->page, s_mgr_vis_ids, S5_UI_MAX_ITEMS);
+    count = s5_ui_collect_visible_items(top->page, s_mgr_vis_ids, S5_UI_PAGE_MAX_VIS);
     if (s_focus_zone == S5_UI_FOCUS_LIST && count > 0u && top->cursor < count) {
         S5UiHandle cur_id = s_mgr_vis_ids[top->cursor];
         if (s_items[cur_id].spec.flags & S5_UI_FLAG_LIVE) {
@@ -1240,7 +1322,7 @@ void s5_ui_on_poll_tick(uint32_t elapsed_ms) {
     if (g_ui_state.visible) {
         ui_clamp_nav_top();
         S5UiNavFrame *top = &s_nav[g_ui_state.nav_depth - 1u];
-        uint32_t count = s5_ui_collect_visible_items(top->page, s_mgr_vis_ids, S5_UI_MAX_ITEMS);
+        uint32_t count = s5_ui_collect_visible_items(top->page, s_mgr_vis_ids, S5_UI_PAGE_MAX_VIS);
         uint32_t end_row = top->scroll_top + S5_UI_ROWS_PER_PAGE;
         if (end_row > count) end_row = count;
 
@@ -1336,7 +1418,7 @@ int s5_ui_cfg_save(void) {
     uint32_t rec_cnt = 0u;
     s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
     s5_dmb_sy();
-    for (uint32_t i = 0u; i < S5_UI_MAX_ITEMS; ++i) {
+    for (uint32_t i = 0u; i < s_item_cap; ++i) {
         if (!s_items[i].used) continue;
         const S5UiItemSpec *sp = &s_items[i].spec;
         if (!(sp->flags & S5_UI_FLAG_PERSIST) || !sp->get_val) continue;
@@ -1374,7 +1456,7 @@ int s5_ui_cfg_load_owner(int32_t owner_slot) {
     uint32_t applied = 0u;
     s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
     s5_dmb_sy();
-    for (uint32_t i = 0u; i < S5_UI_MAX_ITEMS; ++i) {
+    for (uint32_t i = 0u; i < s_item_cap; ++i) {
         if (!s_items[i].used) continue;
         if (owner_slot >= 0 && (int32_t)s_items[i].owner_slot != owner_slot) continue;
         S5UiItemSpec *sp = &s_items[i].spec;
@@ -1577,7 +1659,7 @@ void s5_ui_flush_diag_log(void) {
     }
 
     ui_strcat_lim(b, "pages:\n", cap);
-    for (uint32_t p = 0u; p < S5_UI_MAX_PAGES; ++p) {
+    for (uint32_t p = 0u; p < s_page_cap; ++p) {
         if (!s_pages[p].used) continue;
         ui_strcat_lim(b, "  pg=", cap); ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)p); ui_strcat_lim(b, nbuf, cap);
         ui_strcat_lim(b, " lv=", cap);  ui_fmt_int(nbuf, sizeof(nbuf), (int32_t)s_pages[p].level); ui_strcat_lim(b, nbuf, cap);
@@ -1909,11 +1991,12 @@ static void ui_sys_on_spy_start(void *ctx) {
 }
 
 static void ui_clear_page_items_sys(S5UiHandle page) {
-    if (page < 0 || (uint32_t)page >= S5_UI_MAX_PAGES) return;
-    for (uint32_t i = 0u; i < S5_UI_MAX_ITEMS; ++i) {
+    if (page < 0 || (uint32_t)page >= s_page_cap) return;
+    for (uint32_t i = 0u; i < s_item_cap; ++i) {
         if (s_items[i].used && (S5UiHandle)s_items[i].page_id == page) {
             s_items[i].used = 0u;
-            if (g_ui_state.item_count > 0u) g_ui_state.item_count--;
+            if (g_ui_state.total_item_count > 0u)
+                ui_set_total_items(g_ui_state.total_item_count - 1u);
         }
     }
 }
@@ -1922,7 +2005,7 @@ void s5_ui_refresh_system_pages(void) {
     int32_t prev_owner = s_loading_owner;
     s_loading_owner = -1;
 
-    if (s_sys_l2_plgs >= 0 && (uint32_t)s_sys_l2_plgs < S5_UI_MAX_PAGES && s_pages[s_sys_l2_plgs].used) {
+    if (s_sys_l2_plgs >= 0 && (uint32_t)s_sys_l2_plgs < s_page_cap && s_pages[s_sys_l2_plgs].used) {
         ui_clear_page_items_sys(s_sys_l2_plgs);
         if (g_plugin_ledger.listed_count == 0u) {
             static const S5UiItemSpec no_plg = {
@@ -1953,7 +2036,7 @@ void s5_ui_refresh_system_pages(void) {
         }
     }
 
-    if (s_sys_l2_keymap >= 0 && (uint32_t)s_sys_l2_keymap < S5_UI_MAX_PAGES && s_pages[s_sys_l2_keymap].used) {
+    if (s_sys_l2_keymap >= 0 && (uint32_t)s_sys_l2_keymap < s_page_cap && s_pages[s_sys_l2_keymap].used) {
         ui_clear_page_items_sys(s_sys_l2_keymap);
         uint32_t act_cnt = s5_key_action_count();
         if (act_cnt == 0u) {
@@ -2546,14 +2629,16 @@ static uint16_t ui_hook_osd_get_char(uint32_t str_id, uint32_t char_idx) {
 /* ========================= LIFECYCLE & ACCESSORS ========================= */
 
 void s5_ui_init(void) {
+    ui_release_heap_tables();
+
     uint8_t *p;
-    p = (uint8_t *)&g_ui_state; for (uint32_t i = 0u; i < sizeof(g_ui_state); ++i) p[i] = 0u;
-    p = (uint8_t *)&g_ui_diag;  for (uint32_t i = 0u; i < sizeof(g_ui_diag); ++i)  p[i] = 0u;
-    p = (uint8_t *)s_pages;     for (uint32_t i = 0u; i < sizeof(s_pages); ++i) p[i] = 0u;
-    p = (uint8_t *)s_items;     for (uint32_t i = 0u; i < sizeof(s_items); ++i) p[i] = 0u;
-    p = (uint8_t *)s_huds;      for (uint32_t i = 0u; i < sizeof(s_huds); ++i) p[i] = 0u;
-    p = (uint8_t *)s_nav;       for (uint32_t i = 0u; i < sizeof(s_nav); ++i) p[i] = 0u;
-    p = (uint8_t *)&s_dialog;   for (uint32_t i = 0u; i < sizeof(s_dialog); ++i) p[i] = 0u;
+    p = (uint8_t *)&g_ui_state;      for (uint32_t i = 0u; i < sizeof(g_ui_state); ++i)      p[i] = 0u;
+    p = (uint8_t *)&g_ui_diag;       for (uint32_t i = 0u; i < sizeof(g_ui_diag); ++i)       p[i] = 0u;
+    p = (uint8_t *)s_pages_inline;   for (uint32_t i = 0u; i < sizeof(s_pages_inline); ++i)  p[i] = 0u;
+    p = (uint8_t *)s_items_inline;   for (uint32_t i = 0u; i < sizeof(s_items_inline); ++i)  p[i] = 0u;
+    p = (uint8_t *)s_huds;           for (uint32_t i = 0u; i < sizeof(s_huds); ++i)          p[i] = 0u;
+    p = (uint8_t *)s_nav;            for (uint32_t i = 0u; i < sizeof(s_nav); ++i)           p[i] = 0u;
+    p = (uint8_t *)&s_dialog;        for (uint32_t i = 0u; i < sizeof(s_dialog); ++i)        p[i] = 0u;
 
     s_loading_owner = -1;
     s_last_commit_ms = 0u;
@@ -2629,10 +2714,11 @@ void s5_ui_shutdown(void) {
     s_dialog_ctx = 0;
     s_dialog_cb = 0;
     for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) s_huds[h].visible = 0u;
+    ui_release_heap_tables();
 }
 
 const char *s5_ui_get_page_title(S5UiHandle page) {
-    if (page < 0 || (uint32_t)page >= S5_UI_MAX_PAGES || !s_pages[page].used)
+    if (page < 0 || (uint32_t)page >= s_page_cap || !s_pages[page].used)
         return "";
     return s_pages[page].title ? s_pages[page].title : "";
 }
@@ -2712,7 +2798,7 @@ void s5_ui_get_rail_view(S5UiRailView *out_view) {
 }
 
 const S5UiItemSpec *s5_ui_get_item_spec(S5UiHandle item) {
-    if (item < 0 || (uint32_t)item >= S5_UI_MAX_ITEMS || !s_items[item].used)
+    if (item < 0 || (uint32_t)item >= s_item_cap || !s_items[item].used)
         return 0;
     return &s_items[item].spec;
 }

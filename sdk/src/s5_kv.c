@@ -36,8 +36,8 @@ typedef struct {
 S5KvRuntimeState g_kv_state;
 
 static S5KvModSlot       s_mods[S5_KV_MAX_MODS];
-static S5KvEntry         s_entries[S5_KV_MAX_ENTRIES];
-static uint8_t          *s_pool = 0; /* Lazily allocated from s5_heap (-16 KiB Core .bss, 0 heap when empty) */
+static S5KvEntry        *s_entries = 0; /* Lazily allocated from s5_heap (0 B .bss, 0 heap when empty) */
+static uint8_t          *s_pool = 0;    /* Lazily allocated from s5_heap (0 B .bss, 0 heap when empty) */
 static char              s_loading_mod[S5_KV_NAME_MAX];
 static uint8_t           s_has_loading_mod = 0u;
 static S5TaskMutex       s_kv_lock = S5_TASK_MUTEX_INIT;
@@ -57,6 +57,18 @@ static void kv_lock_release(void) {
     s5_mutex_unlock(&s_kv_lock);
 }
 
+static S5KvEntry *kv_ensure_entries_unlocked(void) {
+    if (!s_entries) {
+        uint32_t bytes = S5_KV_MAX_ENTRIES * (uint32_t)sizeof(S5KvEntry);
+        s_entries = (S5KvEntry *)s5_heap_alloc_for_owner(bytes, 64u, -1);
+        if (s_entries) {
+            uint8_t *p = (uint8_t *)s_entries;
+            for (uint32_t i = 0u; i < bytes; ++i) p[i] = 0u;
+        }
+    }
+    return s_entries;
+}
+
 static uint8_t *kv_ensure_pool_unlocked(void) {
     if (!s_pool)
         s_pool = (uint8_t *)s5_heap_alloc_for_owner(S5_KV_POOL_BYTES, 64u, -1);
@@ -64,10 +76,16 @@ static uint8_t *kv_ensure_pool_unlocked(void) {
 }
 
 static void kv_release_pool_unlocked(void) {
-    if (s_pool) {
-        s5_heap_free(s_pool);
-        s_pool = 0;
+    S5HeapStats hs;
+    s5_heap_get_stats(&hs);
+    if (hs.alloc_count != 0u) {
+        if (s_entries)
+            s5_heap_free(s_entries);
+        if (s_pool)
+            s5_heap_free(s_pool);
     }
+    s_entries = 0;
+    s_pool = 0;
 }
 
 static uint16_t kv_rd16(const uint8_t *p) {
@@ -161,8 +179,12 @@ static int kv_valid_key(const char *key, uint32_t *out_len) {
 
 static void kv_reset_ram_store(void) {
     uint8_t *p;
-    p = (uint8_t *)s_mods;    for (uint32_t i = 0u; i < sizeof(s_mods); ++i) p[i] = 0u;
-    p = (uint8_t *)s_entries; for (uint32_t i = 0u; i < sizeof(s_entries); ++i) p[i] = 0u;
+    p = (uint8_t *)s_mods; for (uint32_t i = 0u; i < sizeof(s_mods); ++i) p[i] = 0u;
+    if (s_entries) {
+        uint32_t bytes = S5_KV_MAX_ENTRIES * (uint32_t)sizeof(S5KvEntry);
+        p = (uint8_t *)s_entries;
+        for (uint32_t i = 0u; i < bytes; ++i) p[i] = 0u;
+    }
     g_kv_state.mod_count = 0u;
     g_kv_state.entry_count = 0u;
     g_kv_state.pool_used_bytes = 0u;
@@ -198,6 +220,7 @@ static int32_t kv_find_or_create_mod_unlocked(const char *norm_name, uint8_t is_
 }
 
 static int32_t kv_find_entry_unlocked(uint8_t mod_idx, const char *key, uint32_t key_len) {
+    if (!s_entries) return -1;
     for (uint32_t i = 0u; i < S5_KV_MAX_ENTRIES; ++i) {
         if (s_entries[i].used &&
             s_entries[i].mod_idx == mod_idx &&
@@ -210,7 +233,7 @@ static int32_t kv_find_entry_unlocked(uint8_t mod_idx, const char *key, uint32_t
 }
 
 static void kv_pool_remove_range_unlocked(uint32_t off, uint32_t len) {
-    if (!s_pool || len == 0u || off + len > g_kv_state.pool_used_bytes) return;
+    if (!s_pool || !s_entries || len == 0u || off + len > g_kv_state.pool_used_bytes) return;
     uint32_t tail = g_kv_state.pool_used_bytes - (off + len);
     for (uint32_t i = 0u; i < tail; ++i)
         s_pool[off + i] = s_pool[off + len + i];
@@ -241,6 +264,8 @@ static int kv_put_unlocked(int32_t mod_idx, const char *key, uint32_t key_len,
     if (!(mod->flags & S5_KV_MOD_FLAG_SYSTEM) && new_mod_bytes > S5_KV_MOD_QUOTA)
         return S5_KV_ERR_FULL;
     if (new_pool_bytes > S5_KV_POOL_BYTES)
+        return S5_KV_ERR_FULL;
+    if (!kv_ensure_entries_unlocked())
         return S5_KV_ERR_FULL;
     if (val_len > 0u && !kv_ensure_pool_unlocked())
         return S5_KV_ERR_FULL;
@@ -296,7 +321,7 @@ static int kv_put_unlocked(int32_t mod_idx, const char *key, uint32_t key_len,
 }
 
 static int kv_del_entry_unlocked(int32_t eidx, int mark_dirty) {
-    if (eidx < 0 || (uint32_t)eidx >= S5_KV_MAX_ENTRIES || !s_entries[eidx].used)
+    if (!s_entries || eidx < 0 || (uint32_t)eidx >= S5_KV_MAX_ENTRIES || !s_entries[eidx].used)
         return S5_KV_ERR_NOT_FOUND;
 
     S5KvEntry *ent = &s_entries[eidx];
@@ -321,10 +346,12 @@ static uint32_t kv_clear_mod_unlocked(int32_t mod_idx, int free_mod_slot, int ma
         return 0u;
 
     uint32_t removed = 0u;
-    for (uint32_t i = 0u; i < S5_KV_MAX_ENTRIES; ++i) {
-        if (s_entries[i].used && s_entries[i].mod_idx == (uint8_t)mod_idx) {
-            (void)kv_del_entry_unlocked((int32_t)i, mark_dirty);
-            removed++;
+    if (s_entries) {
+        for (uint32_t i = 0u; i < S5_KV_MAX_ENTRIES; ++i) {
+            if (s_entries[i].used && s_entries[i].mod_idx == (uint8_t)mod_idx) {
+                (void)kv_del_entry_unlocked((int32_t)i, mark_dirty);
+                removed++;
+            }
         }
     }
     if (free_mod_slot) {
@@ -462,7 +489,7 @@ static int kv_encode_wire_unlocked(uint8_t *wire, uint32_t wire_cap,
 
         uint32_t sec_start = off;
         uint16_t m_kv_cnt = 0u;
-        for (uint32_t e = 0u; e < S5_KV_MAX_ENTRIES; ++e) {
+        for (uint32_t e = 0u; s_entries && e < S5_KV_MAX_ENTRIES; ++e) {
             if (!s_entries[e].used || s_entries[e].mod_idx != (uint8_t)m) continue;
             uint32_t klen = s_entries[e].key_len;
             uint32_t vlen = s_entries[e].val_len;
