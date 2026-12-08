@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 #include "s5_devkit_abi.h"
+#include "s5_memmap.h"
+#include "s5_sync.h"
 #include "s5_fw_api.h"
 #include "s5_redlines.h"
 #include "s5_hook.h"
@@ -55,6 +57,9 @@ void s5_gfx_rect_rgba8(int32_t x, int32_t y, int32_t w, int32_t h,
                        uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 
 s5_key_t s5_decode_phys_key(const uint32_t *pkt);
+uint32_t s5_sys_tick_ms(void);
+void     s5_fmt_str(char *buf, uint32_t *pos, uint32_t cap, const char *s);
+void     s5_fmt_u32(char *buf, uint32_t *pos, uint32_t cap, uint32_t v);
 void     s5_log_str(const char *msg);
 uint32_t s5_log_read_linear(char *dst, uint32_t cap, uint32_t *out_seq);
 uint32_t s5_crc32_update(uint32_t crc, const uint8_t *buf, uint32_t len);

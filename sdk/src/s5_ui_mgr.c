@@ -23,6 +23,7 @@
 #include "s5_key_abi.h"
 #include "s5_plugin_abi.h"
 #include "s5_kv_abi.h"
+#include "s5_sched_abi.h"
 #include "s5_sdk.h"
 #include "common/s5_bits.h"
 
@@ -94,7 +95,7 @@ static S5UiItemSlot s_items[S5_UI_MAX_ITEMS];
 static S5UiHudSlot  s_huds[S5_UI_MAX_HUDS];
 static S5UiNavFrame s_nav[S5_UI_NAV_DEPTH];
 #ifndef S5_HOST_TEST
-static char         s_diag_buf[3072];
+#define S5_UI_DIAG_BUF_CAP  3072u
 static uint32_t     s_last_diag_flush_ms = 0u;
 #endif
 
@@ -116,6 +117,7 @@ static uint32_t s_last_hw_ms = 0u;
 static uint32_t s_last_hb_ms = 0u;
 static uint8_t  s_hw_ms_init = 0u;
 static uint8_t  s_hb_div     = 0u;
+static uint8_t  s_boot_hb_logged = 0u;
 #endif
 
 static char     s_toast_msg[S5_UI_TOAST_MAX];
@@ -1384,7 +1386,26 @@ int s5_ui_cfg_load_owner(int32_t owner_slot) {
         ui_item_kv_key(sp->item_id, key, sizeof(key));
         int32_t val = 0;
         if (s5_kv_get_i32(h, key, &val) == S5_KV_OK) {
+            uint32_t t0 = s5_sys_tick_ms();
             sp->set_val(sp->ctx, val);
+            uint32_t dt = s5_sys_tick_ms() - t0;
+            if (dt >= 5u) {
+                char cl[64];
+                uint32_t p = 0u;
+                s5_fmt_str(cl, &p, sizeof(cl), "[prof] cfg ");
+                uint32_t fc = sp->plugin_fourcc;
+                for (uint32_t b = 0u; b < 4u && p + 1u < sizeof(cl); ++b) {
+                    char c = (char)((fc >> (b * 8u)) & 0xFFu);
+                    cl[p++] = (c >= 0x20 && c <= 0x7E) ? c : '?';
+                }
+                cl[p] = '\0';
+                s5_fmt_str(cl, &p, sizeof(cl), ".");
+                s5_fmt_u32(cl, &p, sizeof(cl), sp->item_id);
+                s5_fmt_str(cl, &p, sizeof(cl), "=");
+                s5_fmt_u32(cl, &p, sizeof(cl), dt);
+                s5_fmt_str(cl, &p, sizeof(cl), "ms\n");
+                s5_log_str(cl);
+            }
             applied++;
         }
     }
@@ -1456,8 +1477,9 @@ void s5_ui_flush_diag_log(void) {
 #ifdef S5_HOST_TEST
     return;
 #else
-    char *b = s_diag_buf;
-    const uint32_t cap = (uint32_t)sizeof(s_diag_buf);
+    char *b = (char *)s5_heap_alloc_for_owner(S5_UI_DIAG_BUF_CAP, 64u, -1);
+    if (!b) return;
+    const uint32_t cap = S5_UI_DIAG_BUF_CAP;
     char nbuf[16];
     b[0] = '\0';
 
@@ -1621,6 +1643,7 @@ void s5_ui_flush_diag_log(void) {
     const char *lp = (env->magic == S5_DK_ENV_MAGIC && env->drive_idx != 0u) ? "B:\\S5_UI.LOG" : "A:\\S5_UI.LOG";
     if (s5_file_write_all(lp, b, len) == S5_OK)
         g_ui_state.diag_flush_cnt++;
+    s5_heap_free(b);
 #endif
 }
 
@@ -2122,9 +2145,26 @@ static void ui_hook_heartbeat(void) {
     if (hw != 0u) {
         if (!s_hw_ms_init || (hw - s_last_hb_ms) >= 50u) {
             s_last_hb_ms = hw;
-            s5_ui_ensure_cjk_font();
-            if (g_ui_state.visible || g_ui_state.dialog_open ||
-                s_toast_msg[0] || g_ui_state.dirty || s5_ui_has_active_huds()) {
+            int need_ui = (g_ui_state.visible || g_ui_state.dialog_open ||
+                           s_toast_msg[0] || g_ui_state.dirty || s5_ui_has_active_huds()) ? 1 : 0;
+            if (!s_boot_hb_logged) {
+                s_boot_hb_logged = 1u;
+                uint32_t t_cjk0 = s5_sys_tick_ms();
+                if (need_ui)
+                    s5_ui_ensure_cjk_font();
+                uint32_t ms_cjk = s5_sys_tick_ms() - t_cjk0;
+                char hbline[64];
+                uint32_t p = 0u;
+                s5_fmt_str(hbline, &p, sizeof(hbline), "[prof] hb1 at=");
+                s5_fmt_u32(hbline, &p, sizeof(hbline), hw);
+                s5_fmt_str(hbline, &p, sizeof(hbline), "ms cjk=");
+                s5_fmt_u32(hbline, &p, sizeof(hbline), ms_cjk);
+                s5_fmt_str(hbline, &p, sizeof(hbline), "ms\n");
+                s5_log_str(hbline);
+            } else if (need_ui) {
+                s5_ui_ensure_cjk_font();
+            }
+            if (need_ui) {
                 s5_ui_on_poll_tick(0u);
                 polled_net = 1;
             }
@@ -2137,6 +2177,7 @@ static void ui_hook_heartbeat(void) {
     }
     if (!polled_net)
         (void)s5_net_poll(); /* Strict 0-overhead early exit when disabled; ~100 Hz net/BT pump */
+    (void)s5_sched_tick(hw);
     if (s_next_ui_heartbeat)
         s_next_ui_heartbeat();
 }
@@ -2528,6 +2569,7 @@ void s5_ui_init(void) {
     s_last_hb_ms = 0u;
     s_hw_ms_init = 0u;
     s_hb_div     = 0u;
+    s_boot_hb_logged = 0u;
 #endif
     s_toast_msg[0] = '\0';
     s_toast_expire_ms = 0u;

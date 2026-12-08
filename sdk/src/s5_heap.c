@@ -10,12 +10,12 @@
 #include "s5_sdk.h"
 
 #define S5_DRAM_INIT_FLAG_VA    0x08AB0F98u /* 1 once uiTSK001 ran 0x067E2E5C */
-#define S5_DRAM_BANK0_LO        0x0FC00000u /* Managed DRAM start (Bank 0 Cached RWX) */
-#define S5_DRAM_BANK0_HI        0x40000000u /* Exclusive end of Bank 0 Cached RWX */
+#define S5_DRAM_BANK0_LO        S5_MM_DRAM_ALLOC_LO
+#define S5_DRAM_BANK0_HI        S5_MM_DRAM_ALLOC_HI
 #define S5_DRAM_TAG_BANK0       1u          /* Class 0: upward from Superblock 0 (Bank 0 Cached) */
 
-#define S5_PB3_FALLBACK_ADDR    0x07A60000u /* 0x07A60000..0x07EE6FFF = 4.53 MiB RW (clears 384K s5_net SHM @ 0x07A00000) */
-#define S5_PB3_FALLBACK_SIZE    0x00487000u /* 4,747,264 B */
+#define S5_PB3_FALLBACK_ADDR    S5_MM_PB3_HEAP_BASE /* SSOT: 0x07A60000..0x07EE6FFF = 4.53 MiB RW */
+#define S5_PB3_FALLBACK_SIZE    S5_MM_PB3_HEAP_SIZE
 
 #define S5_HEAP_PERSIST_ADDR    S5_APP_STATE_ADDR /* 0x07200000 (survives dram_sleep!) */
 #define S5_HEAP_PERSIST_MAGIC   0x50483553u       /* "S5HP" */
@@ -55,26 +55,14 @@ static S5HeapSpan        s_free_spans[S5_HEAP_MAX_FREE];
 static S5HeapAllocRec    s_allocs[S5_HEAP_MAX_ALLOCS];
 static S5HeapStats       s_stats;
 static int32_t           s_heap_loading_owner = -1;
-static volatile uint32_t s_heap_lock = 0u;
+static S5TaskMutex       s_heap_lock = S5_TASK_MUTEX_INIT;
 
 static void heap_lock_acquire(void) {
-#ifndef S5_HOST_TEST
-    while (__sync_lock_test_and_set(&s_heap_lock, 1u) != 0u) {
-        __asm__ volatile("yield" ::: "memory");
-    }
-    __asm__ volatile("dmb sy" ::: "memory");
-#else
-    (void)s_heap_lock;
-#endif
+    s5_mutex_lock(&s_heap_lock);
 }
 
 static void heap_lock_release(void) {
-#ifndef S5_HOST_TEST
-    __asm__ volatile("dmb sy" ::: "memory");
-    __sync_lock_release(&s_heap_lock);
-#else
-    (void)s_heap_lock;
-#endif
+    s5_mutex_unlock(&s_heap_lock);
 }
 
 static void heap_reset_tables_unlocked(uintptr_t pool_base, uint32_t pool_size) {
@@ -393,7 +381,7 @@ static void *heap_alloc_unlocked(uint32_t size, uint32_t align, int32_t owner_sl
 /* ========================= PUBLIC LIFECYCLE & PLUGIN API ========================= */
 
 void s5_heap_init(void) {
-    s_heap_lock = 0u;
+    s5_mutex_init(&s_heap_lock);
     s_heap_loading_owner = -1;
     uint8_t *p = (uint8_t *)&s_stats;
     for (uint32_t i = 0u; i < sizeof(s_stats); ++i) p[i] = 0u;

@@ -27,7 +27,7 @@
 
 #define S5_KV_NAME_MAX         32u          /* max 31 chars + NUL */
 #define S5_KV_KEY_MAX          32u          /* max 31 chars + NUL */
-#define S5_KV_MAX_MODS         17u          /* 16 plugins + 1 __core__ */
+#define S5_KV_MAX_MODS         25u          /* 24 plugins + 1 __core__ */
 #define S5_KV_MAX_ENTRIES      160u         /* total KV entries across all mods */
 #define S5_KV_POOL_BYTES       16384u       /* 16 KB static value arena */
 #define S5_KV_MOD_QUOTA        4096u        /* 4 KB per-mod value quota */
@@ -76,6 +76,7 @@ extern S5KvRuntimeState g_kv_state;
 
 /* Internal Core lifecycle API (linked into S5_DK.BIN) */
 void       s5_kv_init(uint8_t preferred_drive);
+void       s5_kv_shutdown(void);
 void       s5_kv_set_loading_owner(const char *raw_plugin_name);
 void       s5_kv_normalize_mod_name(const char *raw, char *out, uint32_t cap);
 S5KvHandle s5_kv_open_internal(const char *raw_or_norm_name, uint8_t is_system);

@@ -11,6 +11,7 @@
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
 #include "s5_devlink.h"
+#include "s5_sched_abi.h"
 #include "common/s5_ble_gatt.h"
 #include "common/s5_photo_cdu.h"
 #include "common/s5_lv_lut.h"
@@ -3595,6 +3596,104 @@ static void test_lab_gallery_video_and_thumb(void) {
     assert(lht_tcache_get(&h, gal.items[0].obj_id, &gal.items[0], tc_out, sizeof(tc_out)) == 0u);
 }
 
+typedef struct {
+    int   order[8];
+    int   n;
+    int   timer_hits;
+} SchedTestCtx;
+
+typedef struct {
+    SchedTestCtx *st;
+    int           id;
+} SchedJobArg;
+
+static void sched_test_job(void *ctx) {
+    SchedJobArg *arg = (SchedJobArg *)ctx;
+    if (arg->st->n < 8) arg->st->order[arg->st->n++] = arg->id;
+}
+
+static void sched_test_timer(void *ctx, uint32_t now_ms) {
+    (void)now_ms;
+    SchedTestCtx *st = (SchedTestCtx *)ctx;
+    st->timer_hits++;
+}
+
+static void test_sched_and_sync(void) {
+    /* 1. Verify S5TryLock / S5TaskMutex / S5IrqSpinlock basic semantics */
+    S5TryLock tl = S5_TRYLOCK_INIT;
+    assert(s5_trylock_acquire(&tl) == 1);
+    assert(s5_trylock_acquire(&tl) == 0);
+    s5_trylock_release(&tl);
+    assert(s5_trylock_acquire(&tl) == 1);
+    s5_trylock_release(&tl);
+
+    S5TaskMutex mtx = S5_TASK_MUTEX_INIT;
+    s5_mutex_lock(&mtx);
+    s5_mutex_unlock(&mtx);
+
+    S5IrqSpinlock irq = S5_IRQ_SPINLOCK_INIT;
+    uint32_t fl = s5_irq_lock_acquire(&irq);
+    s5_irq_lock_release(&irq, fl);
+
+    /* 2. Verify s5_sched periodic timers + priority/delay deferred jobs + owner release */
+    s5_sched_init();
+    SchedTestCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+
+    /* Advance baseline clock to 1000 ms */
+    assert(s5_sched_tick(1000u) == 0u);
+
+    s5_sched_set_loading_owner(3);
+    S5SchedHandle th = s5_sched_add_timer(50u, sched_test_timer, &ctx);
+    assert(th != S5_SCHED_INVALID_HANDLE);
+
+    SchedJobArg j_low  = { &ctx, 1 };
+    SchedJobArg j_high = { &ctx, 2 };
+    SchedJobArg j_dly  = { &ctx, 3 };
+    assert(s5_sched_post_deferred(0u,   S5_SCHED_PRIO_LOW,  sched_test_job, &j_low)  == S5_OK);
+    assert(s5_sched_post_deferred(0u,   S5_SCHED_PRIO_HIGH, sched_test_job, &j_high) == S5_OK);
+    assert(s5_sched_post_deferred(200u, S5_SCHED_PRIO_HIGH, sched_test_job, &j_dly)  == S5_OK);
+
+    /* At t=1000: arm timer (0 fires yet), run high then low immediate jobs, keep delayed job pending */
+    assert(s5_sched_tick(1000u) == 2u);
+    assert(ctx.n == 2 && ctx.order[0] == 2 && ctx.order[1] == 1);
+    assert(ctx.timer_hits == 0);
+
+    /* At t=1050: timer fires once; delayed job still waiting for t=1200 */
+    assert(s5_sched_tick(1050u) == 1u);
+    assert(ctx.timer_hits == 1 && ctx.n == 2);
+
+    /* Release owner 3: must cancel BOTH timer AND delayed job cleanly! */
+    assert(s5_sched_release_owner(3) == 2u);
+    assert(s5_sched_tick(1300u) == 0u);
+    assert(ctx.timer_hits == 1 && ctx.n == 2);
+
+    S5SchedStats st;
+    s5_sched_get_stats(&st);
+    assert(st.active_timers == 0u && st.pending_jobs == 0u && st.jobs_run == 2u && st.timers_fired == 1u);
+    s5_sched_set_loading_owner(-1);
+    s5_sched_shutdown();
+
+    /* 3. Verify ABI v3 Service Registry (Core protection, version gating, plugin owner auto-reclaim) */
+    s5_service_init();
+    static const int k_core_svc = 42;
+    static const int k_plg_svc  = 99;
+    assert(s5_service_register(S5_SVC_SYS, 1u, &k_core_svc) == S5_OK);
+    assert(s5_service_register(S5_SVC_SYS, 1u, &k_plg_svc)  == S5_ERR_BUSY); /* dup rejected */
+    assert(s5_service_query(S5_SVC_SYS, 1u) == &k_core_svc);
+    assert(s5_service_query(S5_SVC_SYS, 2u) == 0); /* min_version gate */
+    s5_service_set_loading_owner(2);
+    assert(s5_service_unregister(S5_SVC_SYS) == S5_ERR_INVAL); /* plugin cannot remove Core svc */
+    assert(s5_service_register(0x314D5544u, 2u, &k_plg_svc) == S5_OK);
+    assert(s5_service_query(0x314D5544u, 2u) == &k_plg_svc);
+    assert(s5_service_count() == 2u);
+    assert(s5_service_release_owner(2) == 1u);
+    assert(s5_service_query(0x314D5544u, 1u) == 0);
+    assert(s5_service_query(S5_SVC_SYS, 1u) == &k_core_svc);
+    s5_service_set_loading_owner(-1);
+    s5_service_shutdown();
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
@@ -3610,6 +3709,7 @@ int main(void) {
     test_ble_gatt_lumix_lab();
     test_lab_tls_resumption();
     test_lab_gallery_video_and_thumb();
-    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + s5_net/s5_bt/ZC + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK + s5_dir_list + s5_key + BLE GATT (Generic + LUMIX Lab) + LUMIX Lab TLS Resumption & Gallery/Video\n");
+    test_sched_and_sync();
+    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + s5_net/s5_bt/ZC + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK + s5_dir_list + s5_key + s5_sched/s5_sync + BLE GATT (Generic + LUMIX Lab) + LUMIX Lab TLS Resumption & Gallery/Video\n");
     return 0;
 }
