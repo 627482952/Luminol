@@ -23,7 +23,7 @@
 - **多层防变砖安全体系**：内置安全更新器，仅改动极少数非关键分区并保留全部官方校准保活与离线救砖链路。
 - **开源免费**，以 [MIT 协议](LICENSE) 发布。
 
-*全部 13 个内置插件的功能明细、参数说明与 `LIST.TXT` 预设模板见 [`docs/user/plugins.md`](docs/user/plugins.md)。*
+*全部内置插件的功能明细、参数说明与 `LIST.TXT` 预设模板见 [`docs/user/plugins.md`](docs/user/plugins.md)。*
 
 ## 下载与安装
 
@@ -71,18 +71,17 @@ python3 tools/build_devkit.py --mod-only --all-tests       # 构建 S5_DK.BIN + 
 python3 tools/build_devkit.py --official <S5___V29.bin>    # 基于官方 V2.90 构建安全底座固件
 ```
 
-构建前与提 PR 前，请先阅读 [`AGENTS.md`](AGENTS.md)（仓库架构、红线与局部规则）和 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+构建前与提 PR 前，请先阅读 [`AGENTS.md`](AGENTS.md)和 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 
 ## 文档
-
+全部专题文档见 [`docs/README.md`](docs/README.md)：
 - **相机用户**：[`新机安装与救砖`](docs/user/install-and-rescue.md) · [`内置插件手册`](docs/user/plugins.md) · [`闪光灯指南`](docs/user/flash-guide.md)
 - **插件与核心开发**：[`插件开发指南`](docs/guides/plugin-development.md) · [`ABI v3 规范`](docs/reference/abi-v3.md) · [`权威内存版图`](docs/reference/memory-map.md) · [`核心工程手册`](docs/guides/core-engineering.md)
 - **AI Agent 与贡献者**：[`AGENTS.md`](AGENTS.md)（含 [`core/`](core/AGENTS.md) · [`plugins/`](plugins/AGENTS.md) · [`tools/`](tools/AGENTS.md) · [`linux/`](linux/AGENTS.md) 局部规则）· [`CONTRIBUTING.md`](CONTRIBUTING.md)
-- **全部专题文档**：见 [`docs/README.md`](docs/README.md)。
 
 ## 反馈与支持
 
-问题反馈、机型兼容报告与功能建议请提交至 [GitHub Issues](https://github.com/LumiMod/Luminol/issues)，新版本与预编译产物请见 [GitHub Releases](https://github.com/LumiMod/Luminol/releases)。
+问题反馈、机型兼容报告与功能建议请提交至 [GitHub Issues](https://github.com/LumiMod/Luminol/issues)。
 
 ## 许可证
 
