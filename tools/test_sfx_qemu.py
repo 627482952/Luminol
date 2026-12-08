@@ -147,6 +147,9 @@ def main() -> None:
     ]
     wav_08_pr53 = make_wav_pcm16(32000, 1, s8_in)
 
+    # Downsampling five 96 kHz frames uses only the first four for interpolation.
+    wav_96k = make_wav_pcm16(96000, 1, [100, 200, 300, 400, 500])
+
     with tempfile.TemporaryDirectory(prefix="s5-sfx-qemu-") as td:
         td_path = Path(td)
         unpack_dir = td_path / "unpacked"
@@ -187,6 +190,10 @@ def main() -> None:
             "A:\\SFX\\06.WAV":    wav_06_large,
             "A:\\SFX\\07.WAV":    wav_07_toolong,
             "A:\\SFX\\08.WAV":    wav_08_pr53,
+            "A:\\SFX\\09.WAV":    wav_06_large[:-2],  # Truncated 48 kHz direct copy
+            "A:\\SFX\\10.WAV":    wav_20[:-4],        # Truncated 24 kHz stereo upsample
+            "A:\\SFX\\11.WAV":    wav_96k[:-2],       # Missing unused final input frame
+            "A:\\SFX\\12.WAV":    wav_96k,
         }
 
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_sfx") as qb:
@@ -312,6 +319,11 @@ def main() -> None:
             assert read_sound_entry(g, 5) == stock_entries[5], "Corrupt A:\\SFX\\05.WAV modified sound table!"
             # Slot 7: > 3.0 s WAV rejected cleanly — NEVER silently truncated!
             assert read_sound_entry(g, 7) == stock_entries[7], "Over-3s A:\\SFX\\07.WAV must be rejected, not truncated!"
+            truncated_loaded = [slot for slot in (9, 10, 11) if read_sound_entry(g, slot) != stock_entries[slot]]
+            assert not truncated_loaded, f"Truncated WAVs modified sound table slots: {truncated_loaded}"
+            e12 = read_sound_entry(g, 12)
+            assert HEAP_PB3_LO <= e12[1] < HEAP_PB3_HI, "Complete 96 kHz WAV was not loaded"
+            assert struct.unpack("<2h", g.rmem(e12[1], 4)) == (100, 300), "96 kHz downsample output changed"
             # Slot 8 (PR #53): 32 kHz -> 48 kHz, 70,400 input frames (>65,535) + +-32000 full-scale transient
             e8 = read_sound_entry(g, 8)
             out8_n = (len(s8_in) * 48000) // 32000  # 105,600 samples
@@ -329,7 +341,7 @@ def main() -> None:
             assert g.rmem(e8[1] + e8[5], SFX_TAIL_BYTES) == b"\x00" * SFX_TAIL_BYTES
             print(
                 f"[PASS] QEMU Test 3 (4 KiB Streaming WAV & 48 kHz Cave Pool): A:\\01.WAV 48k mono err={max_err1} (1x hw_size={e1[5]}), "
-                f"A:\\20.WAV 24k stereo->48k mono err={max_err20}, A:\\06.WAV 96 KiB 1.0s streamed OK, A:\\08.WAV 70.4k-frame+transient PR#53 exact, B:\\04.WAV OK, corrupt 05 & >3s 07 rejected!"
+                f"A:\\20.WAV 24k stereo->48k mono err={max_err20}, A:\\06.WAV 96 KiB 1.0s streamed OK, A:\\08.WAV 70.4k-frame+transient PR#53 exact, B:\\04.WAV OK, corrupt 05, >3s 07 & truncated 09–11 rejected!"
             )
 
             # ------------------------------------------------------------------
