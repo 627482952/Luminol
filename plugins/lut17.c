@@ -4414,7 +4414,8 @@ static void rescan_sd_luts_live_locked(int show_toast, int force_reload) {
         lut17_restore_active_lut_kv();
         if (s_enabled)
             apply_current_mode();
-        if (!s_unloading && s_api && s_api->ui_invalidate)
+        if (!s_unloading && s_api && s_api->ui_invalidate &&
+            ((s_api->ui_is_open && s_api->ui_is_open()) || s_picker_open))
             s_api->ui_invalidate();
         return;
     }
@@ -5400,7 +5401,7 @@ static void format_status(void *ctx, char *buf, uint32_t max_len) {
 }
 
 /* ============================================================================
- * Plugin Entry Point (Mandatory .text.s5_plugin_init)
+ * Plugin Entry Point (ABI v3 S5PluginDesc)
  * ============================================================================ */
 
 static int lut17_on_register(const S5PluginCtx *ctx) {
@@ -5638,7 +5639,8 @@ static void lut17_boot_hydrate_cb(void *ctx) {
         apply_current_mode();
         lut17_sync_photo_state();
         sync_liveview_isp();
-        if (!s_unloading && s_api && s_api->ui_invalidate)
+        if (!s_unloading && s_api && s_api->ui_invalidate &&
+            ((s_api->ui_is_open && s_api->ui_is_open()) || s_picker_open))
             s_api->ui_invalidate();
     }
     lut17_reconfig_leave();
@@ -5664,7 +5666,7 @@ static const S5PluginDesc g_lut17_desc = {
     .magic           = S5_PLUGIN_DESC_MAGIC,
     .abi_major       = S5_PLUGIN_ABI_MAJOR,
     .name            = "lut17",
-    .flags           = S5_PLG_FLAG_NONE,
+    .flags           = S5_PLG_FLAG_ALLOW_NEON,
     .on_register     = lut17_on_register,
     .on_config_ready = lut17_on_config_ready,
     .on_deinit       = lut17_deinit_v3,

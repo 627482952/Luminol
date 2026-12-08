@@ -3700,13 +3700,18 @@ static void register_ui(void) {
  * Hot-Unload & Warm-Reboot Cleanup (spktr_on_deinit)
  * ============================================================================ */
 
-static void spktr_on_deinit(void) {
-    s_cfg.enabled     = 0;
-    s_cfg.lv_sync     = 0;
-    s_ready           = 0u;
-    s_beef_ready      = 0u;
-    s_core_ok         = 0u;
-    s_opt_cache_valid = 0u;
+static volatile uint8_t s_unloading            = 0u;
+static uint8_t          s_boot_hydrate_pending = 0u;
+
+static void spktr_on_deinit(s5_deinit_reason_t reason) {
+    s_unloading            = 1u;
+    s_boot_hydrate_pending = 0u;
+    s_cfg.enabled          = 0;
+    s_cfg.lv_sync          = 0;
+    s_ready                = 0u;
+    s_beef_ready           = 0u;
+    s_core_ok              = 0u;
+    s_opt_cache_valid      = 0u;
     s5_dmb_sy();
 
     /* 0. Explicitly remove all lazily-installed EXIF / 10-bit HSP hooks before draining */
@@ -3725,10 +3730,12 @@ static void spktr_on_deinit(void) {
         s_photo_h = S5_PHOTO_INVALID_HANDLE;
     }
 
-    /* 2. Drain any in-flight 10-bit HSP encode pass */
-    for (uint32_t wait_ms = 0u; s_hsp_busy != 0u && wait_ms < 500u; wait_ms += 2u) {
-        if (s_api && s_api->yield_ms)
-            s_api->yield_ms(2u);
+    /* 2. Drain any in-flight 10-bit HSP encode pass (skip RTOS sleep during power-off dram_sleep!) */
+    if (reason == S5_DEINIT_UNLOAD) {
+        for (uint32_t wait_ms = 0u; s_hsp_busy != 0u && wait_ms < 500u; wait_ms += 2u) {
+            if (s_api && s_api->yield_ms)
+                s_api->yield_ms(2u);
+        }
     }
 
     /* 3. Shut down SMP worker pool cleanly before plugin arena memory is reclaimed */
@@ -3753,10 +3760,22 @@ static void spktr_on_deinit(void) {
 }
 
 /* ============================================================================
- * Plugin Entry Point (s5_plugin_init)
+ * Plugin Entry Point (ABI v3 S5PluginDesc)
  * ============================================================================ */
 
 static S5CoreApi s_api_store;
+
+static void spktr_boot_hydrate_cb(void *ctx) {
+    (void)ctx;
+    if (s_unloading || !s_boot_hydrate_pending || !s_cfg.enabled)
+        return;
+    s_boot_hydrate_pending = 0u;
+    (void)rebuild_spectral_luts();
+    (void)rcp_load_library_sd(1);
+    if (!s_unloading && s_api && s_api->ui_invalidate &&
+        s_api->ui_is_open && s_api->ui_is_open())
+        s_api->ui_invalidate();
+}
 
 static int spktr_on_register(const S5PluginCtx *ctx) {
     if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
@@ -3768,7 +3787,9 @@ static int spktr_on_register(const S5PluginCtx *ctx) {
         !api->file_open || !api->file_read || !api->file_write || !api->file_close)
         return -1;
 
-    s_api = api;
+    s_api                  = api;
+    s_unloading            = 0u;
+    s_boot_hydrate_pending = 0u;
     s5_lv_lut_init(&s_lv, api, s_beef9);
     s5_smp_pool_init(&s_smp, s_w_stk, (uint32_t)sizeof(s_w_stk[0]), S5_SMP_BG_WORKER_PRI);
     s_render_lock.next = 0u;
@@ -3807,11 +3828,10 @@ static int spktr_on_register(const S5PluginCtx *ctx) {
     maybe_ensure_exif_hook();
     maybe_ensure_hsp_hook();
 
-    /* When disabled in KV, skip 4.28 MiB alloc, 3 SD reads, 3-core 33^3 bake & RECIPES.JSN at boot! */
-    if (s_cfg.enabled) {
-        (void)rebuild_spectral_luts();
-        (void)rcp_load_library_sd(1);
-    }
+    /* Defer enabled-state 4.28 MiB alloc, 3 SD reads, 33^3 spectral bake & RECIPES.JSN
+     * off the boot critical path onto on_config_ready() -> s5_sched (PRIO_LOW)! */
+    if (s_cfg.enabled)
+        s_boot_hydrate_pending = 1u;
     register_ui();
 
     /* Register Live View V-Log reminder HUD (auto-hides in Playback, Menu, or when V-Log is ON) */
@@ -3834,18 +3854,29 @@ static int spktr_on_register(const S5PluginCtx *ctx) {
     return 0;
 }
 
+static void spktr_on_config_ready(const S5PluginCtx *ctx) {
+    (void)ctx;
+    if (s_unloading || !s_boot_hydrate_pending || !s_cfg.enabled)
+        return;
+    if (s_api && s_api->sched_post_deferred &&
+        s_api->sched_post_deferred(0u, S5_SCHED_PRIO_LOW, spktr_boot_hydrate_cb, 0) == 0) {
+        return;
+    }
+    spktr_boot_hydrate_cb(0);
+}
+
 static void spktr_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
-    (void)ctx; (void)reason;
-    spktr_on_deinit();
+    (void)ctx;
+    spktr_on_deinit(reason);
 }
 
 static const S5PluginDesc g_spktr_desc = {
     .magic           = S5_PLUGIN_DESC_MAGIC,
     .abi_major       = S5_PLUGIN_ABI_MAJOR,
     .name            = "spktr",
-    .flags           = S5_PLG_FLAG_NONE,
+    .flags           = S5_PLG_FLAG_ALLOW_NEON,
     .on_register     = spktr_on_register,
-    .on_config_ready = 0,
+    .on_config_ready = spktr_on_config_ready,
     .on_deinit       = spktr_deinit_v3,
 };
 

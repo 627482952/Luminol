@@ -575,7 +575,7 @@ static int vp_persist_is_valid(const VpPersistTables *tbl) {
 }
 
 /* Prefill ALL 12 immutable profile & rc12 slots ONCE into Core-owned persistent RAM (0x07201000)
- * during s5_plugin_init() (before hooks install).
+ * during on_register() (before hooks install).
  *   - Eliminates lazy runtime population & lock-timeout tear across consecutive rcp_prof() calls
  *     in stock 0x06547C48 / 0x06547F5C (which uses call #2 w[18] as divisor).
  *   - Survives s5_plugin_unload() arena zeroing (s5_plugin_mgr.c:562) & hot-reload with ZERO bytes

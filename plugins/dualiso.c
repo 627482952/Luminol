@@ -58,10 +58,11 @@
 #define RGBA_CYAN              0x33E6F2FFu
 #define RGBA_RED               0xE83A3AFFu
 
-/* ========================= Compact Plugin State (< 64 B .bss) ========================= */
-static const S5CoreApi *s_api            = 0;
-static S5UiHandle       s_hud_handle     = S5_UI_INVALID_HANDLE;
-static uint8_t          s_deinited       = 0u;
+/* ========================= Compact Plugin State (< 32 B .bss, Zero-Shim ABI v3) ========================= */
+static const S5SysSvc *s_sys             = 0;
+static const S5UiSvc  *s_ui              = 0;
+static S5UiHandle      s_hud_handle      = S5_UI_INVALID_HANDLE;
+static uint8_t         s_deinited        = 0u;
 
 /* Persistent UI settings */
 static int32_t          s_diso_mode      = DISO_MODE_AUTO;
@@ -122,8 +123,8 @@ static void diso_apply_mode(int32_t req_mode) {
         /* Never touch 0x063029D0 if AUTO was never locked away from stock! */
         if (s_diso_locked) {
             (void)diso_cas_nibbles(p_word, s_orig_nibbles);
-            if (s_api && s_api->dcache_clean)
-                s_api->dcache_clean(DISO_ADDR_MODE_WORD, 4u);
+            if (s_sys && s_sys->dcache_clean)
+                s_sys->dcache_clean(DISO_ADDR_MODE_WORD, 4u);
             s_diso_locked = 0u;
         }
         s_diso_mode = DISO_MODE_AUTO;
@@ -136,8 +137,8 @@ static void diso_apply_mode(int32_t req_mode) {
         s_orig_nibbles = prev & DISO_NIBBLE_MASK;
         s_diso_locked  = 1u;
     }
-    if (s_api && s_api->dcache_clean)
-        s_api->dcache_clean(DISO_ADDR_MODE_WORD, 4u);
+    if (s_sys && s_sys->dcache_clean)
+        s_sys->dcache_clean(DISO_ADDR_MODE_WORD, 4u);
     s_diso_mode = (int32_t)mode;
 }
 
@@ -148,8 +149,8 @@ static void diso_restore_stock(void) {
         return;
     volatile uint32_t *p_word = (volatile uint32_t *)(uintptr_t)DISO_ADDR_MODE_WORD;
     (void)diso_cas_nibbles(p_word, s_orig_nibbles);
-    if (s_api && s_api->dcache_clean)
-        s_api->dcache_clean(DISO_ADDR_MODE_WORD, 4u);
+    if (s_sys && s_sys->dcache_clean)
+        s_sys->dcache_clean(DISO_ADDR_MODE_WORD, 4u);
     s_diso_mode   = DISO_MODE_AUTO;
     s_diso_locked = 0u;
 }
@@ -157,7 +158,7 @@ static void diso_restore_stock(void) {
 /* ========================= Live View Corner Badge HUD ========================= */
 
 static int diso_is_clean_live_view(void) {
-    if (s_api && s_api->ui_is_open && s_api->ui_is_open()) return 0;
+    if (s_ui && s_ui->is_open && s_ui->is_open()) return 0;
     if (diso_rd8(VA_VA_MODE_U8) == 2u) return 0;
     if (s5_mmio_rd16(VA_OSD_SCREEN_ID) != 0x1001u) return 0;
     if (diso_rd8(VA_OSD_STATE_BASE + 0u) != 0u ||
@@ -176,7 +177,7 @@ static int diso_is_video_or_rec(void) {
 
 static void diso_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
     (void)ctx;
-    if (s_deinited || !s_api || !s_api->gfx_fill_rrect || !s_api->gfx_draw_text)
+    if (s_deinited || !s_ui || !s_ui->gfx_fill_rrect || !s_ui->gfx_draw_text)
         return;
     if (!diso_is_clean_live_view())
         return;
@@ -219,7 +220,7 @@ static void diso_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
     int32_t vid_y0 = (vp_h - vid_h) / 2;
     int32_t cur_y  = vid_y0 + 8;
 
-    int32_t tw = s_api->gfx_measure_text ? s_api->gfx_measure_text(1u, txt) : 0;
+    int32_t tw = s_ui->gfx_measure_text ? s_ui->gfx_measure_text(1u, txt) : 0;
     if (tw <= 0) tw = (int32_t)diso_strlen(txt) * 12;
     int32_t bw = tw + 24;
     int32_t bh = 30;
@@ -243,19 +244,19 @@ static void diso_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
         }
     }
 
-    s_api->gfx_fill_rrect(bx, cur_y, bw, bh, 4, RGBA_PILL_BG);
-    s_api->gfx_fill_rrect(bx, cur_y, 4, bh, 2, acc);
-    s_api->gfx_fill_rrect(bx - 1, cur_y - 1, bw + 2, 1, 0, RGBA_PILL_BD);
-    s_api->gfx_fill_rrect(bx - 1, cur_y + bh, bw + 2, 1, 0, RGBA_PILL_BD);
-    s_api->gfx_draw_text(bx + 12, cur_y + 6, 1u, cid, txt);
+    s_ui->gfx_fill_rrect(bx, cur_y, bw, bh, 4, RGBA_PILL_BG);
+    s_ui->gfx_fill_rrect(bx, cur_y, 4, bh, 2, acc);
+    s_ui->gfx_fill_rrect(bx - 1, cur_y - 1, bw + 2, 1, 0, RGBA_PILL_BD);
+    s_ui->gfx_fill_rrect(bx - 1, cur_y + bh, bw + 2, 1, 0, RGBA_PILL_BD);
+    s_ui->gfx_draw_text(bx + 12, cur_y + 6, 1u, cid, txt);
 }
 
 /* ========================= Lifecycle & Luminol UI Callbacks ========================= */
 
 static void diso_sync_hud(void) {
-    if (!s_api || s_hud_handle < 0) return;
+    if (!s_ui || s_hud_handle < 0) return;
     int vis = (!s_deinited && (s_hud_badge || s_diso_mode != DISO_MODE_AUTO)) ? 1 : 0;
-    (void)s_api->ui_set_hud_visible(s_hud_handle, vis);
+    (void)s_ui->set_hud_visible(s_hud_handle, vis);
 }
 
 static void diso_on_deinit(void) {
@@ -274,15 +275,15 @@ static void diso_set_mode(void *ctx, int32_t v) {
     if (v >= (int32_t)DISO_MODE_COUNT) v = (int32_t)(DISO_MODE_COUNT - 1u);
     diso_apply_mode(v);
     diso_sync_hud();
-    if (s_api && s_api->ui_is_open && s_api->ui_is_open())
-        s_api->ui_invalidate();
+    if (s_ui && s_ui->is_open && s_ui->is_open())
+        s_ui->invalidate();
 }
 
 static void diso_set_badge(void *ctx, int32_t v) {
     *(int32_t *)ctx = v ? 1 : 0;
     diso_sync_hud();
-    if (s_api && s_api->ui_is_open && s_api->ui_is_open())
-        s_api->ui_invalidate();
+    if (s_ui && s_ui->is_open && s_ui->is_open())
+        s_ui->invalidate();
 }
 
 static void diso_fmt_live_telemetry(void *ctx, char *buf, uint32_t cap) {
@@ -306,15 +307,15 @@ static void diso_fmt_live_telemetry(void *ctx, char *buf, uint32_t cap) {
     s5_str_append_u32(buf, &pos, cap, lv_ag);
 }
 
-/* ========================= Plugin Entrypoint ========================= */
-
-static S5CoreApi s_api_store;
+/* ========================= Plugin Entrypoint (Native ABI v3) ========================= */
 
 static int diso_on_register(const S5PluginCtx *ctx) {
-    if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
+    if (!ctx || ctx->abi_major != S5_PLUGIN_ABI_MAJOR || !ctx->query_service)
         return -1;
-    const S5CoreApi *api = &s_api_store;
-    s_api            = api;
+    s_sys = (const S5SysSvc *)ctx->query_service(S5_SVC_SYS, 1u);
+    s_ui  = (const S5UiSvc  *)ctx->query_service(S5_SVC_UI,  1u);
+    if (!s_sys || !s_ui)
+        return -1;
     s_deinited       = 0u;
     s_diso_mode      = DISO_MODE_AUTO;
     s_hud_badge      = 1;
@@ -330,10 +331,10 @@ static int diso_on_register(const S5PluginCtx *ctx) {
         .on_render     = diso_hud_render,
         .on_key        = 0,
     };
-    s_hud_handle = api->ui_register_hud(&hud_spec);
+    s_hud_handle = s_ui->register_hud(&hud_spec);
     diso_sync_hud();
 
-    S5UiHandle l1 = api->ui_add_l1_tab("双原生ISO", FOURCC_DISO);
+    S5UiHandle l1 = s_ui->add_l1_tab("双原生ISO", FOURCC_DISO);
     if (l1 < 0) return -10;
 
     static const S5UiItemSpec items[3] = {
@@ -359,12 +360,12 @@ static int diso_on_register(const S5PluginCtx *ctx) {
         },
     };
     for (uint32_t i = 0u; i < 3u; ++i) {
-        if (api->ui_register_item(l1, &items[i]) < 0)
+        if (s_ui->register_item(l1, &items[i]) < 0)
             return -11;
     }
 
-    api->trace_push('D');
-    api->log_str("[dualiso] Pure Manual Dual Native ISO plugin ready (Zero-NEON/Zero-FPU)\n");
+    s_sys->trace_push('D');
+    s_sys->log_str("[dualiso] Pure Manual Dual Native ISO plugin ready (Zero-NEON/Zero-FPU)\n");
     return 0;
 }
 

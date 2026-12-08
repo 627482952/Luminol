@@ -37,7 +37,6 @@
 
 #define FOURCC_LEYE               0x4559454Cu /* "LEYE" */
 #define VA_POWER_OFF_DRAM_SLEEP   0x0644F9BEu
-#define VA_UITSK_HEARTBEAT_BL     0x06475E62u
 #define VA_RTOS_SYSTIM_MS         0x08AB6394u
 
 /* Verified MC801 V2.90 03_program.bin & EEPROM RAM addresses */
@@ -320,7 +319,7 @@ static void eye_fmt_status(void *ctx, char *buf, uint32_t cap) {
     if (!buf || cap < 8u) return;
     buf[0] = '\0';
 
-    /* Self-heal lazily if 09_postboot5 finished DMA loading after s5_plugin_init */
+    /* Self-heal lazily if 09_postboot5 finished DMA loading after on_register */
     if (!s_pb5_hooked || (s_spoof_s5d && s_spoof_applied != 5u))
         eye_ensure_pb5_ready();
 

@@ -1958,10 +1958,6 @@ static void flash_restore_all(int is_hot_unload) {
     }
 }
 
-static void flash_on_deinit(void) {
-    flash_restore_all(1);
-}
-
 static void flash_hook_power_off(void) {
     pwr_off_fn_t next_fn = s_next_pwr_off;
     flash_restore_all(0);
@@ -2855,8 +2851,8 @@ static int flash_on_register(const S5PluginCtx *ctx) {
 }
 
 static void flash_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
-    (void)ctx; (void)reason;
-    flash_on_deinit();
+    (void)ctx;
+    flash_restore_all(reason == S5_DEINIT_UNLOAD ? 1 : 0);
 }
 
 static const S5PluginDesc g_flash_desc = {

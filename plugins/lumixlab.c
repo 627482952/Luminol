@@ -53,7 +53,6 @@ void *memset(void *dst, int c, size_t n) {
 #include "lumixlab_inc/s5_lab_http.h"
 
 #define FOURCC_LLAB                 0x42414C4Cu /* "LLAB" */
-#define VA_UI_HEARTBEAT_CALL        0x06475E62u /* uiTSK periodic BL 0x06832C1C (~100 Hz) */
 #define VA_RTOS_SYSTIM_MS           0x08AB6394u /* 1,000 Hz 1 ms monotonic SYSTIM counter */
 #define VA_FW_PHYS_KEY_GATE         0x066BFD22u /* int  s5_fw_phys_key_gate(void): 0=normal, 1=power-off/busy */
 #define VA_FW_ECO_TIMER_RESET       0x06844DD4u /* void s5_fw_eco_timer_reset(void): stateless Economy timer reset */
