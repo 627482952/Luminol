@@ -159,8 +159,8 @@ python tools\deploy_sd.py audit --target G:\
 ## 六、开发者指南：二次开发、修改与编译
 
 ### 1. 源码位置与架构红线
-- 插件源码：[`plugins/flash.c`](../plugins/flash.c)
-- L2 QEMU 回归用例：[`tools/test_flash_qemu.py`](../tools/test_flash_qemu.py)
+- 插件源码：[`plugins/flash.c`](../../plugins/flash.c)
+- L2 QEMU 回归用例：[`tools/test_flash_qemu.py`](../../tools/test_flash_qemu.py)
 - 编译产物：`out/mods/flash.s5p`
 - **关键架构约束（修改源码时严禁违反）**：
   1. **Zero-FPU / Zero-ARM-BLX**：禁止使用 `float`/`double` 及浮点指令，所有计算必须使用定点数/整数。
@@ -172,7 +172,7 @@ python tools\deploy_sd.py audit --target G:\
   7. **双保险全量还原（热卸载 + 关机）**：任何新增的直接字节补丁与延迟安装 Hook 都必须在幂等函数 `flash_restore_all()` 中还原/摘除，由 `api->register_deinit(flash_on_deinit)`（DevLink 热卸载）与 `0x0644F9BE`（`dram_sleep` 关机）共同保障。
 
 ### 2. 本地编译与测试
-工具链安装与完整编译环境说明见 [`docs/PLUGIN_LIFECYCLE_GUIDE.md`](PLUGIN_LIFECYCLE_GUIDE.md)。在仓库根目录运行：
+工具链安装与完整编译环境说明见 [`docs/guides/plugin-development.md`](../guides/plugin-development.md)。在仓库根目录运行：
 
 ```bash
 # 编译 Core 与全部 .s5p 插件（自动运行 Gate 1~3 静态安全审计与宿主机单测）

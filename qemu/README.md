@@ -12,7 +12,7 @@ This repository uses a **two-tier QEMU verification strategy** — the two tiers
 | **L3 Full-Chain HW (`qemu/pvc03v.c` + `test_pvc03v_fullchain.py` + `test_deploy_e2e.py`)** | `-M pvc03v -smp 4` (QEMU 8.2.2 + `pvc03v.c`) | ~30 s cached | Full `loader1→loader2→loader3→program` cold boot of `out/S5___V29_DEVKIT_BASE.bin`, real RTOS scheduler & 287 tasks, 6 live DRAM anchors, DMP GPU rendering of native menus, ADC/GPIO button pipeline, live SVC EEPROM backup & RAM-unlock E2E, and **zero NAND `PROGRAM`/`ERASE` audit** |
 
 > [!NOTE]
-> See [docs/TESTING_AND_QEMU_GUIDE.md](../docs/TESTING_AND_QEMU_GUIDE.md) for the complete L0–L3 testing workflow, command cheat-sheet, and failure forensics guide. The `qemu/build/qemu-system-arm` binary produced by `./qemu/build_qemu.sh` supports **both** `-M none` (L2) and `-M pvc03v` (L3) and is auto-detected by `tools/qemu_common.py`. If you use a stock upstream QEMU binary without `pvc03v`, `tools/test_pvc03v_fullchain.py` automatically reports `[SKIP]` unless `--require-pvc03v` is passed.
+> See [docs/guides/testing-and-qemu.md](../docs/guides/testing-and-qemu.md) for the complete L0–L3 testing workflow, command cheat-sheet, and failure forensics guide. The `qemu/build/qemu-system-arm` binary produced by `./qemu/build_qemu.sh` supports **both** `-M none` (L2) and `-M pvc03v` (L3) and is auto-detected by `tools/qemu_common.py`. If you use a stock upstream QEMU binary without `pvc03v`, `tools/test_pvc03v_fullchain.py` automatically reports `[SKIP]` unless `--require-pvc03v` is passed.
 
 ## Directory Layout
 

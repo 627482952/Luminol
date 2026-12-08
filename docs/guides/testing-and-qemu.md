@@ -1,7 +1,7 @@
 # 测试工作流与双层 QEMU 仿真指南（L0 ～ L3）
 
 > **定位（唯一权威来源）**：`Luminol` 全链路自动化验证（L0 `doctor` / `check_docs`、L1 Host 单测、L2 快速 HLE 16 套件、L3 `pvc03v` 全启动链与 `deploy`）及失败自动取证手册。  
-> **文档路由**：总览见 [`README.md`](../README.md)，AI Agent 速查见 [`AGENTS.md`](../AGENTS.md)，`pvc03v` 硬件模型构建与 VNC 交互见 [`qemu/README.md`](../qemu/README.md)。
+> **文档路由**：总览见 [`README.md`](../../README.md)，AI Agent 速查见 [`AGENTS.md`](../../AGENTS.md)，`pvc03v` 硬件模型构建与 VNC 交互见 [`qemu/README.md`](../../qemu/README.md)。
 
 ---
 
@@ -58,7 +58,7 @@ flowchart TB
 
 ## 四、统一基础设施架构与加速机制
 
-所有工具共享 [tools/qemu_common.py](../tools/qemu_common.py) 单一真相源，消除路径与 QMP 协议重复实现：
+所有工具共享 [tools/qemu_common.py](../../tools/qemu_common.py) 单一真相源，消除路径与 QMP 协议重复实现：
 
 1. **统一 QEMU 自动发现优先级**：
    `--qemu <path>` → 环境变量 `S5_QEMU` / `QEMU_ARM` → 仓库本地 `qemu/build/qemu-system-arm` → 系统 `PATH` → 常见默认目录。
@@ -91,7 +91,7 @@ flowchart TB
 
 ## 六、GitHub Actions CI 自动化门禁
 
-仓库在 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)、[`.github/workflows/qemu-pvc03v.yml`](../.github/workflows/qemu-pvc03v.yml) 与 [`.github/workflows/release.yml`](../.github/workflows/release.yml) 中配置了面向 PR、`main` 分支与版本发布的持续集成流水线（不依赖专有官方固件即可完整运行核心静态与单测门禁）：
+仓库在 [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)、[`.github/workflows/qemu-pvc03v.yml`](../../.github/workflows/qemu-pvc03v.yml) 与 [`.github/workflows/release.yml`](../../.github/workflows/release.yml) 中配置了面向 PR、`main` 分支与版本发布的持续集成流水线（不依赖专有官方固件即可完整运行核心静态与单测门禁）：
 
 1. **`L0 Docs, Hygiene & Syntax`（`lint-and-hygiene`）**：
    - 执行 `python3 tools/check_docs.py`（断链、孤立文档与事实防漂移）；

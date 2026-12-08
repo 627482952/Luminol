@@ -1,8 +1,8 @@
 # Luminol Architecture V3.5 / V4 重审与重构蓝图 (RFC)
 
+> **文档类型**：历史架构设计 RFC 与演进基准归档（**Status: Implemented**，现行权威规范请以 [`docs/reference/abi-v3.md`](../reference/abi-v3.md)、[`docs/reference/memory-map.md`](../reference/memory-map.md) 与源码为准）  
 > **分支**：`arch/v3-runtime-fastboot`（基线 `main @ 25cbc6b`）  
-> **状态**：Draft v1 — 架构评审与实测基准同步推进  
-> **定位**：确立 Luminol 下一代底层运行时（Memory Map SSOT、Plugin ABI v3、统一调度器 `s5_sched`、统一并发原语 `s5_sync`、异步跨核网络与冷/热启动性能优化）的工程规范与分阶段演进路线。
+> **定位**：记录 Luminol v3 运行时（Memory Map SSOT、Plugin ABI v3、统一调度器 `s5_sched`、统一并发原语 `s5_sync`、动态 UI/KV 表与启动加速）的设计动机、架构裁定与 M0–M5 实机基准数据。
 
 ---
 
@@ -229,6 +229,7 @@ typedef struct {
 | **M3 ABI v3 (`bt=10`)** | `v3 / v3` | 19 ms | 116 ms | 74 ms | 0 ms | 23 ms | **251 ms** | **0 ms** | 5.0× (-80.0%) |
 | **M3.5 终版 (`bt=4`)** | **`v3 / v3`** | **20 ms** | **111 ms** | **1 ms** | **0 ms** | **0 ms** | **`145 ms`** | **`0 ms`** | **8.7× (-88.5%)** |
 | **v3 动态表 + 加固 (`bt=7`)** | **`v3 / v3`** | **15 ms** | **124 ms** | **1 ms** | **1 ms** | **0 ms** | **`141 ms`** | **`0 ms`** | **8.9× (-88.8%)** |
+| **v3 终版合入前 (`bt=9`)** | **`v3 / v3`** | **10 ms** | **94 ms** | **1 ms** | **1 ms** | **0 ms** | **`106 ms`** | **`0 ms`** | **11.9× (-91.6%)** |
 
 > 关键结论：在 `145 ms` 终版数据中，`kv (20 ms) + LIST.TXT (12 ms) + 7 个 .s5p 顺序读 (111 ms) = 143 ms`，**98.6% 已触及物理 SD 卡 FAT32 总线读盘下限**；所有软件初始化（子系统 + 7 插件 `on_register` + KV 回放 + Hook 安装 + 日志调度）合计仅 **`2 ms`**，关机卸载 `< 1 ms`。
 
