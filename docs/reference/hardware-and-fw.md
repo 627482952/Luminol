@@ -1,7 +1,7 @@
 # Panasonic Lumix DC-S5 (MC801 / V2.90) 硬件特性与原生固件实现全景参考
 
 > **定位（唯一权威来源）**：DC-S5 (`MC801`，与 `DC-S5D` 48 分区固件逐字节 0 差异) 硬件 SoC、MMU 页表、外设 MMIO、UPD-v2 48 分区、启动链与原生子系统/符号地址参考。基准固件：`S5___V29.bin`（SHA-256 `b2ec4aeec209693b874df8dfdf11fc85b38fa4675b44ec554b7a167f430827e1`）。  
-> **文档路由**：总览见 [`README.md`](../README.md)，AI Agent 速查见 [`AGENTS.md`](../AGENTS.md)，DevKit 工程铁律见 [`DEVKIT_ENGINEERING_GUIDE.md`](DEVKIT_ENGINEERING_GUIDE.md)。  
+> **文档路由**：总览见 [`README.md`](../../README.md)，AI Agent 速查见 [`AGENTS.md`](../../AGENTS.md)，DevKit 工程铁律见 [`core-engineering.md`](../guides/core-engineering.md)。  
 > **证据标注**：`[实机]` / `[反汇编]` / `[QEMU]`；尚未被实机或硬件手册独立证实的边界均显式注明。
 
 ---
@@ -214,7 +214,7 @@ flowchart TB
 
 ## 七、已核验原生固件符号与关键地址速查表
 
-> 所有 Thumb-2 函数调用地址为 `偶数地址 | 1`；表 A 为已入单一真源 [s5_v29.json](../registry/s5_v29.json) 的核心符号，表 B 为各历史会话反汇编/实机实证的扩展子系统地址。
+> 所有 Thumb-2 函数调用地址为 `偶数地址 | 1`；表 A 为已入单一真源 [s5_v29.json](../../registry/s5_v29.json) 的核心符号，表 B 为各历史会话反汇编/实机实证的扩展子系统地址。
 
 ### 表 A：SSOT 真源核心符号（`registry/s5_v29.json`）
 

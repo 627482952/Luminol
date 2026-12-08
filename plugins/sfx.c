@@ -563,6 +563,7 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
 
     int16_t *dst = (int16_t *)(void *)dst_raw;
     uint32_t actual_out = 0u;
+    uint32_t read_frames = 0u;
 
     if (wi.sample_rate == SFX_TARGET_RATE) {
         for (uint32_t i = 0u; i < out_samples; ++i) {
@@ -570,12 +571,12 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
             if (!wr_read_mono_frame(&wr, wi.channels, &smp)) break;
             dst[actual_out++] = smp;
         }
+        read_frames = actual_out;
     } else {
         uint32_t step_fp = mul_div_u32(wi.sample_rate, 65536u, SFX_TARGET_RATE);
         uint64_t pos_fp  = 0u; /* A valid clip can exceed 65,535 input frames. */
         int16_t s0 = 0, s1 = 0;
         uint32_t cur_idx = 0u;
-        uint32_t read_frames = 0u;
 
         if (wr_read_mono_frame(&wr, wi.channels, &s0)) {
             read_frames = 1u;
@@ -584,7 +585,7 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
             } else {
                 s1 = s0;
             }
-            for (uint32_t i = 0u; i < out_samples; ++i) {
+            for (uint32_t i = 0u; i < out_samples && !wr.eof; ++i) {
                 uint32_t f0   = (uint32_t)(pos_fp >> 16);
                 uint32_t frac = (uint32_t)pos_fp & 0xFFFFu;
                 while (cur_idx < f0) {
@@ -602,9 +603,12 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
             }
         }
     }
+    /* Downsampling can leave trailing input frames unread. Verify the rest of the data chunk. */
+    int data_complete = actual_out == out_samples && !wr.eof &&
+                        wr_skip(&wr, wi.data_bytes - read_frames * frame_bytes);
     sfx_close_fd(fd);
 
-    if (actual_out == 0u) {
+    if (!data_complete) {
         s_api->heap_free(dst_raw);
         return -4;
     }
@@ -664,10 +668,15 @@ static int sfx_load_slot_sd(uint32_t slot, int allow_def_fallback) {
     return last_err;
 }
 
-static uint32_t sfx_load_all_sd(uint32_t *out_too_large) {
+static uint32_t sfx_load_all_sd_ex(uint32_t *out_too_large, int skip_loaded) {
     uint32_t loaded = 0u;
     uint32_t too_large = 0u;
     for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i) {
+        if (skip_loaded && s_slot_has_custom[i]) {
+            s_slot_mask |= (1u << i);
+            loaded++;
+            continue;
+        }
         int rc = sfx_load_slot_sd(i, 0);
         if (rc == 0) {
             s_slot_mask |= (1u << i);
@@ -678,6 +687,10 @@ static uint32_t sfx_load_all_sd(uint32_t *out_too_large) {
     }
     if (out_too_large) *out_too_large = too_large;
     return loaded;
+}
+
+static uint32_t sfx_load_all_sd(uint32_t *out_too_large) {
+    return sfx_load_all_sd_ex(out_too_large, 0);
 }
 
 static void sfx_persist_now(int flush_if_open) {
@@ -697,10 +710,6 @@ static void sfx_persist_now(int flush_if_open) {
  * Lifecycle Hooks (Warm-Reboot dram_sleep + DevLink Hot-Unload deinit)
  * ============================================================================ */
 
-static void sfx_on_deinit(void) {
-    sfx_restore_all_stock_ram(1);
-}
-
 static void hook_sfx_power_off(void) {
     sfx_restore_all_stock_ram(0);
     if (s_next_power_off)
@@ -717,6 +726,10 @@ static int32_t sfx_get_i32(void *ctx) {
 
 static void sfx_set_mute_focus(void *ctx, int32_t v) {
     int32_t nv = v ? 1 : 0;
+    if (nv == *(int32_t *)ctx && (!nv || s_silence_buf != 0) &&
+        s_api && s_api->ui_is_open && !s_api->ui_is_open()) {
+        return;
+    }
     if (nv && !sfx_ensure_silence_buf()) {
         *(int32_t *)ctx = 0;
         if (s_api) {
@@ -895,18 +908,60 @@ static void sfx_act_restore_cur(void *ctx) {
  * Plugin Entry Point
  * ============================================================================ */
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
+static S5CoreApi s_api_store;
+static uint8_t   s_unloading = 0u;
+static uint8_t   s_boot_hydrate_pending = 0u;
+
+static void sfx_boot_hydrate_cb(void *ctx) {
+    (void)ctx;
+    s_boot_hydrate_pending = 0u;
+    if (s_unloading || !s_api) return;
+    uint32_t loaded = 0u;
+    uint32_t mask = s_slot_mask;
+    for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i) {
+        if (s_unloading) return;
+        if (mask & (1u << i)) {
+            if (sfx_load_slot_sd(i, 1) == 0)
+                loaded++;
+            else
+                s_slot_mask &= ~(1u << i);
+        }
+    }
+    if (!s_unloading && s_auto_load) {
+        if (sfx_load_all_sd_ex(0, 1) > 0)
+            loaded++;
+    }
+    if (loaded > 0u && s_api && s_api->ui_is_open && s_api->ui_is_open())
+        s_api->ui_invalidate();
+}
+
+static void sfx_on_config_ready(const S5PluginCtx *ctx) {
+    (void)ctx;
+    if (s_unloading || !s_api) return;
+    if ((s_slot_mask != 0u || s_auto_load) && !s_boot_hydrate_pending) {
+        if (s_api->sched_post_deferred &&
+            s_api->sched_post_deferred(0u, S5_SCHED_PRIO_LOW, sfx_boot_hydrate_cb, 0) == 0) {
+            s_boot_hydrate_pending = 1u;
+        } else {
+            sfx_boot_hydrate_cb(0);
+        }
+    }
+}
+
+static int sfx_on_register(const S5PluginCtx *ctx) {
+    if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
         return -1;
+    const S5CoreApi *api = &s_api_store;
     s_api = api;
     s_kv  = api->kv_open_self();
+    s_unloading = 0u;
+    s_boot_hydrate_pending = 0u;
 
     /* 1. Snapshot stock 28-slot sound table (silence & PCM allocated lazily via Core DRAM heap) */
     sfx_snapshot_stock();
 
-    /* 1B. Restore persisted settings & per-slot custom WAVs from unified A/B KV
-     *     (works identically on cold boot, warm reboot, AND DevLink hot-reload!) */
+    /* 1B. Restore pure-RAM persisted flags from unified A/B KV (0 SD I/O on boot critical path!
+     *     Persisted custom WAVs & auto-load scan are hydrated off-path via s5_sched in on_config_ready.) */
     if (s_kv != S5_KV_INVALID_HANDLE) {
         int32_t v = 0;
         if (api->kv_get_i32(s_kv, "_ui.1", &v) == S5_KV_OK)
@@ -914,30 +969,15 @@ int s5_plugin_init(const S5CoreApi *api) {
         if (api->kv_get_i32(s_kv, "_ui.2", &v) == S5_KV_OK)
             s_auto_load = v ? 1 : 0;
         uint32_t saved_mask = 0u;
-        if (api->kv_get_u32(s_kv, "slots", &saved_mask) == S5_KV_OK) {
+        if (api->kv_get_u32(s_kv, "slots", &saved_mask) == S5_KV_OK)
             s_slot_mask = saved_mask & ((1u << SFX_SLOT_COUNT) - 1u);
-            for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i) {
-                if (s_slot_mask & (1u << i)) {
-                    if (sfx_load_slot_sd(i, 1) != 0)
-                        s_slot_mask &= ~(1u << i);
-                }
-            }
-        }
-        if (s_auto_load)
-            (void)sfx_load_all_sd(0);
         if (s_mute_focus) {
             for (uint32_t id = 1u; id <= 3u; ++id)
                 sfx_sync_slot_hw(id);
         }
     }
 
-    /* 2. Register DevLink hot-unload cleanup callback if supported by Core */
-    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
-        api->register_deinit) {
-        (void)api->register_deinit(sfx_on_deinit);
-    }
-
-    /* 3. Hook 0x0644F9BE (dram_sleep) ahead of Core teardown to guarantee stock restore */
+    /* 2. Hook 0x0644F9BE (dram_sleep) ahead of Core teardown to guarantee stock restore */
     if (s_api->hook_inline(VA_POWER_OFF_DRAM_SLEEP, (void *)hook_sfx_power_off,
                            &s_hk_power_off, (void **)&s_next_power_off) != S5_HOOK_OK) {
         s_api->log_str("[sfx] WARN: power_off hook failed\n");
@@ -1027,4 +1067,26 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_api->trace_push('S');
     s_api->log_str("[sfx] 28-slot 48kHz streaming SFX ready (Core managed DRAM heap)\n");
     return 0;
+}
+
+static void sfx_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx;
+    s_unloading = 1u;
+    s_boot_hydrate_pending = 0u;
+    sfx_restore_all_stock_ram(reason == S5_DEINIT_UNLOAD ? 1 : 0);
+}
+
+static const S5PluginDesc g_sfx_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "sfx",
+    .flags           = S5_PLG_FLAG_NONE,
+    .on_register     = sfx_on_register,
+    .on_config_ready = sfx_on_config_ready,
+    .on_deinit       = sfx_deinit_v3,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_sfx_desc;
 }

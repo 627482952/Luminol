@@ -120,9 +120,10 @@ static const uint32_t C_KEYCAP_BG[4]    = { 0x3E088889u, 0x3E0E0E0Fu, 0x3E161617
 static const uint32_t C_KEYCAP_BD[4]    = { 0x3EC0C0C1u, 0x3EC8C8C9u, 0x3ED4D4D5u, F32_1_0 };
 static const uint32_t C_TOAST_BG[4]     = { 0x3DF0F0F1u, 0x3E000000u, 0x3E141415u, 0x3F733333u };
 
-static volatile uint32_t s_render_busy = 0u;
+static volatile uint32_t s_render_busy   = 0u;
+static volatile uint32_t s_render_closed = 0u;
 static int32_t           s_cur_surf_h = 640;
-static S5UiHandle        s_render_vis_ids[S5_UI_MAX_ITEMS];
+static S5UiHandle        s_render_vis_ids[S5_UI_PAGE_MAX_VIS];
 static S5UiRailView      s_render_rail;
 
 #ifndef S5_HOST_TEST
@@ -922,8 +923,15 @@ void s5_ui_ensure_cjk_font(void) {
 #endif
 }
 
+void s5_ui_render_reset(void) {
+    s_render_closed = 0u;
+    s5_dmb_sy();
+}
+
 /* Pure-RAM teardown for dram_sleep (0x0644F9BE): ZERO RTOS semaphore, ZERO NAND I/O, ZERO FDL calls! */
 void s5_ui_render_shutdown(void) {
+    s_render_closed = 1u;
+    s5_dmb_sy();
 #ifndef S5_HOST_TEST
     s_fdl_sc_ctx                 = 0u;
     s_fdl_sc_engine              = 0u;
@@ -1346,7 +1354,7 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     s5_ui_get_nav_view(&cursor, &scroll_top, nav_stack, &depth);
     S5UiHandle cur_page = nav_stack[depth - 1u];
 
-    uint32_t total_items = s5_ui_collect_visible_items(cur_page, s_render_vis_ids, S5_UI_MAX_ITEMS);
+    uint32_t total_items = s5_ui_collect_visible_items(cur_page, s_render_vis_ids, S5_UI_PAGE_MAX_VIS);
 
     /* 1. Fixed Full-Screen Pure Black Backdrop via hardware vgClear()
      *    (ignores mask, blend & matrices — 100.0% opaque coverage on every frame!) */
@@ -1643,6 +1651,8 @@ static S5UiDialogView s_render_dlg_snap;
 static char           s_render_toast_snap[S5_UI_TOAST_MAX];
 
 void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
+    if (s_render_closed)
+        return;
     int has_dlg   = s5_ui_snapshot_dialog(&s_render_dlg_snap);
     int has_toast = s5_ui_snapshot_toast(s_render_toast_snap, sizeof(s_render_toast_snap));
     if (!g_ui_state.visible && !has_dlg && !has_toast && !s5_ui_has_active_huds())
@@ -1663,6 +1673,9 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     }
     s_render_busy = 1u;
 #endif
+    s5_dmb_sy();
+    if (s_render_closed)
+        goto out_unlock;
 
     uint32_t cur_api  = s5_fw_egl_query_api();
     uint32_t cur_ctx  = s5_fw_egl_get_current_ctx();

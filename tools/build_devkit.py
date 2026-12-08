@@ -10,7 +10,7 @@ Built strictly on top of lumix-s5-safe-updater's S5___V29_SAFE_UPDATER.bin:
   - SD Card Deployment:
       A:\\S5_DK.BIN           (Stage-2 Core Runtime: Chained Hook Engine + Explicit LIST.TXT Loader)
       A:\\MODS\\LIST.TXT       (Strict explicit startup & chained hook execution order)
-      A:\\MODS\\*.s5p          (Independent relocatable "S5P1" plugins; unlisted files NEVER load!)
+      A:\\MODS\\*.s5p          (Independent relocatable "S5P3" plugins; unlisted files NEVER load!)
 """
 
 from __future__ import annotations
@@ -102,8 +102,8 @@ MOD_CODE_LIMIT = 0x00040000  # 256 KiB Stage-2 Core budget (0x07100000..0x0713FF
 MOD_CODE_WARN_FREE = 16384
 S5_DK_HDR_MAGIC = 0x4B443553   # "S5DK"
 S5_DK_ABI_MAJOR = 3
-S5_PLG_HDR_MAGIC = 0x31503553  # "S5P1"
-S5_PLG_ABI_MAJOR = 2
+S5_PLG_HDR_MAGIC = 0x33503553  # "S5P3"
+S5_PLG_ABI_MAJOR = 3
 MAX_FUNC_STACK = 1024
 
 # ARM ELF relocation types safe to ignore (PC-relative / no-op) vs runtime-patchable (ABS32)
@@ -249,6 +249,7 @@ def compile_and_link(arm_bin: Path | None, srcs: list[Path], syms_obj: Path | No
         *cpu_flags, "-mthumb", "-mno-unaligned-access",
         "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
         "-ffunction-sections", "-fdata-sections", "-fstack-usage",
+        "-fno-optimize-sibling-calls",
         "-Wall", "-Wextra", "-Werror", "-Os",
         "-I", str(DEVKIT_ROOT / "loader"),
         "-I", str(DEVKIT_ROOT / "sdk" / "include"),
@@ -303,7 +304,7 @@ def build_s5p_plugin(arm_bin: Path | None, src: Path, plugin_ld: Path, build_dir
 
     relocs = extract_plugin_relocs(elf_path, len(payload), f"plg_{name}")
     reloc_bytes = struct.pack(f"<{len(relocs)}I", *relocs) if relocs else b""
-    entry_off = syms["s5_plugin_init"] | 1
+    entry_off = syms["s5_plugin_entry"] | 1
     crc = zlib.crc32(payload + reloc_bytes) & 0xFFFFFFFF
     hdr = struct.pack(
         "<8I",
@@ -448,6 +449,8 @@ def main() -> None:
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_photo.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_key.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_net.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_sched.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_service.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c"),
         str(DEVKIT_ROOT / "tests" / "host_mock_test.c"),
@@ -497,6 +500,8 @@ def main() -> None:
                 DEVKIT_ROOT / "sdk" / "src" / "s5_photo.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_key.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_net.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_sched.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_service.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_render.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_plugin_mgr.c",

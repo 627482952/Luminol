@@ -9,7 +9,7 @@ table (`0x06E35100`, 28 x 32 B) in `03_program.bin`:
      -> out/sfx_ui.png & out/sfx_ui_slots.png, asserting 0 OpenVG state leaks and
      compact arena footprint (< 20 KiB, down from 154 KiB!).
   2. DMA-Safe Focus Beep Mute (slots 1/2/3):
-     - ON: addr & addr2 point to 0x079FC000 (32 KiB all-zero silence buffer in
+     - ON: addr & addr2 point to 0x07A60000 (32 KiB all-zero silence buffer in
        verified 07_postboot3 tail cave, ZERO touches to 0x0F000000 osdover!),
        stock size (0x3880) strictly preserved (never 0), full 32 KiB zero-verified.
      - OFF: slots 1/2/3 restored byte-exact to stock.
@@ -147,6 +147,9 @@ def main() -> None:
     ]
     wav_08_pr53 = make_wav_pcm16(32000, 1, s8_in)
 
+    # Downsampling five 96 kHz frames uses only the first four for interpolation.
+    wav_96k = make_wav_pcm16(96000, 1, [100, 200, 300, 400, 500])
+
     with tempfile.TemporaryDirectory(prefix="s5-sfx-qemu-") as td:
         td_path = Path(td)
         unpack_dir = td_path / "unpacked"
@@ -187,6 +190,10 @@ def main() -> None:
             "A:\\SFX\\06.WAV":    wav_06_large,
             "A:\\SFX\\07.WAV":    wav_07_toolong,
             "A:\\SFX\\08.WAV":    wav_08_pr53,
+            "A:\\SFX\\09.WAV":    wav_06_large[:-2],  # Truncated 48 kHz direct copy
+            "A:\\SFX\\10.WAV":    wav_20[:-4],        # Truncated 24 kHz stereo upsample
+            "A:\\SFX\\11.WAV":    wav_96k[:-2],       # Missing unused final input frame
+            "A:\\SFX\\12.WAV":    wav_96k,
         }
 
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_sfx") as qb:
@@ -312,6 +319,11 @@ def main() -> None:
             assert read_sound_entry(g, 5) == stock_entries[5], "Corrupt A:\\SFX\\05.WAV modified sound table!"
             # Slot 7: > 3.0 s WAV rejected cleanly — NEVER silently truncated!
             assert read_sound_entry(g, 7) == stock_entries[7], "Over-3s A:\\SFX\\07.WAV must be rejected, not truncated!"
+            truncated_loaded = [slot for slot in (9, 10, 11) if read_sound_entry(g, slot) != stock_entries[slot]]
+            assert not truncated_loaded, f"Truncated WAVs modified sound table slots: {truncated_loaded}"
+            e12 = read_sound_entry(g, 12)
+            assert HEAP_PB3_LO <= e12[1] < HEAP_PB3_HI, "Complete 96 kHz WAV was not loaded"
+            assert struct.unpack("<2h", g.rmem(e12[1], 4)) == (100, 300), "96 kHz downsample output changed"
             # Slot 8 (PR #53): 32 kHz -> 48 kHz, 70,400 input frames (>65,535) + +-32000 full-scale transient
             e8 = read_sound_entry(g, 8)
             out8_n = (len(s8_in) * 48000) // 32000  # 105,600 samples
@@ -329,7 +341,7 @@ def main() -> None:
             assert g.rmem(e8[1] + e8[5], SFX_TAIL_BYTES) == b"\x00" * SFX_TAIL_BYTES
             print(
                 f"[PASS] QEMU Test 3 (4 KiB Streaming WAV & 48 kHz Cave Pool): A:\\01.WAV 48k mono err={max_err1} (1x hw_size={e1[5]}), "
-                f"A:\\20.WAV 24k stereo->48k mono err={max_err20}, A:\\06.WAV 96 KiB 1.0s streamed OK, A:\\08.WAV 70.4k-frame+transient PR#53 exact, B:\\04.WAV OK, corrupt 05 & >3s 07 rejected!"
+                f"A:\\20.WAV 24k stereo->48k mono err={max_err20}, A:\\06.WAV 96 KiB 1.0s streamed OK, A:\\08.WAV 70.4k-frame+transient PR#53 exact, B:\\04.WAV OK, corrupt 05, >3s 07 & truncated 09–11 rejected!"
             )
 
             # ------------------------------------------------------------------
@@ -539,20 +551,26 @@ def main() -> None:
             vq.enable_normal_mmu(g, trap=RET_TRAP)
             vg_p2 = vq.OpenVGCanvas(960, 640)
             h, _c, _cv = vq.make_hle(vsd_persist, vg_p2)
-            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
+            for a in list(h) + [0x064759CA, 0x06475E66, 0x06642F60, 0x0685942E]:
                 g.bp(a)
 
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
 
+            # Focus mute is pure-RAM and active immediately; custom WAVs hydrate off-path via s5_sched!
             sil2 = read_sound_entry(g, 1)[1]
             assert HEAP_PB3_LO <= sil2 < HEAP_PB3_HI and (sil2 & 127) == 0, "Cold reboot lost focus mute setting!"
             assert read_sound_entry(g, 2)[1] == sil2
             assert read_sound_entry(g, 3)[1] == sil2
             assert g.rmem(sil2, SFX_SILENCE_BYTES) == b"\x00" * SFX_SILENCE_BYTES
+            assert read_sound_entry(g, 20) == stock_entries[20], "Boot path unexpectedly loaded SD WAV synchronously!"
+
+            # Pump uiTSK heartbeat (0x06475E62) to run deferred sfx_boot_hydrate_cb
+            for _ in range(3):
+                vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             e20_reboot = read_sound_entry(g, 20)
             assert HEAP_PB3_LO <= e20_reboot[1] < HEAP_PB3_HI and e20_reboot[1] != sil2, (
-                f"Cold reboot lost custom Slot 20 WAV! entry={e20_reboot}"
+                f"Cold reboot deferred hydration lost custom Slot 20 WAV! entry={e20_reboot}"
             )
             print(
                 "[PASS] QEMU Test 6 (Cold-Reboot KV Persistence): direct power-off focus mute + per-slot WAV "

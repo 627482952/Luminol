@@ -11,6 +11,7 @@
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
 #include "s5_devlink.h"
+#include "s5_sched_abi.h"
 #include "common/s5_ble_gatt.h"
 #include "common/s5_photo_cdu.h"
 #include "common/s5_lv_lut.h"
@@ -2277,6 +2278,13 @@ static int host_dir_test_cb(const S5DirEntry *e, void *ctx) {
     return 1;
 }
 
+static int host_dir_recurse_cb(const S5DirEntry *e, void *ctx) {
+    (void)e;
+    int *rc_out = (int *)ctx;
+    *rc_out = s5_dir_list("A:\\MODS", host_dir_test_cb, 0);
+    return 1;
+}
+
 static void test_dir_list(void) {
     vsd_reset();
     v_find_close_calls = 0u;
@@ -2315,7 +2323,10 @@ static void test_dir_list(void) {
     assert(s5_dir_list("B:\\", host_dir_test_cb, &c) == 1);
     assert(v_find_close_calls == 6u);
 
-    /* 6. Strict FAT32 8.3 & bounds rejection */
+    /* 6. Strict FAT32 8.3 & bounds rejection + recursion guard */
+    int rec_rc = 0;
+    assert(s5_dir_list("A:\\", host_dir_recurse_cb, &rec_rc) == 3);
+    assert(rec_rc == S5_ERR_BUSY);
     assert(s5_dir_list(NULL, host_dir_test_cb, &c) == S5_ERR_INVAL);
     assert(s5_dir_list("A:\\", NULL, &c) == S5_ERR_INVAL);
     assert(s5_dir_list("C:\\", host_dir_test_cb, &c) == S5_ERR_INVAL);
@@ -3595,6 +3606,248 @@ static void test_lab_gallery_video_and_thumb(void) {
     assert(lht_tcache_get(&h, gal.items[0].obj_id, &gal.items[0], tc_out, sizeof(tc_out)) == 0u);
 }
 
+typedef struct {
+    int   order[8];
+    int   n;
+    int   timer_hits;
+} SchedTestCtx;
+
+typedef struct {
+    SchedTestCtx *st;
+    int           id;
+} SchedJobArg;
+
+typedef struct {
+    uintptr_t addr;
+    int32_t   owner_slot;
+} MockPcOwner;
+
+static MockPcOwner v_mock_pc_owners[8];
+static uint32_t    v_mock_pc_owner_cnt = 0u;
+
+static void mock_pc_owners_reset(void) {
+    v_mock_pc_owner_cnt = 0u;
+}
+
+static void mock_pc_owner_add(uintptr_t addr, int32_t slot) {
+    if (v_mock_pc_owner_cnt < 8u) {
+        v_mock_pc_owners[v_mock_pc_owner_cnt].addr = addr & ~(uintptr_t)1u;
+        v_mock_pc_owners[v_mock_pc_owner_cnt].owner_slot = slot;
+        v_mock_pc_owner_cnt++;
+    }
+}
+
+int32_t s5_plugin_find_owner_by_pc(uintptr_t pc) {
+    uintptr_t a = pc & ~(uintptr_t)1u;
+    for (uint32_t i = 0u; i < v_mock_pc_owner_cnt; ++i) {
+        if (v_mock_pc_owners[i].addr == a)
+            return v_mock_pc_owners[i].owner_slot;
+    }
+    return -1;
+}
+
+static void sched_test_job(void *ctx) {
+    assert(s5_sched_is_busy() == 1);
+    SchedJobArg *arg = (SchedJobArg *)ctx;
+    if (arg->st->n < 8) arg->st->order[arg->st->n++] = arg->id;
+}
+
+static void sched_test_timer(void *ctx, uint32_t now_ms) {
+    (void)now_ms;
+    assert(s5_sched_is_busy() == 1);
+    SchedTestCtx *st = (SchedTestCtx *)ctx;
+    st->timer_hits++;
+}
+
+static void sched_rt_plugin_job(void *ctx) { (void)ctx; }
+static void sched_rt_plugin_timer(void *ctx, uint32_t now_ms) { (void)ctx; (void)now_ms; }
+
+static void test_sched_and_sync(void) {
+    /* 1. Verify S5TryLock / S5TaskMutex / S5IrqSpinlock basic semantics */
+    S5TryLock tl = S5_TRYLOCK_INIT;
+    assert(s5_trylock_acquire(&tl) == 1);
+    assert(s5_trylock_acquire(&tl) == 0);
+    s5_trylock_release(&tl);
+    assert(s5_trylock_acquire(&tl) == 1);
+    s5_trylock_release(&tl);
+
+    S5TaskMutex mtx = S5_TASK_MUTEX_INIT;
+    s5_mutex_lock(&mtx);
+    s5_mutex_unlock(&mtx);
+
+    S5IrqSpinlock irq = S5_IRQ_SPINLOCK_INIT;
+    uint32_t fl = s5_irq_lock_acquire(&irq);
+    s5_irq_lock_release(&irq, fl);
+
+    /* 2. Verify s5_sched periodic timers + priority/delay deferred jobs + owner release */
+    s5_sched_init();
+    SchedTestCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+
+    /* Advance baseline clock to 1000 ms */
+    assert(s5_sched_tick(1000u) == 0u);
+
+    s5_sched_set_loading_owner(3);
+    S5SchedHandle th = s5_sched_add_timer(50u, sched_test_timer, &ctx);
+    assert(th != S5_SCHED_INVALID_HANDLE);
+
+    SchedJobArg j_low  = { &ctx, 1 };
+    SchedJobArg j_high = { &ctx, 2 };
+    SchedJobArg j_dly  = { &ctx, 3 };
+    assert(s5_sched_post_deferred(0u,   S5_SCHED_PRIO_LOW,  sched_test_job, &j_low)  == S5_OK);
+    assert(s5_sched_post_deferred(0u,   S5_SCHED_PRIO_HIGH, sched_test_job, &j_high) == S5_OK);
+    assert(s5_sched_post_deferred(200u, S5_SCHED_PRIO_HIGH, sched_test_job, &j_dly)  == S5_OK);
+
+    /* At t=1000: arm timer (0 fires yet), run high then low immediate jobs, keep delayed job pending */
+    assert(s5_sched_tick(1000u) == 2u);
+    assert(ctx.n == 2 && ctx.order[0] == 2 && ctx.order[1] == 1);
+    assert(ctx.timer_hits == 0);
+
+    /* At t=1050: timer fires once; delayed job still waiting for t=1200 */
+    assert(s5_sched_tick(1050u) == 1u);
+    assert(ctx.timer_hits == 1 && ctx.n == 2);
+
+    /* Release owner 3: must cancel BOTH timer AND delayed job cleanly! */
+    assert(s5_sched_release_owner(3) == 2u);
+    assert(s5_sched_tick(1300u) == 0u);
+    assert(ctx.timer_hits == 1 && ctx.n == 2);
+
+    S5SchedStats st;
+    s5_sched_get_stats(&st);
+    assert(st.active_timers == 0u && st.pending_jobs == 0u && st.jobs_run == 2u && st.timers_fired == 1u);
+    assert(s5_sched_is_busy() == 0);
+
+    /* P1-1: Runtime PC-first owner resolution when s_loading_owner == -1 (prevents orphan-timer UAF) */
+    s5_sched_set_loading_owner(-1);
+    mock_pc_owners_reset();
+    mock_pc_owner_add((uintptr_t)sched_rt_plugin_timer, 5);
+    mock_pc_owner_add((uintptr_t)sched_rt_plugin_job,   5);
+    S5SchedHandle rt_t = s5_sched_add_timer(100u, sched_rt_plugin_timer, 0);
+    assert(rt_t != S5_SCHED_INVALID_HANDLE);
+    assert(s5_sched_post_deferred(500u, S5_SCHED_PRIO_LOW, sched_rt_plugin_job, 0) == S5_OK);
+
+    /* P2-8: Cross-plugin owner isolation on del_timer / set_timer_enabled + 24-slot capacity */
+    s5_sched_set_loading_owner(2);
+    assert(s5_sched_set_timer_enabled(rt_t, 0) == S5_ERR_INVAL);
+    assert(s5_sched_del_timer(rt_t)            == S5_ERR_INVAL);
+    s5_sched_set_loading_owner(5);
+    assert(s5_sched_set_timer_enabled(rt_t, 0) == S5_OK);
+    assert(s5_sched_set_timer_enabled(rt_t, 1) == S5_OK);
+    s5_sched_set_loading_owner(-1);
+    assert(s5_sched_release_owner(5) == 2u); /* Both runtime-registered items reclaimed cleanly! */
+    assert(S5_SCHED_MAX_TIMERS == 24u);
+    for (uint32_t ti = 0u; ti < S5_SCHED_MAX_TIMERS; ++ti) {
+        assert(s5_sched_add_timer(100u, sched_rt_plugin_timer, 0) != S5_SCHED_INVALID_HANDLE);
+    }
+    assert(s5_sched_add_timer(100u, sched_rt_plugin_timer, 0) == S5_SCHED_INVALID_HANDLE);
+    assert(s5_sched_release_owner(5) == S5_SCHED_MAX_TIMERS);
+    mock_pc_owners_reset();
+    s5_sched_shutdown();
+
+    /* P2-11: s5_log_str caps single write length to 256 B under IRQ spinlock */
+    {
+        char big[400];
+        memset(big, 'Z', sizeof(big) - 1u);
+        big[sizeof(big) - 1u] = '\0';
+        uint32_t seq0 = 0u, seq1 = 0u;
+        char before[4096], after[4096];
+        uint32_t n0 = s5_log_read_linear(before, sizeof(before), &seq0);
+        s5_log_str(big);
+        uint32_t n1 = s5_log_read_linear(after, sizeof(after), &seq1);
+        assert(seq1 == seq0 + 1u);
+        assert(n1 >= n0 && (n1 - n0) <= 256u);
+    }
+
+    /* 3. Verify ABI v3 Service Registry (Core protection, peer isolation, consumer borrow guard) */
+    s5_service_init();
+    static const int k_core_svc = 42;
+    static const int k_plg_svc  = 99;
+    static const int k_rt_svc   = 77;
+    assert(s5_service_register(S5_SVC_SYS, 1u, &k_core_svc) == S5_OK);
+    assert(s5_service_register(S5_SVC_SYS, 1u, &k_plg_svc)  == S5_ERR_BUSY); /* dup rejected */
+    assert(s5_service_query(S5_SVC_SYS, 1u) == &k_core_svc);
+    assert(s5_service_query(S5_SVC_SYS, 2u) == 0); /* min_version gate */
+    s5_service_set_loading_owner(2);
+    assert(s5_service_unregister(S5_SVC_SYS) == S5_ERR_INVAL); /* plugin cannot remove Core svc */
+    assert(s5_service_register(0x314D5544u, 2u, &k_plg_svc) == S5_OK);
+    assert(s5_service_query(0x314D5544u, 2u) == &k_plg_svc);
+    assert(s5_service_has_consumers(2) == 0u); /* self-query does not block own unload */
+
+    /* P1-2: Plugin 3 queries Plugin 2's service -> cannot unregister it, and blocks Plugin 2 unload! */
+    s5_service_set_loading_owner(3);
+    assert(s5_service_unregister(S5_SVC_SYS)  == S5_ERR_INVAL); /* cannot remove Core svc */
+    assert(s5_service_unregister(0x314D5544u) == S5_ERR_INVAL); /* cannot remove Plugin 2's svc */
+    assert(s5_service_query(0x314D5544u, 2u)  == &k_plg_svc);
+    assert(s5_service_has_consumers(2) == (1u << 3));
+
+    /* Plugin 2 cannot unregister OR atomic-try-release while Plugin 3 holds a borrowed vtable pointer */
+    s5_service_set_loading_owner(2);
+    assert(s5_service_unregister(0x314D5544u) == S5_ERR_BUSY);
+    assert(s5_service_try_release_owner(2)    == S5_ERR_BUSY);
+    assert(s5_service_query(0x314D5544u, 2u)  == &k_plg_svc); /* Still intact after BUSY! */
+
+    /* Unloading consumer Plugin 3 clears its borrow bit -> Plugin 2 atomic try-release succeeds */
+    s5_service_release_consumer(3);
+    assert(s5_service_has_consumers(2) == 0u);
+
+    /* Runtime PC-based service registration (when s_svc_loading_owner == -1) still tracks owner */
+    s5_service_set_loading_owner(-1);
+    mock_pc_owners_reset();
+    mock_pc_owner_add((uintptr_t)&k_rt_svc, 4);
+    assert(s5_service_register(0x324D5544u, 1u, &k_rt_svc) == S5_OK);
+    assert(s5_service_count() == 3u);
+    assert(s5_service_release_owner(4) == 1u);
+    assert(s5_service_query(0x324D5544u, 1u) == 0);
+    mock_pc_owners_reset();
+
+    assert(s5_service_count() == 2u);
+    assert(s5_service_try_release_owner(2) == S5_OK);
+    assert(s5_service_query(0x314D5544u, 1u) == 0);
+    assert(s5_service_query(S5_SVC_SYS, 1u) == &k_core_svc);
+    s5_service_set_loading_owner(-1);
+    s5_service_shutdown();
+
+    /* 4. Verify UI hybrid inline->heap promotion (>16 pages & >32 items -> up to 64/512) & KV 240+ entries */
+    s5_heap_init();
+    s5_ui_init();
+    s5_ui_set_loading_owner(1);
+    S5UiHandle last_pg = S5_UI_INVALID_HANDLE;
+    for (uint32_t p = 0u; p < 24u; ++p) {
+        last_pg = s5_ui_add_l1_tab("Tab", 0x54414200u + p);
+        assert(last_pg >= 0);
+    }
+    assert(g_ui_state.page_count == 25u); /* root + 24 promoted pages */
+    for (uint32_t it = 0u; it < 280u; ++it) {
+        S5UiItemSpec sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.plugin_fourcc = 0x54414200u;
+        sp.item_id = (uint16_t)(it + 1u);
+        sp.kind = S5_UI_INFO;
+        sp.label = "Item";
+        assert(s5_ui_register_item(last_pg, &sp) >= 0);
+    }
+    assert(g_ui_state.total_item_count == 280u);
+    assert(g_ui_state.item_count == 255u); /* saturated legacy uint8_t mirror */
+    s5_ui_rollback_owner(1);
+    assert(g_ui_state.page_count == 1u && g_ui_state.total_item_count == 0u && g_ui_state.item_count == 0u);
+    s5_ui_shutdown();
+
+    vsd_reset();
+    s5_kv_init(0u);
+    S5KvHandle kh = s5_kv_open_internal("scale_mod", 1u);
+    assert(kh != S5_KV_INVALID_HANDLE);
+    for (uint32_t e = 0u; e < 240u; ++e) {
+        char k[16];
+        snprintf(k, sizeof(k), "k_%u", e);
+        assert(s5_kv_set_i32(kh, k, (int32_t)(e * 7u)) == S5_KV_OK);
+    }
+    assert(g_kv_state.entry_count == 240u);
+    int32_t kv_v = 0;
+    assert(s5_kv_get_i32(kh, "k_239", &kv_v) == S5_KV_OK && kv_v == (int32_t)(239u * 7u));
+    s5_kv_shutdown();
+    s5_heap_shutdown();
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
@@ -3610,6 +3863,7 @@ int main(void) {
     test_ble_gatt_lumix_lab();
     test_lab_tls_resumption();
     test_lab_gallery_video_and_thumb();
-    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + s5_net/s5_bt/ZC + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK + s5_dir_list + s5_key + BLE GATT (Generic + LUMIX Lab) + LUMIX Lab TLS Resumption & Gallery/Video\n");
+    test_sched_and_sync();
+    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + s5_net/s5_bt/ZC + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK + s5_dir_list + s5_key + s5_sched/s5_sync + BLE GATT (Generic + LUMIX Lab) + LUMIX Lab TLS Resumption & Gallery/Video\n");
     return 0;
 }

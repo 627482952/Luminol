@@ -351,7 +351,7 @@ def main() -> None:
             h[VA_HW_REBOOT] = hle_hw_reboot
             h[0x06549C14]   = hle_pmic_gpio
             h[0x06745B84]   = hle_wlan_pwr
-            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
+            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E, 0x06475E66]:
                 g.bp(a)
 
             def key(b0: int = 0) -> None:
@@ -371,6 +371,7 @@ def main() -> None:
             # ------------------------------------------------------------------
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)  # flush deferred S5_DK.LOG
             led = vq.read_ledger(g, ledger_addr)
             assert led["loaded_count"] == 1 and led["records"][0]["name"] == "netssh.s5p", f"Load failed: {led}"
             assert led["trace"] == "N", f"Expected trace 'N', got {led['trace']!r}"
