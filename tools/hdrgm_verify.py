@@ -204,7 +204,8 @@ def inject_gainmap(src_path: Path, dst_path: Path, stops: float) -> int:
             mpf_seg = (seg_start, seg_end, parse_mpf(payload, seg_start))
 
     preview_sz = mpf_seg[2]["entries"][1]["size"] if (mpf_seg and mpf_seg[2]["num_imgs"] >= 2) else 0
-    pad_attr = f' Item:Padding="{preview_sz}"' if preview_sz > 0 else ""
+    pad_bytes = (len(data) - mpf_seg[2]["entries"][0]["size"]) if (mpf_seg and len(data) > mpf_seg[2]["entries"][0]["size"]) else 0
+    pad_attr = f' Item:Padding="{pad_bytes}"' if pad_bytes > 0 else ""
     xmp_body = (
         b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
         b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
