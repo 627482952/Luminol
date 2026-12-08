@@ -58,6 +58,7 @@ from qemu_common import (  # noqa: E402
     resolve_qemu_bin,
     sha256_file,
 )
+import bake_s5l  # noqa: E402
 import deploy_sd  # noqa: E402
 
 
@@ -112,6 +113,46 @@ def _test_sync_retained_plugins(tmp_path: Path, mod_bin: Path) -> None:
     assert json.loads(result.stdout)["mods"]["arena_used_bytes"] == (512 + 392) * 1024
 
 
+def run_s5l_audit_tests() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        card = Path(tmp)
+        lut = card / "LUT"
+        lut.mkdir()
+        (lut / "S5L.TXT").write_text("001.S5L", encoding="ascii")
+        path = lut / "001.S5L"
+        valid = bake_s5l.bake_s5l_bytes(bake_s5l.preset_identity, "Identity")
+        path.write_bytes(valid)
+        other = lut / "002.s5l"
+        other.write_bytes(bake_s5l.bake_s5l_bytes(bake_s5l.preset_identity, "Identity 33", grid_size=33))
+
+        for sample in (path, other):
+            r = _run_py(TOOLS_DIR / "bake_s5l.py", "--info", str(sample))
+            assert r.returncode == 0, r.stderr
+        audit_args = (TOOLS_DIR / "deploy_sd.py", "--json", "audit", "--target", str(card))
+        r = _run_py(*audit_args)
+        assert r.returncode == 0, r.stdout
+        checks = {c["name"]: c["status"] for c in json.loads(r.stdout)["checks"]}
+        assert checks["LUT/001.S5L"] == checks["LUT/002.s5l"] == "PASS"
+
+        # Mutate one field per case, including a payload-only bit flip.
+        for offset, message in ((0, "header"), (4, "version"), (8, "grid flags"), (-1, "CRC32"), (None, "size")):
+            data = bytearray(valid)
+            if offset is None:
+                data.pop()
+            else:
+                data[offset] ^= 0x02
+            path.write_bytes(data)
+            r = _run_py(TOOLS_DIR / "bake_s5l.py", "--info", str(path))
+            assert r.returncode != 0 and path.name in r.stderr and message in r.stderr, r.stderr
+            r = _run_py(*audit_args)
+            assert r.returncode != 0, r.stdout
+            result = json.loads(r.stdout)
+            failures = [c for c in result["checks"] if c["status"] == "FAIL"]
+            assert [c["name"] for c in failures] == ["LUT/001.S5L"], failures
+            assert message in failures[0]["detail"], failures
+        print("[PASS] S5L integrity: both grids, header, flags, CRC32 and size through both CLIs")
+
+
 def run_offline_sd_tests(
     fw_path: Path,
     mod_bin: Path,
@@ -159,7 +200,8 @@ def run_offline_sd_tests(
         (sd2 / "S5_UD_A.BIN").write_bytes(b"USER_KV_SLOT_A_DATA")
         (sd2 / "S5_UD_B.BIN").write_bytes(b"USER_KV_SLOT_B_DATA")
         (sd2 / "LUT").mkdir()
-        (sd2 / "LUT" / "FILM1.S5L").write_bytes(b"LUT_DATA")
+        film_lut = bake_s5l.bake_s5l_bytes(bake_s5l.preset_identity, "Film")
+        (sd2 / "LUT" / "FILM1.S5L").write_bytes(film_lut)
         (sd2 / "SFX").mkdir()
         (sd2 / "SFX" / "01.WAV").write_bytes(b"WAV_DATA")
         (sd2 / "MODS").mkdir()
@@ -177,7 +219,7 @@ def run_offline_sd_tests(
         sync_res = json.loads(r.stdout)
         assert (sd2 / "S5_UD_A.BIN").read_bytes() == b"USER_KV_SLOT_A_DATA"
         assert (sd2 / "S5_UD_B.BIN").read_bytes() == b"USER_KV_SLOT_B_DATA"
-        assert (sd2 / "LUT" / "FILM1.S5L").read_bytes() == b"LUT_DATA"
+        assert (sd2 / "LUT" / "FILM1.S5L").read_bytes() == film_lut
         assert (sd2 / "SFX" / "01.WAV").read_bytes() == b"WAV_DATA"
         assert (sd2 / "MODS" / "LIST.TXT").read_text(encoding="utf-8") == custom_list
         assert sync_res["mods"]["enabled_plugins"] == ["v_patch.s5p"]
@@ -482,6 +524,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--require-pvc03v", action="store_true", help="Fail instead of skipping if QEMU lacks pvc03v")
     args = ap.parse_args(argv)
 
+    run_s5l_audit_tests()
     run_offline_sd_tests(
         fw_path=args.firmware.resolve(),
         mod_bin=args.mod_bin.resolve(),
