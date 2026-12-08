@@ -73,10 +73,12 @@ static const char *const k_headroom_lbl[3] = { "+2.0 EV", "+3.0 EV", "+4.0 EV" }
 static const char *const k_filter_lbl[3]   = { "自动(V-Log/HLG)", "仅 V-Log", "仅 HLG" };
 
 /* ---- Compact static state (~5.5 KiB .bss including single 4 KiB bg worker stack) ---- */
+static S5CoreApi        s_api_store;
 static const S5CoreApi *s_api         = 0;
 static S5PhotoHandle    s_photo_h     = S5_PHOTO_INVALID_HANDLE;
 static HdrGmHeapSlab   *s_slab        = 0;
 static HdrGmLut         s_lut;
+static uint8_t          s_boot_ready  = 0u;
 
 static uint32_t         s_bg_stk[1024] __attribute__((aligned(64)));
 static int32_t          s_bg_tid      = 0;
@@ -791,8 +793,8 @@ static void ui_set_enabled(void *ctx, int32_t v) {
             return;
         }
         hdrgm_rebuild_luts(&s_lut, HDRGM_CS_VLOG, k_headroom_q2[(uint32_t)s_headroom_idx % 3u]);
-        /* Snapshot latest existing DCIM JPG so FIFO auto-inject only targets newly shot photos */
-        if (hdrgm_find_dcim_jpg(0) == 0) {
+        /* Snapshot latest existing DCIM JPG on interactive enable; defer SD scan during boot KV replay */
+        if (s_boot_ready && hdrgm_find_dcim_jpg(0) == 0) {
             str_cpy(s_last_seen_jpg, (uint32_t)sizeof(s_last_seen_jpg), s_best_jpg);
         }
         s_enabled = 1;
@@ -888,31 +890,37 @@ static void ui_format_status(void *ctx, char *buf, uint32_t max_len) {
     }
 }
 
-/* ---- Deinit contract (DevLink unload / reload / dram_sleep; ZERO blocking SD I/O) ---- */
-static void hdrgm_on_deinit(void) {
+/* ---- Deferred boot snapshot (ABI v3 fast-boot: ZERO sync SD I/O during on_register) ---- */
+static void hdrgm_boot_snapshot_cb(void *ctx) {
+    (void)ctx;
+    if (s_deinit_flag || !s_enabled) return;
+    if (s_last_seen_jpg[0] == '\0' && hdrgm_find_dcim_jpg(0) == 0) {
+        str_cpy(s_last_seen_jpg, (uint32_t)sizeof(s_last_seen_jpg), s_best_jpg);
+    }
+}
+
+/* ---- ABI v3 Lifecycle (on_register / on_config_ready / on_deinit) ---- */
+static void hdrgm_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx;
     s_deinit_flag = 1u;
+    s_bg_stop     = 1u;
     s_enabled     = 0;
     if (s_photo_h != S5_PHOTO_INVALID_HANDLE && s_api && s_api->photo_unregister) {
         (void)s_api->photo_unregister(s_photo_h);
         s_photo_h = S5_PHOTO_INVALID_HANDLE;
     }
-    hdrgm_bg_wait_dormant();
-    hdrgm_free_slab();
+    if (reason != S5_DEINIT_POWER_OFF) {
+        hdrgm_bg_wait_dormant();
+        hdrgm_free_slab();
+    }
 }
 
-/* ---- Plugin Entry ---- */
-#ifndef S5_HOST_TEST
-__attribute__((section(".text.s5_plugin_init")))
-#endif
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR) return -1;
+static int hdrgm_on_register(const S5PluginCtx *ctx) {
+    if (s5_plugin_bind_api(ctx, &s_api_store) != 0) return -1;
+    const S5CoreApi *api = &s_api_store;
     s_api         = api;
     s_deinit_flag = 0u;
-
-    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
-        api->register_deinit) {
-        (void)api->register_deinit(hdrgm_on_deinit);
-    }
+    s_boot_ready  = 0u;
 
     hdrgm_rebuild_luts(&s_lut, HDRGM_CS_VLOG, k_headroom_q2[1]);
 
@@ -925,6 +933,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         .process       = hdrgm_on_photo_pass,
         .on_exif       = 0,
     };
+    if (!api->photo_register || !api->ui_add_l1_tab || !api->ui_register_item) return -2;
     s_photo_h = api->photo_register(&photo_spec);
     if (s_photo_h == S5_PHOTO_INVALID_HANDLE) return -2;
     (void)api->photo_set_active(s_photo_h, 0);
@@ -977,6 +986,33 @@ int s5_plugin_init(const S5CoreApi *api) {
     if (api->ui_register_item(tab, &it_inj)  < 0) return -7;
     if (api->ui_register_item(tab, &it_st)   < 0) return -8;
 
-    api->log_str("[hdrgm] ISO 21496-1 Gain Map HDR (4-slot async FIFO + auto-LUT17) initialized\n");
+    if (api->log_str)
+        api->log_str("[hdrgm] ABI v3 ISO 21496-1 Gain Map HDR plugin registered\n");
     return 0;
+}
+
+static void hdrgm_on_config_ready(const S5PluginCtx *ctx) {
+    (void)ctx;
+    s_boot_ready = 1u;
+    if (!s_enabled || s_deinit_flag) return;
+    if (s_api && s_api->sched_post_deferred) {
+        (void)s_api->sched_post_deferred(0u, S5_SCHED_PRIO_LOW, hdrgm_boot_snapshot_cb, 0);
+    }
+}
+
+static const S5PluginDesc g_hdrgm_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "hdrgm",
+    .flags           = 0u,
+    .on_register     = hdrgm_on_register,
+    .on_config_ready = hdrgm_on_config_ready,
+    .on_deinit       = hdrgm_on_deinit,
+};
+
+#ifndef S5_HOST_TEST
+__attribute__((section(".text.s5_plugin_entry")))
+#endif
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_hdrgm_desc;
 }
