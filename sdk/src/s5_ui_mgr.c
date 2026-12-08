@@ -289,20 +289,43 @@ static void ui_set_total_items(uint32_t total) {
 }
 
 static void ui_release_heap_tables(void) {
-    S5HeapStats hs;
-    s5_heap_get_stats(&hs);
-    if (hs.alloc_count != 0u) {
-        if (s_pages_on_heap && s_pages && s_pages != s_pages_inline)
-            s5_heap_free(s_pages);
-        if (s_items_on_heap && s_items && s_items != s_items_inline)
-            s5_heap_free(s_items);
-    }
-    s_pages         = s_pages_inline;
-    s_items         = s_items_inline;
+    S5UiPageSlot *old_pages = (s_pages_on_heap && s_pages && s_pages != s_pages_inline) ? s_pages : 0;
+    S5UiItemSlot *old_items = (s_items_on_heap && s_items && s_items != s_items_inline) ? s_items : 0;
+
+    /* Reset pointers & capacities back to static inline tables FIRST before freeing heap! */
     s_page_cap      = S5_UI_INLINE_PAGES;
     s_item_cap      = S5_UI_INLINE_ITEMS;
+    s_pages         = s_pages_inline;
+    s_items         = s_items_inline;
     s_pages_on_heap = 0u;
     s_items_on_heap = 0u;
+    s5_dmb_sy();
+
+    if (old_pages || old_items) {
+#ifndef S5_HOST_TEST
+        /* Drain any in-flight EGL render pass before releasing dynamic UI backing memory */
+        for (uint32_t w = 0u; s5_ui_is_rendering() && w < 200u; w += 2u)
+            s5_yield_ms(2u);
+#endif
+        S5HeapStats hs;
+        s5_heap_get_stats(&hs);
+        if (hs.alloc_count != 0u) {
+            if (old_pages) s5_heap_free(old_pages);
+            if (old_items) s5_heap_free(old_items);
+        }
+    }
+}
+
+static int8_t ui_resolve_owner(uintptr_t caller_pc, const void *hint_ptr) {
+    if (hint_ptr) {
+        int32_t by_hint = s5_plugin_find_owner_by_pc((uintptr_t)hint_ptr & ~(uintptr_t)1u);
+        if (by_hint >= 0) return (int8_t)by_hint;
+    }
+    if (caller_pc != 0u) {
+        int32_t by_pc = s5_plugin_find_owner_by_pc(caller_pc & ~(uintptr_t)1u);
+        if (by_pc >= 0) return (int8_t)by_pc;
+    }
+    return (int8_t)s_loading_owner;
 }
 
 static int ui_promote_pages(void) {
@@ -645,13 +668,13 @@ void s5_ui_rollback_owner(int32_t owner_slot) {
     s5_dmb_sy();
 }
 
-static S5UiHandle ui_alloc_page_slot(const char *title, uint32_t plugin_fourcc, int8_t parent_page, uint8_t level) {
+static S5UiHandle ui_alloc_page_slot(const char *title, uint32_t plugin_fourcc, int8_t parent_page, uint8_t level, int8_t owner) {
     if (!title || !title[0]) return S5_UI_INVALID_HANDLE;
     for (int pass = 0; pass < 2; ++pass) {
         for (uint32_t p = 1u; p < s_page_cap; ++p) {
             if (!s_pages[p].used) {
                 s_pages[p].used = 1u;
-                s_pages[p].owner_slot = (int8_t)s_loading_owner;
+                s_pages[p].owner_slot = owner;
                 s_pages[p].parent_page = parent_page;
                 s_pages[p].level = level;
                 s_pages[p].plugin_fourcc = plugin_fourcc;
@@ -667,7 +690,8 @@ static S5UiHandle ui_alloc_page_slot(const char *title, uint32_t plugin_fourcc, 
 }
 
 S5UiHandle s5_ui_add_l1_tab(const char *title, uint32_t plugin_fourcc) {
-    return ui_alloc_page_slot(title, plugin_fourcc, -1, S5_UI_PAGE_LEVEL_L1);
+    int8_t owner = ui_resolve_owner((uintptr_t)__builtin_return_address(0), title);
+    return ui_alloc_page_slot(title, plugin_fourcc, -1, S5_UI_PAGE_LEVEL_L1, owner);
 }
 
 S5UiHandle s5_ui_add_l2_tab(S5UiHandle l1_tab, const char *title) {
@@ -675,11 +699,13 @@ S5UiHandle s5_ui_add_l2_tab(S5UiHandle l1_tab, const char *title) {
         return S5_UI_INVALID_HANDLE;
     if (s_pages[l1_tab].level != S5_UI_PAGE_LEVEL_L1)
         return S5_UI_INVALID_HANDLE;
-    return ui_alloc_page_slot(title, s_pages[l1_tab].plugin_fourcc, (int8_t)l1_tab, S5_UI_PAGE_LEVEL_L2);
+    int8_t owner = ui_resolve_owner((uintptr_t)__builtin_return_address(0), title);
+    return ui_alloc_page_slot(title, s_pages[l1_tab].plugin_fourcc, (int8_t)l1_tab, S5_UI_PAGE_LEVEL_L2, owner);
 }
 
 S5UiHandle s5_ui_create_page(const char *title, uint32_t plugin_fourcc) {
-    return ui_alloc_page_slot(title, plugin_fourcc, -1, S5_UI_PAGE_LEVEL_SUBPAGE);
+    int8_t owner = ui_resolve_owner((uintptr_t)__builtin_return_address(0), title);
+    return ui_alloc_page_slot(title, plugin_fourcc, -1, S5_UI_PAGE_LEVEL_SUBPAGE, owner);
 }
 
 S5UiHandle s5_ui_register_item(S5UiHandle page, const S5UiItemSpec *spec) {
@@ -692,11 +718,12 @@ S5UiHandle s5_ui_register_item(S5UiHandle page, const S5UiItemSpec *spec) {
             return S5_UI_INVALID_HANDLE;
     }
 
+    int8_t owner = ui_resolve_owner((uintptr_t)__builtin_return_address(0), spec->label);
     for (int pass = 0; pass < 2; ++pass) {
         for (uint32_t i = 0u; i < s_item_cap; ++i) {
             if (!s_items[i].used) {
                 s_items[i].used = 1u;
-                s_items[i].owner_slot = (int8_t)s_loading_owner;
+                s_items[i].owner_slot = owner;
                 s_items[i].page_id = (uint8_t)page;
                 s_items[i].has_default = 0u;
                 s_items[i].default_val = 0;
@@ -732,10 +759,11 @@ int s5_ui_unregister_item(S5UiHandle item) {
 
 S5UiHandle s5_ui_register_hud(const S5UiHudSpec *spec) {
     if (!spec || !spec->on_render) return S5_UI_INVALID_HANDLE;
+    int8_t owner = ui_resolve_owner((uintptr_t)__builtin_return_address(0), (const void *)(uintptr_t)spec->on_render);
     for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) {
         if (!s_huds[h].used) {
             s_huds[h].used = 1u;
-            s_huds[h].owner_slot = (int8_t)s_loading_owner;
+            s_huds[h].owner_slot = owner;
             s_huds[h].visible = 0u;
             s_huds[h].last_check_ms = 0u;
             s_huds[h].spec = *spec;

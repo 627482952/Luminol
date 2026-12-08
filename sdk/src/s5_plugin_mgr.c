@@ -12,6 +12,7 @@
 #include "s5_plugin_abi.h"
 #include "s5_sched_abi.h"
 #include "s5_sdk.h"
+#include "common/s5_bits.h"
 
 #define S5_LEDGER_MAGIC     0x474C5053u /* "SPLG" */
 #define S5_ARENA_MAX_SPANS  48u         /* >= S5_PLUGIN_MAX_COUNT + S5_PLUGIN_ARENA_SEG_COUNT */
@@ -38,6 +39,7 @@ typedef struct {
 
 static S5FreeSpan       s_free_spans[S5_ARENA_MAX_SPANS];
 static S5PluginSlotMeta s_slot_meta[S5_PLUGIN_MAX_COUNT];
+static S5TaskMutex      s_plg_lock     = S5_TASK_MUTEX_INIT;
 static int32_t          s_loading_slot = -1;
 
 /* ============================================================================
@@ -247,6 +249,7 @@ void s5_plugin_trace_push(char tag) {
 }
 
 void s5_plugin_mgr_init(void) {
+    s5_mutex_init(&s_plg_lock);
     s_loading_slot = -1;
     uint8_t *p = (uint8_t *)&g_plugin_ledger;
     for (uint32_t i = 0u; i < sizeof(g_plugin_ledger); ++i) p[i] = 0u;
@@ -293,7 +296,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
         (hdr.payload_size & 3u) != 0u ||
         hdr.entry_off >= hdr.payload_size ||
         !(hdr.entry_off & 1u) ||
-        hdr.reloc_count > 2048u) {
+        hdr.reloc_count > 4096u) {
         s5_fw_fs_close(fd, 0u);
         rec->status = S5_PLG_ERR_HDR;
         return -1;
@@ -367,8 +370,10 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     s_slot_meta[slot_idx].load_base  = load_base;
     s_slot_meta[slot_idx].alloc_size = alloc_size;
     s_slot_meta[slot_idx].seg_idx    = seg_idx;
-    s_slot_meta[slot_idx].active     = 1u;
     s_slot_meta[slot_idx].desc       = 0;
+    s5_dmb_sy();
+    s_slot_meta[slot_idx].active     = 1u;
+    s5_dmb_sy();
     plg_init_ctx(&s_slot_meta[slot_idx].ctx, (int32_t)slot_idx, rec->name);
 
     s5_plugin_entry_fn entry_fn = (s5_plugin_entry_fn)(uintptr_t)(load_base + hdr.entry_off);
@@ -398,19 +403,21 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     }
     if (rc != 0) {
         (void)s5_service_release_owner((int32_t)slot_idx);
+        s5_service_release_consumer((int32_t)slot_idx);
         (void)s5_sched_release_owner((int32_t)slot_idx);
         s5_key_release_owner((int32_t)slot_idx);
         s5_photo_release_owner((int32_t)slot_idx);
         (void)s5_hook_remove_owner((int32_t)slot_idx);
         s5_ui_rollback_owner((int32_t)slot_idx);
         (void)s5_heap_free_owner((int32_t)slot_idx);
+        s_slot_meta[slot_idx].active     = 0u;
+        s_slot_meta[slot_idx].desc       = 0;
+        s5_dmb_sy();
         __builtin_memset((void *)(uintptr_t)load_base, 0, alloc_size);
         s5_icache_sync_smp(load_base, alloc_size);
         plg_arena_free(load_base, alloc_size, seg_idx);
         s_slot_meta[slot_idx].load_base  = 0u;
         s_slot_meta[slot_idx].alloc_size = 0u;
-        s_slot_meta[slot_idx].active     = 0u;
-        s_slot_meta[slot_idx].desc       = 0;
         rec->status = S5_PLG_ERR_INIT;
         return -1;
     }
@@ -590,17 +597,22 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
     S5PluginRecord *rec = &g_plugin_ledger.records[slot];
 
     if (m->active) {
+        /* 0. Refuse to unload a provider plugin while other live plugins hold its service vtable! */
+        if (s5_service_has_consumers((int32_t)slot) != 0u)
+            return S5_ERR_BUSY;
+
         /* 1. Detach Service/Sched/Key/Photo/Net/BT hooks, UI items/pages/HUDs, and hooks FIRST */
         (void)s5_service_release_owner((int32_t)slot);
+        s5_service_release_consumer((int32_t)slot);
         (void)s5_sched_release_owner((int32_t)slot);
         s5_key_release_owner((int32_t)slot);
         s5_photo_release_owner((int32_t)slot);
         s5_ui_rollback_owner((int32_t)slot);
         (void)s5_hook_remove_owner((int32_t)slot);
 
-        /* 2. Wait for any in-flight UI render pass or UI callback (e.g. LUT rebake) to finish */
+        /* 2. Wait for any in-flight UI render pass, UI callback, or s5_sched callback to finish */
         for (uint32_t wait_ms = 0u;
-             (s5_ui_is_rendering() || s5_ui_is_cb_active()) && wait_ms < 2000u;
+             (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_sched_is_busy()) && wait_ms < 2000u;
              wait_ms += 2u) {
             s5_yield_ms(2u);
         }
@@ -617,6 +629,7 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
 
         /* 3A0. Sweep any remaining hooks / services / sched / net / BT / key callbacks left over */
         (void)s5_service_release_owner((int32_t)slot);
+        s5_service_release_consumer((int32_t)slot);
         (void)s5_sched_release_owner((int32_t)slot);
         s5_net_release_owner((int32_t)slot);
         s5_key_release_owner((int32_t)slot);
@@ -624,14 +637,15 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
         if (ran_deinit || late_hooks > 0u)
             s5_yield_ms(40u);
 
-        /* 3A. Final quiescence barrier: never reclaim/zero code if a UI callback is still live! */
+        /* 3A. Final quiescence barrier: never reclaim/zero code if a UI or sched callback is still live! */
         for (uint32_t wait_ms = 0u;
-             (s5_ui_is_rendering() || s5_ui_is_cb_active()) && wait_ms < 500u;
+             (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_sched_is_busy()) && wait_ms < 500u;
              wait_ms += 2u) {
             s5_yield_ms(2u);
         }
-        if (s5_ui_is_rendering() || s5_ui_is_cb_active()) {
+        if (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_sched_is_busy()) {
             m->active = 0u;
+            s5_dmb_sy();
             rec->status = S5_PLG_UNLOADED;
             plg_recalc_ledger_counts();
             s5_ui_invalidate();
@@ -641,12 +655,13 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
         /* 3B. Auto-reclaim any remaining managed DRAM heap blocks owned by this plugin */
         (void)s5_heap_free_owner((int32_t)slot);
 
-        /* 4. Zero old code + .bss and flush 4-core I-cache */
+        /* 4. Clear active flag before zeroing old code + .bss and syncing 4-core I-cache */
+        m->active = 0u;
+        s5_dmb_sy();
         if (m->load_base != 0u && m->alloc_size > 0u) {
             __builtin_memset((void *)(uintptr_t)m->load_base, 0, m->alloc_size);
             s5_icache_sync_smp(m->load_base, m->alloc_size);
         }
-        m->active = 0u;
     }
 
     /* Return & coalesce arena span unconditionally when caller does not reuse it in-place */
@@ -664,13 +679,15 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
 }
 
 int s5_plugin_unload(const char *name) {
+    s5_mutex_lock(&s_plg_lock);
     int slot = plg_find_slot_by_name(name);
-    if (slot < 0) return S5_ERR_INVAL;
-    return plg_unload_slot_internal((uint32_t)slot, 0);
+    int rc = (slot < 0) ? S5_ERR_INVAL : plg_unload_slot_internal((uint32_t)slot, 0);
+    s5_mutex_unlock(&s_plg_lock);
+    return rc;
 }
 
-int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_len,
-                       uint32_t *out_slot, uint32_t *out_load_base, int32_t *out_init_rc) {
+static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_t s5p_len,
+                               uint32_t *out_slot, uint32_t *out_load_base, int32_t *out_init_rc) {
     if (out_slot) *out_slot = 0xFFFFFFFFu;
     if (out_load_base) *out_load_base = 0u;
     if (out_init_rc) *out_init_rc = 0;
@@ -696,7 +713,7 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
         (hdr.payload_size & 3u) != 0u ||
         hdr.entry_off >= hdr.payload_size ||
         !(hdr.entry_off & 1u) ||
-        hdr.reloc_count > 2048u) {
+        hdr.reloc_count > 4096u) {
         return (int)S5_PLG_ERR_HDR;
     }
 
@@ -755,8 +772,9 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
      * else returning & coalescing the old span with zero leak!) */
     int can_reuse = (s_slot_meta[slot].load_base != 0u && s_slot_meta[slot].alloc_size >= need_bytes);
     if (s_slot_meta[slot].active || existing_slot >= 0) {
-        if (plg_unload_slot_internal(slot, can_reuse) != S5_OK)
-            return S5_ERR_INVAL;
+        int urc = plg_unload_slot_internal(slot, can_reuse);
+        if (urc != S5_OK)
+            return urc;
     }
 
     uint32_t load_base  = 0u;
@@ -798,8 +816,10 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
     s_slot_meta[slot].load_base  = load_base;
     s_slot_meta[slot].alloc_size = alloc_size;
     s_slot_meta[slot].seg_idx    = seg_idx;
-    s_slot_meta[slot].active     = 1u;
     s_slot_meta[slot].desc       = 0;
+    s5_dmb_sy();
+    s_slot_meta[slot].active     = 1u;
+    s5_dmb_sy();
     plg_init_ctx(&s_slot_meta[slot].ctx, (int32_t)slot, rec->name);
 
     /* Step 5: Execute ABI v3 s5_plugin_entry() -> on_register() with full owner tracking */
@@ -820,6 +840,7 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
 
     if (rc != 0) {
         (void)s5_service_release_owner((int32_t)slot);
+        s5_service_release_consumer((int32_t)slot);
         (void)s5_sched_release_owner((int32_t)slot);
         s5_net_release_owner((int32_t)slot);
         s5_key_release_owner((int32_t)slot);
@@ -829,13 +850,14 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
         if (removed_hooks > 0u)
             s5_yield_ms(40u);
         (void)s5_heap_free_owner((int32_t)slot);
+        s_slot_meta[slot].active     = 0u;
+        s_slot_meta[slot].desc       = 0;
+        s5_dmb_sy();
         __builtin_memset((void *)(uintptr_t)load_base, 0, alloc_size);
         s5_icache_sync_smp(load_base, alloc_size);
         plg_arena_free(load_base, alloc_size, seg_idx);
         s_slot_meta[slot].load_base  = 0u;
         s_slot_meta[slot].alloc_size = 0u;
-        s_slot_meta[slot].active     = 0u;
-        s_slot_meta[slot].desc       = 0;
         rec->status = S5_PLG_ERR_INIT;
         plg_recalc_ledger_counts();
         s5_ui_refresh_system_pages();
@@ -854,4 +876,12 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
     s5_ui_refresh_system_pages();
     s5_ui_invalidate();
     return (int)S5_PLG_OK;
+}
+
+int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_len,
+                       uint32_t *out_slot, uint32_t *out_load_base, int32_t *out_init_rc) {
+    s5_mutex_lock(&s_plg_lock);
+    int rc = plg_hot_load_locked(name, s5p_buf, s5p_len, out_slot, out_load_base, out_init_rc);
+    s5_mutex_unlock(&s_plg_lock);
+    return rc;
 }

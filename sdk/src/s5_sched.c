@@ -1,6 +1,8 @@
 /* Luminol Unified Cooperative Scheduler & Budgeted Deferred-Work Engine (s5_sched.c) */
 #include "s5_sched_abi.h"
+#include "s5_plugin_abi.h"
 #include "s5_sdk.h"
+#include "common/s5_bits.h"
 
 typedef struct {
     uint8_t           used;
@@ -29,6 +31,7 @@ static S5SchedJobSlot   s_jobs[S5_SCHED_MAX_JOBS];
 static S5SchedStats     s_stats;
 static S5TaskMutex      s_sched_lock = S5_TASK_MUTEX_INIT;
 static S5TryLock        s_tick_busy  = S5_TRYLOCK_INIT;
+static volatile uint32_t s_cb_depth  = 0u;
 static int32_t          s_loading_owner = -1;
 static uint32_t         s_job_seq = 1u;
 
@@ -36,9 +39,29 @@ static inline int32_t time_diff_ms(uint32_t a, uint32_t b) {
     return (int32_t)(a - b);
 }
 
+/* PC-first owner resolution: runtime timer/job registrations from plugin callbacks
+ * always inherit their true plugin owner (preventing orphan-timer UAF on hot-unload),
+ * and Core callbacks are never hijacked by a concurrent DevLink hot-load. */
+static int8_t sched_resolve_owner(const void *cb_ptr) {
+    if (cb_ptr) {
+        int32_t by_pc = s5_plugin_find_owner_by_pc((uintptr_t)cb_ptr & ~(uintptr_t)1u);
+        if (by_pc >= 0) return (int8_t)by_pc;
+#ifndef S5_HOST_TEST
+        return (int8_t)-1;
+#endif
+    }
+    return (int8_t)s_loading_owner;
+}
+
+int s5_sched_is_busy(void) {
+    s5_sync_dmb();
+    return (s_tick_busy.busy != 0u || s_cb_depth != 0u) ? 1 : 0;
+}
+
 void s5_sched_init(void) {
     s5_mutex_init(&s_sched_lock);
     s5_trylock_init(&s_tick_busy);
+    s_cb_depth = 0u;
     s_loading_owner = -1;
     s_job_seq = 1u;
     for (uint32_t i = 0u; i < S5_SCHED_MAX_TIMERS; ++i) {
@@ -120,6 +143,7 @@ S5SchedHandle s5_sched_add_timer(uint32_t interval_ms, s5_sched_timer_cb cb, voi
     if (interval_ms == 0u) interval_ms = 10u;
 
     uint32_t base_ms = s5_sys_tick_ms();
+    int8_t owner = sched_resolve_owner((const void *)(uintptr_t)cb);
     s5_mutex_lock(&s_sched_lock);
     if (base_ms == 0u) base_ms = s_stats.last_tick_ms;
     S5SchedHandle h = S5_SCHED_INVALID_HANDLE;
@@ -127,7 +151,7 @@ S5SchedHandle s5_sched_add_timer(uint32_t interval_ms, s5_sched_timer_cb cb, voi
         if (!s_timers[i].used) {
             s_timers[i].used         = 1u;
             s_timers[i].enabled      = 1u;
-            s_timers[i].owner_slot   = (int8_t)s_loading_owner;
+            s_timers[i].owner_slot   = owner;
             s_timers[i].armed        = 1u;
             s_timers[i].interval_ms  = interval_ms;
             s_timers[i].last_fire_ms = base_ms;
@@ -182,6 +206,7 @@ int s5_sched_post_deferred(uint32_t delay_ms, uint8_t prio, s5_sched_job_cb cb, 
     if (prio > S5_SCHED_PRIO_LOW) prio = S5_SCHED_PRIO_LOW;
 
     uint32_t base_ms = s5_sys_tick_ms();
+    int8_t owner = sched_resolve_owner((const void *)(uintptr_t)cb);
     s5_mutex_lock(&s_sched_lock);
     if (base_ms == 0u) base_ms = s_stats.last_tick_ms;
 
@@ -190,7 +215,7 @@ int s5_sched_post_deferred(uint32_t delay_ms, uint8_t prio, s5_sched_job_cb cb, 
         if (!s_jobs[i].used) {
             s_jobs[i].used       = 1u;
             s_jobs[i].prio       = prio;
-            s_jobs[i].owner_slot = (int8_t)s_loading_owner;
+            s_jobs[i].owner_slot = owner;
             s_jobs[i].seq        = s_job_seq++;
             s_jobs[i].due_ms     = base_ms + delay_ms;
             s_jobs[i].cb         = cb;
@@ -234,7 +259,11 @@ uint32_t s5_sched_tick(uint32_t now_ms) {
         s5_mutex_unlock(&s_sched_lock);
 
         if (cb) {
+            (void)s5_atomic_fetch_add_u32(&s_cb_depth, 1u);
+            s5_sync_dmb();
             cb(ctx, now_ms);
+            s5_sync_dmb();
+            (void)s5_atomic_fetch_add_u32(&s_cb_depth, 0xFFFFFFFFu);
             dispatched++;
         }
     }
@@ -272,7 +301,11 @@ uint32_t s5_sched_tick(uint32_t now_ms) {
         if (!cb)
             break;
 
+        (void)s5_atomic_fetch_add_u32(&s_cb_depth, 1u);
+        s5_sync_dmb();
         cb(ctx);
+        s5_sync_dmb();
+        (void)s5_atomic_fetch_add_u32(&s_cb_depth, 0xFFFFFFFFu);
         dispatched++;
 
         /* Check hard per-heartbeat time slice budget (<= 4 ms) */

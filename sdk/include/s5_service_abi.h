@@ -229,6 +229,8 @@ void        s5_service_init(void);
 void        s5_service_shutdown(void);
 void        s5_service_set_loading_owner(int32_t owner_slot);
 uint32_t    s5_service_release_owner(int32_t owner_slot);
+uint32_t    s5_service_has_consumers(int32_t owner_slot);
+void        s5_service_release_consumer(int32_t consumer_slot);
 int         s5_service_register(uint32_t fourcc, uint32_t version, const void *vtable);
 int         s5_service_unregister(uint32_t fourcc);
 const void *s5_service_query(uint32_t fourcc, uint32_t min_version);

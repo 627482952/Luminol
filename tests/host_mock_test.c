@@ -3607,16 +3607,50 @@ typedef struct {
     int           id;
 } SchedJobArg;
 
+typedef struct {
+    uintptr_t addr;
+    int32_t   owner_slot;
+} MockPcOwner;
+
+static MockPcOwner v_mock_pc_owners[8];
+static uint32_t    v_mock_pc_owner_cnt = 0u;
+
+static void mock_pc_owners_reset(void) {
+    v_mock_pc_owner_cnt = 0u;
+}
+
+static void mock_pc_owner_add(uintptr_t addr, int32_t slot) {
+    if (v_mock_pc_owner_cnt < 8u) {
+        v_mock_pc_owners[v_mock_pc_owner_cnt].addr = addr & ~(uintptr_t)1u;
+        v_mock_pc_owners[v_mock_pc_owner_cnt].owner_slot = slot;
+        v_mock_pc_owner_cnt++;
+    }
+}
+
+int32_t s5_plugin_find_owner_by_pc(uintptr_t pc) {
+    uintptr_t a = pc & ~(uintptr_t)1u;
+    for (uint32_t i = 0u; i < v_mock_pc_owner_cnt; ++i) {
+        if (v_mock_pc_owners[i].addr == a)
+            return v_mock_pc_owners[i].owner_slot;
+    }
+    return -1;
+}
+
 static void sched_test_job(void *ctx) {
+    assert(s5_sched_is_busy() == 1);
     SchedJobArg *arg = (SchedJobArg *)ctx;
     if (arg->st->n < 8) arg->st->order[arg->st->n++] = arg->id;
 }
 
 static void sched_test_timer(void *ctx, uint32_t now_ms) {
     (void)now_ms;
+    assert(s5_sched_is_busy() == 1);
     SchedTestCtx *st = (SchedTestCtx *)ctx;
     st->timer_hits++;
 }
+
+static void sched_rt_plugin_job(void *ctx) { (void)ctx; }
+static void sched_rt_plugin_timer(void *ctx, uint32_t now_ms) { (void)ctx; (void)now_ms; }
 
 static void test_sched_and_sync(void) {
     /* 1. Verify S5TryLock / S5TaskMutex / S5IrqSpinlock basic semantics */
@@ -3671,13 +3705,24 @@ static void test_sched_and_sync(void) {
     S5SchedStats st;
     s5_sched_get_stats(&st);
     assert(st.active_timers == 0u && st.pending_jobs == 0u && st.jobs_run == 2u && st.timers_fired == 1u);
+    assert(s5_sched_is_busy() == 0);
+
+    /* P1-1: Runtime PC-first owner resolution when s_loading_owner == -1 (prevents orphan-timer UAF) */
     s5_sched_set_loading_owner(-1);
+    mock_pc_owners_reset();
+    mock_pc_owner_add((uintptr_t)sched_rt_plugin_timer, 5);
+    mock_pc_owner_add((uintptr_t)sched_rt_plugin_job,   5);
+    assert(s5_sched_add_timer(100u, sched_rt_plugin_timer, 0) != S5_SCHED_INVALID_HANDLE);
+    assert(s5_sched_post_deferred(500u, S5_SCHED_PRIO_LOW, sched_rt_plugin_job, 0) == S5_OK);
+    assert(s5_sched_release_owner(5) == 2u); /* Both runtime-registered items reclaimed cleanly! */
+    mock_pc_owners_reset();
     s5_sched_shutdown();
 
-    /* 3. Verify ABI v3 Service Registry (Core protection, version gating, plugin owner auto-reclaim) */
+    /* 3. Verify ABI v3 Service Registry (Core protection, peer isolation, consumer borrow guard) */
     s5_service_init();
     static const int k_core_svc = 42;
     static const int k_plg_svc  = 99;
+    static const int k_rt_svc   = 77;
     assert(s5_service_register(S5_SVC_SYS, 1u, &k_core_svc) == S5_OK);
     assert(s5_service_register(S5_SVC_SYS, 1u, &k_plg_svc)  == S5_ERR_BUSY); /* dup rejected */
     assert(s5_service_query(S5_SVC_SYS, 1u) == &k_core_svc);
@@ -3686,6 +3731,33 @@ static void test_sched_and_sync(void) {
     assert(s5_service_unregister(S5_SVC_SYS) == S5_ERR_INVAL); /* plugin cannot remove Core svc */
     assert(s5_service_register(0x314D5544u, 2u, &k_plg_svc) == S5_OK);
     assert(s5_service_query(0x314D5544u, 2u) == &k_plg_svc);
+    assert(s5_service_has_consumers(2) == 0u); /* self-query does not block own unload */
+
+    /* P1-2: Plugin 3 queries Plugin 2's service -> cannot unregister it, and blocks Plugin 2 unload! */
+    s5_service_set_loading_owner(3);
+    assert(s5_service_unregister(S5_SVC_SYS)  == S5_ERR_INVAL); /* cannot remove Core svc */
+    assert(s5_service_unregister(0x314D5544u) == S5_ERR_INVAL); /* cannot remove Plugin 2's svc */
+    assert(s5_service_query(0x314D5544u, 2u)  == &k_plg_svc);
+    assert(s5_service_has_consumers(2) == (1u << 3));
+
+    /* Plugin 2 cannot unregister while Plugin 3 holds a borrowed vtable pointer */
+    s5_service_set_loading_owner(2);
+    assert(s5_service_unregister(0x314D5544u) == S5_ERR_BUSY);
+
+    /* Unloading consumer Plugin 3 clears its borrow bit -> Plugin 2 can now cleanly release */
+    s5_service_release_consumer(3);
+    assert(s5_service_has_consumers(2) == 0u);
+
+    /* Runtime PC-based service registration (when s_svc_loading_owner == -1) still tracks owner */
+    s5_service_set_loading_owner(-1);
+    mock_pc_owners_reset();
+    mock_pc_owner_add((uintptr_t)&k_rt_svc, 4);
+    assert(s5_service_register(0x324D5544u, 1u, &k_rt_svc) == S5_OK);
+    assert(s5_service_count() == 3u);
+    assert(s5_service_release_owner(4) == 1u);
+    assert(s5_service_query(0x324D5544u, 1u) == 0);
+    mock_pc_owners_reset();
+
     assert(s5_service_count() == 2u);
     assert(s5_service_release_owner(2) == 1u);
     assert(s5_service_query(0x314D5544u, 1u) == 0);

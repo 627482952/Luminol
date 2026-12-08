@@ -2,6 +2,7 @@
 #define S5_PLUGIN_ABI_H
 
 #include <stdint.h>
+#include "s5_memmap.h"
 #include "s5_service_abi.h"
 
 /* ============================================================================
@@ -23,14 +24,14 @@
 #define S5_PLUGIN_ABI_MAJOR        3u
 #define S5_PLUGIN_ABI_MINOR        0u
 
-#define S5_PLUGIN_ARENA_ADDR       0x07205000u  /* Arena 0 primary: 392 KB RWX (0x07205000..0x07266FFF) */
-#define S5_PLUGIN_ARENA_SIZE       0x00062000u
-#define S5_PLUGIN_ARENA1_ADDR      0x07140000u  /* Arena 1 core-tail: 512 KB contiguous RWX (0x07140000..0x071BFFFF) */
-#define S5_PLUGIN_ARENA1_SIZE      0x00080000u
-#define S5_DEVLINK_STAGE_ADDR      0x071C0000u  /* DevLink USB RX staging buffer: 256 KB (0x071C0000..0x071FFFFF) */
-#define S5_DEVLINK_STAGE_SIZE      0x00040000u
-#define S5_PLUGIN_ARENA2_ADDR      0x070DD000u  /* Arena 2 pre-gate cave: 108 KB RWX (0x070DD000..0x070F7FFF) */
-#define S5_PLUGIN_ARENA2_SIZE      0x0001B000u
+#define S5_PLUGIN_ARENA_ADDR       S5_MM_PLG_ARENA0_BASE    /* Arena 0 primary: 392 KB RWX (0x07205000..0x07266FFF) */
+#define S5_PLUGIN_ARENA_SIZE       S5_MM_PLG_ARENA0_SIZE
+#define S5_PLUGIN_ARENA1_ADDR      S5_MM_PLG_ARENA1_BASE    /* Arena 1 core-tail: 512 KB contiguous RWX (0x07140000..0x071BFFFF) */
+#define S5_PLUGIN_ARENA1_SIZE      S5_MM_PLG_ARENA1_SIZE
+#define S5_DEVLINK_STAGE_ADDR      S5_MM_DEVLINK_STAGE_BASE /* DevLink USB RX staging buffer: 256 KB (0x071C0000..0x071FFFFF) */
+#define S5_DEVLINK_STAGE_SIZE      S5_MM_DEVLINK_STAGE_SIZE
+#define S5_PLUGIN_ARENA2_ADDR      S5_MM_PLG_ARENA2_BASE    /* Arena 2 pre-gate cave: 108 KB RWX (0x070DD000..0x070F7FFF) */
+#define S5_PLUGIN_ARENA2_SIZE      S5_MM_PLG_ARENA2_SIZE
 #define S5_PB3_BASE_ADDR           0x07707000u  /* 07_postboot3.bin cached Low-VA load base */
 #define S5_PB3_LOAD_MAGIC          0x44414F4Cu  /* "LOAD" header magic once TID 254 loads postboot3 */
 #define S5_PLUGIN_ARENA_SEG_COUNT  3u

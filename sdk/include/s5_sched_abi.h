@@ -49,6 +49,7 @@ int           s5_sched_post_deferred(uint32_t delay_ms, uint8_t prio, s5_sched_j
 
 /* Drive timers + budgeted deferred jobs from Core's single uiTSK heartbeat */
 uint32_t      s5_sched_tick(uint32_t now_ms);
+int           s5_sched_is_busy(void);
 void          s5_sched_get_stats(S5SchedStats *out_stats);
 
 #endif /* S5_SCHED_ABI_H */

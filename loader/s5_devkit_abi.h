@@ -2,6 +2,7 @@
 #define S5_DEVKIT_ABI_H
 
 #include <stdint.h>
+#include "s5_memmap.h"
 
 /* ============================================================================
  * Lumix DC-S5 (MC801 V2.9) Clean-Slate DevKit ABI v3
@@ -28,21 +29,21 @@
  *   0x07A60000..0x07EE6FFF (4.53MB) : s5_heap PB3 Fallback Pool (primary heap = 16 MiB Bank-0 DRAM)
  * ============================================================================ */
 
-#define S5_SAFE_GATE_ADDR         0x070F8000u
-#define S5_LOADER_CODE_ADDR       0x070FA000u
-#define S5_BOOT_ENV_ADDR          0x070FC000u
-#define S5_LOADER_LOCK_ADDR       0x070FC100u
-#define S5_LOADER_DMA_BUF_ADDR    0x070FC400u
+#define S5_SAFE_GATE_ADDR         S5_MM_SAFE_GATE_BASE
+#define S5_LOADER_CODE_ADDR       S5_MM_LOADER_CODE_BASE
+#define S5_BOOT_ENV_ADDR          S5_MM_BOOT_ENV_BASE
+#define S5_LOADER_LOCK_ADDR       (S5_MM_BOOT_ENV_BASE + 0x0100u)
+#define S5_LOADER_DMA_BUF_ADDR    (S5_MM_BOOT_ENV_BASE + 0x0400u)
 #define S5_LOADER_DMA_BUF_SIZE    14336u /* 14 KiB (0x070FC400..0x070FFBFF, inside 16 KiB BootEnv) */
-#define S5_MOD_LOAD_ADDR          0x07100000u
-#define S5_MOD_MAX_SIZE           0x00040000u  /* 256 KiB Core budget (0x07100000..0x0713FFFF) */
-#define S5_APP_STATE_ADDR         0x07200000u
-#define S5_BOOT_GUARD_ADDR        0x07202000u
-#define S5_PERSIST_LOG_ADDR       0x07202040u
-#define S5_LOW_TRAMP_POOL_ADDR    0x07204000u
-#define S5_LOW_TRAMP_POOL_SIZE    0x00001000u
-#define S5_HIGH_TRAMP_POOL_ADDR   0x879F7900u
-#define S5_HIGH_TRAMP_POOL_SIZE   0x00004000u
+#define S5_MOD_LOAD_ADDR          S5_MM_CORE_MOD_BASE
+#define S5_MOD_MAX_SIZE           S5_MM_CORE_MOD_SIZE /* 256 KiB Core budget (0x07100000..0x0713FFFF) */
+#define S5_APP_STATE_ADDR         S5_MM_APP_STATE_BASE
+#define S5_BOOT_GUARD_ADDR        S5_MM_BOOT_GUARD_BASE
+#define S5_PERSIST_LOG_ADDR       (S5_MM_BOOT_GUARD_BASE + 0x0040u)
+#define S5_LOW_TRAMP_POOL_ADDR    S5_MM_LOW_TRAMP_BASE
+#define S5_LOW_TRAMP_POOL_SIZE    S5_MM_LOW_TRAMP_SIZE
+#define S5_HIGH_TRAMP_POOL_ADDR   S5_MM_HIGH_TRAMP_HIGH_BASE
+#define S5_HIGH_TRAMP_POOL_SIZE   S5_MM_HIGH_TRAMP_SIZE
 
 #define S5_DK_HDR_MAGIC           0x4B443553u  /* "S5DK" */
 #define S5_DK_ENV_MAGIC           0x334B4453u  /* "SDK3" */
