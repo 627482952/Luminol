@@ -664,10 +664,15 @@ static int sfx_load_slot_sd(uint32_t slot, int allow_def_fallback) {
     return last_err;
 }
 
-static uint32_t sfx_load_all_sd(uint32_t *out_too_large) {
+static uint32_t sfx_load_all_sd_ex(uint32_t *out_too_large, int skip_loaded) {
     uint32_t loaded = 0u;
     uint32_t too_large = 0u;
     for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i) {
+        if (skip_loaded && s_slot_has_custom[i]) {
+            s_slot_mask |= (1u << i);
+            loaded++;
+            continue;
+        }
         int rc = sfx_load_slot_sd(i, 0);
         if (rc == 0) {
             s_slot_mask |= (1u << i);
@@ -678,6 +683,10 @@ static uint32_t sfx_load_all_sd(uint32_t *out_too_large) {
     }
     if (out_too_large) *out_too_large = too_large;
     return loaded;
+}
+
+static uint32_t sfx_load_all_sd(uint32_t *out_too_large) {
+    return sfx_load_all_sd_ex(out_too_large, 0);
 }
 
 static void sfx_persist_now(int flush_if_open) {
@@ -697,10 +706,6 @@ static void sfx_persist_now(int flush_if_open) {
  * Lifecycle Hooks (Warm-Reboot dram_sleep + DevLink Hot-Unload deinit)
  * ============================================================================ */
 
-static void sfx_on_deinit(void) {
-    sfx_restore_all_stock_ram(1);
-}
-
 static void hook_sfx_power_off(void) {
     sfx_restore_all_stock_ram(0);
     if (s_next_power_off)
@@ -717,6 +722,10 @@ static int32_t sfx_get_i32(void *ctx) {
 
 static void sfx_set_mute_focus(void *ctx, int32_t v) {
     int32_t nv = v ? 1 : 0;
+    if (nv == *(int32_t *)ctx && (!nv || s_silence_buf != 0) &&
+        s_api && s_api->ui_is_open && !s_api->ui_is_open()) {
+        return;
+    }
     if (nv && !sfx_ensure_silence_buf()) {
         *(int32_t *)ctx = 0;
         if (s_api) {
@@ -895,10 +904,12 @@ static void sfx_act_restore_cur(void *ctx) {
  * Plugin Entry Point
  * ============================================================================ */
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
+static S5CoreApi s_api_store;
+
+static int sfx_on_register(const S5PluginCtx *ctx) {
+    if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
         return -1;
+    const S5CoreApi *api = &s_api_store;
     s_api = api;
     s_kv  = api->kv_open_self();
 
@@ -924,20 +935,14 @@ int s5_plugin_init(const S5CoreApi *api) {
             }
         }
         if (s_auto_load)
-            (void)sfx_load_all_sd(0);
+            (void)sfx_load_all_sd_ex(0, 1);
         if (s_mute_focus) {
             for (uint32_t id = 1u; id <= 3u; ++id)
                 sfx_sync_slot_hw(id);
         }
     }
 
-    /* 2. Register DevLink hot-unload cleanup callback if supported by Core */
-    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
-        api->register_deinit) {
-        (void)api->register_deinit(sfx_on_deinit);
-    }
-
-    /* 3. Hook 0x0644F9BE (dram_sleep) ahead of Core teardown to guarantee stock restore */
+    /* 2. Hook 0x0644F9BE (dram_sleep) ahead of Core teardown to guarantee stock restore */
     if (s_api->hook_inline(VA_POWER_OFF_DRAM_SLEEP, (void *)hook_sfx_power_off,
                            &s_hk_power_off, (void **)&s_next_power_off) != S5_HOOK_OK) {
         s_api->log_str("[sfx] WARN: power_off hook failed\n");
@@ -1027,4 +1032,24 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_api->trace_push('S');
     s_api->log_str("[sfx] 28-slot 48kHz streaming SFX ready (Core managed DRAM heap)\n");
     return 0;
+}
+
+static void sfx_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx;
+    sfx_restore_all_stock_ram(reason == S5_DEINIT_UNLOAD ? 1 : 0);
+}
+
+static const S5PluginDesc g_sfx_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "sfx",
+    .flags           = S5_PLG_FLAG_NONE,
+    .on_register     = sfx_on_register,
+    .on_config_ready = 0,
+    .on_deinit       = sfx_deinit_v3,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_sfx_desc;
 }

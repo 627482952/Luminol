@@ -43,7 +43,7 @@ S5_DK_ABI = 3
 MOD_LOAD_VA = 0x07100000
 MOD_CODE_LIMIT = 0x00040000  # 256 KiB (0x07100000..0x0713FFFF)
 
-S5_PLG_MAGIC = 0x31503553  # "S5P1"
+S5_PLG_MAGIC = 0x33503553  # "S5P3"
 S5_PLG_ABI = 2
 # 3-segment safe 03_program tail RWX plugin arenas (matches sdk/src/s5_plugin_mgr.c Best-Fit 1:1):
 #   Arena 0: 0x07205000..0x07266FFF (392 KiB)

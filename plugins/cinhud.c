@@ -116,12 +116,10 @@ typedef struct {
     uint8_t heat_warn;
 } ThermalInfo;
 
-typedef void (*ch_heartbeat_fn)(void);
-
 static const S5CoreApi *s_api         = 0;
+static S5CoreApi        s_api_store;
 static S5UiHandle       s_hud_handle  = S5_UI_INVALID_HANDLE;
-static S5HookId         s_hk_hb       = S5_HOOK_INVALID_ID;
-static ch_heartbeat_fn  s_next_hb     = 0;
+static S5SchedHandle    s_hb_timer    = S5_SCHED_INVALID_HANDLE;
 static int32_t          s_rec_frame   = 1;
 static int32_t          s_aspect      = ASPECT_OFF;
 static int32_t          s_telem_pos   = TELEM_TOP;
@@ -675,8 +673,8 @@ static int ch_want_hud_visible(void) {
     if (!s_rec_frame && s_aspect == ASPECT_OFF && s_telem_pos == TELEM_OFF)
         return 0;
     /* Pause 2 Hz periodic GPU redraws while idle in Photo standby (0 px drawn)
-     * whenever our uiTSK heartbeat hook is active to wake HUD back up on mode/REC change. */
-    if (s_hk_hb != S5_HOOK_INVALID_ID && s_gate == GATE_VIDEO_ONLY) {
+     * whenever our s5_sched timer is active to wake HUD back up on mode/REC change. */
+    if (s_hb_timer != S5_SCHED_INVALID_HANDLE && s_gate == GATE_VIDEO_ONLY) {
         int is_vid = ((ch_rd8(VA_OSD_VIDEO_MODE_U8) & 0x04u) != 0u) ? 1 : 0;
         int is_rec = (ch_rd8(VA_OSD_MOVIE_REC) == 1u) ? 1 : 0;
         if (!is_vid && !is_rec)
@@ -694,41 +692,40 @@ static void ch_sync_hud_vis(void) {
         s_api->ui_invalidate();
 }
 
-/* Chained uiTSK heartbeat (0x06475E62): toggles HUD active state purely on Photo<->Video/REC
- * transitions (~5 Hz RAM check, 0 GPU wakeups in idle Photo standby!). */
-static void ch_hook_heartbeat(void) {
-    if (!s_deinited && s_api && s_hud_handle >= 0) {
-        uint32_t now_ms = s5_mmio_rd32(VA_RTOS_TICK_MS);
-        /* Always track REC rising edge on heartbeat so starting REC while a menu is open
-         * captures the true start time without lagging until menu exit. */
-        if (ch_rd8(VA_OSD_MOVIE_REC) == 1u) {
-            if (!s_rec_was_on) {
-                s_rec_was_on = 1u;
-                s_rec_t0_ms  = now_ms;
-            }
-        } else if (s_rec_was_on) {
-            s_rec_was_on = 0u;
+/* Unified s5_sched periodic timer (50 ms): toggles HUD active state purely on Photo<->Video/REC
+ * transitions (~5 Hz visibility sync, 0 GPU wakeups in idle Photo standby!). */
+static void ch_timer_cb(void *ctx, uint32_t now_ms) {
+    (void)ctx;
+    if (s_deinited || !s_api || s_hud_handle < 0)
+        return;
+    if (now_ms == 0u)
+        now_ms = s5_mmio_rd32(VA_RTOS_TICK_MS);
+    /* Always track REC rising edge promptly so starting REC while a menu is open
+     * captures the true start time without lagging until menu exit. */
+    if (ch_rd8(VA_OSD_MOVIE_REC) == 1u) {
+        if (!s_rec_was_on) {
+            s_rec_was_on = 1u;
+            s_rec_t0_ms  = now_ms;
         }
-        if (s_last_hb_ms == 0u || now_ms == 0u || (now_ms - s_last_hb_ms) >= 200u) {
-            s_last_hb_ms = now_ms;
-            int want = ch_want_hud_visible();
-            if ((uint8_t)want != s_hud_vis_cur) {
-                s_hud_vis_cur = (uint8_t)want;
-                (void)s_api->ui_set_hud_visible(s_hud_handle, want);
-            }
+    } else if (s_rec_was_on) {
+        s_rec_was_on = 0u;
+    }
+    if (s_last_hb_ms == 0u || now_ms == 0u || (now_ms - s_last_hb_ms) >= 200u) {
+        s_last_hb_ms = now_ms;
+        int want = ch_want_hud_visible();
+        if ((uint8_t)want != s_hud_vis_cur) {
+            s_hud_vis_cur = (uint8_t)want;
+            (void)s_api->ui_set_hud_visible(s_hud_handle, want);
         }
     }
-    if (s_next_hb)
-        s_next_hb();
 }
 
 static void ch_on_deinit(void) {
     s_deinited = 1u;
     s5_dmb_sy();
-    if (s_api && s_hk_hb != S5_HOOK_INVALID_ID) {
-        (void)s_api->hook_remove(s_hk_hb);
-        s_hk_hb   = S5_HOOK_INVALID_ID;
-        s_next_hb = 0;
+    if (s_api && s_api->sched_del_timer && s_hb_timer != S5_SCHED_INVALID_HANDLE) {
+        (void)s_api->sched_del_timer(s_hb_timer);
+        s_hb_timer = S5_SCHED_INVALID_HANDLE;
     }
 }
 
@@ -812,10 +809,10 @@ static void ch_fmt_heat_state(void *ctx, char *buf, uint32_t cap) {
     }
 }
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
+static int ch_on_register(const S5PluginCtx *ctx) {
+    if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
         return -1;
+    const S5CoreApi *api = &s_api_store;
     s_api         = api;
     s_rec_frame   = 1;
     s_aspect      = ASPECT_OFF;
@@ -826,17 +823,12 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_hud_vis_cur = 0u;
     s_rec_t0_ms   = 0u;
     s_last_hb_ms  = 0u;
-    s_hk_hb       = S5_HOOK_INVALID_ID;
-    s_next_hb     = 0;
+    s_hb_timer    = S5_SCHED_INVALID_HANDLE;
     s_hud_handle  = S5_UI_INVALID_HANDLE;
 
-    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
-        api->register_deinit) {
-        (void)api->register_deinit(ch_on_deinit);
-    }
-
-    /* Chain onto uiTSK heartbeat so we can pause 2 Hz GPU redraws during idle Photo standby */
-    (void)api->hook_bl(VA_UI_HEARTBEAT_CALL, (void *)ch_hook_heartbeat, &s_hk_hb, (void **)&s_next_hb);
+    /* Unified s5_sched periodic timer (0 firmware hooks of our own!) */
+    if (api->sched_add_timer)
+        s_hb_timer = api->sched_add_timer(50u, ch_timer_cb, 0);
 
     static const S5UiHudSpec hud_spec = {
         .plugin_fourcc = FOURCC_CHUD,
@@ -912,4 +904,24 @@ int s5_plugin_init(const S5CoreApi *api) {
     api->trace_push('H');
     api->log_str("[cinhud] recording HUD + telemetry status bar plugin ready\n");
     return 0;
+}
+
+static void ch_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx; (void)reason;
+    ch_on_deinit();
+}
+
+static const S5PluginDesc g_ch_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "cinhud",
+    .flags           = S5_PLG_FLAG_NONE,
+    .on_register     = ch_on_register,
+    .on_config_ready = 0,
+    .on_deinit       = ch_deinit_v3,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_ch_desc;
 }

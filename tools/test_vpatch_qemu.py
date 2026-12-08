@@ -204,7 +204,7 @@ def setup_box(qb: vq.QemuBox, vsd: dict[str, bytes]):
     vq.enable_normal_mmu(g, trap=RET_TRAP)
     h, c, _ = vq.make_hle(vsd)
     for a in list(h) + [
-        0x064759CA, 0x06642F60, 0x0685942E,
+        0x064759CA, 0x06642F60, 0x0685942E, 0x06475E66,
         VA_MENU_BUILD_AFTER_COPY, VA_MENU_VIS_DONE, VA_COMMIT_AFTER_STORE,
     ]:
         g.bp(a)
@@ -427,6 +427,9 @@ def main() -> None:
                 if has_crop:
                     assert (q | 0x8000) in live_vis, f"Crop pair missing for {label}"
 
+            # Normal-boot VPAT.LOG is deferred off s5_devkit_main() onto s5_sched -> pump 1 heartbeat!
+            assert "A:\\VPAT.LOG" not in vsd_a, "Normal-boot VPAT.LOG must be deferred off s5_devkit_main()!"
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             log_a = vsd_a.get("A:\\VPAT.LOG", b"").decode("ascii", errors="replace")
             assert "VPAT anc=11/11 hk=6/6 fmt=13/13" in log_a, f"Bad VPAT.LOG: {log_a!r}"
             assert "live=NTSC(63) br=200M vbv2=182400 fmtA9=03FC og=1 ai=1" in log_a, f"Bad VPAT.LOG body: {log_a!r}"
@@ -768,6 +771,7 @@ def main() -> None:
             assert ru16(g, 0x08A6844C) == 0x00FB and ru16(g, 0x08A6845C) == 0x00FC
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             log_b = vsd_b.get("A:\\VPAT.LOG", b"").decode("ascii", errors="replace")
             assert "VPAT anc=11/11 hk=6/6 fmt=13/13" in log_b and "live=SKIP(0)" in log_b, f"Bad MP4 log: {log_b!r}"
             assert ru16(g, 0x08A6845C) == 0x00FC and ru16(g, 0x08A6846C) == 0x00FD

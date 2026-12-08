@@ -440,9 +440,10 @@ def parse_ledger(data: bytes) -> dict:
         raise PtpError(f"Invalid S5PluginLedger magic 0x{magic:08X}")
     rec_fmt = "<32sIIIIiBBBB"
     rec_sz = struct.calcsize(rec_fmt)
+    max_slots = max(0, (len(data) - hdr_sz) // rec_sz)
     records = []
     off = hdr_sz
-    for idx in range(min(listed_count, 16)):
+    for idx in range(min(listed_count, max_slots)):
         if off + rec_sz > len(data):
             break
         name_raw, load_base, payload_sz, bss_sz, crc32, init_rc, status, *_ = struct.unpack_from(rec_fmt, data, off)
@@ -529,8 +530,8 @@ def cmd_push(ptp: S5PtpClient, args: argparse.Namespace) -> None:
         raise SystemExit(f"Plugin file not found: {target}")
 
     s5p_bytes = target.read_bytes()
-    if len(s5p_bytes) < 32 or s5p_bytes[:4] != b"S5P1":
-        raise SystemExit(f"Not a valid S5P1 plugin binary: {target}")
+    if len(s5p_bytes) < 32 or s5p_bytes[:4] != b"S5P3":
+        raise SystemExit(f"Not a valid S5P3 plugin binary: {target}")
     max_s5p = MAX_TX_CHUNK - 32
     if len(s5p_bytes) > max_s5p:
         raise SystemExit(

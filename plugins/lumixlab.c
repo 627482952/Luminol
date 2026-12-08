@@ -151,6 +151,7 @@ static const LabModelLit k_lab_lit_slots[5] = {
  * Compact Relocatable Plugin State (Zero-FPU; HTTPS server lazily heap-allocated)
  * ============================================================================ */
 static const S5CoreApi *s_api            = 0;
+static S5CoreApi        s_api_store;
 static S5KvHandle       s_kv             = S5_KV_INVALID_HANDLE;
 
 static S5HookId         s_hk_pid_a       = S5_HOOK_INVALID_ID;
@@ -158,13 +159,12 @@ static S5HookId         s_hk_pid_b       = S5_HOOK_INVALID_ID;
 static S5HookId         s_hk_ptp         = S5_HOOK_INVALID_ID;
 static S5HookId         s_hk_usb_evt     = S5_HOOK_INVALID_ID;
 static S5HookId         s_hk_usb_out     = S5_HOOK_INVALID_ID;
-static S5HookId         s_hk_heartbeat   = S5_HOOK_INVALID_ID;
+static S5SchedHandle    s_hb_timer       = S5_SCHED_INVALID_HANDLE;
 static usb_pid_fn       s_next_pid_a     = 0;
 static usb_pid_fn       s_next_pid_b     = 0;
 static ptp_msg_fn       s_next_ptp       = 0;
 static usb_evt_fn       s_next_usb_evt   = 0;
 static usb_out_done_fn  s_next_usb_out   = 0;
-static heartbeat_fn     s_next_heartbeat = 0;
 
 /* User switches (default OFF = strict zero overhead; BLE reflects live s_ble.bt_active) */
 static int32_t          s_enable_lab      = 0;
@@ -1351,8 +1351,8 @@ static void lab_keep_awake_if_transferring(uint32_t now) {
 #endif
 }
 
-static void lab_hook_heartbeat(void) {
-    if (s_next_heartbeat) s_next_heartbeat();
+static void lab_timer_cb(void *ctx, uint32_t now_ms) {
+    (void)ctx; (void)now_ms;
     if ((!s_enable_lab && !s_enable_ap && !s_ble.bt_active) || s_deinited) return;
 
     uint32_t hw = lab_now_ms();
@@ -1546,15 +1546,17 @@ static void lab_restore_all(void) {
     }
     (void)lab_ble_set_active(&s_ble, 0, 0u);
     lab_apply_model_spoof(0);
+    if (s_api && s_api->sched_del_timer && s_hb_timer != S5_SCHED_INVALID_HANDLE) {
+        (void)s_api->sched_del_timer(s_hb_timer);
+        s_hb_timer = S5_SCHED_INVALID_HANDLE;
+    }
     if (s_api && s_api->hook_remove) {
-        if (s_hk_heartbeat != S5_HOOK_INVALID_ID) { (void)s_api->hook_remove(s_hk_heartbeat); s_hk_heartbeat = S5_HOOK_INVALID_ID; }
         if (s_hk_usb_out   != S5_HOOK_INVALID_ID) { (void)s_api->hook_remove(s_hk_usb_out);   s_hk_usb_out   = S5_HOOK_INVALID_ID; }
         if (s_hk_usb_evt   != S5_HOOK_INVALID_ID) { (void)s_api->hook_remove(s_hk_usb_evt);   s_hk_usb_evt   = S5_HOOK_INVALID_ID; }
         if (s_hk_ptp       != S5_HOOK_INVALID_ID) { (void)s_api->hook_remove(s_hk_ptp);       s_hk_ptp       = S5_HOOK_INVALID_ID; }
         if (s_hk_pid_b     != S5_HOOK_INVALID_ID) { (void)s_api->hook_remove(s_hk_pid_b);     s_hk_pid_b     = S5_HOOK_INVALID_ID; }
         if (s_hk_pid_a     != S5_HOOK_INVALID_ID) { (void)s_api->hook_remove(s_hk_pid_a);     s_hk_pid_a     = S5_HOOK_INVALID_ID; }
     }
-    s_next_heartbeat = 0;
     s_next_usb_out   = 0;
     s_next_usb_evt   = 0;
     s_next_ptp       = 0;
@@ -1905,10 +1907,10 @@ static void lab_act_clear_pair(void *ctx) {
  * Plugin Entry Point
  * ============================================================================ */
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR ||
-        api->struct_size < sizeof(S5CoreApi)) return -1;
+static int lab_on_register(const S5PluginCtx *ctx) {
+    if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
+        return -1;
+    const S5CoreApi *api = &s_api_store;
     s_api            = api;
     s_deinited       = 0u;
     s_kv_dirty_pair  = 0u;
@@ -1920,13 +1922,12 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_hk_ptp         = S5_HOOK_INVALID_ID;
     s_hk_usb_evt     = S5_HOOK_INVALID_ID;
     s_hk_usb_out     = S5_HOOK_INVALID_ID;
-    s_hk_heartbeat   = S5_HOOK_INVALID_ID;
+    s_hb_timer       = S5_SCHED_INVALID_HANDLE;
     s_next_pid_a     = 0;
     s_next_pid_b     = 0;
     s_next_ptp       = 0;
     s_next_usb_evt   = 0;
     s_next_usb_out   = 0;
-    s_next_heartbeat = 0;
     s_enable_ap       = 0;
     s_ap_net_held     = 0u;
     s_ap_active_wpa2  = 0u;
@@ -1941,7 +1942,7 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_ev_deferred    = 0u;
 
     lab_ble_init(&s_ble, api);
-    s_ble.sd2_present = (uint8_t)lab_probe_sd_present('B');
+    s_ble.sd2_present = 0u; /* Probed lazily when BLE/Wi-Fi starts (avoids boot dir_list("B:\\")) */
     s_ble.wifi_5g_en  = s_ap_5g ? 1u : 0u;
     s_http            = 0;
     s5_gatt_memset(&s_lut, 0u, (uint32_t)sizeof(s_lut));
@@ -1977,10 +1978,8 @@ int s5_plugin_init(const S5CoreApi *api) {
         }
     }
 
-    if (api->register_deinit) (void)api->register_deinit(lab_deinit);
-    if (api->hook_bl)
-        (void)api->hook_bl(VA_UI_HEARTBEAT_CALL, (void *)lab_hook_heartbeat,
-                           &s_hk_heartbeat, (void **)&s_next_heartbeat);
+    if (api->sched_add_timer)
+        s_hb_timer = api->sched_add_timer(10u, lab_timer_cb, 0);
 
     lab_ensure_hooks();
 
@@ -2050,4 +2049,24 @@ int s5_plugin_init(const S5CoreApi *api) {
     if (api->trace_push) api->trace_push('X');
     if (api->log_str) api->log_str("[lumixlab] init ok (USB-C + BLE + 5GHz AP)\n");
     return 0;
+}
+
+static void lab_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx; (void)reason;
+    lab_deinit();
+}
+
+static const S5PluginDesc g_lab_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "lumixlab",
+    .flags           = S5_PLG_FLAG_NONE,
+    .on_register     = lab_on_register,
+    .on_config_ready = 0,
+    .on_deinit       = lab_deinit_v3,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_lab_desc;
 }

@@ -45,7 +45,7 @@
 #define VA_FS_CLOSE            0x067DA160u
 #define FS_MODE_READ           0x0001u
 
-#define BG_IO_CHUNK_BYTES      4096u
+#define BG_IO_CHUNK_BYTES      64u
 #define BG_MODE_COUNT          10u /* 0=Off, 1=Built-in, 2..9 = 01.S5B..08.S5B */
 #define BG_OPACITY_COUNT       4u
 
@@ -58,22 +58,22 @@ typedef uint32_t (*fs_close_fn)(uint32_t fd, uint32_t flags);
 
 /* Compact relocatable state (~4.2 KiB .bss total — Zero-libc; 64B L1 D-Cache line aligned DMA) */
 static const S5CoreApi *s_api = 0;
+static S5CoreApi        s_api_store;
 static uint8_t          s_io_buf[BG_IO_CHUNK_BYTES] __attribute__((aligned(64)));
 
 static S5HookId         s_hk_comp0   = S5_HOOK_INVALID_ID;
 static S5HookId         s_hk_comp1   = S5_HOOK_INVALID_ID;
-static S5HookId         s_hk_hb      = S5_HOOK_INVALID_ID;
+static S5SchedHandle    s_heal_timer = S5_SCHED_INVALID_HANDLE;
 static page_compose_fn  s_next_comp0 = 0;
 static page_compose_fn  s_next_comp1 = 0;
-static void           (*s_next_hb)(void) = 0;
 static uint32_t         s_stock_comp0_insn = 0u;
 static uint32_t         s_stock_comp1_insn = 0u;
-static uint32_t         s_last_heal_ms     = 0u;
 
 /* User-configurable settings (persisted in A:\S5_UD_A/B.BIN via S5_UI_FLAG_PERSIST) */
 static int32_t          s_bg_mode     = 0; /* 0=Off, 1=Built-in, 2..9=SD 01..08 */
 static int32_t          s_opacity_idx = 1; /* 0=15%, 1=25%, 2=35%, 3=50% */
 static uint8_t          s_bg_ready    = 0u;
+static uint8_t          s_bg_pending  = 0u;
 static uint16_t        *s_bg_buf      = 0; /* 1.17 MiB RGB565 buffer from Core managed DRAM heap */
 
 /* Live frame-time & hit telemetry (observable in UI + DevLink MEM_READ) */
@@ -184,14 +184,18 @@ static int bg_render_builtin(void) {
     uint32_t idx = 0u;
     for (uint32_t y = 0u; y < BG_H; ++y) {
         uint32_t gy = (y * 255u) / (BG_H - 1u);
+        uint32_t gy2 = gy * 2u;
+        uint32_t inv_gy3 = (255u - gy) * 3u;
+        uint32_t y_grid = ((y & 31u) == 0u) ? 14u : 0u;
         for (uint32_t x = 0u; x < BG_W; ++x) {
-            uint32_t gx = (x * 255u) / (BG_W - 1u);
-            uint32_t warm = (gx * 3u + gy * 2u) / 5u;
-            uint32_t cool = ((255u - gx) * 2u + (255u - gy) * 3u) / 5u;
-            uint32_t grid = (((x & 31u) == 0u) || ((y & 31u) == 0u)) ? 14u : 0u;
-            uint32_t r = 18u + (warm * 175u) / 255u + grid;
-            uint32_t g = 22u + (warm * 112u) / 255u + (cool * 40u) / 255u + grid;
-            uint32_t b = 36u + (cool * 155u) / 255u + grid;
+            uint32_t gx = (x * 273u) >> 10; /* exact ~x*255/959 without inner-loop udiv */
+            if (gx > 255u) gx = 255u;
+            uint32_t warm = ((gx * 3u + gy2) * 51u) >> 8; /* /5 via *51>>8 */
+            uint32_t cool = (((255u - gx) * 2u + inv_gy3) * 51u) >> 8;
+            uint32_t grid = y_grid ? 14u : (((x & 31u) == 0u) ? 14u : 0u);
+            uint32_t r = 18u + ((warm * 175u) >> 8) + grid;
+            uint32_t g = 22u + ((warm * 112u + cool * 40u) >> 8) + grid;
+            uint32_t b = 36u + ((cool * 155u) >> 8) + grid;
             dst[idx++] = pack_rgb565(r, g, b);
         }
     }
@@ -266,7 +270,7 @@ static int bg_load_sd_slot(uint32_t slot_1_to_8) {
     if (!opened) return -10;
 
     uint32_t got = 0u;
-    if (bg_fs_read_chunk(fd, BG_IO_CHUNK_BYTES, &got) != 0 || got < 16u) {
+    if (bg_fs_read_chunk(fd, 16u, &got) != 0 || got < 16u) {
         bg_fs_close(fd);
         return -2;
     }
@@ -287,22 +291,22 @@ static int bg_load_sd_slot(uint32_t slot_1_to_8) {
     }
 
     uint8_t *dst = (uint8_t *)s_bg_buf;
-    uint32_t first_px = got - 16u;
-    if (first_px > BG_BYTES) first_px = BG_BYTES;
-    for (uint32_t i = 0u; i < first_px; ++i)
-        dst[i] = s_io_buf[16u + i];
-    uint32_t copied = first_px;
-
-    while (copied < BG_BYTES) {
-        uint32_t rem = BG_BYTES - copied;
-        uint32_t want = (rem > BG_IO_CHUNK_BYTES) ? BG_IO_CHUNK_BYTES : rem;
-        got = 0u;
-        if (bg_fs_read_chunk(fd, want, &got) != 0 || got == 0u)
-            break;
-        uint32_t take = (got > rem) ? rem : got;
-        for (uint32_t i = 0u; i < take; ++i)
-            dst[copied + i] = s_io_buf[i];
-        copied += take;
+    uint32_t copied = 0u;
+    if (bg_has_core_fs()) {
+        /* Single streaming read into 128B-aligned heap buffer -> hits Core 64 KiB zero-copy DMA! */
+        copied = s_api->file_read(fd, dst, BG_BYTES);
+    } else {
+        while (copied < BG_BYTES) {
+            uint32_t rem = BG_BYTES - copied;
+            uint32_t want = (rem > BG_IO_CHUNK_BYTES) ? BG_IO_CHUNK_BYTES : rem;
+            got = 0u;
+            if (bg_fs_read_chunk(fd, want, &got) != 0 || got == 0u)
+                break;
+            uint32_t take = (got > rem) ? rem : got;
+            for (uint32_t i = 0u; i < take; ++i)
+                dst[copied + i] = s_io_buf[i];
+            copied += take;
+        }
     }
     bg_fs_close(fd);
 
@@ -542,15 +546,21 @@ static void ensure_pb1_hooks(void) {
     }
 }
 
-static void bg_hook_heartbeat(void) {
-    if (s_bg_mode > 0 && s_bg_ready) {
-        uint32_t now = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
-        if (now == 0u || s_last_heal_ms == 0u || (uint32_t)(now - s_last_heal_ms) >= 1000u) {
-            s_last_heal_ms = now;
-            ensure_pb1_hooks();
-        }
+static int bg_apply_current(void);
+
+static void bg_deferred_load_job(void *ctx) {
+    (void)ctx;
+    if (s_bg_pending && s_bg_mode > 0) {
+        s_bg_pending = 0u;
+        if (bg_apply_current() != 0)
+            s_bg_mode = 0;
     }
-    if (s_next_hb) s_next_hb();
+}
+
+static void bg_heal_timer_cb(void *ctx, uint32_t now_ms) {
+    (void)ctx; (void)now_ms;
+    if (s_bg_mode > 0 && s_bg_ready)
+        ensure_pb1_hooks();
 }
 
 static int bg_apply_current(void) {
@@ -567,17 +577,17 @@ static int bg_apply_current(void) {
     return rc;
 }
 
-static void menubg_on_deinit(void) {
-    s_bg_mode  = 0;
-    s_bg_ready = 0u;
+static void menubg_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx;
+    s_bg_mode    = 0;
+    s_bg_ready   = 0u;
+    s_bg_pending = 0u;
     __asm__ volatile("dmb sy" ::: "memory");
     int removed = 0;
     if (s_api) {
-        if (s_hk_hb != S5_HOOK_INVALID_ID) {
-            (void)s_api->hook_remove(s_hk_hb);
-            s_hk_hb   = S5_HOOK_INVALID_ID;
-            s_next_hb = 0;
-            removed = 1;
+        if (s_heal_timer != S5_SCHED_INVALID_HANDLE && s_api->sched_del_timer) {
+            (void)s_api->sched_del_timer(s_heal_timer);
+            s_heal_timer = S5_SCHED_INVALID_HANDLE;
         }
         if (s_hk_comp0 != S5_HOOK_INVALID_ID) {
             (void)s_api->hook_remove(s_hk_comp0);
@@ -590,7 +600,8 @@ static void menubg_on_deinit(void) {
             removed = 1;
         }
     }
-    if (removed && s_api && s_api->yield_ms)
+    /* Fast power-off path: skip 40 ms sleep during dram_sleep teardown! */
+    if (removed && reason == S5_DEINIT_UNLOAD && s_api && s_api->yield_ms)
         s_api->yield_ms(40u);
     bg_release_buf();
 }
@@ -608,6 +619,20 @@ static void bg_set_mode(void *ctx, int32_t v) {
     if (v >= (int32_t)BG_MODE_COUNT) v = (int32_t)(BG_MODE_COUNT - 1u);
     int32_t prev = *(int32_t *)ctx;
     *(int32_t *)ctx = v;
+
+    /* Boot-time KV replay (UI closed): defer 1.17 MiB SD/CPU wallpaper load off s5_devkit_main! */
+    if (s_api && s_api->ui_is_open && !s_api->ui_is_open()) {
+        if (v <= 0) {
+            s_bg_pending = 0u;
+            bg_release_buf();
+        } else {
+            ensure_pb1_hooks();
+            s_bg_pending = 1u;
+        }
+        return;
+    }
+
+    s_bg_pending = 0u;
     int rc = bg_apply_current();
     if (rc != 0) {
         /* Revert failed slot so UI & KV never persist a broken/missing wallpaper */
@@ -665,21 +690,16 @@ static void bg_fmt_status(void *ctx, char *buf, uint32_t cap) {
     str_append(buf, &pos, cap, "ms");
 }
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
+static int menubg_on_register(const S5PluginCtx *ctx) {
+    if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
         return -1;
+    const S5CoreApi *api = &s_api_store;
     s_api = api;
 
-    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
-        api->register_deinit) {
-        (void)api->register_deinit(menubg_on_deinit);
-    }
-
     ensure_pb1_hooks();
-    /* Register lightweight heartbeat hook for automatic PB1 reload self-healing. */
-    (void)api->hook_bl(VA_UITSK_HEARTBEAT_BL, (void *)bg_hook_heartbeat,
-                       &s_hk_hb, (void **)&s_next_hb);
+    /* Use Core unified scheduler timer (ZERO direct 0x06475E62 heartbeat hook!) */
+    if (api->sched_add_timer)
+        s_heal_timer = api->sched_add_timer(1000u, bg_heal_timer_cb, 0);
 
     S5UiHandle l1 = api->ui_add_l1_tab("菜单美化", FOURCC_MNBG);
     if (l1 < 0) return -10;
@@ -720,4 +740,26 @@ int s5_plugin_init(const S5CoreApi *api) {
     api->trace_push('B');
     api->log_str("[menu_bg] NEON cached official dark-menu wallpaper ready (Core managed DRAM heap)\n");
     return 0;
+}
+
+static void menubg_on_config_ready(const S5PluginCtx *ctx) {
+    (void)ctx;
+    if (s_bg_pending && s_bg_mode > 0 && s_api && s_api->sched_post_deferred) {
+        (void)s_api->sched_post_deferred(350u, S5_SCHED_PRIO_LOW, bg_deferred_load_job, 0);
+    }
+}
+
+static const S5PluginDesc g_menubg_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "menu_bg",
+    .flags           = S5_PLG_FLAG_ALLOW_NEON,
+    .on_register     = menubg_on_register,
+    .on_config_ready = menubg_on_config_ready,
+    .on_deinit       = menubg_on_deinit,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_menubg_desc;
 }

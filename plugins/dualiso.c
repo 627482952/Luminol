@@ -308,10 +308,12 @@ static void diso_fmt_live_telemetry(void *ctx, char *buf, uint32_t cap) {
 
 /* ========================= Plugin Entrypoint ========================= */
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
+static S5CoreApi s_api_store;
+
+static int diso_on_register(const S5PluginCtx *ctx) {
+    if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
         return -1;
+    const S5CoreApi *api = &s_api_store;
     s_api            = api;
     s_deinited       = 0u;
     s_diso_mode      = DISO_MODE_AUTO;
@@ -319,11 +321,6 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_diso_locked    = 0u;
     s_orig_nibbles   = 0u;
     s_hud_handle     = S5_UI_INVALID_HANDLE;
-
-    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
-        api->register_deinit) {
-        (void)api->register_deinit(diso_on_deinit);
-    }
 
     static const S5UiHudSpec hud_spec = {
         .plugin_fourcc = FOURCC_DISO,
@@ -369,4 +366,24 @@ int s5_plugin_init(const S5CoreApi *api) {
     api->trace_push('D');
     api->log_str("[dualiso] Pure Manual Dual Native ISO plugin ready (Zero-NEON/Zero-FPU)\n");
     return 0;
+}
+
+static void diso_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx; (void)reason;
+    diso_on_deinit();
+}
+
+static const S5PluginDesc g_diso_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "dualiso",
+    .flags           = S5_PLG_FLAG_NONE,
+    .on_register     = diso_on_register,
+    .on_config_ready = 0,
+    .on_deinit       = diso_deinit_v3,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_diso_desc;
 }

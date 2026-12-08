@@ -833,16 +833,13 @@ static void fmt_regs(void *ctx, char *buf, uint32_t cap) {
     }
 }
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
-        return -1;
-    s_api = api;
+static S5CoreApi s_api_store;
 
-    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
-        api->register_deinit) {
-        (void)api->register_deinit(neontst_on_deinit);
-    }
+static int neontst_on_register(const S5PluginCtx *ctx) {
+    if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
+        return -1;
+    const S5CoreApi *api = &s_api_store;
+    s_api = api;
 
     /* Best-effort attach to 07_postboot3 (does nothing until user arms s_pb3_armed!) */
     try_attach_pb3();
@@ -888,4 +885,24 @@ int s5_plugin_init(const S5CoreApi *api) {
 
     api->log_str("[neontst] ready (manual trigger, crash-safe per-test SD log)\n");
     return 0;
+}
+
+static void neontst_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx; (void)reason;
+    neontst_on_deinit();
+}
+
+static const S5PluginDesc g_neontst_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "neontst",
+    .flags           = S5_PLG_FLAG_ALLOW_NEON,
+    .on_register     = neontst_on_register,
+    .on_config_ready = 0,
+    .on_deinit       = neontst_deinit_v3,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_neontst_desc;
 }

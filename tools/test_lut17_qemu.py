@@ -485,13 +485,14 @@ def main() -> None:
                 gg.wreg(0, 0x12C)
                 gg.wreg(15, gg.rreg(14) & ~1)
             h[VA_CDU_ENC] = cdu_enc_stub
-            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
+            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E, 0x06475E66]:
                 g.bp(a)
             # Seed verified DC-S5 live camera clock RAM struct (2026-01-19 21:34:00)
             g.wmem(ADDR_LIVE_CLOCK, struct.pack("<HBBBBB", 2026, 1, 19, 21, 34, 0))
-            # Trigger Stage-1 boot via soft key
+            # Trigger Stage-1 boot via soft key + pump 1 heartbeat for deferred lut17 catalog hydrate
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             led = vq.read_ledger(g, ledger_addr)
             assert led["loaded_count"] == 1 and led["records"][0]["name"] == "lut17.s5p", f"Load failed: {led}"
             # Open Control Panel (focus lands directly on L1 "高精度LUT" -> Right List Row 0!)
