@@ -38,10 +38,12 @@ import argparse
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -67,6 +69,47 @@ def _run_py(script: Path, *args: str, timeout: int = 120) -> subprocess.Complete
         text=True,
         timeout=timeout,
     )
+
+
+def _test_sync_retained_plugins(tmp_path: Path, mod_bin: Path) -> None:
+    sd = tmp_path / "sd_retained"
+    sd_mods = sd / "MODS"
+    sd_mods.mkdir(parents=True)
+    incoming = tmp_path / "incoming_mods"
+    incoming.mkdir()
+    list_path = sd_mods / "LIST.TXT"
+    list_text = "extra.s5p\nupdate.s5p\n"
+    list_path.write_text(list_text, encoding="ascii")
+
+    # Only the headers and CRC are needed to exercise the host-side arena check.
+    def plugin_with_footprint(size: int) -> bytes:
+        payload = b"\x70\x47"  # Thumb bx lr
+        return struct.pack(
+            "<8I", deploy_sd.S5_PLG_MAGIC, deploy_sd.S5_PLG_ABI, 1, len(payload),
+            size - len(payload), 0, zlib.crc32(payload), 0,
+        ) + payload
+
+    retained = plugin_with_footprint(512 * 1024)
+    (sd_mods / "EXTRA.S5P").write_bytes(retained)
+    update = incoming / "update.s5p"
+    original = plugin_with_footprint(392 * 1024)
+    update.write_bytes(original)
+    sync_args = (
+        "--json", "sync-mods", "--target", str(sd), "--mod-bin", str(mod_bin),
+        "--mods-dir", str(incoming),
+    )
+    deploy_script = TOOLS_DIR / "deploy_sd.py"
+    result = _run_py(deploy_script, *sync_args)
+    assert result.returncode == 0, result.stderr
+
+    # Both plugins now need the only 512 KiB segment. Refuse before replacing the installed file.
+    update.write_bytes(plugin_with_footprint(512 * 1024))
+    rejected = _run_py(deploy_script, *sync_args)
+    assert rejected.returncode != 0 and "does not fit" in rejected.stderr, rejected.stderr
+    assert (sd_mods / update.name).read_bytes() == original, "oversized sync overwrote the installed plugin"
+    assert (sd_mods / "EXTRA.S5P").read_bytes() == retained
+    assert list_path.read_text(encoding="ascii") == list_text
+    assert json.loads(result.stdout)["mods"]["arena_used_bytes"] == (512 + 392) * 1024
 
 
 def run_offline_sd_tests(
@@ -139,6 +182,8 @@ def run_offline_sd_tests(
         assert (sd2 / "MODS" / "LIST.TXT").read_text(encoding="utf-8") == custom_list
         assert sync_res["mods"]["enabled_plugins"] == ["v_patch.s5p"]
         print("[PASS] A2: sync-mods hot-updated S5_DK.BIN + *.s5p while preserving KV/LUT/SFX/custom LIST.TXT")
+        _test_sync_retained_plugins(tmp_path, mod_bin)
+        print("[PASS] A2b: sync-mods counts retained plugins and rejects arena overflow before copying")
 
         # 3. Safety gate: dangerous MC801e.upd must be rejected everywhere
         sd_danger = tmp_path / "sd_danger"

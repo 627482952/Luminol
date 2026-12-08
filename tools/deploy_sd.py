@@ -396,9 +396,17 @@ def _stage_mods_tree(
     if len(enabled) > PLUGIN_MAX_COUNT:
         raise RuntimeError(f"LIST.TXT enables {len(enabled)} plugins (max {PLUGIN_MAX_COUNT})")
 
+    # Preserved lists can enable custom plugins that are already on the card.
+    retained_plugins = {} if will_write_list else {p.name.lower(): p for p in _glob_s5p(dst_mods)}
     for name in enabled:
         if not is_valid_fat32_83(name):
             raise RuntimeError(f"LIST.TXT entry violates FAT32 8.3: {name}")
+        key = name.lower()
+        if key not in plugin_infos:
+            retained = retained_plugins.get(key)
+            if retained is None:
+                raise RuntimeError(f"LIST.TXT references missing .s5p: {name}")
+            plugin_infos[key] = verify_s5p_plugin(retained)
     fits, arena_used, fit_err = simulate_best_fit_arenas(enabled, plugin_infos)
     if not fits:
         raise RuntimeError(
