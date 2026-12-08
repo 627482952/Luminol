@@ -476,32 +476,38 @@ static int hdrgm_find_dcim_jpg(int fifo_next) {
 
 static int hdrgm_stream_copy(uint32_t fd_src, uint32_t fd_dst, uint32_t nbytes, int bg_yield) {
     uint32_t rem = nbytes;
+    uint32_t chunk_idx = 0u;
     while (rem > 0u) {
-        if (bg_yield && (s_bg_stop || s_deinit_flag)) return -17;
+        if (bg_yield && s_deinit_flag) return -17;
         uint32_t chunk = (rem > HDRGM_IO_CHUNK_BYTES) ? HDRGM_IO_CHUNK_BYTES : rem;
         uint32_t got = s_api->file_read(fd_src, s_slab->io_buf, chunk);
         if (got == 0u) return -1;
         if (s_api->file_write(fd_dst, s_slab->io_buf, got) != 0) return -2;
         rem -= got;
-        if (bg_yield && s_api->yield_ms) s_api->yield_ms(2u);
+        chunk_idx++;
+        if (bg_yield && ((chunk_idx & 1u) == 0u) && s_api->yield_ms) s_api->yield_ms(1u);
     }
     return 0;
 }
 
-/* Encode a captured 1/8-res queue slot into s_slab->gm_jpeg and inject into s_path_dir\s_best_jpg */
-static int hdrgm_inject_slot_into_target(uint32_t slot_idx, int bg_yield) {
-    if (!s_api || !s_slab) return -1;
-    if (!s_api->file_open || !s_api->file_read || !s_api->file_write ||
-        !s_api->file_seek || !s_api->file_close) {
-        return -2;
-    }
-
+/* Pure-CPU encode of a 1/8-res queue slot into s_slab->gm_jpeg (overlaps with camera SD write) */
+static uint32_t hdrgm_encode_slot(uint32_t slot_idx) {
+    if (!s_slab) return 0u;
     const HdrGmQueueSlot *slot = &s_slab->q[slot_idx & (HDRGM_Q_SLOTS - 1u)];
     uint32_t gm_len = hdrgm_encode_gainmap_jpeg(
         &s_slab->enc, slot->gm_gray, slot->gm_w, slot->gm_h, HDRGM_MAX_GM_W,
         slot->stops_q2, s_slab->gm_jpeg, HDRGM_GM_JPEG_CAP);
-    if (gm_len == 0u) return -18;
-    s_gm_jpeg_len = gm_len;
+    if (gm_len > 0u) s_gm_jpeg_len = gm_len;
+    return gm_len;
+}
+
+/* Inject pre-encoded s_slab->gm_jpeg (gm_len bytes) into s_path_dir\s_best_jpg -> Hxxxxxxx.JPG */
+static int hdrgm_inject_encoded_into_target(uint32_t gm_len, int bg_yield) {
+    if (!s_api || !s_slab || gm_len == 0u) return -1;
+    if (!s_api->file_open || !s_api->file_read || !s_api->file_write ||
+        !s_api->file_seek || !s_api->file_close) {
+        return -2;
+    }
 
     uint32_t p = 0u;
     s_path_src[0] = '\0';
@@ -638,15 +644,25 @@ static void hdrgm_bg_worker_entry(uint32_t stacd) {
         while (s_q_tail != s_q_head && !s_bg_stop && !s_deinit_flag && s_enabled && s_slab) {
             uint32_t slot_idx = s_q_tail & (HDRGM_Q_SLOTS - 1u);
 
-            /* Wait for the next FIFO camera JPG to appear and stabilize on SD */
-            hdrgm_bg_sleep_ms(450u);
+            /* 1. Pure-CPU Gain Map JPEG encode immediately (overlaps with camera RW2/JPG write!) */
+            uint32_t gm_len = hdrgm_encode_slot(slot_idx);
+            if (gm_len == 0u) {
+                s_last_rc = -18;
+                s5_dmb_sy();
+                s_q_tail = s_q_tail + 1u;
+                s5_dsb_sy();
+                continue;
+            }
+
+            /* 2. Let stock RW2/JPG finish flushing to SD before touching SD bus */
+            hdrgm_bg_sleep_ms(800u);
             int found_stable = 0;
             for (uint32_t attempt = 0u; attempt < 24u && !s_bg_stop && !s_deinit_flag && s_enabled; ++attempt) {
                 if (hdrgm_find_dcim_jpg(1) == 0 && s_best_jpg_size > HDRGM_HDR_SCAN_BYTES) {
                     char cand_name[64];
                     uint32_t cand_sz = s_best_jpg_size;
                     str_cpy(cand_name, (uint32_t)sizeof(cand_name), s_best_jpg);
-                    hdrgm_bg_sleep_ms(200u);
+                    hdrgm_bg_sleep_ms(150u);
                     if (s_bg_stop || s_deinit_flag || !s_enabled) break;
                     if (hdrgm_find_dcim_jpg(1) == 0 &&
                         str_cmp_ascii(s_best_jpg, cand_name) == 0 &&
@@ -655,11 +671,11 @@ static void hdrgm_bg_worker_entry(uint32_t stacd) {
                         break;
                     }
                 }
-                hdrgm_bg_sleep_ms(250u);
+                hdrgm_bg_sleep_ms(200u);
             }
 
             if (found_stable && !s_bg_stop && !s_deinit_flag && s_enabled && s_slab) {
-                (void)hdrgm_inject_slot_into_target(slot_idx, 1);
+                (void)hdrgm_inject_encoded_into_target(gm_len, 1);
             }
 
             s5_dmb_sy();
@@ -827,7 +843,11 @@ static void ui_action_inject(void *ctx) {
         return;
     }
     int frc = hdrgm_find_dcim_jpg(0);
-    int rc  = (frc == 0) ? hdrgm_inject_slot_into_target(s_last_slot, 0) : frc;
+    int rc  = frc;
+    if (frc == 0) {
+        uint32_t gm_len = hdrgm_encode_slot(s_last_slot);
+        rc = (gm_len > 0u) ? hdrgm_inject_encoded_into_target(gm_len, 0) : -18;
+    }
     uint32_t p = 0u;
     s_toast_txt[0] = '\0';
     if (rc == 0) {
