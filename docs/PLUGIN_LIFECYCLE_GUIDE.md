@@ -10,7 +10,7 @@
 | 层级 | 依赖项 | 要求 / 用途 | 探测 / 安装 |
 | :--- | :--- | :--- | :--- |
 | **最小插件编译** | **ARM GNU Toolchain** (`arm-none-eabi-gcc`/`objcopy`) | GCC `14.2+`，编译 ARMv7-A Cortex-A7 Thumb-2 `.s5p` 插件与 `S5_DK.BIN` | 自动探测 `S5_ARM_BIN` / `PATH`（可用 `--arm-bin` 覆盖） |
-| **最小插件编译** | **Python 3** + `capstone` / `pyelftools` | Python `3.10+`，构建脚本、反汇编审计（Zero-FPU / Zero-ARM-BLX / 8.3）与 `S5P1` 封装 | `pip install -r requirements.txt`（**零外部 TTF 字体依赖**，Core 文本直调相机原生 FDL 矢量字库） |
+| **最小插件编译** | **Python 3** + `capstone` / `pyelftools` | Python `3.10+`，构建脚本、反汇编审计（Zero-FPU / Zero-ARM-BLX / 8.3）与 `S5P3` 封装 | `pip install -r requirements.txt`（**零外部 TTF 字体依赖**，Core 文本直调相机原生 FDL 矢量字库） |
 | **完整门禁与仿真** | **Node.js** (`>= 20.15`，零 npm 依赖) + 宿主 **`gcc`** | 5 轮 AES-128-CBC 拆包/打包、Safe-Updater v2.1 `--strict` 与 Gate 2 Host 单测 | 系统 `PATH` 中的 `node` / `gcc` |
 | **完整门禁与仿真** | **QEMU ARM** (`qemu-system-arm` `8.2+`) + `Pillow`/`numpy`（可选） | L2 HLE 5 套件（46 项）及 L3 `pvc03v` 全启动链（`./qemu/build_qemu.sh`）；`Pillow`/`numpy` 仅用于可视化/LUT 测试 | 自动探测 `S5_QEMU` / `qemu/build/qemu-system-arm` / `PATH` |
 
@@ -42,7 +42,7 @@ flowchart LR
 
 ### 1. 自主决定插件 UI 形态
 
-控制面板（机身入口：**「设置 → 其他 → Luminol」**）运行在全屏纯黑模式（`#000000`，可见区 `960×640`）：左侧为类官方一/二级纵向条，右侧主列表每页 `7` 行。插件在 `s5_plugin_init()` 中完全自主选择形态：
+控制面板（机身入口：**「设置 → 其他 → Luminol」**）运行在全屏纯黑模式（`#000000`，可见区 `960×640`）：左侧为类官方一/二级纵向条，右侧主列表每页 `7` 行。插件在 `on_register(ctx)` 中完全自主选择形态：
 
 | 插件 UI 形态 | 注册方式 | 左侧纵向条表现 | 「全局设置 → 插件列表」可见？ |
 | :--- | :--- | :--- | :---: |
@@ -56,12 +56,12 @@ flowchart LR
 
 ### 2. 核查目标地址与三层内存资源预算
 
-- 查阅唯一真相源 [`registry/s5_v29.json`](../registry/s5_v29.json)（`71` 函数符号 + `10` RAM 变量 + `21` Hook 指纹；完整子系统地址见 [`S5_HARDWARE_AND_FIRMWARE_ARCH.md`](S5_HARDWARE_AND_FIRMWARE_ARCH.md)）。
+- 查阅唯一真相源 [`registry/s5_v29.json`](../registry/s5_v29.json)（`97` 函数符号 + `19` RAM 变量/数组 + `30` Hook 指纹；完整子系统地址见 [`S5_HARDWARE_AND_FIRMWARE_ARCH.md`](S5_HARDWARE_AND_FIRMWARE_ARCH.md)）。
 - **Hook 双硬红线**：不得落入 **49 个运行时保护区**（47 固件保护区 + `0x070F8000` Safe-Updater v2.1 `5,224 B` + `0x070FA000` Stage-1 Loader，命中返 `-2`）；`hook_inline()` 目标前 4B 序言不得含 PC 相对加载/分支/`IT` 块（命中返 `-5`，请改对其调用点用 `hook_bl()`）。
 - **三层内存资源预算（代码与大数据彻底分离）**：
-  - **Tier 0 — 3 段可合并插件竞技场（`1,012 KiB`，仅放代码与小型静态状态）**：`Arena 0 (392K @ 0x07205000)` + `Arena 1 (512K @ 0x07140000)` + `Arena 2 (108K @ 0x070DD000)`，采用 **Best-Fit + 卸载立即合并空闲段** 分配器（支持任意顺序热卸载且零中段空洞泄漏），上限 `16` 个并发插件；单 `.s5p` 链接上限 `384 KiB`（单包 DevLink 热推送上限 `256 KiB - 32 B`），推荐单插件 `.bss <= 64 KiB`（超出构建会发出优化警告）。
-  - **Tier 1 — Core 托管动态 DRAM 堆（`16 MiB` 实机 / `4.92 MiB` 兜底，大缓冲区专用）**：经 `api->heap_alloc(size, align)` / `api->heap_free(ptr)` / `api->heap_get_stats(&st)` 使用。实机按需从松下官方 1.75 GiB DRAM 分配器（`0x067E2E80`, `tag=1`）一次性批发 **1 块 `16 MiB` Bank-0 Cached RWX 内存**（仅占 1/1,000 官方句柄，绝不抢占连拍/高像素池；`0x07200000` `"S5HP"` 守卫防异常重启泄漏）；在单核 QEMU 或官方池未就绪时自动透明兜底到实机核验的 `4.92 MiB` `07_postboot3` 尾洞（`0x079FC000..0x07EE6FFF`）。元数据全外置 Core `.bss`，强制 `>= 64 B`（Cortex-A7 L1 D-Cache 行）对齐，并按调用者 PC 自动记账归属插件槽位，**热卸载或 `init` 失败时由 Core 自动兜底回收**。
-  - **Tier 2 — 栈 / UI / KV 预算**：单函数静态栈 `<= 1,024 B`（禁 VLA）；UI 全局上限 `24` 页 / `96` 条目 / `4` HUD；单插件 KV 配额 `4 KiB`（全局 `16 KiB` / `160` 条目）。
+  - **Tier 0 — 3 段可合并插件竞技场（`1,012 KiB`，仅放代码与小型静态状态）**：`Arena 0 (392K @ 0x07205000)` + `Arena 1 (512K @ 0x07140000)` + `Arena 2 (108K @ 0x070DD000)`，采用 **Best-Fit + 卸载立即合并空闲段** 分配器（支持任意顺序热卸载且零中段空洞泄漏），上限 `24` 个并发插件；单 `.s5p` 链接上限 `384 KiB`（单包 DevLink 热推送上限 `256 KiB - 32 B`），推荐单插件 `.bss <= 64 KiB`（超出构建会发出优化警告）。
+  - **Tier 1 — Core 托管动态 DRAM 堆（`16 MiB` 实机 / `4.53 MiB` 兜底，大缓冲区专用）**：经 `S5HeapSvc`（或 `api->heap_alloc(size, align)` / `heap_free(ptr)` / `heap_get_stats(&st)`）使用。实机按需从松下官方 1.75 GiB DRAM 分配器（`0x067E2E80`, `tag=1`）一次性批发 **1 块 `16 MiB` Bank-0 Cached RWX 内存**（仅占 1/1,000 官方句柄，绝不抢占连拍/高像素池；`0x07200000` `"S5HP"` 守卫防异常重启泄漏）；在单核 QEMU 或官方池未就绪时自动透明兜底到实机核验的 `4.53 MiB` `07_postboot3` 尾洞（`0x07A60000..0x07EE6FFF`）。元数据全外置 Core `.bss`，强制 `>= 64 B`（Cortex-A7 L1 D-Cache 行）对齐，并按调用者 PC 自动记账归属插件槽位，**热卸载或 `on_register` 失败时由 Core 自动兜底回收**。
+  - **Tier 2 — 栈 / UI / KV 预算**：单函数静态栈 `<= 1,024 B`（禁 VLA）；UI 动态表上限 `64` 页 / `320` 条目 / `16` HUD；单插件 KV 配额 `4 KiB`（全局 `32 KiB` / `320` 条目）。
 
 ---
 
@@ -76,9 +76,9 @@ flowchart LR
 5. **DMA 缓冲 64B L1 缓存行对齐**：任何参与 SDMMC/音频/显示 DMA 的静态缓冲必须标注 `__attribute__((aligned(64)))`（Cortex-A7 L1 D-Cache 线宽 64 B，避免与相邻变量共享缓存行被 `dcache_clean_inv` 误伤）；使用 `api->heap_alloc` 时默认已满足 `>= 64 B` 对齐（DMP 位图/音频 DMA 请传 `align = 128u`）。
 6. **零非对齐访问**：强制 `-mno-unaligned-access`，二进制反序列化逐字节拼装。
 7. **持久化 `next_fn_slot` 与安全 FS**：传给 `hook_bl`/`hook_inline` 的 `&s_next_fn` 必须为 `static` 全局变量，**严禁传栈局部变量**；SD 读写统一走 `api->file_read_all/write_all`，写共享 RAM / YUV / 音频缓冲后必调 `api->dcache_clean(addr, len)`。
-8. **强制实现 `api->register_deinit(on_deinit)` 善后契约**：凡是创建了 RTOS 工作线程、修改了硬件/固件指针表（如 ISP LUT 槽、声效描述符表、原地 RAM 补丁）或持有 DMA 缓冲的插件，必须在 `s5_plugin_init()` 中调用 `api->register_deinit(on_deinit)`。Core 会在 **DevLink 热卸载**、**热重载** 以及 **电源开关热重启（`dram_sleep` 阶段 `s5_plugin_deinit_all()`）** 前统一回调 `on_deinit()`——标准拆卸顺序为：**① 置停标并排空在途回调/工作线程 → ② 还原固件指针表/原地补丁/移除 Hook → ③ `api->heap_free()` 释放动态缓冲**（严禁在 `on_deinit` 中执行阻塞 SD I/O，因为关机路径中文件系统已卸载）。
+8. **强制实现 `S5PluginDesc::on_deinit(ctx, reason)` 善后契约**：凡是创建了 RTOS 工作线程、修改了硬件/固件指针表（如 ISP LUT 槽、声效描述符表、原地 RAM 补丁）或持有 DMA 缓冲的插件，必须在 `S5PluginDesc` 中声明 `.on_deinit`。Core 会在 **DevLink 热卸载**（`S5_DEINIT_UNLOAD`）、**热重载** 以及 **电源开关热重启（`S5_DEINIT_POWER_OFF`）** 前统一回调 `on_deinit(ctx, reason)`——标准拆卸顺序为：**① 置停标并排空在途回调/工作线程 → ② 还原固件指针表/原地补丁/移除 Hook → ③ 仅在 `S5_DEINIT_UNLOAD` 时 `heap_free()` 释放动态缓冲**（严禁在 `S5_DEINIT_POWER_OFF` 路径执行阻塞 sleep 或 SD I/O，因为关机路径文件系统已卸载）。
 
-> **Core 自动兜底回收机制**：即使插件因 `s5_plugin_init()` 返回非 0 失败或被 DevLink 强制热卸载，Core 也会在执行 `on_deinit()` 后自动依次执行：等待 OpenVG 帧渲染屏障（`s5_ui_is_rendering() == 0`）→ 按 `owner_slot` 移除全部该插件 Hook → 移除全部该插件 UI/HUD → `s5_heap_free_owner(slot)` 自动回收全部未释放堆块 → 合并回收插件 Arena 空闲段。
+> **Core 自动兜底回收机制**：即使插件因 `on_register()` 返回非 0 失败或被 DevLink 强制热卸载，Core 也会在执行 `on_deinit()` 后自动依次执行：原子释放服务 → 摘除定时/网络/按键/Photo/UI/Hook → 等待 UI 渲染、UI 回调与调度器静默（超时进入 `S5_PLG_QUIESCING` 保护代码页不被覆盖）→ `s5_heap_free_owner(slot)` 自动回收全部未释放堆块 → 合并回收插件 Arena 空闲段。
 
 ### 2. 完整实战模板（`plugins/my_mod.c`）
 
@@ -162,22 +162,17 @@ static void my_open_reset_dialog(void *ctx) {
     (void)s_api->ui_show_dialog(&dlg);
 }
 
-/* 4. 插件唯一入口：必须放 .text.s5_plugin_init 段；返回非 0 自动回滚已注册 Hook / UI / 堆内存 */
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
+/* 4. 插件 ABI v3 生命周期与唯一入口（放 .text.s5_plugin_entry 段；on_register 返回非 0 自动回滚全部资源） */
+static S5CoreApi s_api_store;
+
+static int my_on_register(const S5PluginCtx *ctx) {
+    if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
         return -1;
+    const S5CoreApi *api = &s_api_store;
     s_api = api;
 
-    /* 注册热卸载/关机善后回调 */
-    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
-        api->register_deinit) {
-        (void)api->register_deinit(my_on_deinit);
-    }
-
     /* 按需从 Core 16 MiB 托管 DRAM 堆申请大缓冲区（64B/128B 对齐，卸载自动兜底回收） */
-    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, heap_alloc) + sizeof(api->heap_alloc)) &&
-        api->heap_alloc) {
+    if (api->heap_alloc) {
         s_work_buf = (uint8_t *)api->heap_alloc(MY_WORK_BUF_BYTES, 64u);
     }
 
@@ -229,6 +224,27 @@ int s5_plugin_init(const S5CoreApi *api) {
     api->log_str("[my_mod] initialized\n");
     return 0;
 }
+
+static void my_on_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx;
+    (void)reason;
+    my_on_deinit();
+}
+
+static const S5PluginDesc g_my_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "my_mod",
+    .flags           = S5_PLG_FLAG_NONE,
+    .on_register     = my_on_register,
+    .on_config_ready = 0,
+    .on_deinit       = my_on_deinit_v3,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_my_desc;
+}
 ```
 
 ### 3. UI 交互、原生 FDL 矢量字库与 KV 持久存储要点
@@ -251,7 +267,7 @@ python3 tools/build_devkit.py --mod-only
 python3 tools/build_devkit.py --mod-only --all-tests
 ```
 
-`build_devkit.py` 为每个 `plugins/<stem>.c` 使用 `-mword-relocations` + 零基址链接脚本 `s5_plugin.ld` (`-Wl,--emit-relocs`) 编译封装为 `S5P1` v2（二进制结构见 [`FIRMWARE_FEATURES.md`](../FIRMWARE_FEATURES.md)），并强制通过 **5 项静态门禁**：FAT32 8.3 文件名、Zero-FPU（除非 `/* S5_ALLOW_NEON */`）、Zero-ARM-BLX、单函数栈 `<= 1024 B`、重定位白名单（仅 PC 相对 + 4B 对齐 `R_ARM_ABS32`/`R_ARM_TARGET1`，零未定义外部符号）。
+`build_devkit.py` 为每个 `plugins/<stem>.c` 使用 `-mword-relocations` + `-fno-optimize-sibling-calls` + 零基址链接脚本 `s5_plugin.ld` (`-Wl,--emit-relocs`) 编译封装为 `S5P3` v3（二进制结构见 [`FIRMWARE_FEATURES.md`](../FIRMWARE_FEATURES.md)），并强制通过 **5 项静态门禁**：FAT32 8.3 文件名、Zero-FPU（除非 `/* S5_ALLOW_NEON */`）、Zero-ARM-BLX、单函数栈 `<= 1024 B`、重定位白名单（仅 PC 相对 + 4B 对齐 `R_ARM_ABS32`/`R_ARM_TARGET1`，零未定义外部符号）。
 
 ### 常见构建与加载错误码速查
 
@@ -264,10 +280,10 @@ python3 tools/build_devkit.py --mod-only --all-tests
 | `Reloc Gate FAILED: undefined external symbol` | 引用未定义外部符号 | 误调 `memcpy`/`strlen`/`s5_fw_*`，改走 `api->*` 或写 `static` 实现 |
 | `Reloc Gate FAILED: unsupported ARM reloc` | 非白名单重定位（如 `MOVW/MOVT`） | 检查编译参数是否保留 `-mword-relocations` |
 | `S5_PLG_ERR_OPEN (1)` / `FS 0xA402` | 找不到文件或违反 8.3 命名 | 核对 `LIST.TXT` 与 `A:\MODS\` 拼写，确保所有目录与文件名符合 ASCII 8.3 |
-| `S5_PLG_ERR_HDR (2)` | 魔数或 ABI 版本不匹配 | 用匹配当前 `S5_PLUGIN_ABI_MAJOR (2)` 的 SDK 重编插件 |
+| `S5_PLG_ERR_HDR (2)` | 魔数或 ABI 版本不匹配 | 用匹配当前 `S5_PLUGIN_ABI_MAJOR (3)` 的 SDK 重编插件 |
 | `S5_PLG_ERR_CRC (3)` | SD 卡文件损坏 | 重新同步 `.s5p` 并安全弹出 SD 卡 |
 | `S5_PLG_ERR_OOM (4)` | 3 段竞技场（`1,012 KiB`）不足 | 将大静态缓冲迁移至 `api->heap_alloc()`（16 MiB 动态堆），或减少并发插件 |
-| `S5_PLG_ERR_INIT (6)` | `s5_plugin_init()` 返回非 0 | 在「全局设置 → 插件列表」按 `SET` 查 `init_rc`（Hook/UI/堆块已自动回滚），查 Hook 错误码 |
+| `S5_PLG_ERR_INIT (6)` | `on_register()` 返回非 0 | 在「全局设置 → 插件列表」按 `SET` 查 `init_rc`（Hook/UI/堆块已自动回滚），查 Hook 错误码 |
 | `S5_HOOK_ERR_PROTECTED (-2)` | 命中 49 区间运行时防火墙 | 严禁 Hook 保护区/门禁/Stage-1；改挂保护区外的上游/下游调用点 |
 | `S5_HOOK_ERR_UNSAFE_PROLOGUE (-5)` | 函数序言含 PC 相对指令 | 改用 `api->hook_bl()` 挂接其调用点 |
 | `S5_HOOK_ERR_CONFLICT (-7)` | 同址混用 BL/Inline 或字节重叠 | 统一挂接方式或调整 Hook 地址 |

@@ -188,7 +188,7 @@ python3 tools/run_qemu_suite.py --only flash
 ```
 
 ### 3. 常用扩展修改点速查
-- **修改默认参数范围或步进**：编辑 `plugins/flash.c` 中 `s5_plugin_init()` 里的 `tune_items[]` 数组（`int_min / int_max / int_step / int_fast_step`）以及对应 `fl_set_*` 中的 `clamp_i32()` 上下限。
+- **修改默认参数范围或步进**：编辑 `plugins/flash.c` 中 `flash_on_register()` 里的 `tune_items[]` 数组（`int_min / int_max / int_step / int_fast_step`）以及对应 `fl_set_*` 中的 `clamp_i32()` 上下限。
 - **修改 `ADAPTIVE v4.5` 分档逻辑**：编辑 `ttl_decide_core_c()`（约 366～500 行），内部完整保留了 144 区环境光扫描、APEX 距离 `Dv` 估算、三道硬件稳态门禁及 Stage 2A/2B 分档。
 - **验证修改安全性**：
   - 每次改动后务必确认 Gate 3 的 `Zero-FPU=OK`、`Zero-ARM-BLX=OK`、`max_stack <= 1024 B`。

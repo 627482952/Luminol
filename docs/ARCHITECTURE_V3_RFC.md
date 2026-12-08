@@ -137,10 +137,8 @@ typedef struct {
      * 根据最终恢复完毕的配置决定是否投递延迟工作（Deferred Job），消除逐项回调风暴 */
     void (*on_config_ready)(const S5PluginCtx *ctx);
 
-    /* 阶段 3 (按需)：首次打开本插件菜单页时触发（如扫描 A:\LUT 目录、读取 RECIPES.JSN） */
-    void (*on_ui_enter)(const S5PluginCtx *ctx, S5UiHandle page);
-
-    /* 阶段 4 (退出)：显式区分热卸载与快速下电 */
+    /* 阶段 3 (退出)：显式区分热卸载与快速下电
+     * (注：目录扫描/配方读取等菜单懒加载在具体 UI 回调或 DeferredJob 内按需触发，不额外增设第 4 钩子) */
     void (*on_deinit)(const S5PluginCtx *ctx, s5_deinit_reason_t reason);
 } S5PluginDesc;
 ```
@@ -192,7 +190,7 @@ typedef struct {
 
 | 优先级 | 模块 | 现有阻塞根因 | 重构目标方案 |
 | :-: | :--- | :--- | :--- |
-| **P0** | `plugins/lut17.c` | 开机无条件遍历 `A:/B:\LUT` 并逐个打开读头（最多 256 文件）+ 无条件 `apply_current_mode()` + `set_strength` 重复 35,937 点重算 | 禁用时 **0 SD I/O**；目录扫描延后至 `on_ui_enter`；启用时仅 `DeferredJob` 读当前 `active_lut` 单文件；`set_strength` 判等防重算 |
+| **P0** | `plugins/lut17.c` | 开机无条件遍历 `A:/B:\LUT` 并逐个打开读头（最多 256 文件）+ 无条件 `apply_current_mode()` + `set_strength` 重复 35,937 点重算 | 禁用时 **0 SD I/O**；目录扫描延后至用户进入菜单/选 LUT 或 `DeferredJob`；启用时仅 `DeferredJob` 读当前 `active_lut` 单文件；`set_strength` 判等防重算 |
 | **P0** | `plugins/spktr.c` | 开机无条件分 `4.28 MiB` + 读 3 个 SD 资产 + 3 核 SMP 烘焙 `33³=35,937` 节点 + 解析 `RECIPES.JSN` | 禁用时 **0 分配、0 SD I/O、0 烘焙**；`RECIPES.JSN` 延后至打开配方菜单；启用时在低优先级 `DeferredJob`/独立后台任务异步烘焙 |
 | **P0** | `sdk/src/s5_ui_render.c` | 首帧心跳无条件分配 `1.015 MiB` + 同步读 NAND CJK 字体 + 写 `A:\S5_UI.LOG` | 改为 **Lazy-on-Demand**：仅在首次打开 Luminol UI 或首次需要渲染非 ASCII HUD 文本时加载 |
 | **P0** | `plugins/sfx.c` | `slots!=0 && s_auto_load==1` 双重加载触发每槽 **`120 ms` 同步 `dly_tsk`**；4 KiB 小块读 | 修复重复加载 bug；扩大流读块至 32 KiB；开机改为 `DeferredJob` 后台加载 WAV |
@@ -213,7 +211,7 @@ typedef struct {
 | **M0** | 1 ms Boot/Wake Profiler（`0x08AB6394` → RAM Ring Log `0x07202040`，0 SD 写） | 否 | **已完成**：实机基线 `bt=2`：`s5_devkit_main() = 1,258 ms`（`cfg=922, plg=292, log=24, kv=20`） |
 | **M1** | P0/P1 极速止血（64 KiB 直读、插件单次合并读、`s5_kv` 去重读、`menu_bg`/`lut17`/`spktr`/`sfx`/`v_patch`/`lumixlab`/CJK/s5_net 懒加载与去重） | 否 | **已完成**：实机 `bt=3` 降至 `193 ms`（`-84.7%`）；`cfg: 922 → 0 ms`，7 插件 I/O `219 → 94 ms` |
 | **M2** | Core 底层重构：`s5_memmap.h` SSOT（18 条 `_Static_assert`）、`s5_sync.h` 统一锁、`s5_sched.c` 统一调度器、Core `.bss` `-44 KiB`、24 插件容量扩容 | 否 | **已完成**：Core 剩余空间 `70.8 → 110.7 KiB`，Host + ASan/UBSan + 全量 QEMU + 实机 `bt=8` 全绿 |
-| **M3** | 干净切换 Plugin ABI v3（`"S5P3"` + 11 域 Service Registry + 4 阶段生命周期）+ 14 插件全量迁移 + 全插件 `0x06475E62` 心跳钩子清零 + `netssh` `.bss` `-55%` | 否 | **已完成**：14/14 插件同载通过；实机 `bt=10` `ABI Core v3 / Plg v3`、`pwr_off: 41 → 0 ms`、全局 Hook `41 → 38`、Arena `265.2 KiB` |
+| **M3** | 干净切换 Plugin ABI v3（`"S5P3"` + 11 域 Service Registry + 3 阶段生命周期）+ 14 插件全量迁移 + 全插件 `0x06475E62` 心跳钩子清零 + `netssh` `.bss` `-55%` | 否 | **已完成**：14/14 插件同载通过；实机 `bt=10` `ABI Core v3 / Plg v3`、`pwr_off: 41 → 0 ms`、全局 Hook `41 → 38`、Arena `265.2 KiB` |
 | **M3.5** | `S5_DK.LOG` / `VPAT.LOG` 与 `lut17` 开启态目录扫描全部迁入 `s5_sched` 异步延迟任务 | 否 | **已完成**：实机 `bt=4` 压至 **`145 ms`（`-88.5%`, `8.7×` 提速）**；7 插件初始化总和 **`1 ms`**、`cfg=0 ms`、`log=0 ms`、`pwr_off=0 ms` |
 | **M4** | Stage-1 Loader 优化（`14 KiB` DMA 缓冲 + 32-bit 字宽拷贝/清零 + 16 项 Nibble CRC32 + `S5BootstrapEnv.stage1_ms` `ABI v3.1` 透传） | 是（可选） | **已完成**：Loader 仅 `1,160 B` (`bss=0, stack=104 B`)；`DEVKIT_BASE` & `DEVKIT_NET` 均通过 Safe-Updater v2.1 `[SAFE TO FLASH]` 与 14/14 QEMU |
 | **M5** | 按 M1–M4 实机唤醒数据拍板 Option A vs Option B | 否 | **已完成（正式裁定采用 Option A）**：见第七节实机基准与架构签收结论 |
@@ -230,6 +228,7 @@ typedef struct {
 | **M1 极速止血 (`bt=3`)** | `v2 / v2` | 10 ms | 94 ms | ~36 ms | 0 ms | 23 ms | **193 ms** | 41 ms | **6.5× (-84.7%)** |
 | **M3 ABI v3 (`bt=10`)** | `v3 / v3` | 19 ms | 116 ms | 74 ms | 0 ms | 23 ms | **251 ms** | **0 ms** | 5.0× (-80.0%) |
 | **M3.5 终版 (`bt=4`)** | **`v3 / v3`** | **20 ms** | **111 ms** | **1 ms** | **0 ms** | **0 ms** | **`145 ms`** | **`0 ms`** | **8.7× (-88.5%)** |
+| **v3 动态表 + 加固 (`bt=7`)** | **`v3 / v3`** | **15 ms** | **124 ms** | **1 ms** | **1 ms** | **0 ms** | **`141 ms`** | **`0 ms`** | **8.9× (-88.8%)** |
 
 > 关键结论：在 `145 ms` 终版数据中，`kv (20 ms) + LIST.TXT (12 ms) + 7 个 .s5p 顺序读 (111 ms) = 143 ms`，**98.6% 已触及物理 SD 卡 FAT32 总线读盘下限**；所有软件初始化（子系统 + 7 插件 `on_register` + KV 回放 + Hook 安装 + 日志调度）合计仅 **`2 ms`**，关机卸载 `< 1 ms`。
 
@@ -239,4 +238,4 @@ typedef struct {
 2. **零妥协保留全部工程优势**：
    - **完整的热更新与可恢复性**：用户在 `dram_sleep` 待机期间拔卡更新 `S5_DK.BIN` / `.s5p` / `LIST.TXT`，下次开机自动重载生效，无需抠电池；
    - **100% 干净关机态**：每次进入 `dram_sleep` 前 `0 ms` 卸载全部 Hook 并恢复原厂内存，彻底杜绝跨休眠脏指针/悬挂句柄/外设状态漂移；
-   - **架构极简、可长期维护**：11 域模块化 Service Registry + `S5P3` 4 阶段生命周期 + 统一 `s5_sched` + `s5_sync` + `s5_memmap.h` SSOT 全部经由 Host ASan/UBSan、Safe-Updater v2.1、15 套 Cortex-A7 QEMU E2E 及真机验证签收。
+   - **架构极简、可长期维护**：11 域模块化 Service Registry + `S5P3` 3 阶段生命周期 + 统一 `s5_sched` + `s5_sync` + `s5_memmap.h` SSOT 全部经由 Host ASan/UBSan、Safe-Updater v2.1、15 套 Cortex-A7 QEMU E2E 及真机验证签收。

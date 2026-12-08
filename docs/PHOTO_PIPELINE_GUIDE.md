@@ -130,7 +130,10 @@ static void my_on_photo_pass(void *ctx, S5PhotoPass *pass) {
     pass->touched_partial = 0u; /* 仅局部区域改写（如纯水印）时置 1，Core 自动 do_inv=1 采样指纹 */
 }
 
-int s5_plugin_init(const S5CoreApi *api) {
+static int my_on_register(const S5PluginCtx *ctx) {
+    if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
+        return -1;
+    const S5CoreApi *api = &s_api_store;
     s_api = api;
     s5_smp_pool_init(&s_smp, s_w_stk, (uint32_t)sizeof(s_w_stk[0]), 4u);
 

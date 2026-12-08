@@ -88,7 +88,7 @@ python3 tools/s5_dev.py push out/mods/v_patch.s5p --persist
 # 重复执行 push 同名插件 = 原地热重载：
 #   1. 先校验新 .s5p 头部与 CRC32（损坏包直接拒收，绝不破坏当前在运行的旧版本）
 #   2. 干净卸载旧版（回收全部旧插件 Hook、UI 条目与槽位内存）
-#   3. 复用原 load_base（0 字节竞技场泄漏）加载新版并触发 s5_plugin_init()
+#   3. 复用原 load_base（0 字节竞技场泄漏）加载新版并触发 on_register() / on_config_ready()
 
 # 干净热卸载插件（自动摘除该插件全部 Hook、恢复原厂指令字节、注销 UI 并回收尾段内存）
 python3 tools/s5_dev.py unload v_patch.s5p
@@ -175,7 +175,7 @@ python3 tools/s5_dev.py mem 0x07100000 0x10000 --out core_dump.bin
 
 1. **零 MMIO 越界**：`MEM_READ` 严格白名单校验安全 DRAM 范围，拒绝 `0x70000000..0x7FFFFFFF` MMIO、异常向量与回绕地址（返回 `0x201D`）。
 2. **禁止写入固件升级包**：`FILE_WRITE` 与 `PUSH_PLUGIN --persist` 强制校验路径必须以 `A:\` 或 `B:\` 开头，拦截 `..` 路径穿越与 `/` 斜杠，且大小写无关拒绝一切 `*.UPD`（如 `MC801E.UPD`）写入。
-3. **热重载原子保护**：`PUSH_PLUGIN` 在卸载旧版插件**之前**先校验新包的 `"S5P1"` 头部与 IEEE CRC32，坏包直接返回 `ERR_CRC(3)`，旧插件零受损。
+3. **热重载原子保护**：`PUSH_PLUGIN` 在卸载旧版插件**之前**先校验新包的 `"S5P3"` 头部与 IEEE CRC32，坏包直接返回 `ERR_CRC(3)`，旧插件零受损。
 4. **线程安全**：USB PTP 任务绝不直接操作 UI 状态机或调用 `commit_ui()`；按键注入仅通过原子槽投递，由原生 `uiTSK` 心跳在 10 ms 内安全消费。
 5. **自动验证门禁**：
    - **Tier 1 主机单测**：`tests/host_mock_test.c`（随 `build_devkit.py` 强制执行），覆盖 Hook 归属隔离、流式多分块 `FILE_WRITE`/`FILE_READ`、MMIO/UPD 防火墙与 `SCREEN_GRAB` 全步幅校验。

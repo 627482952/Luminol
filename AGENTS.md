@@ -7,16 +7,16 @@
 ## 1. Repository Layout & SSOT Architecture
 
 - **Target Hardware**: Panasonic LUMIX DC-S5 (`MC801`, firmware V2.90, 4-core ARMv7-A **Cortex-A7** — CPU0–CPU2 μITRON RTOS + CPU3 Linux 3.18.18).
-- **Single Source of Truth (SSOT)**: [`registry/s5_v29.json`](registry/s5_v29.json) (`71` verified Thumb-2 functions, `10` RAM vars/arrays, `21` hook fingerprints, `47` firmware redline ranges, memory map).
+- **Single Source of Truth (SSOT)**: [`registry/s5_v29.json`](registry/s5_v29.json) (`97` verified Thumb-2 functions, `19` RAM vars/arrays [`15` vars + `4` arrays], `30` hook fingerprints, `47` firmware redline ranges, memory map).
 - **Never hand-edit** `sdk/include/generated/*`. Always edit `registry/s5_v29.json` and regenerate via `python3 tools/sdkgen.py`.
 - **3-Layer Architecture**:
-  1. **Base ROM (`S5___V29_DEVKIT_BASE.bin` / optional `S5___V29_DEVKIT_NET.bin`)**: Flashed once (UPD shell `0x0300` Ver 3.0 → `S5___V30.BIN`; flashed body `0x0200` Ver 2.0 @ `0x063B0000/02`). Contains Safe-Updater v2.1 (`5,224 B` @ `0x070F8000`) + Stage-1 Loader (`0x070FA000`). **47/48 partitions 0-byte diff vs official V2.90** (`DEVKIT_NET` additionally adds CPU3 `s5netd` + `s5_sae.ko` to `[30] rootfs1`, 46/48 0-byte diff).
-  2. **Hot-Pluggable Core (`A:\S5_DK.BIN`, ~58 KB payload / ~155 KB total)**: Loaded from SD at boot into `0x07100000` (`256 KiB` slot). Runs Chained Hook Engine (`128` sites / `256` nodes), Core Photo Pipeline & Kahn Still-DAG, Native FDL Vector-Font UI (`Luminol` menu), KV Store, **Core Managed `16 MiB` DRAM Heap (`s5_heap` via official `0x067E2E80` + `4.53 MiB` PB3 fallback)**, Cross-CPU `s5_net`/`s5_bt` (`384 KiB` SHM @ `0x87A00000`), Unified Key Service (`s5_key`), USB-C PTP DevLink (`0x07F6943E`), and `S5P1` Coalescing Plugin Loader. **Zero NAND reflash for Core/UI/Plugin updates.**
-  3. **Relocatable Plugins (`A:\MODS\*.s5p`, `S5P1` ABI v2)**: Explicitly listed in `A:\MODS\LIST.TXT` (line order = init = hook chain = UI order). Built-in: `lut17.s5p`, `v_patch.s5p` (fused 6-hook + zero-hook `0x067E6DD8` direct table write, default `200M` stock bitrate / optional `250M`/`265M` VBV2), `sfx.s5p` (optional), `flash.s5p` (optional), `shutoff.s5p` (optional, one-shot physical power-off shutter curtain close, zero SD I/O), `menu_bg.s5p` (optional), `wfm.s5p` (optional, 3 hooks), `cinhud.s5p` (optional, top status bar default), `dualiso.s5p` (optional, 32-bit atomic CAS), `netssh.s5p` (optional, Wire v2.0 AP/LAN debug), `lumixlab.s5p` (optional, official LUMIX Lab v3.1.0 BLE + USB-C PTP + Wi-Fi AP TLS 1.2 compat, `A:\LUT\` bridge to `lut17.s5p`), `spktr.s5p` (optional, beta, mutually exclusive with `lut17.s5p`), `lidareye.s5p` (optional, unstable/test), `neontst.s5p` (self-test).
+  1. **Base ROM (`S5___V29_DEVKIT_BASE.bin` / optional `S5___V29_DEVKIT_NET.bin`)**: Flashed once (UPD shell `0x0300` Ver 3.0 → `S5___V30.BIN`; flashed body `0x0200` Ver 2.0 @ `0x063B0000/02`). Contains Safe-Updater v2.1 (`5,224 B` @ `0x070F8000`) + Stage-1 Loader (`1,160 B` @ `0x070FA000`, `14 KiB` DMA bounce). **47/48 partitions 0-byte diff vs official V2.90** (`DEVKIT_NET` additionally adds CPU3 `s5netd` + `s5_sae.ko` to `[30] rootfs1`, 46/48 0-byte diff).
+  2. **Hot-Pluggable Core (`A:\S5_DK.BIN`, ~80 KB payload + ~49 KB .bss ≈ 129 / 256 KiB)**: Loaded from SD at boot into `0x07100000` (`256 KiB` slot, `> 125 KiB` free). Runs 11-Domain Modular Service Registry (`s5_service`), Unified Cooperative Scheduler (`s5_sched`, single `0x06475E62` hook), Unified Sync Primitives (`s5_sync`), Chained Hook Engine (`128` sites / `256` nodes), Core Photo Pipeline & Kahn Still-DAG, Native FDL Vector-Font UI (lazy two-tier dynamic tables on `s5_heap`), A/B KV Store (lazy two-tier dynamic tables), **Core Managed `16 MiB` DRAM Heap (`s5_heap` via official `0x067E2E80` + `4.53 MiB` PB3 fallback)**, Cross-CPU `s5_net`/`s5_bt` (`384 KiB` SHM @ `0x87A00000`), Unified Key Service (`s5_key`), USB-C PTP DevLink (`0x07F6943E`), and `S5P3` Coalescing Plugin Loader (up to `24` plugins). **Zero NAND reflash for Core/UI/Plugin updates.**
+  3. **Relocatable Plugins (`A:\MODS\*.s5p`, `S5P3` ABI v3)**: Explicitly listed in `A:\MODS\LIST.TXT` (line order = init = hook chain = UI order). Entry `s5_plugin_entry()` returns `S5PluginDesc` (`on_register` / `on_config_ready` / `on_deinit`). Built-in (14): `lut17.s5p`, `v_patch.s5p` (fused 6-hook + zero-hook `0x067E6DD8` direct table write, default `200M` stock bitrate / optional `250M`/`265M` VBV2), `sfx.s5p` (optional), `flash.s5p` (optional), `shutoff.s5p` (optional, one-shot physical power-off shutter curtain close, zero SD I/O), `menu_bg.s5p` (optional), `wfm.s5p` (optional, 3 hooks), `cinhud.s5p` (optional, top status bar default), `dualiso.s5p` (optional, 32-bit atomic CAS), `netssh.s5p` (optional, Wire v2.0 AP/LAN debug), `lumixlab.s5p` (optional, official LUMIX Lab v3.1.0 BLE + USB-C PTP + Wi-Fi AP TLS 1.2 compat, `A:\LUT\` bridge to `lut17.s5p`), `spktr.s5p` (optional, beta, mutually exclusive with `lut17.s5p`), `lidareye.s5p` (optional, unstable/test), `neontst.s5p` (self-test).
 
 ```text
 Luminol/
-├── registry/s5_v29.json      # SSOT: 71 funcs + 10 RAM vars + 21 hooks + 47 redlines + memory map
+├── registry/s5_v29.json      # SSOT: 97 funcs + 19 RAM vars/arrays + 30 hooks + 47 redlines + memory map
 ├── loader/                   # Layer 0 Stage-1 bootstrapper (0x070FA000)
 ├── core/                     # Layer 1 S5_DK.BIN runtime (Hook Engine / UI / FDL / KV / Heap / DevLink / Plugin Mgr)
 ├── plugins/                  # Layer 2 built-in plugins (lut17 / v_patch / sfx / flash / shutoff / menu_bg / wfm / cinhud / dualiso / netssh / lumixlab / spktr [beta] / lidareye / neontst)
@@ -34,8 +34,8 @@ Luminol/
 | `plugin_arena_2` | `0x070DD000` | `108 KiB` | 3-Seg Best-Fit Plugin Arena Seg 2 (`03_program` tail cave) |
 | `safe_updater_gate` | `0x070F8000` | `8 KiB` | **LOCKED** In-camera Safe-To-Flash Gate v2.1 (`5,224 B`) |
 | `loader_code` | `0x070FA000` | `8 KiB` | **LOCKED** Stage-1 Loader (`0x070FA000`) |
-| `abi_region` | `0x070FC000` | `16 KiB` | `S5BootstrapEnv` (`+0x0000`), lock (`+0x0100`), `2 KiB` Stage-1 DMA (`+0x0400`) |
-| `mod_code` | `0x07100000` | `256 KiB` | `S5_DK.BIN` Core Runtime (~60 KB payload + ~102 KB BSS) |
+| `abi_region` | `0x070FC000` | `16 KiB` | `S5BootstrapEnv` (`+0x0000`), lock (`+0x0100`), `14 KiB` Stage-1 DMA (`+0x0400`) |
+| `mod_code` | `0x07100000` | `256 KiB` | `S5_DK.BIN` Core Runtime (~80 KB payload + ~49 KB BSS, >125 KB free) |
 | `plugin_arena_1` | `0x07140000` | `512 KiB` | 3-Seg Coalescing Plugin Arena Seg 1 (contiguous Core-tail reclaim) |
 | `devlink_stage` | `0x071C0000` | `256 KiB` | Dedicated USB-C PTP DevLink staging buffer (`.s5p` / streaming SD chunks) |
 | `app_state` / `persist` / `low_tramp` | `0x07200000` | `20 KiB` | `S5HP` heap warm-reboot guard (`8K`) + breaker/log (`8K`) + Low-VA trampolines (`4K`) |
@@ -48,7 +48,7 @@ Luminol/
 ## 3. Non-Negotiable Red Lines (Violating Any = Crash or Brick)
 
 1. **FAT32 Strict 8.3 Filenames**: Camera FAT32 parser (`0x067DBF38 -> 0x06678908`) has **zero LFN support** (returns `0xA402` on `<= 32 GB` FAT32 SDHC). Core MUST be `S5_DK.BIN`; all plugins & SD paths MUST be strict ASCII `<= 8.3`.
-2. **File Open Flags**: Always open SD files read-only with **`0x0001`** (never `0x0401`, which returns `0xA403`). Plugins should use `api->file_read_all/write_all`.
+2. **File Open Flags**: Raw Panasonic firmware `s5_fw_fs_open()` MUST open read-only files with **`0x0001` (`S5_FS_MODE_READ`)** (never `0x0401`, which returns `0xA403`). SDK `s5_file_open` / `S5FsSvc::open` translates `S5_FOPEN_READ=0` / `S5_FOPEN_WRITE=1` automatically; plugins should use `S5FsSvc` (`read_all`/`write_all`/`open`).
 3. **Default Zero-FPU (Opt-in NEON)**: Core & default plugins compile with `-mcpu=cortex-a7+nofp -mthumb -mfloat-abi=soft`. Heavy DSP plugins may opt in via `/* S5_ALLOW_NEON */` in the first 1024 B (`-mfpu=neon-vfpv4 -mfloat-abi=softfp`; **never `-mfloat-abi=hard`**).
 4. **Native FDL Vector Font Only**: Core text uses official `05_postboot1` (`0x072A09B6/09BE/09F0`, `*(void **)0x0B14BF4C`) + `20_osdover` SC font (`2,411` base + `20,902` CJK glyphs = 100% GB2312 + Unicode CJK). **Zero TTF build deps**; never re-introduce external TTF/bitmap font generators.
 5. **Never Touch `0x0F000000..0x0F9FFFFF` (`20_osdover`)**: Live 10 MiB font + EN string table (`0x0F300000`). Writing there corrupts OSD text.
@@ -89,7 +89,8 @@ python3 tools/check_docs.py
 | Building or debugging still-photo CDU/DAG, Live View 9³ LUT, or 3-core SMP photo plugins (`s5_photo_cdu.h` / `s5_lv_lut.h` / `s5_smp_pool.h`) | [`docs/PHOTO_PIPELINE_GUIDE.md`](docs/PHOTO_PIPELINE_GUIDE.md) |
 | Extending or debugging `v_patch.s5p` (6K Open Gate, 400M ALL-I, video tables & VCL rate-control limits) | [`docs/VPATCH_OPENGATE_PITFALLS.md`](docs/VPATCH_OPENGATE_PITFALLS.md) |
 | Using, tuning, or extending `flash.s5p` (TTL delay fix, FLASH120, MBURST v1.4, Fn2 preview) | [`docs/FLASH_PLUGIN_GUIDE.md`](docs/FLASH_PLUGIN_GUIDE.md) |
-| Checking exact `S5DK` / `S5P1` / `S5CoreApi` ABI structs, error codes, or built-in plugin specs | [`FIRMWARE_FEATURES.md`](FIRMWARE_FEATURES.md) |
+| Checking exact `S5DK` / `S5P3` / Service Registry ABI structs, error codes, or built-in plugin specs | [`FIRMWARE_FEATURES.md`](FIRMWARE_FEATURES.md) |
+| Reviewing Luminol v3 runtime architecture (`S5P3`, `s5_service`, `s5_sched`, `s5_sync`, `s5_memmap.h`) & M0–M5 fast-boot benchmarks | [`docs/ARCHITECTURE_V3_RFC.md`](docs/ARCHITECTURE_V3_RFC.md) |
 | Flashing a new DC-S5, hot-syncing SD card, or Ch4 emergency rescue | [`docs/NEW_CAMERA_DEPLOY_GUIDE.md`](docs/NEW_CAMERA_DEPLOY_GUIDE.md) |
 | Adding/debugging QEMU tests (L0–L3), `pvc03v` snapshots, or forensics | [`docs/TESTING_AND_QEMU_GUIDE.md`](docs/TESTING_AND_QEMU_GUIDE.md) |
 | Reverse-engineering S5 SoC, MMU, MMIO, UPD v2 48-partition layout, or firmware symbols | [`docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md`](docs/S5_HARDWARE_AND_FIRMWARE_ARCH.md) |

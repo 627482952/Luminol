@@ -1,6 +1,6 @@
 # Luminol ABI 规范、系统接口与内置能力清单
 
-> **定位**：本文档是 **ABI 线格式（`S5DK` v3 / `S5P1` v2）、`S5CoreApi` 全量 vtable、状态/错误码与内置插件规格** 的唯一权威参考。
+> **定位**：本文档是 **ABI 线格式（`S5DK` v3 / `S5P3` v3）、11 域 Service Registry、`S5CoreApi` 便捷聚合表、状态/错误码与内置插件规格** 的唯一权威参考。
 > 内存布局与硬件铁律见 [`docs/DEVKIT_ENGINEERING_GUIDE.md`](docs/DEVKIT_ENGINEERING_GUIDE.md)；插件实战与 SD 目录见 [`docs/PLUGIN_LIFECYCLE_GUIDE.md`](docs/PLUGIN_LIFECYCLE_GUIDE.md)；新机刷机与救砖见 [`docs/NEW_CAMERA_DEPLOY_GUIDE.md`](docs/NEW_CAMERA_DEPLOY_GUIDE.md)。
 
 ---
@@ -9,11 +9,11 @@
 
 | 组件 | 关键量化指标（已实机 + QEMU 验证） |
 | :--- | :--- |
-| **SSOT 注册表** (`registry/s5_v29.json`) | `71` Thumb-2 函数符号（含官方 1.75 GiB DRAM 分配器 4 API 与 `AVIO_SetWfm`）+ `10` RAM 变量/数组 + `21` Hook 指纹（含 `ui_heartbeat_call`、`pb1_wfm_update_call` 与 `pb1_page_compose_0/1`）+ `47` 固件保护区间 |
+| **SSOT 注册表** (`registry/s5_v29.json`) | `97` Thumb-2 函数符号 + `19` RAM 变量/数组（`15` 变量 + `4` 数组）+ `30` Hook 指纹 + `47` 固件保护区间 |
 | **底座固件** (`S5___V29_DEVKIT_BASE.bin`) | `90,238,464 B`；UPD 外壳 `0x0300` (Ver 3.0 → `S5___V30.BIN`) / 机身显示 `0x0200` (Ver 2.0 @ `0x063B0000/02`)；47/48 分区与官方 0 字节差异 |
 | **机内硬门禁** (Safe-Updater v2.1) | `0x070F8000` (`5,224 B`，SHA-256 `592421bf...`)；**48 个核心保护区（`1,965,678 B`）** + 23 不可解锁硬锁分区；通道 4 与附件 UPD v2 自动直通 |
-| **核心运行时** (`A:\S5_DK.BIN`) | `payload ≈ 60 KiB` + `bss ≈ 102 KiB` = `~162 / 256 KiB`（含 `s5_heap`、`s5_net`/`s5_bt`、`s5_key` 与 USB-C PTP DevLink 运行时，余量 `~94 KiB`）；官方原生 FDL 矢量字库（0 TTF 依赖）；`Zero-FPU` / `Zero-ARM-BLX` / `max_stack <= 1,024 B` |
-| **插件竞技场与托管动态 DRAM 堆** | 3 段 Best-Fit **可合并**插件竞技场总容量 **`1,012 KiB`** = Arena 0 `0x07205000` (`392K`) + Arena 1 `0x07140000` (`512K`) + Arena 2 `0x070DD000` (`108K`)；独立 **`256 KiB` DevLink 暂存区**（`0x071C0000`，详见 [`docs/DEVLINK_USB_PTP.md`](docs/DEVLINK_USB_PTP.md)）；**Core 托管 `16 MiB` Bank-0 Cached 动态 DRAM 堆**（按需向官方 `0x067E2E80` 批发 1 句柄，带 `0x07200000` `"S5HP"` 热重启防泄漏守卫，QEMU/早启动自动回退 `4.53 MiB` `07_postboot3` 尾洞 `0x07A60000..0x07EE6FFF`，与 `0x87A00000..0x87A5FFFF` 384 KiB `s5_net` 共享区完全隔离）；最多 `16` 个并发插件 |
+| **核心运行时** (`A:\S5_DK.BIN`) | `payload ≈ 80 KiB` + `bss ≈ 49 KiB` = `~129 / 256 KiB`（余量 `> 125 KiB`，UI/KV 采用按需两级动态表，含 11 域 Service Registry、`s5_sched`、`s5_sync`、`s5_heap`、`s5_net`/`s5_bt`、`s5_key` 与 USB-C PTP DevLink）；官方原生 FDL 矢量字库（0 TTF 依赖）；`Zero-FPU` / `Zero-ARM-BLX` / `max_stack <= 1,024 B` |
+| **插件竞技场与托管动态 DRAM 堆** | 3 段 Best-Fit **可合并**插件竞技场总容量 **`1,012 KiB`** = Arena 0 `0x07205000` (`392K`) + Arena 1 `0x07140000` (`512K`) + Arena 2 `0x070DD000` (`108K`)；独立 **`256 KiB` DevLink 暂存区**（`0x071C0000`，详见 [`docs/DEVLINK_USB_PTP.md`](docs/DEVLINK_USB_PTP.md)）；**Core 托管 `16 MiB` Bank-0 Cached 动态 DRAM 堆**（按需向官方 `0x067E2E80` 批发 1 句柄，带 `0x07200000` `"S5HP"` 热重启防泄漏守卫，QEMU/早启动自动回退 `4.53 MiB` `07_postboot3` 尾洞 `0x07A60000..0x07EE6FFF`，与 `0x87A00000..0x87A5FFFF` 384 KiB `s5_net` 共享区完全隔离）；最多 `24` 个并发插件 |
 | **运行时防火墙** (`s5_redlines.h`) | **`49` 个不可 Hook 红线区间**（47 固件红线 + `0x070F8000` 门禁 + `0x070FA000` Loader）；动态 Hook 上限 `128` 站 / `256` 节点 |
 | **自动化验证矩阵** | `doctor.py` 12 项体检 + 18 大 QEMU 套件（L2: `core` 14 / `fdl_cjk` 12 / `neon` 15 / `vpatch` 12 / `lut17` 16 / `sfx` 6 / `flash` 5 / `shutoff` 6 / `menubg` 5 / `wfm` 8 / `custom` 6 / `lidareye` 5 / `devlink` 10 / `allplg` 1 / `netssh` 6 / `lumixlab` 7；L3: `pvc03v` 6 实机锚点 + `deploy`） |
 
@@ -37,15 +37,15 @@ Offset  Size  Field          说明
 
 Stage-1 Loader (`0x070FA000`) 挂接 `0x064759C6`（软键）与 `0x06642F5C`（物理键），首次触发时执行 **卡槽优先探测（`A:` → `B:`）→ 32B 头校验 → CRC32 校验 → 连续启动崩溃熔断保护（`0x07202000`，`S5_BOOT_GUARD_MAX_FAILS = 2`，连续失败达 `2` 次自动入 `safe_mode`）→ 清 `.bss` & I/D-Cache SMP 同步 → 移交 `S5BootstrapEnv*`**。
 
-### 2.2 可重定位插件头：`S5P1`（`A:\MODS\*.s5p`，ABI v2，32 字节）
+### 2.2 可重定位插件头：`S5P3`（`A:\MODS\*.s5p`，ABI v3，32 字节）
 
 文件布局：`[S5PluginHeader (32 B)] [payload (4B 对齐)] [reloc_offsets (reloc_count * 4 B)]`，其中 `crc32 = IEEE_CRC32(payload || reloc_offsets)`。
 
 ```text
 Offset  Size  Field          说明
-0x00    4     magic          0x31503553 ("S5P1")
-0x04    4     abi_major      2 (S5_PLUGIN_ABI_MAJOR)
-0x08    4     entry_off      相对 load_base 的 Thumb 入口偏移 (|1)
+0x00    4     magic          0x33503553 ("S5P3")
+0x04    4     abi_major      3 (S5_PLUGIN_ABI_MAJOR)
+0x08    4     entry_off      相对 load_base 的 Thumb 入口偏移 (|1)，指向 s5_plugin_entry()
 0x0C    4     payload_size   4 字节对齐的 progbits 长度（即 .bss 起点）
 0x10    4     bss_size       需清零的 .bss 长度
 0x14    4     reloc_count    紧随 payload 后的 R_ARM_ABS32 字节偏移条目数
@@ -53,17 +53,18 @@ Offset  Size  Field          说明
 0x1C    4     flags          保留 (0)
 ```
 
-入口签名：`int s5_plugin_init(const S5CoreApi *api);`（返回 `0` 成功，非 0 记为 `S5_PLG_ERR_INIT` 并记录到 `g_plugin_ledger`）。
+入口签名：`const S5PluginDesc *s5_plugin_entry(void);`（放 `.text.s5_plugin_entry` 段，返回 `"S5D3"` 描述符，包含 `on_register(ctx)` / `on_config_ready(ctx)` / `on_deinit(ctx, reason)`；`on_register` 返回 `0` 成功，非 0 记为 `S5_PLG_ERR_INIT` 并自动回滚全部已注册资源）。
 
 ---
 
-## 3. `S5CoreApi` 全量 vtable（`sdk/include/s5_plugin_abi.h`）
+## 3. 11 域 Service Registry 与插件侧 `S5CoreApi`（`sdk/include/s5_service_abi.h` / `s5_plugin_abi.h`）
 
-所有插件零外部符号链接依赖，统一通过 `api` 函数表访问核心服务：
+所有插件零外部符号链接依赖，经 `ctx->query_service(fourcc, min_ver)` 按需获取 11 个独立版本化服务表（`SYS3`/`SCH3`/`HOK3`/`HEP3`/`FS3 `/`KV3 `/`UI3 `/`KEY3`/`PHO3`/`NET3`/`BT3 `）；大型多头文件插件亦可在插件侧调用 `s5_plugin_bind_api(ctx, &s_api_store)` 一次性聚合为 `S5CoreApi`（带每表 `struct_size` 校验）：
 
 | 分组 | 函数指针 | 职责与约束 |
 | :--- | :--- | :--- |
-| **元数据** | `abi_major`, `struct_size` | 当前 `abi_major == 2`，用于前向版本校验 |
+| **元数据** | `abi_major`, `struct_size` | 当前 `abi_major == 3`，每张服务表自带 `version` 与 `struct_size` 前向校验 |
+| **统一调度器 (`SCH3`)** | `sched_add_timer`, `sched_del_timer`, `sched_set_timer_enabled`, `sched_post_deferred`, `sched_get_stats` | 复用 Core 单一 `0x06475E62` 心跳（24 定时槽 + 32 延迟任务，单拍硬限 `<= 4 ms`，严格按 `owner_slot` 隔离与自动回收） |
 | **动态 Hook** | `hook_bl`, `hook_inline`, `hook_remove`, `hook_active_count` | 尾插式多插件链（严格按 `LIST.TXT` 顺序）；自动跨 `07_postboot3` 高地址跳板池（`0x879F7900`）；受 49 区间防火墙保护 |
 | **Cache / RTOS** | `dcache_clean`, `dcache_clean_inv`, `icache_sync_smp`, `yield_ms` | 4 核 Cortex-A7 SMP 缓存一致性与让出时间片 |
 | **安全文件系统** | `file_read_all`, `file_write_all`, `file_open/read/write/seek/close`, `dir_list` | 内部统一复用 Core 16 KiB `aligned(64)`（Cortex-A7 L1 缓存行对齐）DMA 分片缓冲、查表 CRC32 与正确打开标志（只读 `0x0001`），带 `fs_io_lock()` 串行化（`dir_list` 回调期间自动解锁防死锁），严禁传非 8.3 路径 |
@@ -72,7 +73,7 @@ Offset  Size  Field          说明
 | **日志与追踪** | `log_str`, `trace_push` | 写入 `0x07202040` 4 KiB 环形崩溃日志与 `g_plugin_ledger.trace_buf`（上限 64 字符） |
 | **持久化 KV 服务** | `kv_open_self`, `kv_mod_name`, `kv_get/set_i32`, `kv_get/set_u32`, `kv_get/set_i64`, `kv_get/set_str`, `kv_get/set_blob`, `kv_exists`, `kv_del`, `kv_clear_self`, `kv_flush` | 按规范化插件名自动隔离命名空间；SD 卡 A/B 双槽 Ping-Pong + 校验和原子持久化，防断电丢配置 |
 | **跨核网络、蓝牙与 Wi-Fi AP** | `net_set_enabled`, `net_is_enabled`, `net_tcp_*`, `net_udp_*`, `net_zc_*`, `net_send_phys`, `net_wifi_ap_*`, `bt_set_enabled`, `bt_register_cb`, `bt_send_hci`, `bt_set_adv_raw` | 经 `384 KiB` SHM (`0x87A00000`) 与 `/dev/icc2` 复用 CPU3 Linux `s5netd` + `s5_sae.ko`：多插件引用计数、TCP/UDP/零拷贝/BLE HCI H4 与独立 Wi-Fi AP（需 `S5___V29_DEVKIT_NET.bin`），插件卸载自动释放引用与监听 |
-| **生命周期与托管 DRAM 堆** | `register_deinit`, `heap_alloc`, `heap_free`, `heap_get_stats` | `register_deinit()` 注册热卸载/关机善后回调；`heap_*` 按需从 `16 MiB` 官方 Bank-0 DRAM 批发池（或 `4.53 MiB` PB3 兜底）分配 `>= 64 B` 对齐大缓冲，按调用者 PC 自动记账并在热卸载 / `init` 失败时 100% 自动回收 |
+| **生命周期与托管 DRAM 堆** | `S5PluginDesc::on_deinit`, `heap_alloc`, `heap_free`, `heap_get_stats` | `on_deinit(ctx, reason)` 区分 `S5_DEINIT_UNLOAD` 与 `S5_DEINIT_POWER_OFF`；`heap_*` 按需从 `16 MiB` 官方 Bank-0 DRAM 批发池（或 `4.53 MiB` PB3 兜底）分配 `>= 64 B` 对齐大缓冲，按调用者 PC 自动记账并在热卸载 / `on_register` 失败时 100% 自动回收 |
 
 ---
 
@@ -97,25 +98,26 @@ Offset  Size  Field          说明
 | :--- | :---: | :--- |
 | `S5_PLG_OK` | `0` | 加载、重定位并初始化成功 |
 | `S5_PLG_ERR_OPEN` | `1` | 打开 `.s5p` 文件失败（优先检查 FAT32 8.3 文件名与路径） |
-| `S5_PLG_ERR_HDR` | `2` | 魔数不是 `"S5P1"` 或 `abi_major != 2` |
+| `S5_PLG_ERR_HDR` | `2` | 魔数不是 `"S5P3"` 或 `abi_major != 3` |
 | `S5_PLG_ERR_CRC` | `3` | CRC32 校验失败（文件损坏或未完整同步） |
 | `S5_PLG_ERR_OOM` | `4` | 3 段 Best-Fit 竞技场（`1,012 KiB`）剩余连续块不足 |
 | `S5_PLG_ERR_RELOC` | `5` | 重定位偏移越界或未 4 字节对齐 |
-| `S5_PLG_ERR_INIT` | `6` | `s5_plugin_init()` 返回非 0（具体返回值见 `record.init_rc`） |
-| `S5_PLG_UNLOADED` | `7` | 已通过 DevLink 热卸载并回收全部 Hook 与 UI |
+| `S5_PLG_ERR_INIT` | `6` | `on_register()` 返回非 0 或 `S5PluginDesc` 校验失败（具体返回值见 `record.init_rc`） |
+| `S5_PLG_UNLOADED` | `7` | 已通过 DevLink 热卸载并回收全部 Hook、调度、网络与 UI 资源 |
+| `S5_PLG_QUIESCING` | `8` | 卸载静默等待超时，已摘除入口但保持代码页不覆盖，待回调排空后可重试卸载 |
 
 
 ### 4.3 UI 表容量与「插件全开」上限（`sdk/include/s5_ui_abi.h`）
 
-`S5CoreApi` 的 UI 注册接口（`ui_add_l1_tab` / `ui_add_l2_tab` / `ui_create_page` / `ui_register_item` / `ui_register_hud`）落在核心的固定静态表里：
+UI 注册接口（`add_l1_tab` / `add_l2_tab` / `create_page` / `register_item` / `register_hud`）采用两级按需动态表（常驻极小内联表 `16` 页 / `32` 项，超出时无缝平滑升阶至 `s5_heap` 满容量表）：
 
 | 常量 | 当前值 | 说明 |
 | :--- | ---: | :--- |
-| `S5_UI_MAX_PAGES` | `40` | L1/L2/子页合计；每插件按自身页数占用 |
-| `S5_UI_MAX_ITEMS` | `240` | 菜单条目合计（`<= 255` 保持 `uint8_t` ABI 兼容） |
+| `S5_UI_MAX_PAGES` | `64` | L1/L2/子页合计；默认 `16` 槽内联，按需动态升阶 |
+| `S5_UI_MAX_ITEMS` | `320` | 菜单条目合计；默认 `32` 槽内联，按需动态升阶（`total_item_count` 为 `uint32_t`） |
 | `S5_UI_MAX_HUDS` | `16` | 全屏 HUD 叠加层 |
 
-**插件数量不是唯一约束，UI 槽位才是。** `plugins/` 下全部内置插件同时启用时（`lut17 v_patch sfx menu_bg spktr flash wfm cinhud dualiso shutoff`）合计约需 `30` 页 / `126` 项；其中 `spktr.s5p` 单个就占 `10` 页 / `60` 项。若把上限退回旧值（`24 / 96`），后加载的插件会在 `s5_plugin_init()` 内因 `ui_add_l2_tab()` / `ui_register_item()` 无槽位而返回负值，被账本记为 `S5_PLG_ERR_INIT (6)`，机身菜单里对应整页静默消失。
+**插件数量不是唯一约束，UI 槽位才是。** `plugins/` 下全部 14 个内置插件同时启用时合计约需 `30+` 页 / `130+` 项；动态表架构将其无缝扩容至 `64` 页 / `320` 项，同时将 Core `.bss` 压降至 `~49 KiB`。若超出上限，`on_register()` 内 `add_l2_tab()` / `register_item()` 返回负值，被账本记为 `S5_PLG_ERR_INIT (6)`。
 
 排障要点：
 
