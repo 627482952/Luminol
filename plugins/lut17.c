@@ -193,16 +193,16 @@ static Lut17WorkerRows s_worker_rows[3] __attribute__((aligned(64)));
  * Persistent Static State (.bss — keeps RTOS stack tiny & hook next slots valid)
  * ============================================================================ */
 static const S5CoreApi *s_api           = 0;
+static S5CoreApi        s_api_store;
 static S5KvHandle       s_kv            = S5_KV_INVALID_HANDLE;
 static S5PhotoHandle    s_photo_h       = S5_PHOTO_INVALID_HANDLE;
 static s5_lv_style_fn   s_next_hlg      = 0;
 static s5_lv_style_fn   s_next_style    = 0;
 static s5_lv_apply_fn   s_next_lv_apply = 0;
-static void           (*s_next_hb)(void) = 0;
 static S5HookId         s_id_hlg        = S5_HOOK_INVALID_ID;
 static S5HookId         s_id_style      = S5_HOOK_INVALID_ID;
 static S5HookId         s_id_lv_apply   = S5_HOOK_INVALID_ID;
-static S5HookId         s_id_hb         = S5_HOOK_INVALID_ID;
+static S5SchedHandle    s_hb_timer      = S5_SCHED_INVALID_HANDLE;
 
 /* Managed DRAM heap buffers (allocated lazily via api->heap_alloc so lut17.s5p stays ~73 KiB
  * in RWX Arena 2 and consumes 0 B heap when no LUTs exist on SD!) */
@@ -225,6 +225,7 @@ enum {
 
 /* User-configurable settings (auto-persisted via DevKit UI KV) */
 static int32_t          s_enabled     = 1;
+static uint8_t          s_catalog_deferred = 0u;
 static int32_t          s_mode        = 1;   /* 0=OFF, 1..s_catalog_cnt = active SD LUT */
 static int32_t          s_strength    = 100; /* 0..100% */
 static int32_t          s_dither      = 1;   /* 2x2 Bayer ordered dithering */
@@ -4117,10 +4118,9 @@ static void lut17_on_deinit(void) {
     s_smp.running       = 0u;
     s5_dsb_sy();
 
-    if (s_id_hb != S5_HOOK_INVALID_ID && s_api && s_api->hook_remove) {
-        (void)s_api->hook_remove(s_id_hb);
-        s_id_hb   = S5_HOOK_INVALID_ID;
-        s_next_hb = 0;
+    if (s_hb_timer != S5_SCHED_INVALID_HANDLE && s_api && s_api->sched_del_timer) {
+        (void)s_api->sched_del_timer(s_hb_timer);
+        s_hb_timer = S5_SCHED_INVALID_HANDLE;
     }
 
     if (s_act_h != S5_KEY_INVALID_HANDLE && s_api &&
@@ -4356,9 +4356,29 @@ static void lut17_invalidate_hud(void) {
         s_api->ui_invalidate();
 }
 
+static void lut17_restore_active_lut_kv(void);
+
 static void set_enabled(void *ctx, int32_t v) {
     (void)ctx;
-    s_enabled = v ? 1 : 0;
+    int32_t nv = v ? 1 : 0;
+    int32_t prev = s_enabled;
+    int ui_open = (s_api && s_api->ui_is_open && s_api->ui_is_open()) ? 1 : 0;
+    s_enabled = nv;
+    if (nv && s_catalog_deferred) {
+        if (!ui_open) {
+            /* Boot-time KV replay: keep deferred for on_config_ready() -> s5_sched PRIO_HIGH! */
+            return;
+        }
+        if (lut17_reconfig_enter()) {
+            s_catalog_deferred = 0u;
+            scan_sd_luts();
+            lut17_restore_active_lut_kv();
+            apply_current_mode();
+            lut17_reconfig_leave();
+        }
+    } else if (nv == prev && !ui_open) {
+        return;
+    }
     lut17_sync_photo_state();
     sync_liveview_isp();
     lut17_invalidate_hud();
@@ -4386,6 +4406,18 @@ static void rescan_sd_luts_live_locked(int show_toast, int force_reload) {
     if (prev_mode > 0 && s_catalog && (uint32_t)prev_mode <= s_catalog_cnt) {
         str_copy(prev_fn, s_catalog[prev_mode - 1].fname, sizeof(prev_fn));
         prev_drv = s_catalog[prev_mode - 1].drv;
+    }
+
+    if (s_catalog_deferred) {
+        s_catalog_deferred = 0u;
+        scan_sd_luts();
+        lut17_restore_active_lut_kv();
+        if (s_enabled)
+            apply_current_mode();
+        if (!s_unloading && s_api && s_api->ui_invalidate &&
+            ((s_api->ui_is_open && s_api->ui_is_open()) || s_picker_open))
+            s_api->ui_invalidate();
+        return;
     }
 
     scan_sd_luts();
@@ -4445,8 +4477,9 @@ static int lut17_labidx_changed_locked(void) {
     return (got != s_labidx_len || crc != s_labidx_crc) ? 1 : 0;
 }
 
-/* Safe uiTSK heartbeat hook: executes deferred SD LUT rescan outside OSD render priority */
-static void lut17_hook_heartbeat(void) {
+/* Safe s5_sched periodic timer (50 ms): executes deferred SD LUT rescan outside OSD render priority */
+static void lut17_timer_cb(void *ctx, uint32_t now_ms) {
+    (void)ctx;
     if (s_rescan_due && !s_unloading) {
         if (lut17_reconfig_try_enter()) {
             s_rescan_due = 0u;
@@ -4454,7 +4487,7 @@ static void lut17_hook_heartbeat(void) {
             lut17_reconfig_leave();
         }
     } else if (s_picker_open && !s_unloading) {
-        uint32_t hw = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+        uint32_t hw = now_ms ? now_ms : *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
         if (hw != 0u && (hw - s_last_watch_ms) >= 800u) {
             if (lut17_reconfig_try_enter()) {
                 s_last_watch_ms = hw;
@@ -4464,7 +4497,6 @@ static void lut17_hook_heartbeat(void) {
             }
         }
     }
-    if (s_next_hb) s_next_hb();
 }
 
 static void on_rescan_luts(void *ctx) {
@@ -4538,6 +4570,10 @@ static void set_mode(void *ctx, int32_t v) {
     (void)ctx;
     if (!lut17_reconfig_enter())
         return;
+    if (s_catalog_deferred) {
+        s_catalog_deferred = 0u;
+        scan_sd_luts();
+    }
     if (s_catalog_cnt == 0u) {
         v = 0;
     } else if (v < 0) {
@@ -4571,6 +4607,9 @@ static void format_mode(void *ctx, char *buf, uint32_t max_len) {
     /* Trigger a single deferred uiTSK SD rescan on tab re-entry (>1.5s gap);
      * NEVER perform blocking SD I/O inside high-priority OSD render or continuously poll. */
     if (s_api && !s_unloading && (!s_api->ui_is_open || s_api->ui_is_open())) {
+        if (s_catalog_deferred) {
+            s_rescan_due = 1u;
+        }
         uint32_t hw = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
         if (hw != 0u) {
             if (!s_tab_seen || (hw - s_last_tab_ms) > 1500u) {
@@ -4612,7 +4651,15 @@ static void set_strength(void *ctx, int32_t v) {
         return;
     if (v < 0) v = 0;
     if (v > 100) v = 100;
+    if (v == s_strength && (s_lut_ready || !s_enabled)) {
+        lut17_reconfig_leave();
+        return;
+    }
     s_strength = v;
+    if (!s_enabled && s_catalog_deferred) {
+        lut17_reconfig_leave();
+        return;
+    }
     if (s_lut_ready && s_lut_buf) {
         lut17_drain_cdu_for_reconfig();
         rebuild_active_lut();
@@ -5354,22 +5401,31 @@ static void format_status(void *ctx, char *buf, uint32_t max_len) {
 }
 
 /* ============================================================================
- * Plugin Entry Point (Mandatory .text.s5_plugin_init)
+ * Plugin Entry Point (ABI v3 S5PluginDesc)
  * ============================================================================ */
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
+static int lut17_on_register(const S5PluginCtx *ctx) {
+    if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
         return -1;
-    s_api = api;
-    s_kv  = (api->kv_open_self) ? api->kv_open_self() : S5_KV_INVALID_HANDLE;
+    const S5CoreApi *api = &s_api_store;
+    s_api      = api;
+    s_hb_timer = S5_SCHED_INVALID_HANDLE;
+    s_kv       = (api->kv_open_self) ? api->kv_open_self() : S5_KV_INVALID_HANDLE;
     s5_lv_lut_init(&s_lv, api, s_beef_act);
     s5_smp_pool_init(&s_smp, s_w_stk, (uint32_t)sizeof(s_w_stk[0]), S5_SMP_BG_WORKER_PRI);
 
-    /* Discover all physically present SD *.S5L files (up to 256) and restore active LUT by filename */
-    scan_sd_luts();
-    lut17_restore_active_lut_kv();
-    apply_current_mode();
+    /* Pre-check KV enable state; ALWAYS defer A:/B:\LUT directory & active LUT load off
+     * s5_devkit_main()! When enabled, lut17_on_config_ready() schedules a PRIO_HIGH deferred
+     * job that hydrates the catalog & active LUT on the very first uiTSK heartbeat (~10 ms
+     * after boot), cutting ~37 ms of synchronous SD I/O from the boot critical path. */
+    if (s_kv != S5_KV_INVALID_HANDLE && api->kv_get_i32) {
+        int32_t en_kv = 1;
+        if (api->kv_get_i32(s_kv, "_ui.1", &en_kv) == S5_KV_OK)
+            s_enabled = en_kv ? 1 : 0;
+    }
+    s_catalog_deferred = 1u;
+    if (!s_enabled)
+        s_mode = MODE_OFF;
 
     /* Attach all 3 Live View LUT BL callsites inside 0x066AE6EC (zero global inline hooks!) */
     if (api->hook_bl(S5_VA_LV_HLG_GATE_CALL, (void *)lut17_lv_hlg_gate,
@@ -5400,11 +5456,6 @@ int s5_plugin_init(const S5CoreApi *api) {
     if (s_photo_h == S5_PHOTO_INVALID_HANDLE)
         return -2;
     lut17_sync_photo_state();
-
-    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
-        api->register_deinit) {
-        (void)api->register_deinit(lut17_on_deinit);
-    }
 
     /* Register clean L1-only menu tab ("LUT") — hides L2 rail for wide readable layout */
     S5UiHandle l1 = api->ui_add_l1_tab("LUT", FOURCC_LUT17);
@@ -5567,10 +5618,61 @@ int s5_plugin_init(const S5CoreApi *api) {
             (void)api->ui_set_hud_visible(s_hud_h, (s_act_h != S5_KEY_INVALID_HANDLE || s_picker_key != PICKER_KEY_OFF) ? 1 : 0);
     }
 
-    /* Attach uiTSK heartbeat BL hook last (zero rollback needed on earlier errors; removed in lut17_on_deinit) */
-    (void)api->hook_bl(0x06475E62u /* uiTSK heartbeat BL */, (void *)lut17_hook_heartbeat,
-                       &s_id_hb, (void **)&s_next_hb);
+    /* Attach unified s5_sched periodic timer (0 extra 0x06475E62 hooks!) */
+    if (api->sched_add_timer)
+        s_hb_timer = api->sched_add_timer(50u, lut17_timer_cb, 0);
 
     api->log_str("[lut17] initialized (CDU A/B + NEON + 3-Core SMP + PMU Profiler)\n");
     return 0;
+}
+
+static void lut17_boot_hydrate_cb(void *ctx) {
+    (void)ctx;
+    if (s_unloading || !s_enabled || !s_catalog_deferred)
+        return;
+    if (!lut17_reconfig_enter())
+        return;
+    if (!s_unloading && s_enabled && s_catalog_deferred) {
+        s_catalog_deferred = 0u;
+        scan_sd_luts();
+        lut17_restore_active_lut_kv();
+        apply_current_mode();
+        lut17_sync_photo_state();
+        sync_liveview_isp();
+        if (!s_unloading && s_api && s_api->ui_invalidate &&
+            ((s_api->ui_is_open && s_api->ui_is_open()) || s_picker_open))
+            s_api->ui_invalidate();
+    }
+    lut17_reconfig_leave();
+}
+
+static void lut17_on_config_ready(const S5PluginCtx *ctx) {
+    (void)ctx;
+    if (!s_enabled || !s_catalog_deferred || s_unloading)
+        return;
+    if (s_api && s_api->sched_post_deferred &&
+        s_api->sched_post_deferred(0u, S5_SCHED_PRIO_HIGH, lut17_boot_hydrate_cb, 0) == 0) {
+        return;
+    }
+    lut17_boot_hydrate_cb(0);
+}
+
+static void lut17_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx; (void)reason;
+    lut17_on_deinit();
+}
+
+static const S5PluginDesc g_lut17_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "lut17",
+    .flags           = S5_PLG_FLAG_ALLOW_NEON,
+    .on_register     = lut17_on_register,
+    .on_config_ready = lut17_on_config_ready,
+    .on_deinit       = lut17_deinit_v3,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_lut17_desc;
 }

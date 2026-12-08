@@ -40,9 +40,9 @@ DEVKIT_ROOT = Path(__file__).resolve().parent.parent
 RET_TRAP = 0x0A002FF0
 TRIGGER = 0x0A003000
 ARENA_TOTAL_BYTES = 392 * 1024 + 512 * 1024 + 108 * 1024  # 1,012 KiB across 3 segments (0x071C0000..0x07200000 is devlink_stage)
-UI_MAX_PAGES = 40
-UI_MAX_ITEMS = 240
-UI_MAX_HUDS = 16
+UI_MAX_PAGES = 64
+UI_MAX_ITEMS = 512
+UI_MAX_HUDS = 24
 
 # Built-in plugin set shipped in plugins/*.c (order = LIST.TXT order used here).
 ALL_PLUGINS = [
@@ -53,7 +53,7 @@ ALL_PLUGINS = [
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="All-plugins co-load regression (S5P1 loader + Core UI tables)")
+    ap = argparse.ArgumentParser(description="All-plugins co-load regression (S5P3 loader + Core UI tables)")
     ap.add_argument("--firmware", type=Path, required=True)
     ap.add_argument("--mod-bin", type=Path, required=True)
     ap.add_argument("--mods-dir", type=Path, required=True)

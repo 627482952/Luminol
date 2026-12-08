@@ -26,7 +26,7 @@
  *      - Single-DSB batched 4-point FNV-1a row-0 fingerprint distinguishes reused DRAM
  *        pool frames from retries.
  *
- * See docs/PHOTO_PIPELINE_GUIDE.md for full firmware evidence and design patterns.
+ * See docs/guides/photo-pipeline.md for full firmware evidence and design patterns.
  * ============================================================================ */
 
 #include <stdint.h>

@@ -575,7 +575,7 @@ static int vp_persist_is_valid(const VpPersistTables *tbl) {
 }
 
 /* Prefill ALL 12 immutable profile & rc12 slots ONCE into Core-owned persistent RAM (0x07201000)
- * during s5_plugin_init() (before hooks install).
+ * during on_register() (before hooks install).
  *   - Eliminates lazy runtime population & lock-timeout tear across consecutive rcp_prof() calls
  *     in stock 0x06547C48 / 0x06547F5C (which uses call #2 w[18] as divisor).
  *   - Survives s5_plugin_unload() arena zeroing (s5_plugin_mgr.c:562) & hot-reload with ZERO bytes
@@ -669,15 +669,23 @@ static void vp_sync_fmt_table(int force_stock) {
 
     int active = (!force_stock && vp_is_active()) ? 1 : 0;
     uint8_t unlocked = 0u;
+    uint32_t min_va = 0xFFFFFFFFu, max_va = 0u;
     for (uint32_t i = 0u; i < n; ++i) {
         int want_unlock = active && (!k_fmt_tbl[i].is_alli || s_alli_en);
         uint32_t target = want_unlock ? k_fmt_tbl[i].unlock_val : k_fmt_tbl[i].stock_val;
         uint32_t cur = s5_mmio_rd32(k_fmt_tbl[i].addr);
-        if (cur == target || vp_write_u32_verified(k_fmt_tbl[i].addr, target, 1)) {
+        if (cur == target) {
+            if (want_unlock)
+                unlocked++;
+        } else if (vp_write_u32_verified(k_fmt_tbl[i].addr, target, 0)) {
+            if (k_fmt_tbl[i].addr < min_va) min_va = k_fmt_tbl[i].addr;
+            if (k_fmt_tbl[i].addr > max_va) max_va = k_fmt_tbl[i].addr;
             if (want_unlock)
                 unlocked++;
         }
     }
+    if (min_va <= max_va && s_api && s_api->icache_sync_smp)
+        s_api->icache_sync_smp(min_va, (max_va - min_va) + 4u);
     s_fmt_applied = unlocked;
 }
 
@@ -1218,9 +1226,12 @@ static void vp_set_enabled(void *ctx, int32_t v) {
         }
         return;
     }
-    *(int32_t *)ctx = v ? 1 : 0;
+    int32_t nv = v ? 1 : 0;
+    if (nv == *(int32_t *)ctx && s_api && s_api->ui_is_open && !s_api->ui_is_open())
+        return;
+    *(int32_t *)ctx = nv;
     vp_update_latched_br();
-    vp_sync_all_ram_state(v ? 0 : 1);
+    vp_sync_all_ram_state(nv ? 0 : 1);
     if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
         if (v) {
             uint32_t idx = (s_br_idx >= 0 && s_br_idx < (int32_t)VP_BR_COUNT)
@@ -1252,6 +1263,8 @@ static void vp_set_bitrate(void *ctx, int32_t v) {
     }
     if (v < 0) v = 0;
     if (v >= (int32_t)VP_BR_COUNT) v = (int32_t)(VP_BR_COUNT - 1u);
+    if (v == *(int32_t *)ctx && s_api && s_api->ui_is_open && !s_api->ui_is_open())
+        return;
     *(int32_t *)ctx = v;
     vp_update_latched_br();
     vp_sync_s74c_vbv2_all(0);
@@ -1276,7 +1289,10 @@ static void vp_set_og_en(void *ctx, int32_t v) {
         }
         return;
     }
-    *(int32_t *)ctx = v ? 1 : 0;
+    int32_t nv = v ? 1 : 0;
+    if (nv == *(int32_t *)ctx && s_api && s_api->ui_is_open && !s_api->ui_is_open())
+        return;
+    *(int32_t *)ctx = nv;
     vp_sync_live_menu(0);
     if (s_api && s_api->ui_is_open && s_api->ui_is_open())
         s_api->ui_invalidate();
@@ -1299,7 +1315,10 @@ static void vp_set_alli_en(void *ctx, int32_t v) {
         }
         return;
     }
-    *(int32_t *)ctx = v ? 1 : 0;
+    int32_t nv = v ? 1 : 0;
+    if (nv == *(int32_t *)ctx && s_api && s_api->ui_is_open && !s_api->ui_is_open())
+        return;
+    *(int32_t *)ctx = nv;
     vp_sync_fmt_table(0);
     vp_sync_live_menu(0);
     if (s_api && s_api->ui_is_open && s_api->ui_is_open())
@@ -1414,10 +1433,18 @@ static void vp_preload_persisted_cfg(void) {
 
 /* ========================= Plugin Entrypoint ========================= */
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
+static void vp_deferred_log_cb(void *ctx) {
+    (void)ctx;
+    if (!s_deinited)
+        vp_write_log();
+}
+
+static S5CoreApi s_api_store;
+
+static int vp_on_register(const S5PluginCtx *ctx) {
+    if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
         return -1;
+    const S5CoreApi *api = &s_api_store;
     s_api              = api;
     s_enabled          = 1;
     s_br_idx           = VP_BR_200M; /* Conservative stock 200M default */
@@ -1448,13 +1475,6 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_next_prof        = 0;
     s_next_rc12        = 0;
     s_next_bps         = 0;
-
-    /* Teardown registration is MANDATORY before mutating any firmware RAM or hooks */
-    if (api->struct_size < (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) ||
-        !api->register_deinit ||
-        api->register_deinit(vp_on_deinit) != 0) {
-        return -2;
-    }
 
     /* Pre-load persisted KV settings before activating (compatible with "v_patch" KV namespace) */
     vp_preload_persisted_cfg();
@@ -1496,7 +1516,12 @@ int s5_plugin_init(const S5CoreApi *api) {
         }
     }
 
-    vp_write_log();
+    /* Defer normal-boot A:\VPAT.LOG SD write onto s5_sched (PRIO_LOW, saves ~35 ms at boot!);
+     * flush immediately only when anchor/hook verification failed so failure logs never drop. */
+    if (s_init_err != VP_INIT_OK || !api->sched_post_deferred ||
+        api->sched_post_deferred(0u, S5_SCHED_PRIO_LOW, vp_deferred_log_cb, 0) != 0) {
+        vp_write_log();
+    }
 
     S5UiHandle l1 = api->ui_add_l1_tab("视频解锁", FOURCC_VPAT);
     if (l1 < 0) {
@@ -1559,4 +1584,24 @@ int s5_plugin_init(const S5CoreApi *api) {
     api->trace_push('V');
     api->log_str("[v_patch] unified video unlock + opt-in 5.9K 250M/265M VBV2 plugin ready (default 200M)\n");
     return 0;
+}
+
+static void vp_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx; (void)reason;
+    vp_on_deinit();
+}
+
+static const S5PluginDesc g_vp_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "v_patch",
+    .flags           = S5_PLG_FLAG_NONE,
+    .on_register     = vp_on_register,
+    .on_config_ready = 0,
+    .on_deinit       = vp_deinit_v3,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_vp_desc;
 }

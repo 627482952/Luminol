@@ -1111,7 +1111,7 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
 
 
 def read_ledger(g: GDB, ledger_addr: int) -> dict:
-    raw = g.rmem(ledger_addr, 80 + 16 * 56)
+    raw = g.rmem(ledger_addr, 80 + 24 * 56)
     magic, list_found, list_drive, listed, loaded, failed, trace_len, _, _, arena_used, trace_raw = struct.unpack_from("<I8BI64s", raw, 0)
     trace = trace_raw[:trace_len].decode("ascii", errors="replace")
     recs = []
@@ -1306,7 +1306,7 @@ def main() -> None:
             g.bp(RET_TRAP)
             enable_normal_mmu(g, trap=RET_TRAP)
             h, c, canvas = make_hle(vsd, vg)
-            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
+            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E, 0x06475E66]:
                 g.bp(a)
             return g, h, c, canvas
 
@@ -1385,6 +1385,15 @@ def main() -> None:
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             assert g.rmem(0x070FC000 + 12, 3) == b"\x01\x00\x00"
+            # Verify M4 Stage-1 14 KiB DMA bounce buffer + ABI v3.1 env fields
+            _env_abi_maj, _env_abi_min, _env_sz = struct.unpack("<HHI", g.rmem(0x070FC000 + 4, 8))
+            _dma_sz = struct.unpack("<I", g.rmem(0x070FC000 + 48, 4))[0]
+            assert _env_abi_maj == 3 and _env_abi_min == 1 and _dma_sz == 14336, (
+                f"Unexpected M4 S5BootstrapEnv: abi={_env_abi_maj}.{_env_abi_min} sz={_env_sz} dma={_dma_sz}"
+            )
+            # Deferred boot log: 0 synchronous SD log writes during s5_devkit_main(), flushed on heartbeat #1!
+            assert "A:\\S5_DK.LOG" not in sd_6, "S5_DK.LOG must be deferred off s5_devkit_main()!"
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             assert sd_6.get("A:\\S5_DK.LOG", b"").startswith(b"S5_CORE_V3_UI_OK\n")
 
             cs = struct.unpack("<2I4i3I", g.rmem(core_state_addr, 36))
@@ -1779,9 +1788,10 @@ def main() -> None:
             g.unbp(0x077537A6)
             assert c["pb3_get_desc_low"] == 1 and c["pb3_get_desc_high"] == 0
 
-            # Boot DevKit Core + [lut17, neontst]
+            # Boot DevKit Core + [lut17, neontst] + pump 1 heartbeat for deferred S5_DK.LOG write
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             assert c["fs_seek"] >= 1, "FS_SEEK(fd,0,1) should be invoked on S5_DK.LOG write!"
 
             # 13B: Render real 1024x768 OSD frame with authentic non-identity Panasonic mat_p & handles!
@@ -1835,6 +1845,7 @@ def main() -> None:
             for va, exp_b in stock_vpatch_zerohook_sites.items():
                 assert g.rmem(va, 4) == exp_b, f"0x{va:08X} must remain zero-hook on Boot #1!"
             assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FC
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             assert b"VPAT anc=11/11 hk=6/6 fmt=13/13" in sd_14.get("A:\\VPAT.LOG", b"")
             log1 = sd_14.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
             assert "bt=00000001 po=1" in log1, f"Boot #1 S5_DK.LOG missing bt/po: {log1!r}"
@@ -1867,6 +1878,7 @@ def main() -> None:
             assert g.rmem(0x0644F9BE, 4) != stock_power_off_bytes, "0x0644F9BE hook not re-installed on warm boot!"
             bg_magic, bg_fails, bg_boots, _ = struct.unpack("<4I", g.rmem(0x07202000, 16))
             assert bg_magic == 0x47423553 and bg_fails == 0 and bg_boots == 2, f"Unexpected BootGuard: {(bg_magic, bg_fails, bg_boots)}"
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             log2 = sd_14.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
             assert "bt=00000002 po=1" in log2, f"Warm-boot S5_DK.LOG not refreshed: {log2!r}"
             led14b = read_ledger(g, ledger_addr)
@@ -1881,7 +1893,7 @@ def main() -> None:
     report = {
         "status": "PASS",
         "abi_version": 3,
-        "plugin_abi_major": 2,
+        "plugin_abi_major": 3,
         "hook_chaining_supported": True,
         "plugin_loading_policy": "explicit_list_txt_only",
         "kv_storage_policy": "ab_pingpong_sync_strategy_a_prune",
