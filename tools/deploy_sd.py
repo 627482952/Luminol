@@ -46,14 +46,14 @@ MOD_LOAD_VA = 0x07100000
 MOD_CODE_LIMIT = 0x00040000  # 256 KiB (0x07100000..0x0713FFFF)
 
 S5_PLG_MAGIC = 0x33503553  # "S5P3"
-S5_PLG_ABI = 2
+S5_PLG_ABI = 3
 # 3-segment safe 03_program tail RWX plugin arenas (matches sdk/src/s5_plugin_mgr.c Best-Fit 1:1):
 #   Arena 0: 0x07205000..0x07266FFF (392 KiB)
 #   Arena 1: 0x07140000..0x071BFFFF (512 KiB; 0x071C0000..0x071FFFFF reserved for DevLink RX)
 #   Arena 2: 0x070DD000..0x070F7FFF (108 KiB)
 PLUGIN_ARENA_SEGMENTS = (0x00062000, 0x00080000, 0x0001B000)
 PLUGIN_ARENA_LIMIT = sum(PLUGIN_ARENA_SEGMENTS)  # 1,036,288 B (1,012 KiB)
-PLUGIN_MAX_COUNT = 16
+PLUGIN_MAX_COUNT = 24
 
 FAT32_83_STEM_RE = re.compile(r"^[A-Za-z0-9_-]{1,8}$")
 FAT32_83_EXT_RE = re.compile(r"^[A-Za-z0-9_-]{1,3}$")

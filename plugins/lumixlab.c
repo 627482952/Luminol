@@ -1363,6 +1363,7 @@ static void lab_ble_retry_open(uint32_t hw) {
         s_ble_retries = 0u;
         return;
     }
+    if (hw == 0u) return;
     S5BtStatus st;
     if (s_api->bt_get_status(&st) != 0) return;
     if (st.ready) { s_ble_retries = 0u; return; }
@@ -1370,6 +1371,9 @@ static void lab_ble_retry_open(uint32_t hw) {
     if (s_ble_retries >= LAB_BLE_RETRY_MAX || (hw - s_ble_retry_ms) < LAB_BLE_RETRY_MS) return;
     s_ble_retry_ms = hw;
     s_ble_retries++;
+    /* Drop our prior failed bt_refcnt before re-enabling so s5_bt_set_enabled() actually
+     * transmits a fresh S5_NET_MSG_BT_CTRL(enable=1) without leaking bt_refcnt! */
+    (void)s_api->bt_set_enabled(0, 0u);
     (void)s_api->bt_set_enabled(1, S5_BT_FLAG_FORCE_WMT);
 }
 
@@ -1559,6 +1563,8 @@ static void lab_restore_all(void) {
     s_c222_armed    = 0u;
     s_ev_deferred   = 0u;
     s_ptp_last_ms   = 0u;
+    s_ble_retries   = 0u;
+    s_ble_retry_ms  = 0u;
     lab_close_tx_stream();
     lab_lut_cancel_upload(&s_lut);
     lab_http_stop(&s_http);

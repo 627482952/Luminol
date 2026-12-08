@@ -484,12 +484,13 @@ static void lab_ble_ra_send(LabBleState *b, uint8_t step) {
 static void lab_ble_ra_on_hci(LabBleState *b, const uint8_t *pkt, uint32_t len) {
     if (!b->ra_step || len < 7u || pkt[0] != 0x04u || pkt[1] != 0x0Eu) return;
     uint16_t op = (uint16_t)(pkt[4] | (pkt[5] << 8));
+    uint8_t  st = pkt[6];
     switch (b->ra_step) {
-    case LAB_RA_WAIT_SR:     if (op == 0x2009u) b->ra_step = LAB_RA_WAIT_ADV_ON; break;
-    case LAB_RA_WAIT_ADV_ON: if (op == 0x200Au) lab_ble_ra_send(b, LAB_RA_WAIT_ADV_OFF); break;
-    case LAB_RA_WAIT_ADV_OFF:if (op == 0x200Au) lab_ble_ra_send(b, LAB_RA_WAIT_ADDR); break;
-    case LAB_RA_WAIT_ADDR:   if (op == 0x2005u) lab_ble_ra_send(b, LAB_RA_WAIT_PARAMS); break;
-    case LAB_RA_WAIT_PARAMS: if (op == 0x2006u) lab_ble_ra_send(b, LAB_RA_WAIT_DONE); break;
+    case LAB_RA_WAIT_SR:     if (op == 0x2009u) { if (st != 0u) b->ra_step = 0u; else b->ra_step = LAB_RA_WAIT_ADV_ON; } break;
+    case LAB_RA_WAIT_ADV_ON: if (op == 0x200Au) { if (st != 0u) b->ra_step = 0u; else lab_ble_ra_send(b, LAB_RA_WAIT_ADV_OFF); } break;
+    case LAB_RA_WAIT_ADV_OFF:if (op == 0x200Au) { if (st != 0u) b->ra_step = 0u; else lab_ble_ra_send(b, LAB_RA_WAIT_ADDR); } break;
+    case LAB_RA_WAIT_ADDR:   if (op == 0x2005u) { if (st != 0u) b->ra_step = 0u; else lab_ble_ra_send(b, LAB_RA_WAIT_PARAMS); } break;
+    case LAB_RA_WAIT_PARAMS: if (op == 0x2006u) { if (st != 0u) b->ra_step = 0u; else lab_ble_ra_send(b, LAB_RA_WAIT_DONE); } break;
     case LAB_RA_WAIT_DONE:   if (op == 0x200Au) b->ra_step = 0u; break;
     default:                 b->ra_step = 0u; break;
     }
@@ -516,6 +517,7 @@ static void lab_ble_on_conn(void *user_ctx, uint32_t ev, uint32_t arg) {
     if (!b) return;
     if (ev == S5_GATT_EV_CONNECTED) {
         b->ble_connected = 1u;
+        b->ra_step       = 0u;
         if (b->api && b->api->log_str) b->api->log_str("[lab] BLE conn\n");
     } else if (ev == S5_GATT_EV_DISCONNECTED) {
         b->ble_connected  = 0u;
@@ -619,6 +621,7 @@ static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) 
         b->ap_req_pending   = 0u;
         b->ap_notified      = 0u;
         b->wpa2_requested   = 0u;
+        b->ra_step          = 0u;
         if (b->net_held && b->api->net_set_enabled) {
             b->net_held = 0u;
             (void)b->api->net_set_enabled(0);
