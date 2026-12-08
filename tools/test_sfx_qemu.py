@@ -9,7 +9,7 @@ table (`0x06E35100`, 28 x 32 B) in `03_program.bin`:
      -> out/sfx_ui.png & out/sfx_ui_slots.png, asserting 0 OpenVG state leaks and
      compact arena footprint (< 20 KiB, down from 154 KiB!).
   2. DMA-Safe Focus Beep Mute (slots 1/2/3):
-     - ON: addr & addr2 point to 0x079FC000 (32 KiB all-zero silence buffer in
+     - ON: addr & addr2 point to 0x07A60000 (32 KiB all-zero silence buffer in
        verified 07_postboot3 tail cave, ZERO touches to 0x0F000000 osdover!),
        stock size (0x3880) strictly preserved (never 0), full 32 KiB zero-verified.
      - OFF: slots 1/2/3 restored byte-exact to stock.

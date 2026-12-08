@@ -12,7 +12,7 @@ Examples:
   python3 tools/s5_dev.py push plugins/cavetst.c --persist
   python3 tools/s5_dev.py unload cavetst.s5p
   python3 tools/s5_dev.py log --follow
-  python3 tools/s5_dev.py mem 0x079FC000 0x4EB000 --audit-ff
+  python3 tools/s5_dev.py mem 0x07A60000 0x487000 --audit-ff
   python3 tools/s5_dev.py key open
   python3 tools/s5_dev.py press menu down set
   python3 tools/s5_dev.py screen out.png
@@ -106,6 +106,7 @@ PLG_STATUS_NAMES = {
     5: "ERR_RELOC",
     6: "ERR_INIT",
     7: "UNLOADED",
+    8: "QUIESCING",
 }
 
 UI_KEY_MAP = {
@@ -908,8 +909,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_log.add_argument("--src", choices=sorted(LOG_SRC_MAP.keys()), default="ring")
     p_log.add_argument("-f", "--follow", action="store_true", help="Continuously tail ring log")
 
-    p_mem = sub.add_parser("mem", help="Read-only safe DRAM dump (e.g. live 4.92 MiB cave audit)")
-    p_mem.add_argument("addr", help="Start VA (hex or dec, e.g. 0x079FC000)")
+    p_mem = sub.add_parser("mem", help="Read-only safe DRAM dump (e.g. live 4.53 MiB PB3 cave audit)")
+    p_mem.add_argument("addr", help="Start VA (hex or dec, e.g. 0x07A60000)")
     p_mem.add_argument("length", help="Byte length (hex or dec, e.g. 0x4EB000)")
     p_mem.add_argument("--out", help="Write raw bytes to file")
     p_mem.add_argument("--audit-ff", action="store_true", help="Count non-0xFF bytes across dumped range")

@@ -53,7 +53,7 @@ ALL_PLUGINS = [
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="All-plugins co-load regression (S5P1 loader + Core UI tables)")
+    ap = argparse.ArgumentParser(description="All-plugins co-load regression (S5P3 loader + Core UI tables)")
     ap.add_argument("--firmware", type=Path, required=True)
     ap.add_argument("--mod-bin", type=Path, required=True)
     ap.add_argument("--mods-dir", type=Path, required=True)
