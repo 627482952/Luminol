@@ -81,11 +81,13 @@ static const char *const k_filter_lbl[3]   = { "自动(V-Log/HLG)", "仅 V-Log",
 /* ---- Static state (~18.5 KiB .bss including 16 KiB VFS-safe bg worker stack) ---- */
 static S5CoreApi        s_api_store;
 static const S5CoreApi *s_api         = 0;
+static int            (*s_fs_unlink)(const char *path) = 0;
 static S5PhotoHandle    s_photo_h     = S5_PHOTO_INVALID_HANDLE;
 static S5SchedHandle    s_kick_timer  = S5_SCHED_INVALID_HANDLE;
 static HdrGmHeapSlab   *s_slab        = 0;
 static HdrGmLut         s_lut;
 static volatile uint32_t s_io_mtx     = 0u;
+static uint8_t          s_boot_ready  = 0u;
 
 static uint32_t         s_bg_stk[4096] __attribute__((aligned(64))); /* 16 KiB VFS-safe stack */
 static int32_t          s_bg_tid      = 0;
@@ -767,6 +769,9 @@ static int hdrgm_inject_encoded_locked(uint32_t gm_len, int bg_yield) {
     if (rc == 0) {
         s_inject_done++;
         str_cpy(s_last_seen_jpg, (uint32_t)sizeof(s_last_seen_jpg), s_best_jpg);
+    } else if (s_fs_unlink) {
+        /* Never leave a truncated/corrupted Hxxxxxxx.JPG behind on write failure or abort */
+        (void)s_fs_unlink(s_path_dst);
     }
     s_last_rc = rc;
     return rc;
@@ -1049,7 +1054,10 @@ static void ui_set_enabled(void *ctx, int32_t v) {
         s5_dsb_sy();
         if (s_photo_h != S5_PHOTO_INVALID_HANDLE && s_api)
             (void)s_api->photo_set_active(s_photo_h, 1);
-        hdrgm_bg_kick();
+        /* Defer background kick until on_config_ready() during boot-time KV replay */
+        if (s_boot_ready) {
+            hdrgm_bg_kick();
+        }
     } else {
         s_enabled = 0;
         s5_dsb_sy();
@@ -1150,8 +1158,16 @@ static int hdrgm_on_register(const S5PluginCtx *ctx) {
     if (s5_plugin_bind_api(ctx, &s_api_store) != 0) return -1;
     const S5CoreApi *api = &s_api_store;
     s_api         = api;
+    s_fs_unlink   = 0;
+    if (ctx && ctx->query_service) {
+        const S5FsSvc *fs = (const S5FsSvc *)ctx->query_service(S5_SVC_FS, 1u);
+        if (fs && fs->struct_size >= (uint32_t)(offsetof(S5FsSvc, unlink) + sizeof(fs->unlink))) {
+            s_fs_unlink = fs->unlink;
+        }
+    }
     s_deinit_flag = 0u;
     s_bg_stop     = 0u;
+    s_boot_ready  = 0u;
     s_kick_timer  = S5_SCHED_INVALID_HANDLE;
     s_io_mtx      = 0u;
 
@@ -1175,8 +1191,9 @@ static int hdrgm_on_register(const S5PluginCtx *ctx) {
         s_kick_timer = api->sched_add_timer(250u, hdrgm_kick_timer_cb, 0);
     }
 
+    int err = 0;
     S5UiHandle tab = api->ui_add_l1_tab("HDR增益图", FOURCC_HDRGM);
-    if (tab < 0) return -3;
+    if (tab < 0) { err = -3; goto fail; }
 
     static const S5UiItemSpec it_en = {
         .plugin_fourcc = FOURCC_HDRGM, .item_id = 1u, .kind = S5_UI_TOGGLE,
@@ -1216,20 +1233,32 @@ static int hdrgm_on_register(const S5PluginCtx *ctx) {
         .format_val = ui_format_status,
     };
 
-    if (api->ui_register_item(tab, &it_en)   < 0) return -4;
-    if (api->ui_register_item(tab, &it_auto) < 0) return -9;
-    if (api->ui_register_item(tab, &it_hr)   < 0) return -5;
-    if (api->ui_register_item(tab, &it_flt)  < 0) return -6;
-    if (api->ui_register_item(tab, &it_inj)  < 0) return -7;
-    if (api->ui_register_item(tab, &it_st)   < 0) return -8;
+    if (api->ui_register_item(tab, &it_en)   < 0) { err = -4; goto fail; }
+    if (api->ui_register_item(tab, &it_auto) < 0) { err = -9; goto fail; }
+    if (api->ui_register_item(tab, &it_hr)   < 0) { err = -5; goto fail; }
+    if (api->ui_register_item(tab, &it_flt)  < 0) { err = -6; goto fail; }
+    if (api->ui_register_item(tab, &it_inj)  < 0) { err = -7; goto fail; }
+    if (api->ui_register_item(tab, &it_st)   < 0) { err = -8; goto fail; }
 
     if (api->log_str)
         api->log_str("[hdrgm] ABI v3 ISO 21496-1 Gain Map HDR plugin registered\n");
     return 0;
+
+fail:
+    if (s_kick_timer != S5_SCHED_INVALID_HANDLE && api->sched_del_timer) {
+        (void)api->sched_del_timer(s_kick_timer);
+        s_kick_timer = S5_SCHED_INVALID_HANDLE;
+    }
+    if (s_photo_h != S5_PHOTO_INVALID_HANDLE && api->photo_unregister) {
+        (void)api->photo_unregister(s_photo_h);
+        s_photo_h = S5_PHOTO_INVALID_HANDLE;
+    }
+    return err;
 }
 
 static void hdrgm_on_config_ready(const S5PluginCtx *ctx) {
     (void)ctx;
+    s_boot_ready = 1u;
     if (!s_enabled || s_deinit_flag) return;
     /* Pure-RAM kick only (<0.01 ms): snapshot runs on the bg worker, never on s5_sched! */
     s_need_snap = 1u;
