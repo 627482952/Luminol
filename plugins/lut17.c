@@ -5229,10 +5229,11 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
     int32_t lut_w = s_api->gfx_measure_text(0u, "LUT");
     lut17_draw_text_trunc(cx + 32, cy + 16, 0u, S5_UI_COL_WHITE, hdr_right - (cx + 32), 0, "LUT");
     if (ft != LUT_STYLE_NONE) {
-        int32_t dcx = cx + 32 + lut_w + 14;
-        int32_t tag_x = dcx + 14;
+        /* Compensate trailing advance on "LUT" (~5px) vs leading bearing on tag (~2px) for true visual centering */
+        int32_t dcx = cx + 32 + lut_w + 12;
+        int32_t tag_x = dcx + 15;
         if (tag_x + 24 <= hdr_right) {
-            lut17_draw_diamond(dcx, cy + 30, 4, 0xF0AD14FFu);
+            lut17_draw_diamond(dcx, cy + 31, 5, 0xF0AD14FFu);
             lut17_draw_text_trunc(tag_x, cy + 16, 0u, S5_UI_COL_WHITE, hdr_right - tag_x, 0,
                                   (ft <= LUT_STYLE_MAX) ? LUT_STYLE_TAGS[ft] : "--");
         }
