@@ -5176,35 +5176,32 @@ static void lut17_hud_render_badge(int32_t surf_w, int32_t surf_h) {
                           max_tw, 0, badge);
 }
 
+static void lut17_draw_diamond(int32_t dcx, int32_t dcy, int32_t r, uint32_t rgba) {
+    for (int32_t dy = -r; dy <= r; ++dy) {
+        int32_t ady = (dy < 0) ? -dy : dy;
+        int32_t hw = r - ady;
+        s_api->gfx_fill_rrect(dcx - hw, dcy + dy, hw * 2 + 1, 1, 0, rgba);
+    }
+}
+
 static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
     int32_t cw = (surf_w >= 440) ? 376 : (surf_w - 32);
-    int32_t ch = 476;
+    int32_t ch = 432;
     int32_t cx = 24;
-    int32_t cy = (surf_h >= 570) ? 76 : ((surf_h - ch) / 2);
+    int32_t cy = (surf_h >= 520) ? 76 : ((surf_h - ch) / 2);
     if (cy < 8) cy = 8;
 
     /* 1. Smoked dark-glass card + frosted 1px border (pure SRC_OVER blend) */
     s_api->gfx_fill_rrect(cx - 1, cy - 1, cw + 2, ch + 2, 15, 0xFFFFFF32u);
     s_api->gfx_fill_rrect(cx, cy, cw, ch, 14, 0x0B0D12D4u);
 
-    /* 2. Header bar with Lumix Amber accent + active slot counter */
+    /* 2. Header bar with Lumix Amber accent, "LUT ◆ <STYLE>" & active slot counter */
     uint32_t sel = lut17_active_picker_row();
     lut17_sync_picker_scroll(sel);
     uint8_t ft = lut17_picker_filter();
     int sel_found = 0;
     uint32_t vsel = lut17_row_to_vis(sel, ft, &sel_found);
     uint32_t vtotal = lut17_vis_count(ft);
-
-    s_api->gfx_fill_rrect(cx + 18, cy + 18, 4, 24, 2, 0xF0AD14FFu);
-    char hdr[32];
-    uint32_t hpos = 0u;
-    hdr[0] = '\0';
-    str_append(hdr, &hpos, sizeof(hdr), "LUT 滤镜");
-    if (ft != LUT_STYLE_NONE) {
-        str_append(hdr, &hpos, sizeof(hdr), "  ");
-        str_append(hdr, &hpos, sizeof(hdr), (ft <= LUT_STYLE_MAX) ? LUT_STYLE_TAGS[ft] : "--");
-    }
-    lut17_draw_text_trunc(cx + 32, cy + 16, 0u, S5_UI_COL_WHITE, cw - 156, 0, hdr);
 
     char cnt[20];
     uint32_t cpos = 0u;
@@ -5223,6 +5220,22 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
         str_append(cnt, &cpos, sizeof(cnt), "/");
         str_append_u32(cnt, &cpos, sizeof(cnt), vtotal - 1u);
         cnt_col = S5_UI_COL_AMBER;
+    }
+
+    s_api->gfx_fill_rrect(cx + 18, cy + 18, 4, 24, 2, 0xF0AD14FFu);
+    int32_t cnt_w = s_api->gfx_measure_text(1u, cnt);
+    if (cnt_w > 118) cnt_w = 118;
+    int32_t hdr_right = cx + cw - 20 - cnt_w - 12;
+    int32_t lut_w = s_api->gfx_measure_text(0u, "LUT");
+    lut17_draw_text_trunc(cx + 32, cy + 16, 0u, S5_UI_COL_WHITE, hdr_right - (cx + 32), 0, "LUT");
+    if (ft != LUT_STYLE_NONE) {
+        int32_t dcx = cx + 32 + lut_w + 14;
+        int32_t tag_x = dcx + 14;
+        if (tag_x + 24 <= hdr_right) {
+            lut17_draw_diamond(dcx, cy + 30, 4, 0xF0AD14FFu);
+            lut17_draw_text_trunc(tag_x, cy + 16, 0u, S5_UI_COL_WHITE, hdr_right - tag_x, 0,
+                                  (ft <= LUT_STYLE_MAX) ? LUT_STYLE_TAGS[ft] : "--");
+        }
     }
     lut17_draw_text_trunc(cx + cw - 138, cy + 20, 1u, cnt_col, 118, 1, cnt);
     s_api->gfx_fill_rrect(cx + 16, cy + 54, cw - 32, 1, 0, 0xFFFFFF24u);
@@ -5251,17 +5264,17 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
             s_api->gfx_fill_rrect(cx + 14, ry + 3, cw - 34, row_h - 6, 8, 0xF0AD14F0u);
 
         uint8_t lcol = is_sel ? S5_UI_COL_DARK : ((row == 0u) ? S5_UI_COL_MUTED : S5_UI_COL_WHITE);
-        lut17_draw_text_trunc(cx + 26, ry + 13, 1u, lcol, cw - 108, 0, rlabel);
+        lut17_draw_text_trunc(cx + 26, ry + 12, 1u, lcol, cw - 122, 0, rlabel);
 
-        int32_t tag_x = cx + cw - 70;
-        int32_t tag_y = ry + 11;
-        int32_t tag_w = 42;
-        int32_t tag_h = 26;
+        int32_t tag_w = 60;
+        int32_t tag_h = 28;
+        int32_t tag_x = cx + cw - 86;
+        int32_t tag_y = ry + 10;
         s_api->gfx_fill_rrect(tag_x, tag_y, tag_w, tag_h, 6,
                               is_sel ? 0x14161A2Eu : 0xFFFFFF18u);
         int32_t tgw = s_api->gfx_measure_text(1u, rtag);
         int32_t tgx = tag_x + ((tgw < tag_w) ? ((tag_w - tgw) / 2) : 2);
-        s_api->gfx_draw_text(tgx, ry + 13, 1u,
+        s_api->gfx_draw_text(tgx, ry + 12, 1u,
                              is_sel ? S5_UI_COL_DARK : S5_UI_COL_MUTED, rtag);
     }
 
@@ -5305,11 +5318,6 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
     if (knob_x < bar_x - 2) knob_x = bar_x - 2;
     if (knob_x > bar_x + bar_w - 10) knob_x = bar_x + bar_w - 10;
     s_api->gfx_fill_rrect(knob_x, bar_y - 3, 12, 12, 6, 0xF4F6F9FFu);
-
-    /* 5. Compact Control Footer Hint */
-    s_api->gfx_fill_rrect(cx + 16, cy + 422, cw - 32, 1, 0, 0xFFFFFF1Au);
-    lut17_draw_text_trunc(cx + 20, cy + 436, 1u, S5_UI_COL_MUTED, cw - 40, 0,
-                          "上下/拨轮选  左右强度  快门收起");
 }
 
 static int lut17_is_live_shooting(void) {
