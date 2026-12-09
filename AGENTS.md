@@ -77,4 +77,4 @@ python3 tools/build_devkit.py --mod-only --all-tests
 | **Guides** | Performing AI Code Review on new plugins/modules or PRs (ABI v3 safety checklist & prompt) | [`docs/guides/ai-code-review.md`](docs/guides/ai-code-review.md) |
 | **User** | Installing on a new DC-S5, hot-updating SD, or Ch4 rescue | [`docs/user/install-and-rescue.md`](docs/user/install-and-rescue.md) |
 | **User** | Using built-in plugins (`lut17`, `v_patch`, `lumixlab`, `sfx`, `wfm`, etc.) | [`docs/user/plugins.md`](docs/user/plugins.md) · [`docs/user/flash-guide.md`](docs/user/flash-guide.md) |
-| **Design** | Reading **historical** v3 RFC / benchmarks or `v_patch` pitfalls *(not live spec)* | [`docs/design/v3-architecture-rfc.md`](docs/design/v3-architecture-rfc.md) · [`docs/design/vpatch-pitfalls.md`](docs/design/vpatch-pitfalls.md) |
+| **Design** | Reading **historical** v3 RFC / benchmarks, `v_patch` pitfalls, or SD driver RE *(not live spec)* | [`docs/design/v3-architecture-rfc.md`](docs/design/v3-architecture-rfc.md) · [`docs/design/vpatch-pitfalls.md`](docs/design/vpatch-pitfalls.md) · [`docs/design/sd-driver-speed-analysis.md`](docs/design/sd-driver-speed-analysis.md) |
