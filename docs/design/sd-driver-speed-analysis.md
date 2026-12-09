@@ -198,12 +198,31 @@ flowchart TD
 
 1. **Bug #1 与 Bug #3 实机 100% 实锤**：
    - 原始未启用插件状态直读槽 1 `SddHandle @ 0x08AB07A4 -> 0x08AF57C8`：`uhs2[+0x34C] = 0`、`req[+0x408/+0x40C] = (0x4, 0x40)`、**`mode[+0xE8] = 0x04`（SDR50 100 MHz + 200 mA 限流锁定）**、`slot1_cache @ 0x08AB07A0 = 0x41`（UHS-II 盲探错误缓存）。
-2. **`sd_fix.s5p`（ABI v3，`4,140 B` / `.bss = 56 B` / `max_stack = 48 B` / `Zero-FPU`）实机验证通过**：
+2. **`sd_fix.s5p`（ABI v3，`4,564 B` / `.bss = 64 B` / `max_stack = 48 B` / `Zero-FPU`）实机验证通过**：
    - 热加载后经 50 ms 延迟任务调用 `SDD_Ioctl(handle, 0x33, 3→2→1, 0)`，**槽 1 与槽 2 双卡均在线无断电升档至 `0x34`（`SDR50 800 mA`）**，槽 1 缓存同步修正为 **`0x21`**；
    - 800 mA 模式下回读 `A:\S5_DK.BIN`（`80,608 B`）耗时 `16.1 ms`，SHA-256 逐字节一致，960×640 菜单 `SD卡加速` 渲染清晰无泄漏；
-   - 热卸载后双槽恢复 `0x04`（200 mA）、缓存恢复 `0x41`，3 处 Hook（`0x064BBE6A` / `0x063CA3AE` / `0x063E5EF4`）逐字节恢复原厂指令。
-3. **自动化验证**：新增 L2 QEMU 套件 [`tools/test_sdfix_qemu.py`](../../tools/test_sdfix_qemu.py)（直接实跑 `03_program.bin` `0x064BBE66..0x064BBEA2` 原厂机器码，5/5 PASS）并纳入 `allplg`（15/15 插件共载 PASS）。
+   - 热卸载后双槽恢复 `0x04`（200 mA）、缓存恢复 `0x41`，4 处 Hook（`0x064BBE6A` / `0x063CA3AE` / `0x063E5EF4` / `0x064335AA`）逐字节恢复原厂指令。
+3. **自动化验证**：新增 L2 QEMU 套件 [`tools/test_sdfix_qemu.py`](../../tools/test_sdfix_qemu.py)（直接实跑 `03_program.bin` `0x064BBE66..0x064BBEA2` 原厂机器码及 `0x064335AA` 回放防误重挂守卫，6/6 PASS）并纳入 `allplg`（15/15 插件共载 PASS）。
 4. **后续仍待多卡/Wi-Fi 实机对比**：不同品牌 UHS-I/UHS-II V60/V90 卡在 200 mA vs 800 mA 下的连拍清缓存耗时对比，以及开启 Wi-Fi/BT 时槽 1 UHS-II 卡实机切换与实验开关效果。
+
+### 6.2 衍生实锤 Bug #5：Live View 按回放键 ~600 ms 卡顿（`SCR.SD_SPEC4` 误判 UHS-II 断电重挂） `[实机][反汇编]`
+
+1. **现象与毫秒级定位（DC-S5 V2.90 实机追踪）**：
+   - 从 Live View 按 `PLAY` 进相册平均耗时 **`~814 ms`**（0 插件纯 Core 实测 `789–803 ms`，7 插件全开 `796–813 ms`，与 Luminol 插件无关），而反向 `PB → LV` 仅 **`~370 ms`**。
+   - 追踪模式切换协程 `0x066C0718`（行号状态 `0x08CB0EE0`）与 `Task 0x117` 指令 `0xF0020001`（`0x065DE0EE` → `05_postboot1:0x0726D220`）发现：
+     - `+0..+9 ms` 按键入队、`+9..+126 ms` 停 Live View 管线、`+126..+131 ms` 派发 `0xF0020001`；
+     - **`+131..+728 ms`（~597 ms，占总耗时 74%）** 全部消耗在 `05_postboot1:0x0726D22E` 调用的 **`0x065D47D4(1)` → `0x063E5E84(1)` → `0x063E5E1A(slot, 2)` → `0x06433560` → `0x06427E60(slot, 2)`**；
+     - `+728..+730 ms` 余下回放初始化（`2 ms`）、`+730..+805 ms` 首图解码与 `0x3001` OSD 上屏（`~75 ms`）。
+2. **反汇编精确根因**：
+   - `0x06427E60(slot, mode=2)` 在检测到当前卡为 UHS-I（`Sdd_IocGetCardMode` 返回 `1 != 2`）后，调用 `Sdd_IocGetCardType`（`SDD_Ioctl[7] @ 0x063C1FF2`）并在 **`0x06427EC4`（`lsls r0, r0, #17`）检查 bit 14（`0x4000` = `card_info[+0x348] & 0x40`）**；
+   - 然而 `Sdds_SDInit`（`0x064BBB98` / `0x064BBF7A`）是将 **`SCR[2] bit 2`（`SD_SPEC4 == 1`，SD 4.x/5.x/6.x 规范）** 写入了 `card_info[+0x348] |= 0x40`，并且 `Sdd_IocGetCardType @ 0x063C206C` 在非 UHS-II（`card_info[+0x34C] == 0`）时仅清除了 bit 12（`0x1000`）却**未清 bit 14（`0x4000`）**；
+   - 现代几乎所有 **UHS-I V30 / A1 / A2 卡**（如实机槽 1 SanDisk `SN64G`，`SCR = 02 45 84 87`、`OCR[31:24] (+0x31) = 0xC1` 即 **`OCR[29] UHS-II Status = 0`**）均置位 `SD_SPEC4 = 1`，导致每次按回放键都触发误判：**`SDD_PowerOff` 整卡断电（~85 ms）+ `Sdd_IocCardInit(0x41)` UHS-II 握手失败回落 UHS-I（~512 ms）= 白卡 ~600 ms**，且顺带把未 Hook 时槽 1 的 `0x34` 800 mA 状态冲回 `0x04` 200 mA；若槽 2（物理无 UHS-II 引脚）也插入 `SD_SPEC4 = 1` 的 UHS-I 卡，更会被双槽连环重挂拖慢至 ~1.4 s。
+3. **修复与实机验收（已合入 `sd_fix.s5p` 默认开启开关 `回放误重挂修复`）**：
+   - 在 `0x064335AA`（`BL 0x06427E60`，全固件唯一调用点）挂链式 Hook：当 `mode == 2` 时，对 **Slot 2（`slot == 1`，物理无 UHS-II 引脚）** 及 **Slot 1 上 `OCR[29] == 0`（`[ctx+0x31] & 0x20 == 0`）且 `uhs2_active[+0x34C] == 0` 的非 UHS-II 卡**直接返回 `0` 跳过断电重挂；对真实 UHS-II 卡（`OCR[29] == 1`）与 `mode == 1` 100% 原样放行。
+   - **DC-S5 真机 A/B 实测（3 轮连测对比卸载回退）**：
+     - 启用 `sd_fix.s5p`：**`224.1 / 218.9 / 204.8 ms`（均值 `215.9 ms`）**，`poweroff = False`，槽 1/2 持续保持 `0x34`（800 mA）与 `C1 = 0x21`；
+     - 热卸载回退原厂：**`818.2 / 810.5 ms`（均值 `814.4 ms`）**，`poweroff = True`，槽 1/2 恢复 `0x04`（200 mA）与 `C1 = 0x41`；
+     - **净提速 `-598.4 ms`（`3.77×` 提速，比反向 `PB → LV` 的 ~370 ms 更快）**。
 
 ---
 

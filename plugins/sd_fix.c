@@ -17,11 +17,20 @@
  *        after falling back to UHS-I, wasting ~85+ ms probing UHS-II on re-init.
  *      - Corrects 0x08AB07A0 from 0x41 -> 0x21 when Slot 1 holds a UHS-I card (and hooks
  *        0x063CA3AE to re-apply via deferred job after hot-insert re-init).
- *   3. Wi-Fi / BT Coexistence UHS-II Downgrade Guard (Policy #4, Opt-in Experimental, OFF):
+ *   3. Playback UHS-I False-Positive UHS-II Remount Bug (Bug #2 / ~600 ms LV->PB hitch):
+ *      - Entering Playback (05_postboot1 @ 0x0726D22E) calls 0x065D47D4(1) -> 0x063E5E84(1)
+ *        -> 0x06433560 -> 0x06427E60(slot, mode=2) to restore UHS-II mode.
+ *      - Stock 0x06427EC4 tests Sdd_IocGetCardType bit 14 (0x4000 = SCR.SD_SPEC4) instead of
+ *        real UHS-II status (OCR[29] / +0x34C), falsely power-cycling modern UHS-I V30/A1/A2
+ *        cards (~85 ms PowerOff + ~512 ms failed UHS-II PHY retry + UHS-I re-init = ~600 ms).
+ *      - Runtime BL hook @ 0x064335AA (only caller of 0x06427E60) skips mode==2 remount on
+ *        Slot 2 (UHS-I only hardware) and on Slot 1 when OCR[29]==0 ([ctx+0x31]&0x20==0) &
+ *        uhs2_active==0, preserving 100% stock behavior for real UHS-II cards (OCR[29]==1).
+ *   4. Wi-Fi / BT Coexistence UHS-II Downgrade Guard (Policy #4, Opt-in Experimental, OFF):
  *      - Optional BL hook @ 0x063E5EF4 skips r1==1 UHS-II -> UHS-I downgrade when enabled.
- *   4. Live Read-Only Diagnostics Panel:
+ *   5. Live Read-Only Diagnostics Panel:
  *      - Displays Slot 1 & Slot 2 protocol/speed, negotiated current limit (mA), clk_div,
- *        TRAN_SPEED, Slot 1 cached mode, and Wi-Fi UHS downgrade refcount.
+ *        TRAN_SPEED, Slot 1 cached mode, playback remount skip count, and Fix hits.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -33,6 +42,7 @@
 #define VA_SDD_IOCTL            0x063BFE16u /* uint32_t SDD_Ioctl(handle, id, arg1, arg2) */
 #define VA_SDDS_SET_CARD_FUNC   0x064BB53Au /* uint32_t Sdds_SetCardFunction(handle, val) */
 #define VA_SD_SET_UHS_MODE      0x063E5E1Au /* uint32_t sd_set_uhs_mode(vol_ctx, mode) */
+#define VA_FS_SET_BUS_MODE      0x06427E60u /* uint32_t fs_set_bus_mode(slot_idx, mode) */
 
 #define VA_HOOK_GRP4_PREV       0x064BBE66u /* mov r1, r5 (0x4629); mov r0, r8 (0x4640) */
 #define VA_HOOK_GRP4_BL         0x064BBE6Au /* BL 0x064BB53A */
@@ -40,6 +50,8 @@
 #define VA_HOOK_S1_BL           0x063CA3AEu /* BL 0x063BFE16 */
 #define VA_HOOK_WIFI_PREV       0x063E5EF0u /* ldr r0, [sp] (0x9800); mov r1, r6 (0x4631) */
 #define VA_HOOK_WIFI_BL         0x063E5EF4u /* BL 0x063E5E1A */
+#define VA_HOOK_PB_PREV         0x064335A6u /* ldrh r0, [r0, r1] (0x5A40); mov r1, r4 (0x4621) */
+#define VA_HOOK_PB_BL           0x064335AAu /* BL 0x06427E60 */
 
 #define FP_GRP4_HW0             0x4629u
 #define FP_GRP4_HW1             0x4640u
@@ -47,6 +59,8 @@
 #define FP_S1_HW1               0x3030u
 #define FP_WIFI_HW0             0x9800u
 #define FP_WIFI_HW1             0x4631u
+#define FP_PB_HW0               0x5A40u
+#define FP_PB_HW1               0x4621u
 
 /* Verified MC801 V2.90 runtime SDD handle & state RAM addresses */
 #define VA_SLOT1_HANDLE         0x08AB07A4u /* { SddCardCtx *ctx (0x08AF57C8); u8 unit=1; } */
@@ -56,6 +70,7 @@
 
 /* SddCardCtx field offsets (verified from 03_program.bin & live DC-S5 dump) */
 #define CTX_OFF_SECTORS         0x008u      /* u32 total 512B sectors (0 if unmounted) */
+#define CTX_OFF_OCR_HI          0x031u      /* u8 OCR[31:24]: bit5(0x20)=OCR[29] UHS-II Card Status */
 #define CTX_OFF_TRAN_SPEED      0x04Eu      /* u8 CSD TRAN_SPEED */
 #define CTX_OFF_CLK_DIV         0x0E4u      /* u32 clock divider */
 #define CTX_OFF_MODE_E8         0x0E8u      /* u32 [3:0]=speed, [7:4]=current limit */
@@ -74,6 +89,7 @@ typedef struct {
 typedef uint32_t (*sdd_ioctl_fn)(void *handle, uint32_t id, uint32_t arg1, uint32_t arg2);
 typedef uint32_t (*sdds_set_func_fn)(void *handle, uint32_t val);
 typedef uint32_t (*sd_set_uhs_fn)(void *vol_ctx, uint32_t mode);
+typedef uint32_t (*fs_set_bus_mode_fn)(uint32_t slot_idx, uint32_t mode);
 
 /* ========================= Compact Plugin State (< 128 B .bss) ========================= */
 static const S5SysSvc   *s_sys             = 0;
@@ -84,13 +100,16 @@ static const S5UiSvc    *s_ui              = 0;
 static S5HookId          s_hk_grp4         = S5_HOOK_INVALID_ID;
 static S5HookId          s_hk_s1           = S5_HOOK_INVALID_ID;
 static S5HookId          s_hk_wifi         = S5_HOOK_INVALID_ID;
+static S5HookId          s_hk_pb           = S5_HOOK_INVALID_ID;
 static void             *s_next_grp4       = 0;
 static void             *s_next_s1         = 0;
 static void             *s_next_wifi       = 0;
+static void             *s_next_pb         = 0;
 
 /* Persistent user settings */
 static int32_t           s_fix_curr        = 1; /* Fix #1: UHS-I 200mA -> 800/600/400mA (default ON) */
 static int32_t           s_fix_cache       = 1; /* Fix #3: Slot 1 UHS-I cache 0x41->0x21 (default ON) */
+static int32_t           s_fix_pb_remount  = 1; /* Fix #2: Playback UHS-I false UHS-II remount (default ON) */
 static int32_t           s_keep_uhs2       = 0; /* Policy #4: Wi-Fi keep UHS-II (experimental, default OFF) */
 
 /* Runtime lifecycle & tracking state */
@@ -102,6 +121,7 @@ static uint8_t           s_cache_patched   = 0u;
 static uint32_t          s_orig_s1_cache   = 0u;
 static uint32_t          s_grp4_fix_hits   = 0u;
 static uint32_t          s_wifi_skip_hits  = 0u;
+static uint32_t          s_pb_skip_hits    = 0u;
 
 /* ========================= Safe RAM / String Helpers ========================= */
 
@@ -168,6 +188,8 @@ static int sdfix_verify_fingerprints(void) {
     if (rd_u16(VA_HOOK_S1_PREV) != FP_S1_HW0 || rd_u16(VA_HOOK_S1_PREV + 2u) != FP_S1_HW1)
         return 0;
     if (rd_u16(VA_HOOK_WIFI_PREV) != FP_WIFI_HW0 || rd_u16(VA_HOOK_WIFI_PREV + 2u) != FP_WIFI_HW1)
+        return 0;
+    if (rd_u16(VA_HOOK_PB_PREV) != FP_PB_HW0 || rd_u16(VA_HOOK_PB_PREV + 2u) != FP_PB_HW1)
         return 0;
     return 1;
 }
@@ -343,11 +365,39 @@ static uint32_t sdfix_hook_wifi_uhs(void *vol_ctx, uint32_t mode) {
     return orig(vol_ctx, mode);
 }
 
+static uint32_t sdfix_hook_pb_uhs2(uint32_t slot_idx, uint32_t mode) {
+    if (!s_deinited && s_fix_pb_remount && mode == 2u) {
+        uint32_t slot = slot_idx & 0xFFu;
+        if (slot == 1u) {
+            /* DC-S5 Slot 2 is physically UHS-I only (no UHS-II differential pins). */
+            s_pb_skip_hits++;
+            return 0u;
+        }
+        if (slot == 0u) {
+            uint32_t ctx = sdfix_get_slot_ctx(0u, 0);
+            if (ctx != 0u) {
+                uint8_t ocr_hi = rd_u8(ctx + CTX_OFF_OCR_HI);
+                uint8_t uhs2   = rd_u8(ctx + CTX_OFF_UHS2_ACTIVE);
+                if ((ocr_hi & 0x20u) == 0u && uhs2 == 0u) {
+                    /* Non-UHS-II card (OCR[29] == 0): skip false-positive SCR.SD_SPEC4 remount. */
+                    s_pb_skip_hits++;
+                    return 0u;
+                }
+            }
+        }
+    }
+    fs_set_bus_mode_fn orig = s_next_pb
+        ? (fs_set_bus_mode_fn)(uintptr_t)s_next_pb
+        : (fs_set_bus_mode_fn)(uintptr_t)(VA_FS_SET_BUS_MODE | 1u);
+    return orig(slot_idx, mode);
+}
+
 /* ========================= Declarative UI Callbacks ========================= */
 
-static int32_t ui_get_fix_curr(void *ctx)  { (void)ctx; return s_fix_curr; }
-static int32_t ui_get_fix_cache(void *ctx) { (void)ctx; return s_fix_cache; }
-static int32_t ui_get_keep_uhs2(void *ctx) { (void)ctx; return s_keep_uhs2; }
+static int32_t ui_get_fix_curr(void *ctx)       { (void)ctx; return s_fix_curr; }
+static int32_t ui_get_fix_cache(void *ctx)      { (void)ctx; return s_fix_cache; }
+static int32_t ui_get_fix_pb_remount(void *ctx) { (void)ctx; return s_fix_pb_remount; }
+static int32_t ui_get_keep_uhs2(void *ctx)      { (void)ctx; return s_keep_uhs2; }
 
 static void ui_set_fix_curr(void *ctx, int32_t v) {
     (void)ctx;
@@ -368,6 +418,11 @@ static void ui_set_fix_cache(void *ctx, int32_t v) {
     if (!s_boot_ready || s_deinited) return;
     sdfix_sync_slot1_cache();
     if (s_ui && s_ui->is_open()) s_ui->invalidate();
+}
+
+static void ui_set_fix_pb_remount(void *ctx, int32_t v) {
+    (void)ctx;
+    s_fix_pb_remount = v ? 1 : 0;
 }
 
 static void ui_set_keep_uhs2(void *ctx, int32_t v) {
@@ -442,11 +497,10 @@ static void ui_fmt_diag(void *ctx, char *buf, uint32_t cap) {
     if (cap < 8u) return;
     buf[0] = '\0';
     uint32_t cached = rd_u32(VA_SLOT1_MODE_CACHE);
-    uint16_t wref   = rd_u16(VA_WIFI_UHS_REFCNT);
     str_app(buf, &p, cap, "C1=0x");
     str_app_hex2(buf, &p, cap, cached);
-    str_app(buf, &p, cap, " WF=");
-    str_app_u32(buf, &p, cap, wref);
+    str_app(buf, &p, cap, " PB=");
+    str_app_u32(buf, &p, cap, s_pb_skip_hits);
     str_app(buf, &p, cap, " Fix=");
     str_app_u32(buf, &p, cap, s_grp4_fix_hits);
 }
@@ -455,6 +509,10 @@ static void ui_fmt_diag(void *ctx, char *buf, uint32_t cap) {
 
 static void sdfix_rollback_hooks(void) {
     if (!s_hook || !s_hook->hook_remove) return;
+    if (s_hk_pb != S5_HOOK_INVALID_ID) {
+        (void)s_hook->hook_remove(s_hk_pb);
+        s_hk_pb = S5_HOOK_INVALID_ID;
+    }
     if (s_hk_wifi != S5_HOOK_INVALID_ID) {
         (void)s_hook->hook_remove(s_hk_wifi);
         s_hk_wifi = S5_HOOK_INVALID_ID;
@@ -490,12 +548,15 @@ static int sdfix_on_register(const S5PluginCtx *ctx) {
     s_orig_s1_cache  = 0u;
     s_grp4_fix_hits  = 0u;
     s_wifi_skip_hits = 0u;
+    s_pb_skip_hits   = 0u;
     s_hk_grp4        = S5_HOOK_INVALID_ID;
     s_hk_s1          = S5_HOOK_INVALID_ID;
     s_hk_wifi        = S5_HOOK_INVALID_ID;
+    s_hk_pb          = S5_HOOK_INVALID_ID;
     s_next_grp4      = 0;
     s_next_s1        = 0;
     s_next_wifi      = 0;
+    s_next_pb        = 0;
 
     S5UiHandle page = s_ui->add_l1_tab("SD卡加速", FOURCC_SDFX);
     if (page < 0)
@@ -511,6 +572,11 @@ static int sdfix_on_register(const S5PluginCtx *ctx) {
             .plugin_fourcc = FOURCC_SDFX, .item_id = 2u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
             .label = "槽1 UHS-I缓存修复", .get_val = ui_get_fix_cache, .set_val = ui_set_fix_cache,
+        },
+        {
+            .plugin_fourcc = FOURCC_SDFX, .item_id = 8u, .kind = S5_UI_TOGGLE,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "回放误重挂修复", .get_val = ui_get_fix_pb_remount, .set_val = ui_set_fix_pb_remount,
         },
         {
             .plugin_fourcc = FOURCC_SDFX, .item_id = 3u, .kind = S5_UI_TOGGLE,
@@ -534,7 +600,7 @@ static int sdfix_on_register(const S5PluginCtx *ctx) {
         {
             .plugin_fourcc = FOURCC_SDFX, .item_id = 7u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_LIVE, .refresh_ms = 500u,
-            .label = "缓存与射频状态", .format_val = ui_fmt_diag,
+            .label = "缓存与回放状态", .format_val = ui_fmt_diag,
         },
     };
 
@@ -545,13 +611,14 @@ static int sdfix_on_register(const S5PluginCtx *ctx) {
 
     if (s_hook->hook_bl(VA_HOOK_GRP4_BL, (void *)sdfix_hook_grp4, &s_hk_grp4, &s_next_grp4) != S5_HOOK_OK ||
         s_hook->hook_bl(VA_HOOK_S1_BL,   (void *)sdfix_hook_s1_ioctl, &s_hk_s1, &s_next_s1) != S5_HOOK_OK ||
-        s_hook->hook_bl(VA_HOOK_WIFI_BL, (void *)sdfix_hook_wifi_uhs, &s_hk_wifi, &s_next_wifi) != S5_HOOK_OK) {
+        s_hook->hook_bl(VA_HOOK_WIFI_BL, (void *)sdfix_hook_wifi_uhs, &s_hk_wifi, &s_next_wifi) != S5_HOOK_OK ||
+        s_hook->hook_bl(VA_HOOK_PB_BL,   (void *)sdfix_hook_pb_uhs2, &s_hk_pb, &s_next_pb) != S5_HOOK_OK) {
         sdfix_rollback_hooks();
         return -12;
     }
 
     s_sys->trace_push('K');
-    s_sys->log_str("[sd_fix] SD UHS-I current/cache fix & diagnostics ready\n");
+    s_sys->log_str("[sd_fix] SD UHS-I current/cache/playback-remount fix ready\n");
     return 0;
 }
 
@@ -571,6 +638,7 @@ static void sdfix_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
     s_hk_grp4 = S5_HOOK_INVALID_ID;
     s_hk_s1   = S5_HOOK_INVALID_ID;
     s_hk_wifi = S5_HOOK_INVALID_ID;
+    s_hk_pb   = S5_HOOK_INVALID_ID;
 
     if (s_cache_patched) {
         *(volatile uint32_t *)(uintptr_t)VA_SLOT1_MODE_CACHE = s_orig_s1_cache;

@@ -16,12 +16,14 @@ MC801 V2.90 03_program.bin instructions (ZERO circular validation):
        * UHS-II 2.88 W card (`0x40->0`): writes `0x46` untouched!
   3. Slot 1 Re-Init Hook (`0x063CA3AE`) + Post-Return Deferred Cache Fix:
      - Verifies re-init with `arg1=0x41` schedules deferred normalization back to `0x21`.
-  4. Wi-Fi/BT Coexistence Hook (`0x063E5EF4`):
-     - Default OFF passes `mode=1` through to stock `0x063E5E1A`.
-     - Experimental ON skips `mode=1` downgrade while passing `mode=0` through.
-  5. OpenVG UI Render + Hot-Unload Restoration:
+  4. Playback UHS-I False-Positive UHS-II Remount Guard (`0x064335AA -> 0x06427E60`):
+     - Default ON skips `mode=2` for Slot 1 UHS-I (`OCR[29]=0`) and Slot 2 (UHS-I only).
+     - Preserves 100% passthrough for real UHS-II cards (`OCR[29]=1`), `mode=1`, and when toggled OFF.
+  5. Wi-Fi/BT Coexistence Hook (`0x063E5EF4`) + OpenVG UI Render:
+     - Default OFF passes `mode=1` through; experimental ON skips `mode=1` and passes `mode=0`.
      - Verifies `SD卡加速` renders with 0 OpenVG leaks -> `out/sdfix_ui.png`.
-     - Hot-unload restores `SDD_Ioctl(0x33, 0)` (200 mA), `0x08AB07A0=0x41`, and all 3 stock BLs byte-exact.
+  6. Hot-Unload Restoration:
+     - Hot-unload restores `SDD_Ioctl(0x33, 0)` (200 mA), `0x08AB07A0=0x41`, and all 4 stock BLs byte-exact.
 """
 
 from __future__ import annotations
@@ -50,12 +52,14 @@ K_BACK   = 0x00000020
 VA_SDD_IOCTL         = 0x063BFE16
 VA_SDDS_SET_FUNC     = 0x064BB53A
 VA_SD_SET_UHS_MODE   = 0x063E5E1A
+VA_FS_SET_BUS_MODE   = 0x06427E60
 
 VA_HOOK_GRP4_ENTRY   = 0x064BBE66
 VA_HOOK_GRP4_BL      = 0x064BBE6A
 VA_HOOK_GRP4_EXIT    = 0x064BBEA2
 VA_HOOK_S1_BL        = 0x063CA3AE
 VA_HOOK_WIFI_BL      = 0x063E5EF4
+VA_HOOK_PB_BL        = 0x064335AA
 
 VA_SLOT1_HANDLE      = 0x08AB07A4
 VA_SLOT2_HANDLE      = 0x08AB076C
@@ -97,6 +101,7 @@ def main() -> None:
         stock_grp4_bl = stock_prog(VA_HOOK_GRP4_BL)
         stock_s1_bl   = stock_prog(VA_HOOK_S1_BL)
         stock_wifi_bl = stock_prog(VA_HOOK_WIFI_BL)
+        stock_pb_bl   = stock_prog(VA_HOOK_PB_BL)
 
         loads = [
             (unpack_dir / "03_program.bin",   0x06280000),
@@ -121,6 +126,7 @@ def main() -> None:
             g.wmem(VA_SLOT2_HANDLE, struct.pack("<IBBBB", VA_SLOT2_CTX, 2, 0, 0, 0))
             ctx1 = bytearray(0x420)
             struct.pack_into("<I", ctx1, 0x008, 124735488)
+            ctx1[0x031] = 0xC1  # OCR[31:24]: Ready+SDXC+S18A, OCR[29](0x20)=0 (UHS-I card)
             ctx1[0x04E] = 0x0B
             struct.pack_into("<I", ctx1, 0x0E4, 1)
             struct.pack_into("<I", ctx1, 0x0E8, 0x04)  # SDR50 + 200 mA bug!
@@ -168,13 +174,20 @@ def main() -> None:
                 wifi_calls.append(gdb.rreg(1))
                 gdb.wreg(0, 0)
 
+            pb_bus_calls: list[tuple[int, int]] = []
+
+            def hle_fs_set_bus_mode(gdb: vq.GDB) -> None:
+                pb_bus_calls.append((gdb.rreg(0), gdb.rreg(1)))
+                gdb.wreg(0, 0)
+
             h[VA_SDD_IOCTL]       = hle_sdd_ioctl
             h[VA_SDDS_SET_FUNC]   = hle_sdds_set_func
             h[VA_SD_SET_UHS_MODE] = hle_sd_set_uhs
+            h[VA_FS_SET_BUS_MODE] = hle_fs_set_bus_mode
 
             for a in list(h) + [
                 0x064759CA, 0x06642F60, 0x0685942E, 0x06475E66,
-                VA_HOOK_GRP4_EXIT, VA_HOOK_S1_BL + 4, VA_HOOK_WIFI_BL + 4,
+                VA_HOOK_GRP4_EXIT, VA_HOOK_S1_BL + 4, VA_HOOK_WIFI_BL + 4, VA_HOOK_PB_BL + 4,
             ]:
                 g.bp(a)
 
@@ -254,13 +267,32 @@ def main() -> None:
             print("[PASS] Test 3 (Slot 1 Re-Init Hook 0x063CA3AE): post-return 0x41 -> 0x21 deferred normalization OK")
 
             # ------------------------------------------------------------------
-            # Test 4: Wi-Fi Coexistence Hook (0x063E5EF4) Default OFF -> Experimental ON
+            # Test 4: Playback UHS-I False-Positive UHS-II Remount Guard (0x064335AA)
+            # ------------------------------------------------------------------
+            pb_bus_calls.clear()
+            # 4a: Slot 1 UHS-I (OCR[29]=0) mode=2 -> SKIPPED (saves ~600 ms power-cycle!)
+            vq.run_thumb(g, VA_HOOK_PB_BL, 0x0A002FE0, {VA_HOOK_PB_BL + 4}, h, r0=0, r1=2)
+            # 4b: Slot 2 (physically UHS-I only) mode=2 -> SKIPPED
+            vq.run_thumb(g, VA_HOOK_PB_BL, 0x0A002FE0, {VA_HOOK_PB_BL + 4}, h, r0=1, r1=2)
+            assert pb_bus_calls == [], f"UHS-I Slot 1 & Slot 2 mode=2 must be skipped, got {pb_bus_calls}"
+
+            # 4c: Slot 1 mode=1 -> PASSTHROUGH
+            vq.run_thumb(g, VA_HOOK_PB_BL, 0x0A002FE0, {VA_HOOK_PB_BL + 4}, h, r0=0, r1=1)
+            # 4d: Real UHS-II card downclocked to UHS-I (OCR[29]=1 -> 0xE1) mode=2 -> PASSTHROUGH!
+            g.wmem(VA_SLOT1_CTX + 0x031, b"\xE1")
+            vq.run_thumb(g, VA_HOOK_PB_BL, 0x0A002FE0, {VA_HOOK_PB_BL + 4}, h, r0=0, r1=2)
+            g.wmem(VA_SLOT1_CTX + 0x031, b"\xC1")  # restore UHS-I OCR
+            assert pb_bus_calls == [(0, 1), (0, 2)], f"Expected passthrough [(0,1),(0,2)], got {pb_bus_calls}"
+            print("[PASS] Test 4 (Playback UHS-II Guard 0x064335AA): UHS-I Slot1/Slot2 skipped, UHS-II(OCR29=1) & mode=1 passthrough OK")
+
+            # ------------------------------------------------------------------
+            # Test 5: Wi-Fi Coexistence Hook (0x063E5EF4) + Playback Toggle OFF + OpenVG UI
             # ------------------------------------------------------------------
             wifi_calls.clear()
             vq.run_thumb(g, VA_HOOK_WIFI_BL, 0x0A002FE0, {VA_HOOK_WIFI_BL + 4}, h, r0=0x08B00000, r1=1)
             assert wifi_calls == [1], f"Default OFF must passthrough Wi-Fi downgrade, got {wifi_calls}"
 
-            # Open Luminol UI -> render -> toggle Row 2 (WiFi保持UHS-II) ON
+            # Open Luminol UI -> render -> toggle Row 2 (回放误重挂修复) OFF, Row 3 (WiFi保持UHS-II) ON
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             key(0)
             vg_pre = canvas.snapshot_vg_state()
@@ -270,17 +302,23 @@ def main() -> None:
 
             key(K_DOWN); key(0)
             key(K_DOWN); key(0)
-            key(K_CENTER); key(0)  # Row 2 -> ON
+            key(K_CENTER); key(0)  # Row 2 (回放误重挂修复) -> OFF
+            key(K_DOWN); key(0)
+            key(K_CENTER); key(0)  # Row 3 (WiFi保持UHS-II) -> ON
             key(K_BACK)
+
+            pb_bus_calls.clear()
+            vq.run_thumb(g, VA_HOOK_PB_BL, 0x0A002FE0, {VA_HOOK_PB_BL + 4}, h, r0=0, r1=2)
+            assert pb_bus_calls == [(0, 2)], f"Playback guard OFF must passthrough mode=2, got {pb_bus_calls}"
 
             wifi_calls.clear()
             vq.run_thumb(g, VA_HOOK_WIFI_BL, 0x0A002FE0, {VA_HOOK_WIFI_BL + 4}, h, r0=0x08B00000, r1=1)
             vq.run_thumb(g, VA_HOOK_WIFI_BL, 0x0A002FE0, {VA_HOOK_WIFI_BL + 4}, h, r0=0x08B00000, r1=0)
             assert wifi_calls == [0], f"Experimental ON must skip mode=1 and pass mode=0, got {wifi_calls}"
-            print("[PASS] Test 4 (Wi-Fi UHS-II Hook 0x063E5EF4 + OpenVG UI): OFF passthrough, ON skips downgrade, 0 VG leaks -> out/sdfix_ui.png")
+            print("[PASS] Test 5 (UI Toggles + Wi-Fi Hook + OpenVG UI): PB OFF passthrough, Wi-Fi ON skip, 0 VG leaks -> out/sdfix_ui.png")
 
             # ------------------------------------------------------------------
-            # Test 5: Hot-Unload Atomic Restoration (200 mA + 0x41 cache + 3 stock BLs)
+            # Test 6: Hot-Unload Atomic Restoration (200 mA + 0x41 cache + 4 stock BLs)
             # ------------------------------------------------------------------
             ioctl_calls.clear()
             g.wmem(VA_SLOT1_CTX + 0xE8, struct.pack("<I", 0x24))
@@ -293,9 +331,10 @@ def main() -> None:
             assert g.rmem(VA_HOOK_GRP4_BL, 4) == stock_grp4_bl, "0x064BBE6A BL not restored!"
             assert g.rmem(VA_HOOK_S1_BL, 4)   == stock_s1_bl,   "0x063CA3AE BL not restored!"
             assert g.rmem(VA_HOOK_WIFI_BL, 4) == stock_wifi_bl, "0x063E5EF4 BL not restored!"
-            print("[PASS] Test 5 (Clean Hot-Unload): 200 mA restored, cache 0x41 restored, all 3 stock BLs byte-exact!")
+            assert g.rmem(VA_HOOK_PB_BL, 4)   == stock_pb_bl,   "0x064335AA BL not restored!"
+            print("[PASS] Test 6 (Clean Hot-Unload): 200 mA restored, cache 0x41 restored, all 4 stock BLs byte-exact!")
 
-    print(f"[DONE] ALL 5/5 sd_fix.s5p Cortex-A7 QEMU E2E TESTS PASSED in {time.perf_counter() - t0:.1f}s")
+    print(f"[DONE] ALL 6/6 sd_fix.s5p Cortex-A7 QEMU E2E TESTS PASSED in {time.perf_counter() - t0:.1f}s")
 
 
 if __name__ == "__main__":
