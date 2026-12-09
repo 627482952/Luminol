@@ -146,6 +146,7 @@ UI 注册接口（`add_l1_tab` / `add_l2_tab` / `create_page` / `register_item` 
 | **`spktr.s5p`** | 可选（Beta） | **SpektraFilm 81 波长物理胶片模拟引擎（Beta 测试版，与 `lut17.s5p` 互斥，需 `A:\SPK\` v2 资产包）**：完整移植 81 波长胶片/放大机/相纸/扫描仪物理模型（20 款胶卷 × 8 款相纸、CIECAM16-UCS 色域压缩、乳剂散射/光晕/3×3 染料云颗粒/USM/光学柔光镜），接入 CoreApi 照片处理管线（CDU NV16/NV12 + Still DAG + EXIF `0x0131`/`0x010E`）、10-bit HLG `.HSP`（`yc_compress=0`）管线、9³ 硬件 Live View 监看（含回放抑制）、3 核 SMP + NEON 向量化、v2 JSON 配方库与未开启 V-Log 实时 HUD/Toast 提醒；`~4.3 MiB` 大缓冲按需经 `api->heap_alloc()` 托管，支持热卸载与 `dram_sleep` 完整清理 |
 | **`lidareye.s5p`** | 可选（不稳定测试版） | **LidarEye S5D 激光对焦解锁（不稳定测试版，待实机联调）**：链式 BL 挂接 `09_postboot5` 唯一调用点 `0x07F6163E`（`bl 0x07F60C68`），绕过 `0x07F60C80..0x07F60C96` 的 S5D 机型门禁，将 USB-C PTP `0x9416` 下的 `0x03010031`/`0x03010032` 直接转发至 `03_program @ 0x065D2710`（`cat=4, cmd=0x68/0x69`）；并可选仅重定向 `09_postboot5` 内 5 处常量池指针（`0x07F70134/07F74174/07F80768/07F80C5C/07F810A0`）至只读影子块实现零改 `eep_fix` 的 USB/PTP `DC-S5D` 型号伪装，提供实时指令计数/参数遥测与热卸载/关机全量还原 |
 | **`neontst.s5p`** | 自测专用 | Cortex-A7 4 核 VFPv4-D32 + NEONv2 寄存器保存/恢复与 `~478 KiB` 多段竞技场压力测试，写入 `A:\NEON.LOG`（实机 `15/15 PASS`） |
+| **`shutx.s5p`** | 可选 | **机械快门补音（零 Hook，`~3 KiB` / `.bss < 2 KiB` / 栈 `80 B`）**：注册 `S5_KEY_ID_SHUTTER_FULL`（`scope=LIVEVIEW` / `ev_mask=PRESS`）旁听回调，调用固件 `AUDIO_PlaySound`（`0x06479B38`）播放可配置槽位（`0–27`，默认 `20`）与音量档（`1` 低 / `2` 高）；`150 ms` 去抖实现「一次快门一声」，回调返回 `0` 不吞键；菜单提供 `补音开关` / `播放槽位` / `音量档` / `试听` / `运行状态` / `清零计数`；`on_register` 零 SD I/O、`on_deinit` 仅置标志；**不支持连拍逐帧补音**——固件 `AUDIO_PlaySound` / `Ex` 为纯排队投递，无混音与抢占（实测间隔约 `280 ms`） |
 
 ---
 
