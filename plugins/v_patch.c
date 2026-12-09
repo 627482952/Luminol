@@ -12,7 +12,7 @@
  *   1. Multi-Anchor Firmware Guard (100% verified BEFORE any prefill, hook, or RAM write):
  *        - 11 core MC801 V2.90 03_program.bin signature anchors (including stock 0x068261B6=0x4628).
  *        - 13 aligned uint32_t 0x067E6DD8 MOV format jump-table entries (0x03FA / 0x03FC).
- *        - 6 aligned uint32_t struct_74C[+0x654] VBV2 anchors (182,400..300,000).
+ *        - 4 aligned uint32_t struct_74C[+0x654] VBV2 anchors (182,400..300,000, 0x1056..0x1059).
  *        - Distinct error reporting for anchor mismatch vs prefill failure vs partial hook rollback.
  *
  *   2. Minimal-Invasion Hybrid Patching (6 处 Hook + 零 Hook 0x067E6DD8 格式表直写):
@@ -20,7 +20,7 @@
  *          enabling 6x 4K/C4K/4K-A 400M ALL-I + 3x FHD 200M ALL-I + 4x Extra MOV modes without
  *          hooking 0x067E6DA4.
  *        - Data Patch B (0 hooks): aligned uint32_t struct_74C[+0x654] VBV2 refill rate
- *          (0x069C0FC4..0x069C25A8 for 0x1054..0x1057 only; 0x1058/0x1059 stay 100% stock 182,400),
+ *          (0x069C1E5C..0x069C25A8 for 0x1056..0x1057 only; 0x1058/0x1059 stay 100% stock 182,400),
  *          strictly locked while recording (0x0B3939D8 != 0) and atomically restored on 200M / OFF /
  *          hot-unload / dram_sleep.
  *        - Data Patch C (anchor-guarded instant live menu sync): updates live UI table 0x08A6836C
@@ -33,17 +33,20 @@
  *                                      pre-whitelist hardware/mode guards (0x06462892..0x06462960)
  *                                      plus HDMI RAW (0x06462962), NTSC/PAL isolation, and crop check
  *            * 0x06693104 (BL     4B): Non-destructive MOV menu append (NTSC/PAL) + dcache_clean_inv
- *            * 0x065AF25C (inline 4B): Prefilled write-once immutable HEVC profile table (12 x 128B)
- *            * 0x065A6742 (inline 4B): Prefilled write-once immutable HEVC rc12 table (12 x 64B)
- *            * 0x0656DDAA (inline 4B): Recording bitrate reporting (0x02AB/0x02AC when > 200M)
+ *            * 0x065AF25C (inline 4B): Prefilled write-once immutable HEVC profile table (8 x 128B)
+ *            * 0x065A6742 (inline 4B): Prefilled write-once immutable HEVC rc12 table (8 x 64B)
+ *            * 0x0656DDAA (inline 4B): Recording bitrate reporting (0x02AC when > 200M)
  *
  *   3. DDR-Safe Per-Mode Bitrate Ceilings (91.00 MiB fixed HEVC pool @ 07:0x0773E3C0):
  *        - Default tier: 200M (原厂) — 100% stock HEVC rate-control & VBV2 (182,400) passthrough.
- *        - 0x1054 (5.4K OG 29.97p, w[0]=83M) & 0x1056 (5.9K 29.97p, w[0]=83M): up to 265M (88.9M).
- *        - 0x1055 (5.4K OG 25.00p, w[0]=89M) & 0x1057 (5.9K 25.00p, w[0]=89M): up to 210M (88.6M).
+ *        - 0x1056 (5.9K 29.97p, w[0]=83M): up to 265M (88.9M).
+ *        - 0x1057 (5.9K 25.00p, w[0]=89M): up to 210M (88.6M).
  *        - 0x1058 (5.9K 24.00p, w[0]=91M) & 0x1059 (5.9K 23.98p, w[0]=91M): 100% untouched stock
  *          passthrough (w[17]=1, w[18]=192M, rc12=stock, VBV2=182,400) even under 250M/265M!
  *        - 0x00ED (6K OG 23.98p, w[0]=91M): 100% untouched stock 200M (strict OOM redline).
+ *        - 5.4K OG (0x00F0/0x00EF, rec_mode 0x02AB, enc_mode 0x1054/0x1055): excluded (Fixes #55;
+ *          stock MC801 V2.90 omits sensor mode key 0x2E in 0x06FB0770 -> 0x0649D738 returns 0 ->
+ *          record-start deadlock at 07_postboot3:0x07737D82 rcv_mbx across all bitrates).
  *        - 4K/C4K/4K-A ALL-I (0x0090..B8): 100% untouched native stock 400M 4:2:2 10-bit H.264.
  *
  * ZERO FPU/VFP, ZERO libc/heap, ZERO SD I/O inside hooks or dram_sleep teardown, stack <= 256 B.
@@ -102,10 +105,10 @@
 #define VP_NTSC_STOCK_CNT            34u
 #define VP_PAL_STOCK_CNT             22u
 
-#define VP_ENC_MODE_FIRST            0x1054u
-#define VP_ENC_MODE_COUNT            6u   /* 0x1054..0x1059 */
+#define VP_ENC_MODE_FIRST            0x1056u
+#define VP_ENC_MODE_COUNT            4u   /* 0x1056..0x1059 (5.9K only; 5.4K OG 0x1054/0x1055 excluded) */
 #define VP_BOOST_LEVELS              2u   /* idx 1=250M, idx 2=265M */
-#define VP_IMMUTABLE_SLOTS           (VP_ENC_MODE_COUNT * VP_BOOST_LEVELS) /* 12 permanent slots */
+#define VP_IMMUTABLE_SLOTS           (VP_ENC_MODE_COUNT * VP_BOOST_LEVELS) /* 8 permanent slots */
 
 /* Core-owned persistent RAM @ 0x07201000..0x07201FFF (upper 4 KiB of S5_APP_STATE_ADDR 0x07200000..
  * 0x07201FFF; S5HeapPersistRec uses only +0x0000..+0x0013). Zeroed at DevKit build, outside plugin
@@ -114,7 +117,7 @@
  * remains forever valid & non-zero even if v_patch.s5p is hot-unloaded or hot-reloaded mid-use! */
 #define VP_PERSIST_TBL_VA            0x07201000u
 #define VP_PERSIST_TBL_MAGIC         0x54505653u /* "SVPT" */
-#define VP_PERSIST_TBL_VERSION       1u
+#define VP_PERSIST_TBL_VERSION       2u
 #define VP_PERSIST_CFG_SIG           ((250u << 16u) | 265u)
 
 /* Binary-verified HEVCRateCtrl secondary VBV2 refill rate (struct_74C[+0x654]) */
@@ -183,8 +186,6 @@ static const VpFmtPatch32 k_fmt_tbl[] = {
 };
 
 static const uint32_t VP_S74C_VBV2_ADDR[VP_ENC_MODE_COUNT] = {
-    0x069C0FC4u, /* 0x1054: 5.4K OpenGate 29.97p (w[0]=83 MiB) */
-    0x069C1710u, /* 0x1055: 5.4K OpenGate 25.00p (w[0]=89 MiB) */
     0x069C1E5Cu, /* 0x1056: 5.9K 29.97p          (w[0]=83 MiB) */
     0x069C25A8u, /* 0x1057: 5.9K 25.00p          (w[0]=89 MiB) */
     0x069C2CF4u, /* 0x1058: 5.9K 24.00p          (w[0]=91 MiB redline -> always stock 182400) */
@@ -201,8 +202,7 @@ static const char *const VP_ON_TOASTS[VP_BR_COUNT] = {
     "已开启视频解锁 (265M满血)",
 };
 
-static const uint16_t VP_QIDS_OG_NTSC[]    = { 0x00F0u, 0x00EDu }; /* 5.4K OG 29.97p + 6K OG 23.98p (stock 200M) */
-static const uint16_t VP_QIDS_OG_PAL[]     = { 0x00EFu };          /* 5.4K OG 25.00p (up to 210M) */
+static const uint16_t VP_QIDS_OG_NTSC[]    = { 0x00EDu };          /* 6K OG 23.98p (stock 200M; 5.4K OG 0x00F0/0x00EF excluded: #55) */
 static const uint16_t VP_QIDS_59K_NTSC[]   = { 0x00F4u, 0x00F1u }; /* 5.9K 29.97p + 5.9K 23.98p (stock 200M) */
 static const uint16_t VP_QIDS_59K_PAL[]    = { 0x00F3u };          /* 5.9K 25.00p (up to 210M) */
 static const uint16_t VP_QIDS_ALLI_NTSC[]  = {
@@ -233,18 +233,18 @@ static volatile uint32_t s_vp_lock     __attribute__((aligned(64))) = 0u;
 static volatile uint32_t s_active_cbs  __attribute__((aligned(64))) = 0u;
 
 /* Permanent write-once immutable tables residing in Core-owned persistent RAM @ VP_PERSIST_TBL_VA
- * (0x07201000..0x0720193F, 2,368 B). Prefilled ONCE on first cold boot and NEVER mutated or zeroed
+ * (0x07201000..0x0720163F, 1,600 B). Prefilled ONCE on first cold boot and NEVER mutated or zeroed
  * on hot-unload / hot-reload / dram_sleep — eliminates post-return dangling pointers in 0x06547C56..C8C. */
 typedef struct __attribute__((aligned(64))) {
     uint32_t magic;                            /* +0x000: VP_PERSIST_TBL_MAGIC ("SVPT") */
     uint32_t version;                          /* +0x004: VP_PERSIST_TBL_VERSION */
     uint32_t cfg_sig;                          /* +0x008: VP_PERSIST_CFG_SIG */
     uint32_t crc32;                            /* +0x00C: IEEE CRC32 over prof_ready..rc12_tbl */
-    uint8_t  prof_ready[VP_IMMUTABLE_SLOTS];   /* +0x010..+0x01B (12 B) */
-    uint8_t  rc12_ready[VP_IMMUTABLE_SLOTS];   /* +0x01C..+0x027 (12 B) */
-    uint32_t reserved[6];                      /* +0x028..+0x03F (24 B -> exact 64 B header) */
-    uint32_t prof_tbl[VP_IMMUTABLE_SLOTS][32]; /* +0x040..+0x63F (1,536 B, 64B-aligned) */
-    uint32_t rc12_tbl[VP_IMMUTABLE_SLOTS][16]; /* +0x640..+0x93F (  768 B, 64B-aligned) */
+    uint8_t  prof_ready[VP_IMMUTABLE_SLOTS];   /* +0x010..+0x017 ( 8 B) */
+    uint8_t  rc12_ready[VP_IMMUTABLE_SLOTS];   /* +0x018..+0x01F ( 8 B) */
+    uint32_t reserved[8];                      /* +0x020..+0x03F (32 B -> exact 64 B header) */
+    uint32_t prof_tbl[VP_IMMUTABLE_SLOTS][32]; /* +0x040..+0x43F (1,024 B, 64B-aligned) */
+    uint32_t rc12_tbl[VP_IMMUTABLE_SLOTS][16]; /* +0x440..+0x63F (  512 B, 64B-aligned) */
 } VpPersistTables;
 
 _Static_assert(offsetof(VpPersistTables, prof_tbl) == 64u, "VpPersistTables prof_tbl must be 64B-aligned");
@@ -373,10 +373,8 @@ static uint32_t vp_scale_from_200m(uint32_t val, uint32_t eff_mbps) {
 
 static uint32_t vp_enc_mode_max_mbps(uint32_t enc_mode) {
     switch (enc_mode) {
-    case 0x1054u:
     case 0x1056u:
         return 265u; /* stock w[0] = 83 MiB -> 88.90 MiB @ 265M (< 91 MiB redline) */
-    case 0x1055u:
     case 0x1057u:
         return 210u; /* stock w[0] = 89 MiB -> 88.60 MiB @ 210M (< 91 MiB redline) */
     case 0x1058u:
@@ -393,7 +391,7 @@ static uint32_t vp_clamp_enc_mbps(uint32_t enc_mode, uint32_t target_mbps) {
 }
 
 static uint32_t vp_rec_mode_max_mbps(uint32_t rec_mode) {
-    if (rec_mode == 0x02ABu || rec_mode == 0x02ACu) {
+    if (rec_mode == 0x02ACu) {
         uint32_t is_pal = (vp_rd8(VP_ADDR_SYS_FREQ_PAL) == 1u) ? 1u : 0u;
         return is_pal ? 210u : 265u;
     }
@@ -410,8 +408,6 @@ static int vp_is_qid_unlocked(uint16_t base_qid, int is_pal) {
     if (!vp_is_active())
         return 0;
     if (is_pal) {
-        if (s_og_en && vp_list_has_u16(VP_QIDS_OG_PAL, VP_ARR_LEN(VP_QIDS_OG_PAL), base_qid))
-            return 1;
         if (vp_list_has_u16(VP_QIDS_59K_PAL, VP_ARR_LEN(VP_QIDS_59K_PAL), base_qid))
             return 1;
         if (vp_list_has_u16(VP_QIDS_EXTRA_PAL, VP_ARR_LEN(VP_QIDS_EXTRA_PAL), base_qid))
@@ -435,7 +431,7 @@ static int vp_is_boosted_enc_mode(uint32_t enc_mode) {
 }
 
 static int vp_is_boosted_rec_mode(uint32_t rec_mode) {
-    return (rec_mode >= 0x02ABu && rec_mode <= 0x02AEu) ? 1 : 0;
+    return (rec_mode >= 0x02ACu && rec_mode <= 0x02AEu) ? 1 : 0;
 }
 
 /* ========================= Stock Hardware/Mode Safety Guards (0x0646287E..0x06462968) ========================= */
@@ -579,7 +575,7 @@ static int vp_persist_is_valid(const VpPersistTables *tbl) {
 }
 
 /* Prefill ALL 12 immutable profile & rc12 slots ONCE into Core-owned persistent RAM (0x07201000)
- * during s5_plugin_init() (before hooks install).
+ * during on_register() (before hooks install).
  *   - Eliminates lazy runtime population & lock-timeout tear across consecutive rcp_prof() calls
  *     in stock 0x06547C48 / 0x06547F5C (which uses call #2 w[18] as divisor).
  *   - Survives s5_plugin_unload() arena zeroing (s5_plugin_mgr.c:562) & hot-reload with ZERO bytes
@@ -596,7 +592,7 @@ static int vp_prefill_immutable_tables(void) {
         tbl->prof_ready[i] = 0u;
         tbl->rc12_ready[i] = 0u;
     }
-    for (uint32_t i = 0u; i < 6u; ++i)
+    for (uint32_t i = 0u; i < 8u; ++i)
         tbl->reserved[i] = 0u;
 
     orig_rcp_prof_fn stock_prof_fn = (orig_rcp_prof_fn)(uintptr_t)(VA_VP_RCP_PROF | 1u);
@@ -621,7 +617,7 @@ static int vp_prefill_immutable_tables(void) {
                 out_p[i] = 0u;
 
             if (eff_mbps > 200u) {
-                /* Only boost modes strictly below 91 MiB DDR redline (0x1054..0x1057). */
+                /* Only boost modes strictly below 91 MiB DDR redline (0x1056..0x1057). */
                 uint32_t eff_bps = eff_mbps * 1000000u;
                 out_p[6]  = eff_bps;
                 out_p[7]  = eff_bps;
@@ -673,15 +669,23 @@ static void vp_sync_fmt_table(int force_stock) {
 
     int active = (!force_stock && vp_is_active()) ? 1 : 0;
     uint8_t unlocked = 0u;
+    uint32_t min_va = 0xFFFFFFFFu, max_va = 0u;
     for (uint32_t i = 0u; i < n; ++i) {
         int want_unlock = active && (!k_fmt_tbl[i].is_alli || s_alli_en);
         uint32_t target = want_unlock ? k_fmt_tbl[i].unlock_val : k_fmt_tbl[i].stock_val;
         uint32_t cur = s5_mmio_rd32(k_fmt_tbl[i].addr);
-        if (cur == target || vp_write_u32_verified(k_fmt_tbl[i].addr, target, 1)) {
+        if (cur == target) {
+            if (want_unlock)
+                unlocked++;
+        } else if (vp_write_u32_verified(k_fmt_tbl[i].addr, target, 0)) {
+            if (k_fmt_tbl[i].addr < min_va) min_va = k_fmt_tbl[i].addr;
+            if (k_fmt_tbl[i].addr > max_va) max_va = k_fmt_tbl[i].addr;
             if (want_unlock)
                 unlocked++;
         }
     }
+    if (min_va <= max_va && s_api && s_api->icache_sync_smp)
+        s_api->icache_sync_smp(min_va, (max_va - min_va) + 4u);
     s_fmt_applied = unlocked;
 }
 
@@ -812,9 +816,6 @@ static void vp_menu_append_all(uint16_t *buf, uint32_t *io_count, int is_pal,
         vp_menu_append_group(buf, io_count, VP_QIDS_EXTRA_NTSC, VP_ARR_LEN(VP_QIDS_EXTRA_NTSC),
                              vis_evaluated, crop_en);
     } else {
-        if (s_og_en)
-            vp_menu_append_group(buf, io_count, VP_QIDS_OG_PAL, VP_ARR_LEN(VP_QIDS_OG_PAL),
-                                 vis_evaluated, crop_en);
         vp_menu_append_group(buf, io_count, VP_QIDS_59K_PAL, VP_ARR_LEN(VP_QIDS_59K_PAL),
                              vis_evaluated, crop_en);
         vp_menu_append_group(buf, io_count, VP_QIDS_EXTRA_PAL, VP_ARR_LEN(VP_QIDS_EXTRA_PAL),
@@ -1217,13 +1218,22 @@ static void vp_set_enabled(void *ctx, int32_t v) {
         }
         return;
     }
-    *(int32_t *)ctx = v ? 1 : 0;
+    if (!s_core_valid) {
+        if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
+            if (s_api->ui_toast)
+                s_api->ui_toast(vp_init_err_toast(), 1500u);
+            s_api->ui_invalidate();
+        }
+        return;
+    }
+    int32_t nv = v ? 1 : 0;
+    if (nv == *(int32_t *)ctx && s_api && s_api->ui_is_open && !s_api->ui_is_open())
+        return;
+    *(int32_t *)ctx = nv;
     vp_update_latched_br();
-    vp_sync_all_ram_state(v ? 0 : 1);
+    vp_sync_all_ram_state(nv ? 0 : 1);
     if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
-        if (!s_core_valid) {
-            s_api->ui_toast(vp_init_err_toast(), 1500u);
-        } else if (v) {
+        if (v) {
             uint32_t idx = (s_br_idx >= 0 && s_br_idx < (int32_t)VP_BR_COUNT)
                            ? (uint32_t)s_br_idx : (uint32_t)VP_BR_200M;
             s_api->ui_toast(VP_ON_TOASTS[idx], 1500u);
@@ -1243,8 +1253,18 @@ static void vp_set_bitrate(void *ctx, int32_t v) {
         }
         return;
     }
+    if (!s_core_valid) {
+        if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
+            if (s_api->ui_toast)
+                s_api->ui_toast(vp_init_err_toast(), 1500u);
+            s_api->ui_invalidate();
+        }
+        return;
+    }
     if (v < 0) v = 0;
     if (v >= (int32_t)VP_BR_COUNT) v = (int32_t)(VP_BR_COUNT - 1u);
+    if (v == *(int32_t *)ctx && s_api && s_api->ui_is_open && !s_api->ui_is_open())
+        return;
     *(int32_t *)ctx = v;
     vp_update_latched_br();
     vp_sync_s74c_vbv2_all(0);
@@ -1261,7 +1281,18 @@ static void vp_set_og_en(void *ctx, int32_t v) {
         }
         return;
     }
-    *(int32_t *)ctx = v ? 1 : 0;
+    if (!s_core_valid) {
+        if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
+            if (s_api->ui_toast)
+                s_api->ui_toast(vp_init_err_toast(), 1500u);
+            s_api->ui_invalidate();
+        }
+        return;
+    }
+    int32_t nv = v ? 1 : 0;
+    if (nv == *(int32_t *)ctx && s_api && s_api->ui_is_open && !s_api->ui_is_open())
+        return;
+    *(int32_t *)ctx = nv;
     vp_sync_live_menu(0);
     if (s_api && s_api->ui_is_open && s_api->ui_is_open())
         s_api->ui_invalidate();
@@ -1276,7 +1307,18 @@ static void vp_set_alli_en(void *ctx, int32_t v) {
         }
         return;
     }
-    *(int32_t *)ctx = v ? 1 : 0;
+    if (!s_core_valid) {
+        if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
+            if (s_api->ui_toast)
+                s_api->ui_toast(vp_init_err_toast(), 1500u);
+            s_api->ui_invalidate();
+        }
+        return;
+    }
+    int32_t nv = v ? 1 : 0;
+    if (nv == *(int32_t *)ctx && s_api && s_api->ui_is_open && !s_api->ui_is_open())
+        return;
+    *(int32_t *)ctx = nv;
     vp_sync_fmt_table(0);
     vp_sync_live_menu(0);
     if (s_api && s_api->ui_is_open && s_api->ui_is_open())
@@ -1391,10 +1433,18 @@ static void vp_preload_persisted_cfg(void) {
 
 /* ========================= Plugin Entrypoint ========================= */
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
+static void vp_deferred_log_cb(void *ctx) {
+    (void)ctx;
+    if (!s_deinited)
+        vp_write_log();
+}
+
+static S5CoreApi s_api_store;
+
+static int vp_on_register(const S5PluginCtx *ctx) {
+    if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
         return -1;
+    const S5CoreApi *api = &s_api_store;
     s_api              = api;
     s_enabled          = 1;
     s_br_idx           = VP_BR_200M; /* Conservative stock 200M default */
@@ -1425,13 +1475,6 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_next_prof        = 0;
     s_next_rc12        = 0;
     s_next_bps         = 0;
-
-    /* Teardown registration is MANDATORY before mutating any firmware RAM or hooks */
-    if (api->struct_size < (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) ||
-        !api->register_deinit ||
-        api->register_deinit(vp_on_deinit) != 0) {
-        return -2;
-    }
 
     /* Pre-load persisted KV settings before activating (compatible with "v_patch" KV namespace) */
     vp_preload_persisted_cfg();
@@ -1473,7 +1516,12 @@ int s5_plugin_init(const S5CoreApi *api) {
         }
     }
 
-    vp_write_log();
+    /* Defer normal-boot A:\VPAT.LOG SD write onto s5_sched (PRIO_LOW, saves ~35 ms at boot!);
+     * flush immediately only when anchor/hook verification failed so failure logs never drop. */
+    if (s_init_err != VP_INIT_OK || !api->sched_post_deferred ||
+        api->sched_post_deferred(0u, S5_SCHED_PRIO_LOW, vp_deferred_log_cb, 0) != 0) {
+        vp_write_log();
+    }
 
     S5UiHandle l1 = api->ui_add_l1_tab("视频解锁", FOURCC_VPAT);
     if (l1 < 0) {
@@ -1491,14 +1539,14 @@ int s5_plugin_init(const S5CoreApi *api) {
         {
             .plugin_fourcc = FOURCC_VPAT, .item_id = 2u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "5.9K/OG 码率上限",
+            .label = "5.9K 码率上限",
             .enum_labels = VP_BR_LABELS, .enum_count = VP_BR_COUNT,
             .ctx = &s_br_idx, .get_val = vp_get_i32, .set_val = vp_set_bitrate,
         },
         {
             .plugin_fourcc = FOURCC_VPAT, .item_id = 3u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "解锁 6K/5.4K OpenGate",
+            .label = "解锁 6K OpenGate",
             .ctx = &s_og_en, .get_val = vp_get_i32, .set_val = vp_set_og_en,
         },
         {
@@ -1534,6 +1582,26 @@ int s5_plugin_init(const S5CoreApi *api) {
     }
 
     api->trace_push('V');
-    api->log_str("[v_patch] unified video unlock + opt-in 5.9K/OG 250M/265M VBV2 plugin ready (default 200M)\n");
+    api->log_str("[v_patch] unified video unlock + opt-in 5.9K 250M/265M VBV2 plugin ready (default 200M)\n");
     return 0;
+}
+
+static void vp_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx; (void)reason;
+    vp_on_deinit();
+}
+
+static const S5PluginDesc g_vp_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "v_patch",
+    .flags           = S5_PLG_FLAG_NONE,
+    .on_register     = vp_on_register,
+    .on_config_ready = 0,
+    .on_deinit       = vp_deinit_v3,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_vp_desc;
 }

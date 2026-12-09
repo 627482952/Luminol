@@ -12,6 +12,7 @@
  *     - Result: T -> Mod A -> Mod B -> Stock T (exact LIST.TXT startup order!)
  */
 #include "s5_hook.h"
+#include "s5_plugin_abi.h"
 #include "s5_sdk.h"
 
 #define TRAMP_SLOT_BYTES   32u
@@ -51,7 +52,7 @@ static S5HookNode s_nodes[S5_HOOK_MAX_NODES];
 static uint8_t    s_low_pool_used[POOL_MAX_SLOTS];
 static uint8_t    s_high_pool_used[POOL_MAX_SLOTS];
 static int32_t    s_hook_loading_owner = -1;
-static volatile uint32_t s_hook_lock   = 0u;
+static S5TaskMutex s_hook_lock = S5_TASK_MUTEX_INIT;
 
 #ifdef S5_HOST_TEST
 static uint8_t s_host_low_pool[POOL_MAX_SLOTS * TRAMP_SLOT_BYTES] __attribute__((aligned(4)));
@@ -65,23 +66,11 @@ static inline void mem_barrier(void) {
 }
 
 static void hook_lock_acquire(void) {
-#ifndef S5_HOST_TEST
-    while (__sync_lock_test_and_set(&s_hook_lock, 1u) != 0u) {
-        __asm__ volatile("yield" ::: "memory");
-    }
-    __asm__ volatile("dmb sy" ::: "memory");
-#else
-    (void)s_hook_lock;
-#endif
+    s5_mutex_lock(&s_hook_lock);
 }
 
 static void hook_lock_release(void) {
-#ifndef S5_HOST_TEST
-    __asm__ volatile("dmb sy" ::: "memory");
-    __sync_lock_release(&s_hook_lock);
-#else
-    (void)s_hook_lock;
-#endif
+    s5_mutex_unlock(&s_hook_lock);
 }
 
 static void write_next_slot(void **slot, void *val) {
@@ -91,7 +80,7 @@ static void write_next_slot(void **slot, void *val) {
 }
 
 void s5_hook_init(void) {
-    s_hook_lock = 0u;
+    s5_mutex_init(&s_hook_lock);
     s_hook_loading_owner = -1;
     for (uint32_t i = 0u; i < S5_HOOK_MAX_SITES; ++i) {
         s_sites[i].in_use = 0u;
@@ -268,12 +257,38 @@ static volatile uint16_t *tramp_ptr(uint8_t dom, int16_t idx, uint32_t va) {
 #endif
 }
 
+static int8_t hook_resolve_owner(void *replacement) {
+#ifdef S5_HOST_TEST
+    (void)replacement;
+    return (int8_t)s_hook_loading_owner;
+#else
+    if (replacement) {
+        int32_t by_pc = s5_plugin_find_owner_by_pc((uintptr_t)replacement & ~(uintptr_t)1u);
+        if (by_pc >= 0) return (int8_t)by_pc;
+        /* Non-plugin (Core) code always owns its own hooks (-1), never hijacked
+         * by a concurrent DevLink hot-load on another RTOS task. */
+        return (int8_t)-1;
+    }
+    return (int8_t)s_hook_loading_owner;
+#endif
+}
+
 static void emit_abs_thumb_jump(volatile uint16_t *dst, uint32_t target_va) {
     uint32_t t = target_va | 1u;
-    dst[0] = 0xF8DFu; /* ldr.w pc, [pc, #0] */
-    dst[1] = 0xF000u;
-    dst[2] = (uint16_t)(t & 0xFFFFu);
-    dst[3] = (uint16_t)(t >> 16);
+    if (((uintptr_t)dst & 3u) == 0u) {
+        volatile uint32_t *w = (volatile uint32_t *)dst;
+        /* Single-copy atomic 32-bit stores on Cortex-A7 (zero torn PC on live retarget) */
+        w[0] = 0xF000F8DFu; /* ldr.w pc, [pc, #0] */
+#ifndef S5_HOST_TEST
+        __asm__ volatile("dmb sy" ::: "memory");
+#endif
+        w[1] = t;
+    } else {
+        dst[0] = 0xF8DFu; /* ldr.w pc, [pc, #0] */
+        dst[1] = 0xF000u;
+        dst[2] = (uint16_t)(t & 0xFFFFu);
+        dst[3] = (uint16_t)(t >> 16);
+    }
 }
 
 /* Redirect site S's entry patch (or far-jump relay) to `head_fn`.
@@ -302,11 +317,16 @@ static int site_retarget_head(S5HookSite *s, void *head_fn) {
         s5_icache_sync_smp(s->tramp_addr, 8u);
     }
 
-    volatile uint16_t *dst = (volatile uint16_t *)(uintptr_t)target_va;
-    dst[0] = hw1;
-    dst[1] = hw2;
-    if (s->kind == S5_HOOK_KIND_INLINE && s->patch_len == 6u)
-        dst[2] = 0xBF00u;
+    if (s->patch_len == 4u && (target_va & 3u) == 0u) {
+        /* Single-copy atomic 32-bit aligned Thumb-2 branch write on Cortex-A7 (zero torn halfwords) */
+        *(volatile uint32_t *)(uintptr_t)target_va = ((uint32_t)hw2 << 16) | (uint32_t)hw1;
+    } else {
+        volatile uint16_t *dst = (volatile uint16_t *)(uintptr_t)target_va;
+        dst[0] = hw1;
+        dst[1] = hw2;
+        if (s->kind == S5_HOOK_KIND_INLINE && s->patch_len == 6u)
+            dst[2] = 0xBF00u;
+    }
     s5_icache_sync_smp(target_va, s->patch_len);
     return S5_HOOK_OK;
 #endif
@@ -322,7 +342,7 @@ static int append_node_to_site(int site_idx, void *replacement, S5HookId *out_id
     int16_t old_tail = s->tail_node;
 
     n->in_use       = 1u;
-    n->owner_slot   = (int8_t)s_hook_loading_owner;
+    n->owner_slot   = hook_resolve_owner(replacement);
     n->site_idx     = (int16_t)site_idx;
     n->prev_node    = old_tail;
     n->next_node    = -1;
@@ -341,6 +361,19 @@ static int append_node_to_site(int site_idx, void *replacement, S5HookId *out_id
     }
     s->tail_node = (int16_t)nidx;
 
+#ifndef S5_HOST_TEST
+    /* Self-heal: if a postboot module reload reverted live RAM bytes back to stock
+     * orig_bytes while another plugin stayed attached to this site, re-emit the head jump! */
+    if (s->head_node >= 0) {
+        const volatile uint8_t *live = (const volatile uint8_t *)(uintptr_t)s->target_addr;
+        int reverted = 1;
+        for (uint32_t i = 0u; i < s->patch_len; ++i) {
+            if (live[i] != s->orig_bytes[i]) { reverted = 0; break; }
+        }
+        if (reverted) (void)site_retarget_head(s, s_nodes[s->head_node].replacement);
+    }
+#endif
+
     *out_id = (S5HookId)nidx;
     return S5_HOOK_OK;
 }
@@ -349,10 +382,15 @@ static int append_node_to_site(int site_idx, void *replacement, S5HookId *out_id
  * Public API: s5_hook_bl() & s5_hook_inline() (Chained in LIST.TXT order!)
  * ============================================================================ */
 
+static uint32_t normalize_redline_addr(uint32_t addr) {
+    /* High-VA Bank-0 uncached alias (0x80000000..0xBFFFFFFF) maps to same physical DRAM as Low-VA */
+    return (addr >= 0x80000000u && addr < 0xC0000000u) ? (addr - 0x80000000u) : addr;
+}
+
 static int hook_bl_unlocked(uint32_t callsite_addr, void *replacement, S5HookId *out_id, void **next_fn_slot) {
     if (!replacement || !out_id || !next_fn_slot || (callsite_addr & 1u))
         return S5_HOOK_ERR_INVAL;
-    if (s5_addr_is_protected(callsite_addr, 4u))
+    if (s5_addr_is_protected(normalize_redline_addr(callsite_addr), 4u))
         return S5_HOOK_ERR_PROTECTED;
     if (has_partial_overlap(callsite_addr, 4u))
         return S5_HOOK_ERR_CONFLICT;
@@ -406,7 +444,7 @@ static int hook_bl_unlocked(uint32_t callsite_addr, void *replacement, S5HookId 
 
     S5HookNode *n = &s_nodes[nidx];
     n->in_use       = 1u;
-    n->owner_slot   = (int8_t)s_hook_loading_owner;
+    n->owner_slot   = hook_resolve_owner(replacement);
     n->site_idx     = (int16_t)sidx;
     n->prev_node    = -1;
     n->next_node    = -1;
@@ -437,7 +475,7 @@ static int hook_inline_unlocked(uint32_t func_addr, void *replacement, S5HookId 
     uint32_t target = func_addr & ~1u;
     if (!replacement || !out_id || !next_fn_slot || target == 0u)
         return S5_HOOK_ERR_INVAL;
-    if (s5_addr_is_protected(target, 8u))
+    if (s5_addr_is_protected(normalize_redline_addr(target), 8u))
         return S5_HOOK_ERR_PROTECTED;
     if (has_partial_overlap(target, 6u))
         return S5_HOOK_ERR_CONFLICT;
@@ -530,7 +568,7 @@ static int hook_inline_unlocked(uint32_t func_addr, void *replacement, S5HookId 
 
     S5HookNode *n = &s_nodes[nidx];
     n->in_use       = 1u;
-    n->owner_slot   = (int8_t)s_hook_loading_owner;
+    n->owner_slot   = hook_resolve_owner(replacement);
     n->site_idx     = (int16_t)sidx;
     n->prev_node    = -1;
     n->next_node    = -1;
@@ -572,11 +610,14 @@ static int hook_remove_unlocked(S5HookId id) {
         s_nodes[prev].next_node = next;
         write_next_slot(s_nodes[prev].next_fn_slot, after_target);
     } else {
-        /* Removing HEAD node! */
-        s->head_node = next;
+        /* Removing HEAD node! Retarget site BEFORE mutating head so a failed
+         * trampoline/range update leaves the old head node intact and callable. */
         if (next >= 0) {
-            (void)site_retarget_head(s, s_nodes[next].replacement);
+            int rrc = site_retarget_head(s, s_nodes[next].replacement);
+            if (rrc != S5_HOOK_OK)
+                return rrc;
         }
+        s->head_node = next;
     }
 
     if (next >= 0) {
@@ -590,10 +631,19 @@ static int hook_remove_unlocked(S5HookId id) {
     /* If chain is now completely empty, atomically restore original stock bytes & free trampoline! */
     if (s->head_node < 0) {
 #ifndef S5_HOST_TEST
-        volatile uint16_t *dst = (volatile uint16_t *)(uintptr_t)s->target_addr;
-        uint32_t hw_n = (uint32_t)s->patch_len / 2u;
-        for (uint32_t i = 0u; i < hw_n; ++i)
-            dst[i] = (uint16_t)s->orig_bytes[i * 2u] | ((uint16_t)s->orig_bytes[i * 2u + 1u] << 8);
+        if (s->patch_len == 4u && (s->target_addr & 3u) == 0u) {
+            /* Single-copy atomic 32-bit aligned restore on Cortex-A7 (zero torn halfwords) */
+            uint32_t orig_w = (uint32_t)s->orig_bytes[0]
+                            | ((uint32_t)s->orig_bytes[1] << 8)
+                            | ((uint32_t)s->orig_bytes[2] << 16)
+                            | ((uint32_t)s->orig_bytes[3] << 24);
+            *(volatile uint32_t *)(uintptr_t)s->target_addr = orig_w;
+        } else {
+            volatile uint16_t *dst = (volatile uint16_t *)(uintptr_t)s->target_addr;
+            uint32_t hw_n = (uint32_t)s->patch_len / 2u;
+            for (uint32_t i = 0u; i < hw_n; ++i)
+                dst[i] = (uint16_t)s->orig_bytes[i * 2u] | ((uint16_t)s->orig_bytes[i * 2u + 1u] << 8);
+        }
         s5_icache_sync_smp(s->target_addr, s->patch_len);
 #endif
         free_tramp_slot(s->pool_domain, s->tramp_idx);

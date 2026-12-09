@@ -1,7 +1,7 @@
 # 全新 DC-S5 (MC801 V2.90) 新机部署与应急救砖指南
 
 > **定位（唯一权威来源）**：拿到一台**全新原厂 V2.90** Panasonic Lumix DC-S5（`MC801`），从零完成 **EEPROM 校准备份 → SD 卡配卡与读回核验 → 纯 RAM 首次解锁刷入 DevKit 底座 → 日常免拔电池热更新 → 通道 4 应急救砖** 全流程。  
-> **文档路由**：总览见 [`README.md`](../README.md)，AI Agent 速查见 [`AGENTS.md`](../AGENTS.md)，工程铁律与排障见 [`DEVKIT_ENGINEERING_GUIDE.md`](DEVKIT_ENGINEERING_GUIDE.md)。  
+> **文档路由**：总览见 [`README.md`](../../README.md)，AI Agent 速查见 [`AGENTS.md`](../../AGENTS.md)，工程铁律与排障见 [`core-engineering.md`](../guides/core-engineering.md)。  
 > **核心理念**：
 > - **NAND 底座只刷一次（3.0 外壳 → 2.0 实装机身）**：
 >   - **刷入外壳版本 `0x0300` (Ver 3.0)**，SD 卡刷机名 **`S5___V30.BIN`**：原厂 V2.90 机身看到 `3.0 > 2.9` **原生通过版本递增检查**允许升级；
@@ -33,7 +33,7 @@
 | **Windows** | 相机进入服务模式后，使用 Zadig 将 `04DA:2370` (Interface 0) 绑定为 **WinUSB**，并安装 `pyusb` 与 `libusb-1.0.dll` |
 | **离线仿真** | 使用 `--qemu-svc <sock>` 时**零外部依赖**（不依赖 `pyusb`） |
 
-> 构建底座固件和插件请先完成 [PLUGIN_LIFECYCLE_GUIDE.md](PLUGIN_LIFECYCLE_GUIDE.md) 中的构建步骤：
+> 构建底座固件和插件请先完成 [plugin-development.md](../guides/plugin-development.md) 中的构建步骤：
 > ```bash
 > python3 tools/build_devkit.py --official <path/to/S5___V29.bin>
 > # 默认产出：外壳 Ver 3.0 (0x0300 -> S5___V30.BIN) + 实装机身 Ver 2.0 (0x0200)
@@ -46,7 +46,9 @@
 
 > **[!IMPORTANT] 刷机前硬件检查清单**
 > 1. 使用**原厂电池且电量 ≥ 80%**（刷写期间严禁断电、拔电池或拔 SD 卡）。
-> 2. 准备一张 FAT32（`<= 32 GB`）或 exFAT SD 卡用于**卡槽 1**；**严禁任何 SD 卡根目录存在 `MC801e.upd`**。
+> 2. 准备一张干净的 FAT32（`<= 32 GB`）或 exFAT SD 卡用于**卡槽 1**：
+>    - **严禁任何 SD 卡根目录存在 `MC801e.upd`**；
+>    - **保持卡槽 1 根目录简洁（建议根目录条目 `<= 16` 个且无 macOS `._*` / `.Spotlight-*` 杂文件）**：松下原厂固件更新器仅扫描根目录靠前的有限目录项，根目录堆满杂文件或 AppleDouble `._S5___V30.BIN` 可能导致相机“找不到固件更新”（macOS 用户弹窗前可运行 `dot_clean /Volumes/<SD>`）。
 > 3. USB 服务模式空闲约 **4–7 分钟** 会自动关机，操作时尽量连续完成。
 
 ### 第 1 步：进入 USB 服务模式并强制备份 512 KiB 活体 EEPROM
@@ -71,6 +73,10 @@
 ```bash
 # 一键完成 Safe-Updater v2.1 --strict 核验 + 8.3 命名 S5___V30.BIN + 90 MB 读回 SHA-256 + S5_DK.BIN + MODS/
 python3 tools/deploy_sd.py stage-first-flash --target /path/to/sd_card
+
+# 如需刷入含 CPU3 网络/蓝牙桥接的 S5___V29_DEVKIT_NET.bin（自动附加 --allow-partition rootfs1）：
+python3 tools/deploy_sd.py stage-first-flash --target /path/to/sd_card \
+  --firmware out/S5___V29_DEVKIT_NET.bin --net-firmware
 
 # 如需默认同时启用自定义提示音插件 sfx.s5p（3 插件共占 ~73 KB / 1,012 KiB 3 段式竞技场，大缓冲走 16 MiB 动态 DRAM 堆）：
 python3 tools/deploy_sd.py stage-first-flash --target /path/to/sd_card --enable-sfx
@@ -98,7 +104,7 @@ python3 tools/s5_usb_deploy.py unlock-flash \
 2. 必须存在 `./my_s5_eeprom_backup/eeprom_backup_manifest.json` 且现场重算所有备份文件 SHA-256 完全匹配；
 3. 现场核验机身版本确为 MC801 V2.90（`0x0290`）且 `0x866924F4` 指令合法。
 
-解锁仅修改易失性 RAM（全部 2 字节对齐 RMW + 逐半字读回验证，原值保存在 `unlock_snapshot.json`）：
+解锁仅修改易失性 RAM（先只读采齐 13 处原值并原子落盘 `unlock_snapshot.json`，再执行 2 字节对齐 RMW + 逐半字读回验证；`restore-ram` 同样按掩码 RMW 恢复，不覆写同字内其他 RTOS 标志位）：
 - `0x8631801A = 1`：首次跳过 ECDSA 验签；
 - `0x8631801C = 1`：松下官方 `0x0681E99E` 菜单版本门覆写开关（Phase C 仅回保 `eep_fix` 扇区 `0xBF/0xFF`，不涉及 `0xC0` 扇区，刷后重启自动归零；搭配 `0x0300` 外壳 `S5___V30.BIN` 双重保险）；
 - 清零 `0x066924F2..0x06692554` 全部 7 道菜单灰显门控 + 置 `0x88A749BE = 4` + 置 `0x866924F4 = 0x2104`。
@@ -142,7 +148,7 @@ python3 tools/deploy_sd.py make-rescue \
 
 工具会强校验 `S5___V29.bin` 的精确官方 SHA-256（`b2ec4aeec209693b874df8dfdf11fc85b38fa4675b44ec554b7a167f430827e1`），复制为 `MC801.upd` 并完成 90 MB 读回核验。
 
-**通道 4 应急盲刷操作铁律**（详见 [DEVKIT_ENGINEERING_GUIDE.md](DEVKIT_ENGINEERING_GUIDE.md) §5.3）：
+**通道 4 应急盲刷操作铁律**（详见 [core-engineering.md](../guides/core-engineering.md) §5.3）：
 1. 救砖卡插入 **卡槽 1**（卡槽 1 有普通卡时绝不会回退卡槽 2）；
 2. 根目录**严禁存在 `MC801e.upd`**；
 3. 装满电原厂电池，左肩拨盘转至 **自拍计时 (Self-Timer)**；

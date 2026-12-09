@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -469,14 +470,14 @@ def main() -> None:
             return yp.read_bytes(), cp.read_bytes()
 
         # Helper to boot a fresh QemuBox with pristine NV16 already preloaded at Y_ADDR/C_ADDR!
-        def boot_lut17(custom_sd: dict[str, bytes] | None = None):
-            qb = vq.QemuBox(qemu_bin, "3G", loads, td_path / f"run_{time.time_ns()}")
+        def boot_lut17(custom_sd: dict[str, bytes] | None = None, extra_loads=(), *, bank1_alias=False):
+            qb = vq.QemuBox(qemu_bin, "3G", [*loads, *extra_loads], td_path / f"run_{time.time_ns()}")
             qb.__enter__()
             g = qb.gdb
             g.wmem(RET_TRAP, b"\x00\xbf\x00\xbf")
             g.wmem(0x064C3CDE, bytes.fromhex("0120bde8f081"))
             g.bp(RET_TRAP)
-            vq.enable_normal_mmu(g, trap=RET_TRAP)
+            vq.enable_normal_mmu(g, trap=RET_TRAP, bank1_alias=bank1_alias)
             vg = vq.OpenVGCanvas(960, 640)
             h, c, canvas = vq.make_hle(sd if custom_sd is None else custom_sd, vg)
             # HLE stub for 0x068243C0 (cdu_jpeg_enc_start): simply returns 0x12C (CDU OK)
@@ -484,13 +485,14 @@ def main() -> None:
                 gg.wreg(0, 0x12C)
                 gg.wreg(15, gg.rreg(14) & ~1)
             h[VA_CDU_ENC] = cdu_enc_stub
-            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
+            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E, 0x06475E66]:
                 g.bp(a)
             # Seed verified DC-S5 live camera clock RAM struct (2026-01-19 21:34:00)
             g.wmem(ADDR_LIVE_CLOCK, struct.pack("<HBBBBB", 2026, 1, 19, 21, 34, 0))
-            # Trigger Stage-1 boot via soft key
+            # Trigger Stage-1 boot via soft key + pump 1 heartbeat for deferred lut17 catalog hydrate
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             led = vq.read_ledger(g, ledger_addr)
             assert led["loaded_count"] == 1 and led["records"][0]["name"] == "lut17.s5p", f"Load failed: {led}"
             # Open Control Panel (focus lands directly on L1 "高精度LUT" -> Right List Row 0!)
@@ -1374,7 +1376,15 @@ def main() -> None:
                             lines.append(f"{r12} {g12} {b12}\n")
                 return "".join(lines).encode("ascii")
 
-            sd["A:\\LUT\\008.VLT"] = make_vlt33_ordered_bytes(bake_s5l.preset_fuji_nc)
+            vlt33_ordered = make_vlt33_ordered_bytes(bake_s5l.preset_fuji_nc)
+            vlt33_path = td_path / "008.VLT"
+            vlt33_path.write_bytes(vlt33_ordered)
+            host_grid, host_triplets, _ = bake_s5l.load_cube_or_vlt(vlt33_path)
+            assert host_grid == 33 and len(host_triplets) == 33 ** 3, (
+                f"PC baker misread the 33^3 VLT as {host_grid}^3 ({len(host_triplets)} nodes)"
+            )
+
+            sd["A:\\LUT\\008.VLT"] = vlt33_ordered
             key(b1=0x01)  # 9 -> 8 (A:\LUT\008.VLT updated 33^3)
             cache_vlt33 = sd.get("A:\\LUT\\CACHE\\008V.S5L")
             assert cache_vlt33 is not None and len(cache_vlt33) == bake_s5l.S5L33_TOTAL_SIZE, (
@@ -1815,6 +1825,284 @@ def main() -> None:
         finally:
             qb.__exit__(None, None, None)
 
+        # --- Scenario 15: Photo-Style-Aware Picker Filter (S5L header tag, .CUB #LUMIXPHOTOSTYLE, title suffix) ---
+        # Round-trip the new S5L +0x3F photo_style byte through bake_s5l first.
+        s5l_std_hdr = bake_s5l.bake_s5l_bytes(bake_s5l.preset_teal_orange, "Std Hdr", style=bake_s5l.S5L_STYLE_STD)
+        assert s5l_std_hdr[bake_s5l.S5L_STYLE_OFFSET] == bake_s5l.S5L_STYLE_STD
+        assert s5l_id[bake_s5l.S5L_STYLE_OFFSET] == bake_s5l.S5L_STYLE_NONE
+        assert struct.unpack_from("<I", s5l_std_hdr, 12)[0] == zlib.crc32(s5l_std_hdr[64:]) & 0xFFFFFFFF
+        cub_nat_bytes = make_cube_bytes(bake_s5l.preset_fuji_nc, "Nat Cube", 17).replace(
+            b"LUT_3D_SIZE", b"#LUMIXPHOTOSTYLE NAT\nLUT_3D_SIZE", 1)
+        cub_nat_path = td_path / "nat.cube"
+        cub_nat_path.write_bytes(cub_nat_bytes)
+        assert bake_s5l.read_lumix_photo_style(cub_nat_path) == bake_s5l.S5L_STYLE_NAT
+        sd_flt = {
+            "A:\\S5_DK.BIN": mod_bin.read_bytes(),
+            "A:\\MODS\\LIST.TXT": b"lut17.s5p\n",
+            "A:\\MODS\\lut17.s5p": lut17_bin.read_bytes(),
+            "A:\\LUT\\001.S5L": bake_s5l.bake_s5l_bytes(bake_s5l.preset_identity, "Plain A"),
+            "A:\\LUT\\002.S5L": s5l_std_hdr,
+            "A:\\LUT\\003.S5L": bake_s5l.bake_s5l_bytes(bake_s5l.preset_fuji_nc, "Log Title (VLOG)"),
+            "A:\\LUT\\004.CUB": cub_nat_bytes,
+            "A:\\LUT\\005.S5L": bake_s5l.bake_s5l_bytes(bake_s5l.preset_bw_trix, "Std Two", style=bake_s5l.S5L_STYLE_STD),
+            "A:\\LUT\\006.S5L": bake_s5l.bake_s5l_bytes(bake_s5l.preset_identity, "Log Hdr", style=bake_s5l.S5L_STYLE_VLOG),
+        }
+        all_titles = ["Plain A", "Std Hdr", "Log Title (VLOG)", "Nat Cube", "Std Two", "Log Hdr"]
+        # Native V2.90 menu IDs are independent of the on-disk S5L tag numbers.
+        extra_styles = {
+            0x01: (4, "Vivid"), 0x03: (9, "Monochrome"),
+            0x04: (10, "L.Monochrome"), 0x05: (7, "Landscape"), 0x06: (8, "Portrait"),
+            0x09: (15, "Like709"), 0x0C: (16, "Like2100"), 0x0D: (11, "L.Monochrome D"),
+            0x0E: (6, "Flat"), 0x0F: (13, "Cinelike D2"), 0x10: (14, "Cinelike V2"),
+            0x1C: (5, "L.ClassicNeo"), 0x1D: (12, "L.Monochrome S"),
+        }
+        for slot, (tag, title) in enumerate(extra_styles.values(), 7):
+            tagged = bytearray(s5l_id)
+            tagged[16:40] = title.encode("ascii").ljust(24, b"\x00")
+            tagged[bake_s5l.S5L_STYLE_OFFSET] = tag
+            sd_flt[f"A:\\LUT\\{slot:03d}.S5L"] = bytes(tagged)
+            all_titles.append(title)
+        qb, g, h, c, canvas, key = boot_lut17(sd_flt)
+        try:
+            g.wmem(0x08AA45B5, b"\x00")
+
+            def flt_tick(b0: int = 0, b1: int = 0) -> int:
+                pkt = bytearray(0x58)
+                struct.pack_into("<I", pkt, 4, b0)
+                struct.pack_into("<I", pkt, 0x14, b1)
+                g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
+                _, rv = vq.run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+                return rv
+
+            def flt_active_title() -> str:
+                E_APP1, E_HDR, E_CUR, E_TAG = 0x0E010000, 0x0E011000, 0x0E011100, 0x0E011200
+                g.wmem(E_APP1, b"\x00" * 0x280)
+                g.wmem(E_HDR, struct.pack("<III", 0, E_APP1, 0))
+                g.wmem(E_CUR, struct.pack("<6I", 0, 0, 0, 0, 0, 0x200))
+                g.wmem(E_TAG, struct.pack("<HHIII", 0x0131, 2, 0, 0, 0x078B25D9))
+                _, rc_ex = vq.run_thumb(g, VA_PB3_EXIF_SW_FN, RET_TRAP, {RET_TRAP}, h,
+                                        r0=E_HDR, r1=0x20, r2=E_CUR, r3=E_TAG, lr=RET_TRAP)
+                assert rc_ex == 0
+                _, _, cnt_ex, _ = struct.unpack("<HHII", g.rmem(E_APP1 + 0x20, 12))
+                txt = g.rmem(E_APP1 + 0x200, cnt_ex).decode("ascii", errors="replace").rstrip("\x00")
+                # "Ver.2.9 | <lut17 note>" -> note (empty when the LUT is off -> stock "Ver.2.9")
+                parts = txt.split(" | ")
+                return parts[1].strip() if len(parts) > 1 else ""
+
+            def picker_ring(style_byte: int, png: str | None = None) -> list[str]:
+                """Open the picker in style_byte and DIAL_R once around the visible ring."""
+                g.wmem(0x08CC1864, bytes([style_byte]))
+                assert flt_tick(b0=0x00200000) == 1, "AF Mode did not open the LUT picker"
+                flt_tick(b0=0)
+                seen: list[str] = []
+                for _ in range(len(all_titles) + 2):
+                    assert flt_tick(b1=0x02) == 1, "DIAL_R not consumed by the LUT picker"
+                    flt_tick(b0=0)
+                    t = flt_active_title()
+                    if t == "Plain A" and seen:
+                        break
+                    seen.append(t)
+                if png:
+                    # One DIAL_R step back onto the first tagged LUT, then render on a cleared frame
+                    assert flt_tick(b1=0x02) == 1
+                    flt_tick(b0=0)
+                    canvas.fb[:, :, :3] = 0.0
+                    canvas.fb[:, :, 3] = 1.0
+                    vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+                    canvas.save_png(DEVKIT_ROOT / "out" / png)
+                    assert flt_tick(b1=0x01) == 1  # DIAL_L: restore "Plain A" for the next ring
+                    flt_tick(b0=0)
+                assert flt_tick(b0=0x00000100) == 0, "Half-shutter did not collapse the LUT picker"
+                flt_tick(b0=0)
+                return seen
+
+            # 生效格调 (row 6) default 全部照片格调 -> SET once -> 匹配当前格调 (LUT_APPLY_MATCH)
+            key(b0=0)
+            for _ in range(6):
+                key(b0=K_DOWN)
+            key(b0=K_SET)
+
+            # Leave the Luminol panel and enter Live View shooting (s_mode starts at 001 "Plain A", untagged)
+            assert flt_tick(b0=0x00000100) == 0
+            flt_tick(b0=0)
+            g.wmem(0x08A9288C, struct.pack("<H", 0x1001))
+            g.wmem(0x08AA1110, struct.pack("<I", 1))
+            g.wmem(0x08AA1120, struct.pack("<I", 0))
+            g.wmem(0x08A928B4, struct.pack("<I", 1))
+            g.wmem(0x08AA0F96, struct.pack("<B", 1))
+            g.wmem(0x08AA0FF8, struct.pack("<I", 0))
+            g.wmem(0x08AA0CA7, struct.pack("<B", 1))
+            g.wmem(0x08CC1864, b"\x00")
+            t0_title = flt_active_title()
+            assert t0_title == "Plain A", f"Unexpected start LUT {t0_title!r}"
+
+            # 15A. Picker lists only LUTs for the current style ("" = row 0 / LUT off; untagged "Plain A" always)
+            expect = {
+                0x00: ["", "Plain A", "Std Hdr", "Std Two"],                 # Standard: S5L header tag
+                0x0A: ["", "Plain A", "Log Title (VLOG)", "Log Hdr"],        # V-Log: title suffix + header tag
+                0x0B: ["", "Plain A", "Log Title (VLOG)", "Log Hdr"],        # Stock V-Log family alias
+                0x02: ["", "Plain A", "Nat Cube"],                           # Natural: .CUB #LUMIXPHOTOSTYLE
+                0x07: ["", "Plain A"],                                       # Legacy Cinelike D is distinct from D2
+                0x08: ["", "Plain A"],                                       # Legacy Cinelike V is distinct from V2
+                0x11: ["", "Plain A"],                                       # Standard(HLG) is distinct from Standard
+                0x30: ["", "Plain A"],                                       # unclassified: untagged only
+            }
+            expect.update({ps: ["", "Plain A", title] for ps, (_, title) in extra_styles.items()})
+            pngs = {0x00: "lut17_picker_filter_std.png", 0x0A: "lut17_picker_filter_vlog.png",
+                    0x02: "lut17_picker_filter_nat.png"}
+            for ps, exp_ring in expect.items():
+                ring = picker_ring(ps, pngs.get(ps))
+                assert sorted(ring + ["Plain A"]) == sorted(exp_ring), (
+                    f"Photo style 0x{ps:02X}: picker visited {ring!r}, expected {exp_ring!r}"
+                )
+
+            # 15B. A tagged LUT is only APPLIED in its own style: pick "Std Hdr" in Standard, then switch to V-Log
+            g.wmem(0x08CC1864, b"\x00")
+            assert flt_tick(b0=0x00200000) == 1
+            flt_tick(b0=0)
+            assert flt_tick(b1=0x02) == 1  # Plain A -> Std Hdr
+            flt_tick(b0=0)
+            assert flt_tick(b0=0x00000100) == 0
+            flt_tick(b0=0)
+            assert flt_active_title() == "Std Hdr"
+            g.wmem(Y_ADDR, orig_y)
+            g.wmem(C_ADDR, orig_c)
+            std_y, std_c = run_shot(qb, g, h, site=VA_CDU_B)
+            assert (std_y, std_c) != (orig_y, orig_c), "Std Hdr was not applied in Standard"
+            g.wmem(0x08CC1864, b"\x0A")  # camera switched to V-Log
+            assert flt_active_title() == "", "Std Hdr EXIF note must be dropped in V-Log"
+            g.wmem(Y_ADDR, orig_y)
+            g.wmem(C_ADDR, orig_c)
+            vl_y, vl_c = run_shot(qb, g, h, site=VA_CDU_B)
+            assert vl_y == orig_y and vl_c == orig_c, "Standard-tagged LUT must not touch a V-Log shot"
+            seed_bg = canvas.fb.copy()
+            canvas.fb[:, :, :3] = 0.0
+            canvas.fb[:, :, 3] = 1.0
+            vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            canvas.save_png(DEVKIT_ROOT / "out" / "lut17_badge_style_mismatch.png")
+            canvas.fb[:, :, :] = seed_bg
+            g.wmem(0x08CC1864, b"\x00")  # back to Standard: applied again
+            assert flt_active_title() == "Std Hdr"
+            assert flt_tick(b0=0x00200000) == 1
+            flt_tick(b0=0)
+            assert flt_tick(b1=0x01) == 1  # Std Hdr -> Plain A
+            flt_tick(b0=0)
+            assert flt_tick(b0=0x00000100) == 0
+            flt_tick(b0=0)
+            assert flt_active_title() == "Plain A"
+
+            # 15C. 生效格调 -> SET x2 (匹配当前格调 -> 仅V-Log/自定 -> 全部照片格调): full catalog again in V-Log
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            key(b0=0)
+            for _ in range(6):  # panel reopens on row 0 -> row 6 (生效格调)
+                key(b0=K_DOWN)
+            key(b0=K_SET)
+            key(b0=K_SET)
+            assert flt_tick(b0=0x00000100) == 0
+            flt_tick(b0=0)
+            ring_all = picker_ring(0x0A)
+            assert sorted(ring_all + ["Plain A"]) == sorted([""] + all_titles), (
+                f"生效格调=全部照片格调 should list every LUT, got {ring_all!r}"
+            )
+            print("[PASS] QEMU Test 15 (生效格调=匹配当前格调: S5L hdr / .CUB #LUMIXPHOTOSTYLE / title suffix tags, "
+                  "all 16 supported tags, V-Log alias, legacy Cinelike/HLG Photo/unknown fallback, mismatched LUT not applied, "
+                  "全部照片格调 -> full list) -> out/lut17_picker_filter_{std,vlog,nat}.png")
+        finally:
+            qb.__exit__(None, None, None)
+
+        # --- Scenario 16: measured High Resolution JPEG layouts, both image banks ---
+        high_sd = {
+            "A:\\S5_DK.BIN": mod_bin.read_bytes(),
+            "A:\\MODS\\LIST.TXT": b"lut17.s5p\n",
+            "A:\\MODS\\lut17.s5p": lut17_bin.read_bytes(),
+            "A:\\LUT\\001.S5L": s5l33_to,
+        }
+        # Width, full height, pitch, estimate height, captured channel, final size limit.
+        high_layouts = (
+            (12000, 8000, 14592, 2672, 0, 22117376),  # 3:2 XL
+            (10656, 8000, 14592, 2672, 0, 21533184),  # 4:3 XL
+            (12000, 6736, 14592, 2248, 1, 22609920),  # 16:9 XL
+            (8000, 8000, 10496, 2672, 0, 18204160),   # 1:1 XL
+            (7552, 5662, 10496, 1888, 0, 11580416),   # 4:3 LL, observed height
+            (7552, 5664, 10496, 1888, 0, 11580416),   # 4:3 LL, nominal height
+            (8496, 4784, 10496, 1600, 1, 12712960),   # 16:9 LL
+            (5664, 5664, 6400, 1888, 0, 9317888),    # 1:1 LL
+        )
+        guard = b"\xA5" * 128
+        for high_w, high_h, high_pitch, est_h, stock_ch, max_bytes in high_layouts:
+            plane_size = high_h * high_pitch
+            initial_rows = [np.full((2, high_pitch), 0xA5, dtype=np.uint8) for _ in range(2)]
+            x = np.arange(high_w)
+            for parity in (0, 1):
+                initial_rows[0][parity, :high_w] = 24 + ((x + parity * 43) % 192)
+                initial_rows[1][parity, :high_w:2] = 42 + parity * 35
+                initial_rows[1][parity, 1:high_w:2] = 211 - parity * 44
+
+            high_images = []
+            for label, rows in zip(("y", "c"), initial_rows):
+                path = td_path / f"highres_{label}_in.bin"
+                with path.open("wb") as stream:
+                    stream.truncate(plane_size + len(guard))
+                    stream.seek(plane_size)
+                    stream.write(guard)
+                data = np.memmap(path, mode="r+", dtype=np.uint8, shape=(high_h, high_pitch))
+                data[0::2] = rows[0]
+                data[1::2] = rows[1]
+                data.flush()
+                del data
+                high_images.append(path)
+
+            est_last_row = (min(est_h, (high_h + 2) // 3) - 1) * 3
+            last_other_row = high_h - 1
+            if last_other_row % 3 == 0:
+                last_other_row -= 1
+            jobs = [(False, stock_ch, max_bytes), (True, 1 - stock_ch, max_bytes)]
+            if (high_w, high_h) == (12000, 8000):
+                jobs = [(False, 0, max_bytes), (False, 1, 24928256), (True, 0, 21609984)]
+            for bank1, channel, limit in jobs:
+                high_y = 0x40000000 if bank1 else 0x30000000
+                physical = (high_y, high_y + plane_size + len(guard))
+                cpu_vas = tuple(base + 0x80000000 if bank1 else base for base in physical)
+                qb, g, h, _, _, _ = boot_lut17(high_sd, extra_loads=zip(high_images, physical), bank1_alias=bank1)
+                try:
+                    g.wmem(0x08CC1864, b"\x0A")  # V-Log
+                    run_shot(qb, g, h, w=high_w, hgt=est_h, site=VA_CDU_B, ch=channel,
+                             stride=3 * high_pitch, y_addr=physical[0], c_addr=physical[1],
+                             is_est=True, read_back=False)
+                    baked_rows = []
+                    for base, rows in zip(cpu_vas, initial_rows):
+                        baked = [g.rmem(base + index * high_pitch, high_pitch) for index in (0, 3)]
+                        assert all(row[:high_w] != rows[i, :high_w].tobytes() for i, row in enumerate(baked))
+                        assert g.rmem(base + high_pitch, high_pitch) == rows[1].tobytes()
+                        assert g.rmem(base + est_last_row * high_pitch, high_pitch) == baked[est_last_row % 2]
+                        assert g.rmem(base + last_other_row * high_pitch, high_pitch) == rows[last_other_row % 2].tobytes()
+                        assert g.rmem(base + plane_size, len(guard)) == guard
+                        baked_rows.append(baked)
+
+                    final_job = dict(w=high_w, hgt=high_h, site=VA_CDU_B, ch=channel,
+                                     stride=high_pitch, y_addr=physical[0], c_addr=physical[1],
+                                     size_limit_flag=0, max_bytes=limit, read_back=False)
+                    run_shot(qb, g, h, **final_job)
+                    for label, pa, va, baked, original in zip(("y", "c"), physical, cpu_vas, baked_rows, initial_rows):
+                        path = td_path / f"highres-{label}-out.bin"
+                        qb.qmp.cmd("pmemsave", {"val": pa, "size": plane_size, "filename": str(path)})
+                        data = np.memmap(path, mode="r", dtype=np.uint8, shape=(high_h, high_pitch))
+                        for parity, row in enumerate(baked):
+                            assert row[high_w:] == original[parity, high_w:].tobytes()
+                            assert np.all(data[parity::2] == np.frombuffer(row, dtype=np.uint8)), (
+                                f"{high_w}x{high_h} CH{channel} {label} has missing, double-baked, or out-of-width pixels"
+                            )
+                        del data
+                        assert g.rmem(va + plane_size, len(guard)) == guard
+
+                    run_shot(qb, g, h, **final_job)
+                    for base, baked in zip(cpu_vas, baked_rows):
+                        assert g.rmem(base, high_pitch) == baked[0], "High Resolution encoder retry applied LUT again"
+                finally:
+                    qb.__exit__(None, None, None)
+            print(f"[PASS] QEMU 16 High Resolution {high_w}x{high_h}, pitch {high_pitch}, both memory banks")
+        print("[PASS] QEMU Test 16 (High Resolution JPEG: every physical row baked once, padding intact)")
+
         # Save side-by-side comparison PNG (Original | 100% TealOrange 17^3+Bayer | 50% Strength)
         im_orig = nv16_to_pil(orig_y, orig_c, W, H, scale=2)
         im_100  = nv16_to_pil(to100_y, to100_c, W, H, scale=2)
@@ -1825,7 +2113,7 @@ def main() -> None:
         cmp.paste(im_50, (im_orig.width * 2 + 16, 0))
         cmp_path = DEVKIT_ROOT / "out" / "lut17_qemu_compare.png"
         cmp.save(cmp_path)
-        print(f"[DONE] All 14/14 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path}")
+        print(f"[DONE] All 16/16 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path}")
 
 
 if __name__ == "__main__":

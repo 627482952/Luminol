@@ -10,7 +10,7 @@ Built strictly on top of lumix-s5-safe-updater's S5___V29_SAFE_UPDATER.bin:
   - SD Card Deployment:
       A:\\S5_DK.BIN           (Stage-2 Core Runtime: Chained Hook Engine + Explicit LIST.TXT Loader)
       A:\\MODS\\LIST.TXT       (Strict explicit startup & chained hook execution order)
-      A:\\MODS\\*.s5p          (Independent relocatable "S5P1" plugins; unlisted files NEVER load!)
+      A:\\MODS\\*.s5p          (Independent relocatable "S5P3" plugins; unlisted files NEVER load!)
 """
 
 from __future__ import annotations
@@ -102,8 +102,8 @@ MOD_CODE_LIMIT = 0x00040000  # 256 KiB Stage-2 Core budget (0x07100000..0x0713FF
 MOD_CODE_WARN_FREE = 16384
 S5_DK_HDR_MAGIC = 0x4B443553   # "S5DK"
 S5_DK_ABI_MAJOR = 3
-S5_PLG_HDR_MAGIC = 0x31503553  # "S5P1"
-S5_PLG_ABI_MAJOR = 2
+S5_PLG_HDR_MAGIC = 0x33503553  # "S5P3"
+S5_PLG_ABI_MAJOR = 3
 MAX_FUNC_STACK = 1024
 
 # ARM ELF relocation types safe to ignore (PC-relative / no-op) vs runtime-patchable (ABS32)
@@ -124,9 +124,15 @@ ARM_RELOC_ABS32_PATCH = {
 }
 
 
+def _require(cond: bool, msg: str) -> None:
+    """Safety gate that CANNOT be stripped by `python3 -O` / `PYTHONOPTIMIZE=1`."""
+    if not cond:
+        raise RuntimeError(msg)
+
+
 def make_bl(pc: int, target: int) -> bytes:
     diff = (target & ~1) - (pc + 4)
-    assert -16777216 <= diff <= 16777214 and (diff & 1) == 0
+    _require(-16777216 <= diff <= 16777214 and (diff & 1) == 0, f"Thumb-2 BL out of range: 0x{pc:08X} -> 0x{target:08X}")
     S = (diff >> 24) & 1
     I1 = (diff >> 23) & 1
     I2 = (diff >> 22) & 1
@@ -243,6 +249,7 @@ def compile_and_link(arm_bin: Path | None, srcs: list[Path], syms_obj: Path | No
         *cpu_flags, "-mthumb", "-mno-unaligned-access",
         "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
         "-ffunction-sections", "-fdata-sections", "-fstack-usage",
+        "-fno-optimize-sibling-calls",
         "-Wall", "-Wextra", "-Werror", "-Os",
         "-I", str(DEVKIT_ROOT / "loader"),
         "-I", str(DEVKIT_ROOT / "sdk" / "include"),
@@ -290,14 +297,14 @@ def build_s5p_plugin(arm_bin: Path | None, src: Path, plugin_ld: Path, build_dir
         allow_neon=allow_neon,
     )
     bss_off = syms["__s5_bss_start"]
-    assert len(payload) <= bss_off
+    _require(len(payload) <= bss_off, f"[plugin:{name}] payload ({len(payload)} B) exceeds __s5_bss_start ({bss_off} B)")
     if len(payload) < bss_off:
         payload = payload + b"\x00" * (bss_off - len(payload))
-    assert len(payload) == bss_off and (len(payload) & 3) == 0
+    _require(len(payload) == bss_off and (len(payload) & 3) == 0, f"[plugin:{name}] misaligned payload size {len(payload)}")
 
     relocs = extract_plugin_relocs(elf_path, len(payload), f"plg_{name}")
     reloc_bytes = struct.pack(f"<{len(relocs)}I", *relocs) if relocs else b""
-    entry_off = syms["s5_plugin_init"] | 1
+    entry_off = syms["s5_plugin_entry"] | 1
     crc = zlib.crc32(payload + reloc_bytes) & 0xFFFFFFFF
     hdr = struct.pack(
         "<8I",
@@ -351,10 +358,14 @@ def main() -> None:
         action="store_true",
         help="Also compile and run Gate 2 host unit tests with ASan + UBSan",
     )
+    plugin_test_suites = [
+        "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff",
+        "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
+    ]
     ap.add_argument(
         "--with-plugin-tests",
         action="store_true",
-        help="Also run standalone L2 plugin QEMU E2E suites (fdl_cjk, neon, vpatch, lut17, sfx, wfm, custom) via run_qemu_suite.py",
+        help=f"Also run standalone L2 plugin QEMU E2E suites ({', '.join(plugin_test_suites)}) via run_qemu_suite.py",
     )
     ap.add_argument(
         "--with-pvc03v",
@@ -437,6 +448,9 @@ def main() -> None:
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_heap.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_photo.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_key.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_net.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_sched.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_service.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c"),
         str(DEVKIT_ROOT / "tests" / "host_mock_test.c"),
@@ -485,6 +499,9 @@ def main() -> None:
                 DEVKIT_ROOT / "sdk" / "src" / "s5_heap.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_photo.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_key.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_net.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_sched.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_service.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_render.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_plugin_mgr.c",
@@ -500,10 +517,10 @@ def main() -> None:
             ],
         )
         bss_off = mod_syms["__s5_bss_start"] - MOD_LOAD_VA
-        assert len(mod_payload) <= bss_off
+        _require(len(mod_payload) <= bss_off, f"Core payload ({len(mod_payload)} B) exceeds __s5_bss_start ({bss_off} B)")
         if len(mod_payload) < bss_off:
             mod_payload = mod_payload + b"\x00" * (bss_off - len(mod_payload))
-        assert len(mod_payload) == bss_off
+        _require(len(mod_payload) == bss_off, f"Core payload length mismatch ({len(mod_payload)} != {bss_off})")
         mod_used = len(mod_payload) + mod_bss
         mod_free = MOD_CODE_LIMIT - mod_used
         print(
@@ -524,7 +541,7 @@ def main() -> None:
 
         # 3B: Build Independent Relocatable .S5P Plugins (zero external symbols, R_ARM_ABS32 audited)
         plugin_srcs = sorted((DEVKIT_ROOT / "plugins").glob("*.c"))
-        assert plugin_srcs, "No plugin sources found in plugins/"
+        _require(bool(plugin_srcs), "No plugin sources found in plugins/")
         expected_s5p = {f"{p.stem}.s5p" for p in plugin_srcs}
         for stale in mods_out_dir.glob("*.s5p"):
             if stale.name not in expected_s5p:
@@ -548,6 +565,11 @@ def main() -> None:
             "# sfx.s5p\n"
             "# menu_bg.s5p\n"
             "# flash.s5p\n"
+            "# shutoff.s5p\n"
+            "# netssh.s5p  # Wi-Fi Wire v2.0 remote debug (cleartext AP/LAN; requires S5___V29_DEVKIT_NET.bin)\n"
+            "# lumixlab.s5p  # Official LUMIX Lab v3.1.0 USB-C & Wireless Wi-Fi AP compat (requires S5___V29_DEVKIT_NET.bin)\n"
+            "# Beta plugins (opt-in; spktr.s5p is mutually exclusive with lut17.s5p and needs A:\\SPK\\):\n"
+            "# spktr.s5p\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
             "# lidareye.s5p\n"
             "# neontst.s5p\n"
@@ -573,6 +595,7 @@ def main() -> None:
                     "s5_ui_drain_injected_key", "s5_devlink_poll_heal", "s5_devlink_set_transport",
                     "s5_devlink_handle_msg", "s5_plugin_hot_load", "s5_plugin_unload",
                     "s5_heap_init", "s5_heap_alloc", "s5_heap_free", "s5_heap_get_stats", "s5_heap_shutdown",
+                    "s5_net_set_enabled", "s5_net_poll",
                 )
                 if k in mod_syms
             },
@@ -588,7 +611,7 @@ def main() -> None:
                 extra_ld=["-Wl,-u,ldr_phys_key_boot"],
             )
             print(f"[PASS] Gate 3 [s5_devkit_loader]: payload={len(ldr_payload)} B, bss={ldr_bss} B, Zero-FPU=OK, Zero-ARM-BLX=OK, max_stack={ldr_stk} B")
-            assert len(ldr_payload) + ldr_bss <= 0x2000
+            _require(len(ldr_payload) + ldr_bss <= 0x2000, f"Stage-1 loader exceeds 8 KiB cave: {len(ldr_payload) + ldr_bss} B")
 
             if not args.no_firmware:
                 # Patch ONLY [3]program (47/48 partitions 0-byte diff from official V2.9! 07_postboot3 UNTOUCHED!)
@@ -598,15 +621,15 @@ def main() -> None:
                     (0x06642F5C, make_bl(0x06642F5C, 0x066BFD22), make_bl(0x06642F5C, ldr_syms["ldr_phys_key_boot"])),
                 ]:
                     off = va - PROG_BASE_LOW
-                    assert bytes(prog[off:off + 4]) == exp, f"Unexpected instruction @ 0x{va:08X}"
+                    _require(bytes(prog[off:off + 4]) == exp, f"Unexpected instruction @ 0x{va:08X}")
                     prog[off:off + 4] = repl
 
                 ldr_off = LOADER_VA - PROG_BASE_LOW
                 env_off = BOOT_ENV_VA - PROG_BASE_LOW
                 st_off  = APP_STATE_VA - PROG_BASE_LOW
-                assert prog[ldr_off:ldr_off + len(ldr_payload)] == b"\xff" * len(ldr_payload)
-                assert prog[env_off:env_off + BOOT_ENV_CLEAR_SIZE] == b"\xff" * BOOT_ENV_CLEAR_SIZE
-                assert prog[st_off:st_off + APP_STATE_CLEAR_SIZE] == b"\xff" * APP_STATE_CLEAR_SIZE
+                _require(prog[ldr_off:ldr_off + len(ldr_payload)] == b"\xff" * len(ldr_payload), f"Loader cave @ 0x{LOADER_VA:08X} is not erased 0xFF")
+                _require(prog[env_off:env_off + BOOT_ENV_CLEAR_SIZE] == b"\xff" * BOOT_ENV_CLEAR_SIZE, f"Boot-env cave @ 0x{BOOT_ENV_VA:08X} is not erased 0xFF")
+                _require(prog[st_off:st_off + APP_STATE_CLEAR_SIZE] == b"\xff" * APP_STATE_CLEAR_SIZE, f"App-state cave @ 0x{APP_STATE_VA:08X} is not erased 0xFF")
                 prog[ldr_off:ldr_off + len(ldr_payload)] = ldr_payload
                 prog[env_off:env_off + BOOT_ENV_CLEAR_SIZE] = b"\x00" * BOOT_ENV_CLEAR_SIZE
                 prog[st_off:st_off + APP_STATE_CLEAR_SIZE] = b"\x00" * APP_STATE_CLEAR_SIZE
@@ -616,8 +639,9 @@ def main() -> None:
                     raise SystemExit(f"Invalid --body-ver-bcd '{args.body_ver_bcd}': must be non-zero legal BCD <= 0x0290")
                 body_ver_off = 0x063B0000 - PROG_BASE_LOW
                 cur_v0, cur_v1 = struct.unpack_from("<HH", prog, body_ver_off)
-                assert cur_v0 == 0x0290 and cur_v1 == 0x0290, (
-                    f"Unexpected stock body version @ 0x063B0000: 0x{cur_v0:04X}/0x{cur_v1:04X}"
+                _require(
+                    cur_v0 == 0x0290 and cur_v1 == 0x0290,
+                    f"Unexpected stock body version @ 0x063B0000: 0x{cur_v0:04X}/0x{cur_v1:04X}",
                 )
                 struct.pack_into("<HH", prog, body_ver_off, body_ver, body_ver)
                 print(f"[PASS] Patched 03_program.bin body display version @ 0x063B0000/02: 0x0290 -> 0x{body_ver:04X} (shell={args.version_bcd})")
@@ -671,12 +695,12 @@ def main() -> None:
     extra_suites: list[str] = []
     if args.all_tests:
         extra_suites.extend([
-            "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash",
-            "menubg", "wfm", "custom", "lidareye", "devlink", "pvc03v", "deploy",
+            "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff",
+            "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])
     else:
         if args.with_plugin_tests:
-            extra_suites.extend(["fdl_cjk", "neon", "vpatch", "lut17", "sfx", "wfm", "custom"])
+            extra_suites.extend(plugin_test_suites)
         if args.with_pvc03v:
             extra_suites.extend(["pvc03v", "deploy"])
     if extra_suites:

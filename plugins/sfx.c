@@ -98,6 +98,40 @@ static int32_t          s_mute_focus = 0;
 static int32_t          s_auto_load  = 0;
 static int32_t          s_sel_order  = 0;
 static uint32_t         s_slot_mask  = 0u; /* Bitmask of custom-enabled slots (0..27) persisted in KV */
+static uint32_t         s_dma_busy_until_ms = 0u;
+static uint8_t          s_dma_active        = 0u;
+
+static uint32_t sfx_now_ms(void) {
+    return *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+}
+
+static void sfx_note_dma_play(uint32_t byte_len) {
+    /* 48 kHz * 16-bit mono = 96 bytes/ms; add 120 ms hardware DMA & timer margin */
+    uint32_t dur_ms = (byte_len / 96u) + 120u;
+    if (dur_ms > 3200u) dur_ms = 3200u;
+    s_dma_busy_until_ms = sfx_now_ms() + dur_ms;
+    s_dma_active = 1u;
+}
+
+/* Wait for any active audio DMA playback to finish before freeing PCM buffers.
+ * Bounded iteration count guarantees we never spin forever if SYSTIM is frozen (e.g. QEMU). */
+static void sfx_wait_dma_idle(uint32_t min_settle_ms) {
+    if (!s_api || !s_api->yield_ms) return;
+    uint32_t wait_ms = min_settle_ms;
+    if (s_dma_active) {
+        int32_t rem = (int32_t)(s_dma_busy_until_ms - sfx_now_ms());
+        if (rem > 0) {
+            uint32_t urem = (uint32_t)rem;
+            if (urem > 3200u) urem = 3200u;
+            if (urem > wait_ms) wait_ms = urem;
+        }
+    }
+    uint32_t steps = (wait_ms + 9u) / 10u;
+    if (steps > 320u) steps = 320u;
+    for (uint32_t i = 0u; i < steps; ++i)
+        s_api->yield_ms(10u);
+    s_dma_active = 0u;
+}
 
 static const uint8_t SLOT_ORDER[SFX_SLOT_COUNT] = {
     1u, 2u, 3u, 20u, 21u, 22u, 11u, 12u, 13u, 0u,
@@ -290,6 +324,12 @@ static void sfx_sync_slot_hw(uint32_t slot) {
     sfx_clean_entry(slot);
 }
 
+static int sfx_has_core_fs(void) {
+    return (s_api &&
+            s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, file_close) + sizeof(s_api->file_close)) &&
+            s_api->file_open && s_api->file_read && s_api->file_close) ? 1 : 0;
+}
+
 static void sfx_restore_all_stock_ram(int free_heap) {
     if (!s_stock_saved) return;
     volatile S5SoundEntry *tbl = (volatile S5SoundEntry *)(uintptr_t)VA_SOUND_TABLE;
@@ -304,6 +344,12 @@ static void sfx_restore_all_stock_ram(int free_heap) {
     }
     /* 2. Optionally return custom PCM + silence buffers to Core's managed DRAM heap */
     if (free_heap) {
+        int any_alloc = (s_silence_buf != 0);
+        for (uint32_t i = 0u; i < SFX_SLOT_COUNT && !any_alloc; ++i) {
+            if (s_slot_pcm_ptr[i]) any_alloc = 1;
+        }
+        if (any_alloc)
+            sfx_wait_dma_idle(120u);
         for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i)
             sfx_pool_free_slot(i);
         if (s_silence_buf && sfx_has_heap()) {
@@ -319,6 +365,18 @@ static void sfx_restore_all_stock_ram(int free_heap) {
 
 static int wr_refill(WavReader *r) {
     if (r->eof) return 0;
+    if (sfx_has_core_fs()) {
+        uint32_t got = s_api->file_read(r->fd, s_io_chunk, SFX_IO_CHUNK_BYTES);
+        if (got == 0u) {
+            r->pos = 0u;
+            r->len = 0u;
+            r->eof = 1u;
+            return 0;
+        }
+        r->pos = 0u;
+        r->len = got;
+        return 1;
+    }
     fs_read_fn f_read = (fs_read_fn)(uintptr_t)(VA_FS_READ | 1u);
     if (s_api) s_api->dcache_clean_inv((uint32_t)(uintptr_t)s_io_chunk, SFX_IO_CHUNK_BYTES);
     uint32_t stat[2] = { 0u, 0u };
@@ -377,20 +435,33 @@ static int wr_read_mono_frame(WavReader *r, uint16_t ch, int16_t *out_sample) {
     return 1;
 }
 
+static void sfx_close_fd(uint32_t fd) {
+    if (sfx_has_core_fs()) {
+        s_api->file_close(fd);
+    } else {
+        fs_close_fn f_close = (fs_close_fn)(uintptr_t)(VA_FS_CLOSE | 1u);
+        (void)f_close(fd, 0u);
+    }
+}
+
 static int sfx_stream_wav_path(uint32_t slot, const char *path) {
     sfx_snapshot_stock();
     if (slot >= SFX_SLOT_COUNT || !path) return -1;
 
-    fs_parse_fn f_parse = (fs_parse_fn)(uintptr_t)(VA_FS_PARSE_PATH | 1u);
-    fs_open_fn  f_open  = (fs_open_fn)(uintptr_t)(VA_FS_OPEN | 1u);
-    fs_close_fn f_close = (fs_close_fn)(uintptr_t)(VA_FS_CLOSE | 1u);
-
-    uint32_t drv = 0u, fd = 0u;
-    const char *rel = 0;
-    uint16_t flag = 0u;
-    if (f_parse(path, &drv, &rel, &flag) != 0u ||
-        f_open(drv, &fd, rel, FS_MODE_READ) != 0u) {
-        return -10; /* File not found */
+    uint32_t fd = 0u;
+    if (sfx_has_core_fs()) {
+        if (s_api->file_open(path, S5_FOPEN_READ, &fd) != 0)
+            return -10; /* File not found */
+    } else {
+        fs_parse_fn f_parse = (fs_parse_fn)(uintptr_t)(VA_FS_PARSE_PATH | 1u);
+        fs_open_fn  f_open  = (fs_open_fn)(uintptr_t)(VA_FS_OPEN | 1u);
+        uint32_t drv = 0u;
+        const char *rel = 0;
+        uint16_t flag = 0u;
+        if (f_parse(path, &drv, &rel, &flag) != 0u ||
+            f_open(drv, &fd, rel, FS_MODE_READ) != 0u) {
+            return -10; /* File not found */
+        }
     }
 
     WavReader wr;
@@ -403,7 +474,7 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
     if (!wr_read_exact(&wr, hdr12, 12u) ||
         rd_u32le(hdr12 + 0u) != 0x46464952u || /* "RIFF" */
         rd_u32le(hdr12 + 8u) != 0x45564157u) { /* "WAVE" */
-        f_close(fd, 0u);
+        sfx_close_fd(fd);
         return -2;
     }
 
@@ -417,9 +488,9 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
         uint32_t cid = rd_u32le(chdr + 0u);
         uint32_t csz = rd_u32le(chdr + 4u);
         if (cid == 0x20746D66u) { /* "fmt " */
-            if (csz < 16u) { f_close(fd, 0u); return -3; }
+            if (csz < 16u || csz > 0x7FFFFFFEu) { sfx_close_fd(fd); return -3; }
             uint8_t fmt16[16];
-            if (!wr_read_exact(&wr, fmt16, 16u)) { f_close(fd, 0u); return -3; }
+            if (!wr_read_exact(&wr, fmt16, 16u)) { sfx_close_fd(fd); return -3; }
             uint16_t afmt   = rd_u16le(fmt16 + 0u);
             wi.channels     = rd_u16le(fmt16 + 2u);
             wi.sample_rate  = rd_u32le(fmt16 + 4u);
@@ -427,43 +498,44 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
             if (afmt != 1u || wi.bits != 16u ||
                 (wi.channels != 1u && wi.channels != 2u) ||
                 wi.sample_rate < 8000u || wi.sample_rate > 96000u) {
-                f_close(fd, 0u);
+                sfx_close_fd(fd);
                 return -3;
             }
             got_fmt = 1;
             uint32_t rem = ((csz + 1u) & ~1u) - 16u;
-            if (rem > 0u && !wr_skip(&wr, rem)) { f_close(fd, 0u); return -3; }
+            if (rem > 0u && !wr_skip(&wr, rem)) { sfx_close_fd(fd); return -3; }
         } else if (cid == 0x61746164u) { /* "data" */
             wi.data_bytes = csz;
             got_data = 1;
             break;
         } else {
+            if (csz > 0x7FFFFFFEu) break;
             uint32_t skip = (csz + 1u) & ~1u;
             if (skip > 0u && !wr_skip(&wr, skip)) break;
         }
     }
 
     if (!got_fmt || !got_data || wi.data_bytes < 2u) {
-        f_close(fd, 0u);
+        sfx_close_fd(fd);
         return -2;
     }
 
     uint32_t frame_bytes = (uint32_t)wi.channels * 2u;
     uint32_t in_frames   = wi.data_bytes / frame_bytes;
     if (in_frames == 0u) {
-        f_close(fd, 0u);
+        sfx_close_fd(fd);
         return -4;
     }
 
     uint32_t out_samples = mul_div_u32(in_frames, SFX_TARGET_RATE, wi.sample_rate);
     if (out_samples == 0u) out_samples = 1u;
     if (out_samples > SFX_MAX_SLOT_SAMPLES) {
-        f_close(fd, 0u);
+        sfx_close_fd(fd);
         return -6; /* Exceeds 3.0s per-slot limit */
     }
 
     if (!sfx_has_heap()) {
-        f_close(fd, 0u);
+        sfx_close_fd(fd);
         return -5;
     }
 
@@ -473,22 +545,25 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
     uint8_t *old_ptr     = s_slot_pcm_ptr[slot];
 
     /* Allocate new buffer BEFORE freeing old_ptr so hardware DMA table never dangles.
-     * If tight on space and this slot already holds a buffer, restore stock first and retry. */
+     * If tight on space and this slot already holds a buffer, restore stock, drain DMA, and retry. */
     uint8_t *dst_raw = (uint8_t *)s_api->heap_alloc(alloc_bytes, SFX_DMA_ALIGN);
     if (!dst_raw && old_ptr) {
         s_slot_has_custom[slot] = 0u;
+        s_slot_mask &= ~(1u << slot);
         sfx_sync_slot_hw(slot);
+        sfx_wait_dma_idle(120u);
         sfx_pool_free_slot(slot);
         old_ptr = 0;
         dst_raw = (uint8_t *)s_api->heap_alloc(alloc_bytes, SFX_DMA_ALIGN);
     }
     if (!dst_raw) {
-        f_close(fd, 0u);
+        sfx_close_fd(fd);
         return -5; /* Insufficient managed DRAM heap */
     }
 
     int16_t *dst = (int16_t *)(void *)dst_raw;
     uint32_t actual_out = 0u;
+    uint32_t read_frames = 0u;
 
     if (wi.sample_rate == SFX_TARGET_RATE) {
         for (uint32_t i = 0u; i < out_samples; ++i) {
@@ -496,12 +571,12 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
             if (!wr_read_mono_frame(&wr, wi.channels, &smp)) break;
             dst[actual_out++] = smp;
         }
+        read_frames = actual_out;
     } else {
         uint32_t step_fp = mul_div_u32(wi.sample_rate, 65536u, SFX_TARGET_RATE);
-        uint32_t pos_fp  = 0u;
+        uint64_t pos_fp  = 0u; /* A valid clip can exceed 65,535 input frames. */
         int16_t s0 = 0, s1 = 0;
         uint32_t cur_idx = 0u;
-        uint32_t read_frames = 0u;
 
         if (wr_read_mono_frame(&wr, wi.channels, &s0)) {
             read_frames = 1u;
@@ -510,9 +585,9 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
             } else {
                 s1 = s0;
             }
-            for (uint32_t i = 0u; i < out_samples; ++i) {
-                uint32_t f0   = pos_fp >> 16;
-                uint32_t frac = pos_fp & 0xFFFFu;
+            for (uint32_t i = 0u; i < out_samples && !wr.eof; ++i) {
+                uint32_t f0   = (uint32_t)(pos_fp >> 16);
+                uint32_t frac = (uint32_t)pos_fp & 0xFFFFu;
                 while (cur_idx < f0) {
                     s0 = s1;
                     cur_idx++;
@@ -522,14 +597,18 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
                         s1 = s0;
                     }
                 }
-                dst[actual_out++] = (int16_t)(s0 + (((int32_t)(s1 - s0) * (int32_t)frac) >> 16));
+                int32_t interp = (int32_t)(((int64_t)(s1 - s0) * frac) >> 16);
+                dst[actual_out++] = (int16_t)(s0 + interp);
                 pos_fp += step_fp;
             }
         }
     }
-    f_close(fd, 0u);
+    /* Downsampling can leave trailing input frames unread. Verify the rest of the data chunk. */
+    int data_complete = actual_out == out_samples && !wr.eof &&
+                        wr_skip(&wr, wi.data_bytes - read_frames * frame_bytes);
+    sfx_close_fd(fd);
 
-    if (actual_out == 0u) {
+    if (!data_complete) {
         s_api->heap_free(dst_raw);
         return -4;
     }
@@ -541,14 +620,16 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
     if (clean_span > alloc_bytes) clean_span = alloc_bytes;
     s_api->dcache_clean((uint32_t)(uintptr_t)dst_raw, clean_span);
 
-    /* Atomically swap hardware table to new buffer, THEN free the previous buffer */
+    /* Atomically swap hardware table to new buffer, wait for DMA settle, THEN free previous buffer */
     s_slot_pcm_ptr[slot]    = dst_raw;
     s_slot_pcm_size[slot]   = final_pcm_bytes;
     s_slot_pcm_alloc[slot]  = alloc_bytes;
     s_slot_has_custom[slot] = 1u;
     sfx_sync_slot_hw(slot);
-    if (old_ptr)
+    if (old_ptr) {
+        sfx_wait_dma_idle(120u);
         s_api->heap_free(old_ptr);
+    }
     return 0;
 }
 
@@ -587,10 +668,15 @@ static int sfx_load_slot_sd(uint32_t slot, int allow_def_fallback) {
     return last_err;
 }
 
-static uint32_t sfx_load_all_sd(uint32_t *out_too_large) {
+static uint32_t sfx_load_all_sd_ex(uint32_t *out_too_large, int skip_loaded) {
     uint32_t loaded = 0u;
     uint32_t too_large = 0u;
     for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i) {
+        if (skip_loaded && s_slot_has_custom[i]) {
+            s_slot_mask |= (1u << i);
+            loaded++;
+            continue;
+        }
         int rc = sfx_load_slot_sd(i, 0);
         if (rc == 0) {
             s_slot_mask |= (1u << i);
@@ -601,6 +687,10 @@ static uint32_t sfx_load_all_sd(uint32_t *out_too_large) {
     }
     if (out_too_large) *out_too_large = too_large;
     return loaded;
+}
+
+static uint32_t sfx_load_all_sd(uint32_t *out_too_large) {
+    return sfx_load_all_sd_ex(out_too_large, 0);
 }
 
 static void sfx_persist_now(int flush_if_open) {
@@ -620,10 +710,6 @@ static void sfx_persist_now(int flush_if_open) {
  * Lifecycle Hooks (Warm-Reboot dram_sleep + DevLink Hot-Unload deinit)
  * ============================================================================ */
 
-static void sfx_on_deinit(void) {
-    sfx_restore_all_stock_ram(1);
-}
-
 static void hook_sfx_power_off(void) {
     sfx_restore_all_stock_ram(0);
     if (s_next_power_off)
@@ -639,10 +725,24 @@ static int32_t sfx_get_i32(void *ctx) {
 }
 
 static void sfx_set_mute_focus(void *ctx, int32_t v) {
-    *(int32_t *)ctx = v ? 1 : 0;
+    int32_t nv = v ? 1 : 0;
+    if (nv == *(int32_t *)ctx && (!nv || s_silence_buf != 0) &&
+        s_api && s_api->ui_is_open && !s_api->ui_is_open()) {
+        return;
+    }
+    if (nv && !sfx_ensure_silence_buf()) {
+        *(int32_t *)ctx = 0;
+        if (s_api) {
+            s_api->ui_invalidate();
+            s_api->ui_toast("静音缓冲分配失败(内存不足)", 1800u);
+        }
+        return;
+    }
+    *(int32_t *)ctx = nv;
     for (uint32_t id = 1u; id <= 3u; ++id)
         sfx_sync_slot_hw(id);
     if (!s_mute_focus && s_silence_buf && sfx_has_heap()) {
+        sfx_wait_dma_idle(120u);
         s_api->heap_free(s_silence_buf);
         s_silence_buf = 0;
     }
@@ -654,10 +754,26 @@ static void sfx_set_auto_load(void *ctx, int32_t v) {
     int32_t nv = v ? 1 : 0;
     int32_t prev = *(int32_t *)ctx;
     *(int32_t *)ctx = nv;
+    uint32_t loaded = 0u, too_large = 0u;
     if (nv && !prev)
-        (void)sfx_load_all_sd(0);
+        loaded = sfx_load_all_sd(&too_large);
     sfx_persist_now(1);
-    if (s_api) s_api->ui_invalidate();
+    if (s_api) {
+        s_api->ui_invalidate();
+        if (nv && !prev) {
+            if (loaded > 0u) {
+                char msg[40]; uint32_t p = 0u; msg[0] = '\0';
+                str_append(msg, &p, sizeof(msg), "已加载 ");
+                str_append_u32(msg, &p, sizeof(msg), loaded);
+                str_append(msg, &p, sizeof(msg), too_large ? " 槽(有超3s)" : " 个提示音");
+                s_api->ui_toast(msg, 1600u);
+            } else if (too_large > 0u) {
+                s_api->ui_toast("WAV超时(单槽最长3.0s)", 1800u);
+            } else {
+                s_api->ui_toast("已开启(卡内未找到WAV)", 1600u);
+            }
+        }
+    }
 }
 
 static void sfx_set_sel_slot(void *ctx, int32_t v) {
@@ -762,6 +878,9 @@ static void sfx_act_load_cur(void *ctx) {
 static void sfx_act_preview_cur(void *ctx) {
     (void)ctx;
     uint32_t slot = selected_slot_id();
+    const volatile S5SoundEntry *tbl = (const volatile S5SoundEntry *)(uintptr_t)VA_SOUND_TABLE;
+    uint32_t sz = (slot < SFX_SLOT_COUNT) ? tbl[slot].size : 0u;
+    sfx_note_dma_play(sz);
     audio_play_fn play = (audio_play_fn)(uintptr_t)(VA_AUDIO_PLAY | 1u);
     play(slot, SFX_PREVIEW_VOL_HIGH);
     if (s_api)
@@ -771,9 +890,12 @@ static void sfx_act_preview_cur(void *ctx) {
 static void sfx_act_restore_cur(void *ctx) {
     (void)ctx;
     uint32_t slot = selected_slot_id();
+    int had_buf = (s_slot_pcm_ptr[slot] != 0);
     s_slot_mask &= ~(1u << slot);
     s_slot_has_custom[slot] = 0u;
     sfx_sync_slot_hw(slot);
+    if (had_buf)
+        sfx_wait_dma_idle(120u);
     sfx_pool_free_slot(slot);
     sfx_persist_now(1);
     if (s_api) {
@@ -786,18 +908,60 @@ static void sfx_act_restore_cur(void *ctx) {
  * Plugin Entry Point
  * ============================================================================ */
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
+static S5CoreApi s_api_store;
+static uint8_t   s_unloading = 0u;
+static uint8_t   s_boot_hydrate_pending = 0u;
+
+static void sfx_boot_hydrate_cb(void *ctx) {
+    (void)ctx;
+    s_boot_hydrate_pending = 0u;
+    if (s_unloading || !s_api) return;
+    uint32_t loaded = 0u;
+    uint32_t mask = s_slot_mask;
+    for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i) {
+        if (s_unloading) return;
+        if (mask & (1u << i)) {
+            if (sfx_load_slot_sd(i, 1) == 0)
+                loaded++;
+            else
+                s_slot_mask &= ~(1u << i);
+        }
+    }
+    if (!s_unloading && s_auto_load) {
+        if (sfx_load_all_sd_ex(0, 1) > 0)
+            loaded++;
+    }
+    if (loaded > 0u && s_api && s_api->ui_is_open && s_api->ui_is_open())
+        s_api->ui_invalidate();
+}
+
+static void sfx_on_config_ready(const S5PluginCtx *ctx) {
+    (void)ctx;
+    if (s_unloading || !s_api) return;
+    if ((s_slot_mask != 0u || s_auto_load) && !s_boot_hydrate_pending) {
+        if (s_api->sched_post_deferred &&
+            s_api->sched_post_deferred(0u, S5_SCHED_PRIO_LOW, sfx_boot_hydrate_cb, 0) == 0) {
+            s_boot_hydrate_pending = 1u;
+        } else {
+            sfx_boot_hydrate_cb(0);
+        }
+    }
+}
+
+static int sfx_on_register(const S5PluginCtx *ctx) {
+    if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
         return -1;
+    const S5CoreApi *api = &s_api_store;
     s_api = api;
     s_kv  = api->kv_open_self();
+    s_unloading = 0u;
+    s_boot_hydrate_pending = 0u;
 
     /* 1. Snapshot stock 28-slot sound table (silence & PCM allocated lazily via Core DRAM heap) */
     sfx_snapshot_stock();
 
-    /* 1B. Restore persisted settings & per-slot custom WAVs from unified A/B KV
-     *     (works identically on cold boot, warm reboot, AND DevLink hot-reload!) */
+    /* 1B. Restore pure-RAM persisted flags from unified A/B KV (0 SD I/O on boot critical path!
+     *     Persisted custom WAVs & auto-load scan are hydrated off-path via s5_sched in on_config_ready.) */
     if (s_kv != S5_KV_INVALID_HANDLE) {
         int32_t v = 0;
         if (api->kv_get_i32(s_kv, "_ui.1", &v) == S5_KV_OK)
@@ -805,30 +969,15 @@ int s5_plugin_init(const S5CoreApi *api) {
         if (api->kv_get_i32(s_kv, "_ui.2", &v) == S5_KV_OK)
             s_auto_load = v ? 1 : 0;
         uint32_t saved_mask = 0u;
-        if (api->kv_get_u32(s_kv, "slots", &saved_mask) == S5_KV_OK) {
+        if (api->kv_get_u32(s_kv, "slots", &saved_mask) == S5_KV_OK)
             s_slot_mask = saved_mask & ((1u << SFX_SLOT_COUNT) - 1u);
-            for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i) {
-                if (s_slot_mask & (1u << i)) {
-                    if (sfx_load_slot_sd(i, 1) != 0)
-                        s_slot_mask &= ~(1u << i);
-                }
-            }
-        }
-        if (s_auto_load)
-            (void)sfx_load_all_sd(0);
         if (s_mute_focus) {
             for (uint32_t id = 1u; id <= 3u; ++id)
                 sfx_sync_slot_hw(id);
         }
     }
 
-    /* 2. Register DevLink hot-unload cleanup callback if supported by Core */
-    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
-        api->register_deinit) {
-        (void)api->register_deinit(sfx_on_deinit);
-    }
-
-    /* 3. Hook 0x0644F9BE (dram_sleep) ahead of Core teardown to guarantee stock restore */
+    /* 2. Hook 0x0644F9BE (dram_sleep) ahead of Core teardown to guarantee stock restore */
     if (s_api->hook_inline(VA_POWER_OFF_DRAM_SLEEP, (void *)hook_sfx_power_off,
                            &s_hk_power_off, (void **)&s_next_power_off) != S5_HOOK_OK) {
         s_api->log_str("[sfx] WARN: power_off hook failed\n");
@@ -918,4 +1067,26 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_api->trace_push('S');
     s_api->log_str("[sfx] 28-slot 48kHz streaming SFX ready (Core managed DRAM heap)\n");
     return 0;
+}
+
+static void sfx_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx;
+    s_unloading = 1u;
+    s_boot_hydrate_pending = 0u;
+    sfx_restore_all_stock_ram(reason == S5_DEINIT_UNLOAD ? 1 : 0);
+}
+
+static const S5PluginDesc g_sfx_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "sfx",
+    .flags           = S5_PLG_FLAG_NONE,
+    .on_register     = sfx_on_register,
+    .on_config_ready = sfx_on_config_ready,
+    .on_deinit       = sfx_deinit_v3,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_sfx_desc;
 }

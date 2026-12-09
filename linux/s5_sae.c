@@ -1,0 +1,1511 @@
+/*
+ * s5_sae.c - Pure Camera-Side Software WPA3-SAE + 802.11w MFP Companion LKM
+ *            for Panasonic LUMIX DC-S5 (MT6630 wlan_gen3.ko, Linux 3.18.18 ARMv7)
+ *
+ * Architecture (Hybrid device_ap_sme + Userspace SAE):
+ *   Stock wlan_gen3.ko exposes WIPHY_FLAG_HAVE_AP_SME (0x220000) and already
+ *   passes raw 802.11 Authentication frames to CPU3 Linux (authCheckRxAuthFrameTransSeq),
+ *   supports cfg80211_rx_mgmt (kalP2PIndicateRxMgmtFrame), supports NL80211_CMD_FRAME
+ *   TX (mtk_p2p_cfg80211_mgmt_tx -> p2pFuncTxMgmtFrame), and lists AES-CMAC/BIP
+ *   (0x000FAC06) in wiphy->cipher_suites[4].
+ *
+ *   This module atomically patches 11 verified sites + 3 IE-table slots +
+ *   6 cfg80211 ops in wlan_gen3.ko (plus /proc/s5_dma cached DRAM read) and
+ *   restores them on rmmod so mainline hostapd-2.11 can run full WPA3-SAE
+ *   (both H2E and H&P, AKM 00-0F-AC-08) + 802.11w MFP (BIP + SA Query) +
+ *   5 GHz VHT80 on DC-S5's ap0 SoftAP with ZERO kernel (zimage.bin) modification:
+ *
+ *   1. p2pFuncParseBeaconContent+0x2ac : load RSN AKM from parsed rRsnInfo[0]
+ *      instead of hardcoding 0x02ac0f00 (WPA2-PSK).
+ *   2. wiphy->mgmt_stypes[AP/P2P_GO].rx: 0x2010 -> 0x2810 (enable AUTH 0x00B0).
+ *   3. mtk_p2p_ops.{add_key, del_key, set_default_mgmt_key, start_ap,
+ *      change_beacon, stop_ap}: protect CCMP GTK from IGTK WTBL clobber,
+ *      capture hostapd's verbatim RSN IE (0x30) + RSNXE (0xF4, SAE H2E), fix
+ *      stock change_beacon -EINVAL return bug, and unlock 5GHz VHT80 channels.
+ *   4. glP2pCreateWirelessDevice+0xd4  : set wiphy->features |= NL80211_FEATURE_SAE
+ *      (0x20) before wiphy_register() (and live-patch existing wiphy if present).
+ *   5. authCheckRxAuthFrameTransSeq+0xc4: intercept u2AuthAlg == 3 (SAE H&P/H2E)
+ *      for active AP BSS -> forward to hostapd via kalP2PIndicateRxMgmtFrame();
+ *      on SAE Confirm (seq == 2, status == 0), protect existing STA_STATE_3 from
+ *      downgrade and otherwise pre-allocate & FW-sync prStaRec to STA_STATE_2
+ *      with eAuthAssocState = 7 so aaaFsmRunEventRxAssoc accepts AssocReq.
+ *   6. rsnParserCheckForRSNCCMPPSK+0xec: accept 0x02ac0f00 (PSK), 0x06ac0f00
+ *      (PSK-SHA256), and 0x08ac0f00 (SAE) in AssocReq RSN IE.
+ *   7. wlanoidSetAddP2PKey (+0x258/+0x42c/+0x57c): classify 16-byte key with
+ *      key_id >= 4 as CIPHER_SUITE_BIP (6) and do not overwrite GTK ucTxDefaultKeyID.
+ *   8. rsnCheckBipKeyInstalled+0x0     : return 1 for AP/P2P when MFPC && STA_STATE_3.
+ *   9. p2pFuncTxMgmtFrame+0x13c        : set MSDU_OPT_PROTECTED_FRAME (0x2000) when
+ *      TX mgmt frame FC has Protected bit (0x4000) set.
+ *  10. kalP2PGOStationUpdate+0x80      : clamp malformed trailing assoc_req_ies.
+ *  11. nicRxProcessActionFrame+0x298   : forward AP/P2P 802.11w SA Query Action
+ *      frames (Category 8) to hostapd via kalP2PIndicateRxMgmtFrame().
+ *  12. txBcnIETable[9] / txProbeRspIETable[4] / p2p_txProbeRspIETable[4]:
+ *      hook rsnGenerateRSNIE to emit hostapd's verbatim RSN IE (0x30) + RSNXE
+ *      (0xF4, H2E) on AP/P2P Beacon & ProbeResp (matching EAPOL M3/4 byte-for-byte).
+ *
+ * Build (no kernel headers needed; verified against DC-S5 Linux 3.18.18):
+ *   arm-none-eabi-gcc -march=armv7-a -marm -mfloat-abi=soft -fno-pic \
+ *       -fno-stack-protector -fno-common -ffreestanding -Os -Wall -Wextra \
+ *       -c linux/s5_sae.c -o build/s5_sae.ko
+ */
+
+typedef unsigned char      u8;
+typedef unsigned short     u16;
+typedef unsigned int       u32;
+typedef unsigned long      ulong;
+typedef int                s32;
+
+#define NULL ((void *)0)
+#define KERN_INFO "\x01" "6"
+#define KERN_ERR  "\x01" "3"
+
+/* Only 2 external kernel symbols — both verified in DC-S5 zimage.bin ksymtab */
+extern int printk(const char *fmt, ...);
+extern unsigned long kallsyms_lookup_name(const char *name);
+
+/* Module metadata matching Linux 3.18.18 SMP mod_unload ARMv7 (sizeof=0x158) */
+int init_module(void);
+void cleanup_module(void);
+
+struct s5_this_module {
+    u8  pad0[0x0c];
+    char name[56];       /* 0x0c .. 0x43 */
+    u8  pad1[0x7c];      /* 0x44 .. 0xbf */
+    int (*init)(void);   /* 0xc0 */
+    u8  pad2[0x8c];      /* 0xc4 .. 0x14f */
+    void (*exit)(void);  /* 0x150 */
+    u8  pad3[0x04];      /* 0x154 .. 0x157 */
+};
+
+__attribute__((section(".gnu.linkonce.this_module"), used, aligned(4)))
+struct s5_this_module __this_module = {
+    .name = "s5_sae",
+    .init = init_module,
+    .exit = cleanup_module,
+};
+
+__attribute__((section(".modinfo"), used, aligned(1)))
+static const char modinfo_license[] = "license=GPL";
+__attribute__((section(".modinfo"), used, aligned(1)))
+static const char modinfo_desc[]    = "description=DC-S5 MT6630 Software WPA3-SAE Companion";
+__attribute__((section(".modinfo"), used, aligned(1)))
+static const char modinfo_author[]  = "author=Luminol";
+__attribute__((section(".modinfo"), used, aligned(1)))
+static const char modinfo_depends[] = "depends=";
+__attribute__((section(".modinfo"), used, aligned(1)))
+static const char modinfo_vermagic[] = "vermagic=3.18.18 SMP mod_unload ARMv7 ";
+
+/* Typedefs for dynamically resolved wlan_gen3.ko / kernel symbols */
+typedef int   (*fn_wiphy_register_t)(void *wiphy);
+typedef void *(*fn_p2pFuncBSSIDFindBssInfo_t)(void *prAdapter, u8 *pucBSSID);
+typedef void  (*fn_kalP2PIndicateRxMgmtFrame_t)(void *prGlueInfo, void *prSwRfb);
+typedef u8    (*fn_p2pFuncValidateAuth_t)(void *prAdapter, void *prBssInfo,
+                                          void *prSwRfb, void **pprStaRec,
+                                          u16 *pu2StatusCode);
+typedef void  (*fn_cnmStaRecChangeState_t)(void *prAdapter, void *prStaRec, u8 ucNewState);
+typedef void *(*fn_cnmGetStaRecByAddress_t)(void *prAdapter, u8 ucBssIndex, u8 *pucMacAddr);
+typedef void  (*fn_rsnGenerateRSNIE_t)(void *prAdapter, void *prMsduInfo);
+typedef void  (*fn_nicTxConfigPktControlFlag_t)(void *prMsduInfo, u8 ucControlFlagMask, u8 fgSet);
+typedef void  (*fn_nicTxConfigPktOption_t)(void *prMsduInfo, u32 u4OptionMask, u8 fgSet);
+typedef void  (*fn_cfg80211_new_sta_t)(void *dev, const u8 *mac, void *sinfo, u32 gfp);
+typedef int   (*fn_start_ap_t)(void *wiphy, void *dev, void *settings);
+typedef int   (*fn_change_beacon_t)(void *wiphy, void *dev, void *info);
+typedef int   (*fn_stop_ap_t)(void *wiphy, void *dev);
+typedef int   (*fn_add_key_t)(void *wiphy, void *dev, u8 key_index, u8 pairwise,
+                              const u8 *mac_addr, void *params);
+typedef int   (*fn_del_key_t)(void *wiphy, void *dev, u8 key_index, u8 pairwise,
+                              const u8 *mac_addr);
+typedef void *(*fn_proc_create_data_t)(const char *name, u16 mode, void *parent,
+                                       const void *fops, void *data);
+typedef void  (*fn_remove_proc_entry_t)(const char *name, void *parent);
+typedef ulong (*fn_copy_from_user_t)(void *to, const void *from, ulong n);
+typedef ulong (*fn_copy_to_user_t)(void *to, const void *from, ulong n);
+typedef void *(*fn_arm_ioremap_t)(u32 phys, u32 size, u32 mtype);
+typedef void  (*fn_arm_iounmap_t)(volatile void *addr);
+typedef void  (*fn_msleep_t)(u32 msecs);
+typedef void *(*fn_find_module_t)(const char *name);
+typedef int   (*fn_try_module_get_t)(void *mod);
+typedef void  (*fn_module_put_t)(void *mod);
+
+/* Resolved function pointers */
+static fn_wiphy_register_t              p_wiphy_register;
+static fn_p2pFuncBSSIDFindBssInfo_t     p_p2pFuncBSSIDFindBssInfo;
+static fn_kalP2PIndicateRxMgmtFrame_t   p_kalP2PIndicateRxMgmtFrame;
+static fn_p2pFuncValidateAuth_t         p_p2pFuncValidateAuth;
+static fn_cnmStaRecChangeState_t        p_cnmStaRecChangeState;
+static fn_cnmGetStaRecByAddress_t       p_cnmGetStaRecByAddress;
+static fn_rsnGenerateRSNIE_t            p_orig_rsnGenerateRSNIE;
+static fn_nicTxConfigPktControlFlag_t   p_nicTxConfigPktControlFlag;
+static fn_nicTxConfigPktOption_t        p_nicTxConfigPktOption;
+static fn_cfg80211_new_sta_t            p_cfg80211_new_sta;
+static fn_start_ap_t                    p_orig_start_ap;
+static fn_change_beacon_t               p_orig_change_beacon;
+static fn_stop_ap_t                     p_orig_stop_ap;
+static fn_add_key_t                     p_orig_add_key;
+static fn_del_key_t                     p_orig_del_key;
+static void                            *p_orig_set_def_mgmt_key;
+static fn_proc_create_data_t            p_proc_create_data;
+static fn_remove_proc_entry_t           p_remove_proc_entry;
+static fn_copy_from_user_t              p_copy_from_user;
+static fn_copy_to_user_t                p_copy_to_user;
+static fn_arm_ioremap_t                 p_arm_ioremap;
+static fn_arm_iounmap_t                 p_arm_iounmap;
+static fn_msleep_t                      p_msleep;
+static fn_find_module_t                 p_find_module;
+static fn_try_module_get_t              p_try_module_get;
+static fn_module_put_t                  p_module_put;
+static void                            *g_wlan_mod;
+static u8                               g_proc_dma_created;
+static volatile s32                     g_active_hooks;
+static u8                              *g_live_bss_sym;
+static void                            *g_live_wiphy;
+static u32                             *g_live_wiphy_feat_ptr;
+static u32                              g_live_wiphy_feat_orig;
+static u32                              g_tx_mgmt_log_cnt;
+static u32                              g_sae_auth_log_cnt;
+static u32                              g_add_key_log_cnt;
+
+/* Fixed per-STA MFP capability table (supports up to 16 simultaneous SoftAP clients) */
+#define S5_STA_MFP_MAX 16u
+struct s5_sta_mfp_entry {
+    u8 mac[6];
+    u8 valid;
+    u8 mfp;
+};
+static struct s5_sta_mfp_entry          g_sta_mfp_tbl[S5_STA_MFP_MAX];
+static u32                              g_sta_mfp_rr;
+
+static void s5_sta_mfp_clear_all(void)
+{
+    u32 i;
+    for (i = 0u; i < S5_STA_MFP_MAX; ++i) {
+        g_sta_mfp_tbl[i].valid = 0u;
+        g_sta_mfp_tbl[i].mfp   = 0u;
+    }
+    g_sta_mfp_rr = 0u;
+    __asm__ __volatile__("dmb ish" ::: "memory");
+}
+
+static void s5_sta_mfp_set(const u8 *mac, u8 mfp)
+{
+    u32 i, slot = S5_STA_MFP_MAX, k;
+    if (!mac) return;
+    for (i = 0u; i < S5_STA_MFP_MAX; ++i) {
+        if (g_sta_mfp_tbl[i].valid &&
+            g_sta_mfp_tbl[i].mac[0] == mac[0] && g_sta_mfp_tbl[i].mac[1] == mac[1] &&
+            g_sta_mfp_tbl[i].mac[2] == mac[2] && g_sta_mfp_tbl[i].mac[3] == mac[3] &&
+            g_sta_mfp_tbl[i].mac[4] == mac[4] && g_sta_mfp_tbl[i].mac[5] == mac[5]) {
+            slot = i;
+            break;
+        }
+        if (slot == S5_STA_MFP_MAX && !g_sta_mfp_tbl[i].valid)
+            slot = i;
+    }
+    if (slot == S5_STA_MFP_MAX) {
+        slot = g_sta_mfp_rr % S5_STA_MFP_MAX;
+        g_sta_mfp_rr++;
+    }
+    g_sta_mfp_tbl[slot].valid = 0u;
+    __asm__ __volatile__("dmb ish" ::: "memory");
+    for (k = 0u; k < 6u; ++k) g_sta_mfp_tbl[slot].mac[k] = mac[k];
+    g_sta_mfp_tbl[slot].mfp = mfp ? 1u : 0u;
+    __asm__ __volatile__("dmb ish" ::: "memory");
+    g_sta_mfp_tbl[slot].valid = 1u;
+    __asm__ __volatile__("dmb ish" ::: "memory");
+}
+
+static u8 s5_sta_mfp_get(const u8 *mac)
+{
+    u32 i;
+    if (!mac) return 0u;
+    __asm__ __volatile__("dmb ish" ::: "memory");
+    for (i = 0u; i < S5_STA_MFP_MAX; ++i) {
+        if (g_sta_mfp_tbl[i].valid &&
+            g_sta_mfp_tbl[i].mac[0] == mac[0] && g_sta_mfp_tbl[i].mac[1] == mac[1] &&
+            g_sta_mfp_tbl[i].mac[2] == mac[2] && g_sta_mfp_tbl[i].mac[3] == mac[3] &&
+            g_sta_mfp_tbl[i].mac[4] == mac[4] && g_sta_mfp_tbl[i].mac[5] == mac[5]) {
+            return g_sta_mfp_tbl[i].mfp;
+        }
+    }
+    return 0u;
+}
+
+static int s5_parse_rsn_cap(const u8 *rsn, u32 rsn_len, u16 *out_cap)
+{
+    u32 off = 8u; /* tag(1) + len(1) + ver(2) + grp(4) */
+    u16 pw_cnt, akm_cnt;
+    if (!rsn || rsn_len < 12u || rsn[0] != 0x30u)
+        return 0;
+    pw_cnt = (u16)rsn[off] | ((u16)rsn[off + 1u] << 8);
+    off += 2u + (u32)pw_cnt * 4u;
+    if (off + 2u > rsn_len)
+        return 0;
+    akm_cnt = (u16)rsn[off] | ((u16)rsn[off + 1u] << 8);
+    off += 2u + (u32)akm_cnt * 4u;
+    if (off + 2u > rsn_len)
+        return 0;
+    if (out_cap)
+        *out_cap = (u16)rsn[off] | ((u16)rsn[off + 1u] << 8);
+    return 1;
+}
+
+/* Trampoline return addresses (used directly by naked ARM ASM stubs) */
+u32 g_auth_cont_addr;      /* authCheckRxAuthFrameTransSeq + 0xc8 */
+u32 g_auth_ret_addr;       /* authCheckRxAuthFrameTransSeq + 0x120 */
+u32 g_akm_ok_addr;         /* rsnParserCheckForRSNCCMPPSK + 0xfc */
+u32 g_akm_fail_addr;       /* rsnParserCheckForRSNCCMPPSK + 0xf4 */
+u32 g_addkey_alg_ret;      /* wlanoidSetAddP2PKey + 0x26c */
+u32 g_addkey_gtk_ret;      /* wlanoidSetAddP2PKey + 0x430 */
+u32 g_addkey_def_ret;      /* wlanoidSetAddP2PKey + 0x580 */
+u32 g_sa_query_ret_addr;   /* nicRxProcessActionFrame + 0x2f0 */
+
+/* Patch state for atomic rollback on cleanup_module */
+struct code_patch {
+    u32 *addr;
+    u32  orig;
+    u32  applied;
+};
+
+enum {
+    PATCH_BEACON_AKM = 0,
+    PATCH_WIPHY_REG,
+    PATCH_AUTH_RX,
+    PATCH_ASSOC_AKM,
+    PATCH_ADDKEY_ALG,
+    PATCH_ADDKEY_GTK,
+    PATCH_ADDKEY_DEF,
+    PATCH_BIP_CHECK,
+    PATCH_TX_MGMT,
+    PATCH_NEW_STA,
+    PATCH_SA_QUERY_RX,
+    PATCH_COUNT
+};
+
+static struct code_patch g_patches[PATCH_COUNT];
+static u16  *g_mgmt_ap_rx;
+static u16  *g_mgmt_go_rx;
+static void **g_ops_add_key;
+static void **g_ops_del_key;
+static void **g_ops_set_def_mgmt_key;
+static void **g_ops_start_ap;
+static void **g_ops_change_beacon;
+static void **g_ops_stop_ap;
+static void **g_ie_slot_bcn;
+static void **g_ie_slot_prsp;
+static void **g_ie_slot_p2p_prsp;
+static u8    g_ap_rsn_ie[40];
+static u8    g_ap_rsnxe_ie[16];
+static volatile u32 g_ap_ie_seq;
+static volatile u32 g_ap_rsn_ie_len;
+static volatile u32 g_ap_rsnxe_len;
+static u32   g_sae_rx_commit_cnt;
+static u32   g_sae_rx_confirm_cnt;
+static u32   g_bip_key_cnt;
+static u32   g_sa_query_rx_cnt;
+
+/* ARMv7 SMP-safe I-cache / D-cache coherency after patching a 32-bit instruction */
+static void flush_code_word(void *addr)
+{
+    ulong a = ((ulong)addr) & ~31UL;
+    __asm__ __volatile__(
+        "mcr p15, 0, %0, c7, c11, 1\n\t" /* DCCMVAU: clean D-cache to PoU */
+        "dsb ish\n\t"
+        "mcr p15, 0, %1, c7, c1, 0\n\t"  /* ICIALLUIS: SMP invalidate I-cache */
+        "mcr p15, 0, %1, c7, c1, 6\n\t"  /* BPIALLIS: SMP invalidate branch pred */
+        "dsb ish\n\t"
+        "isb\n\t"
+        :
+        : "r"(a), "r"(0)
+        : "memory");
+}
+
+static int encode_arm_branch(u32 from, u32 to, u32 cond_op, u32 *out_insn)
+{
+    s32 delta = (s32)(to - (from + 8u));
+    if ((delta & 3) != 0)
+        return -1;
+    if (delta < -33554432 || delta > 33554428)
+        return -1;
+    *out_insn = cond_op | (((u32)(delta >> 2)) & 0x00ffffffu);
+    return 0;
+}
+
+static int apply_patch(int idx, u32 *addr, u32 expected_orig, u32 mask, u32 new_word)
+{
+    u32 cur = *addr;
+    if ((cur & mask) != (expected_orig & mask)) {
+        printk(KERN_ERR "[s5_sae] patch %d mismatch @ %p: got 0x%08x expected 0x%08x (mask 0x%08x)\n",
+               idx, addr, cur, expected_orig, mask);
+        return -1;
+    }
+    g_patches[idx].addr = addr;
+    g_patches[idx].orig = cur;
+    *addr = new_word;
+    flush_code_word(addr);
+    g_patches[idx].applied = 1;
+    return 0;
+}
+
+static void revert_all_patches(void)
+{
+    int i;
+    if (g_ops_add_key && p_orig_add_key) {
+        *g_ops_add_key = (void *)p_orig_add_key;
+        g_ops_add_key = NULL;
+    }
+    if (g_ops_del_key && p_orig_del_key) {
+        *g_ops_del_key = (void *)p_orig_del_key;
+        g_ops_del_key = NULL;
+    }
+    if (g_ops_set_def_mgmt_key) {
+        *g_ops_set_def_mgmt_key = p_orig_set_def_mgmt_key;
+        g_ops_set_def_mgmt_key = NULL;
+    }
+    if (g_ops_start_ap && p_orig_start_ap) {
+        *g_ops_start_ap = (void *)p_orig_start_ap;
+        g_ops_start_ap = NULL;
+    }
+    if (g_ops_change_beacon && p_orig_change_beacon) {
+        *g_ops_change_beacon = (void *)p_orig_change_beacon;
+        g_ops_change_beacon = NULL;
+    }
+    if (g_ops_stop_ap && p_orig_stop_ap) {
+        *g_ops_stop_ap = (void *)p_orig_stop_ap;
+        g_ops_stop_ap = NULL;
+    }
+    if (g_ie_slot_bcn && p_orig_rsnGenerateRSNIE) {
+        *g_ie_slot_bcn = (void *)p_orig_rsnGenerateRSNIE;
+        g_ie_slot_bcn = NULL;
+    }
+    if (g_ie_slot_prsp && p_orig_rsnGenerateRSNIE) {
+        *g_ie_slot_prsp = (void *)p_orig_rsnGenerateRSNIE;
+        g_ie_slot_prsp = NULL;
+    }
+    if (g_ie_slot_p2p_prsp && p_orig_rsnGenerateRSNIE) {
+        *g_ie_slot_p2p_prsp = (void *)p_orig_rsnGenerateRSNIE;
+        g_ie_slot_p2p_prsp = NULL;
+    }
+    __asm__ __volatile__("dmb ish" ::: "memory");
+    g_ap_ie_seq++;
+    __asm__ __volatile__("dmb ish" ::: "memory");
+    g_ap_rsn_ie_len = 0u;
+    g_ap_rsnxe_len  = 0u;
+    __asm__ __volatile__("dmb ish" ::: "memory");
+    g_ap_ie_seq++;
+    s5_sta_mfp_clear_all();
+    if (g_live_wiphy_feat_ptr && g_live_bss_sym && g_live_wiphy) {
+        /* Guard against UAF if ap0/wiphy was already destroyed before rmmod s5_sae */
+        void *prP2pInfo = *(void **)(g_live_bss_sym + 4u);
+        void *cur_wiphy = prP2pInfo ? *(void **)prP2pInfo : NULL;
+        if (cur_wiphy == g_live_wiphy)
+            *g_live_wiphy_feat_ptr = g_live_wiphy_feat_orig;
+    }
+    g_live_wiphy_feat_ptr = NULL;
+    g_live_wiphy = NULL;
+    g_live_bss_sym = NULL;
+    if (g_proc_dma_created && p_remove_proc_entry) {
+        p_remove_proc_entry("s5_dma", NULL);
+        g_proc_dma_created = 0u;
+    }
+    if (g_mgmt_ap_rx) {
+        *g_mgmt_ap_rx = 0x2010u;
+        g_mgmt_ap_rx = NULL;
+    }
+    if (g_mgmt_go_rx) {
+        *g_mgmt_go_rx = 0x2010u;
+        g_mgmt_go_rx = NULL;
+    }
+    for (i = PATCH_COUNT - 1; i >= 0; i--) {
+        if (g_patches[i].applied && g_patches[i].addr) {
+            *g_patches[i].addr = g_patches[i].orig;
+            flush_code_word(g_patches[i].addr);
+            g_patches[i].applied = 0;
+        }
+    }
+}
+
+/* =========================================================================
+ * Hook 3: cfg80211_ops.set_default_mgmt_key / add_key / del_key
+ *         MT6630 wlanoidSetAddP2PKey maps BOTH GTK (key_idx=1..3, CCMP) and
+ *         IGTK (key_idx=4..5, BIP) onto the SAME hardware broadcast WTBL slot
+ *         (prBssInfo->ucBMCWlanIndex) with ucTxKey=1, causing IGTK (alg=6 BIP)
+ *         to clobber the broadcast WTBL's CCMP cipher and break AP broadcast
+ *         TX (ARP/DHCP Offer/mDNS)! Intercept IGTK (key_index >= 4) cleanly
+ *         while keeping hostapd's EAPOL M3/4 IGTK KDE and unicast PTK MFP intact.
+ * ========================================================================= */
+static int s5_add_key_hook(void *wiphy, void *netdev, u8 key_index, u8 pairwise,
+                           const u8 *mac_addr, void *params)
+{
+    int rc = 0;
+    int pinned = (p_try_module_get && p_try_module_get(&__this_module)) ? 1 : 0;
+    __sync_fetch_and_add(&g_active_hooks, 1);
+    if (key_index >= 4u && !pairwise) {
+        g_bip_key_cnt++;
+        printk(KERN_INFO "[s5_sae] add_key IGTK idx=%u skipped HW WTBL (preserve CCMP GTK)\n",
+               (u32)key_index);
+        rc = 0;
+    } else if (p_orig_add_key) {
+        rc = p_orig_add_key(wiphy, netdev, key_index, pairwise, mac_addr, params);
+        if (g_add_key_log_cnt < 16u) {
+            g_add_key_log_cnt++;
+            printk(KERN_INFO "[s5_sae] add_key idx=%u pw=%u mac=%u rc=%d\n",
+                   (u32)key_index, (u32)pairwise, mac_addr ? 1u : 0u, rc);
+        }
+    }
+    __sync_fetch_and_sub(&g_active_hooks, 1);
+    if (pinned && p_module_put) p_module_put(&__this_module);
+    return rc;
+}
+
+static int s5_del_key_hook(void *wiphy, void *netdev, u8 key_index, u8 pairwise,
+                           const u8 *mac_addr)
+{
+    int rc = 0;
+    int pinned = (p_try_module_get && p_try_module_get(&__this_module)) ? 1 : 0;
+    __sync_fetch_and_add(&g_active_hooks, 1);
+    if (key_index >= 4u && !pairwise) {
+        rc = 0;
+    } else if (p_orig_del_key) {
+        rc = p_orig_del_key(wiphy, netdev, key_index, pairwise, mac_addr);
+    }
+    __sync_fetch_and_sub(&g_active_hooks, 1);
+    if (pinned && p_module_put) p_module_put(&__this_module);
+    return rc;
+}
+
+static int s5_set_default_mgmt_key(void *wiphy, void *netdev, u8 key_index)
+{
+    __sync_fetch_and_add(&g_active_hooks, 1);
+    (void)wiphy;
+    (void)netdev;
+    printk(KERN_INFO "[s5_sae] set_default_mgmt_key idx=%u\n", (u32)key_index);
+    __sync_fetch_and_sub(&g_active_hooks, 1);
+    return 0;
+}
+
+/* =========================================================================
+ * Hook 4: wiphy_register wrapper — enable NL80211_FEATURE_SAE (0x20) +
+ *         5 GHz 802.11ac VHT80 capability & non-DFS UNII-1/3 channel unlock
+ *         (stock wlan_gen3.ko leaves mtk_p2p_band_5ghz.vht_cap zeroed and
+ *          Linux 3.18 world regdom without CRDA marks 5GHz channels NO_IR)
+ * ========================================================================= */
+static void s5_patch_wiphy_5g_vht(void *wiphy)
+{
+    u8 *band5;
+    if (!wiphy) return;
+    band5 = *(u8 **)((u8 *)wiphy + 0xa4u); /* wiphy->bands[IEEE80211_BAND_5GHZ] */
+    if (!band5 || *(u32 *)(band5 + 0x08u) != 1u) return;
+
+    /* Populate struct ieee80211_sta_vht_cap at band5 + 0x2c (16 bytes, verified
+     * from wlan_gen3.ko mtk_p2p_band_5ghz + rlmFillVhtCapIEByAdapter) */
+    *(u8  *)(band5 + 0x2cu) = 1u;            /* vht_supported = true */
+    *(u32 *)(band5 + 0x30u) = 0x03800130u;   /* MAX_AMPDU=7, RX_STBC_1, SGI_80, RX_LDPC */
+    *(u16 *)(band5 + 0x34u) = 0xfffeu;       /* rx_mcs_map: 1SS MCS 0-9 */
+    *(u16 *)(band5 + 0x36u) = 0u;            /* rx_highest */
+    *(u16 *)(band5 + 0x38u) = 0xfffeu;       /* tx_mcs_map: 1SS MCS 0-9 */
+    *(u16 *)(band5 + 0x3au) = 0u;            /* tx_highest */
+}
+
+static void s5_patch_wiphy_5g_chans(void *wiphy, u16 target_freq, u32 chan_width)
+{
+    u8 *band5, *chans;
+    u32 n_ch, i, unlocked = 0u, ch36_before = 0xffffffffu;
+    void *prGlueInfo, *prAdapter;
+    if (!wiphy) return;
+
+    s5_patch_wiphy_5g_vht(wiphy);
+
+    band5 = *(u8 **)((u8 *)wiphy + 0xa4u);
+    if (!band5 || *(u32 *)(band5 + 0x08u) != 1u) return;
+    chans = *(u8 **)(band5 + 0x00u);
+    n_ch  = *(u32 *)(band5 + 0x0cu);
+    if (!chans || n_ch == 0u || n_ch > 64u) return;
+
+    for (i = 0u; i < n_ch; ++i) {
+        u8 *ch = chans + i * 0x34u; /* sizeof(struct ieee80211_channel) == 0x34 */
+        u16 freq = *(u16 *)(ch + 0x04u);
+        if (freq == 5180u) ch36_before = *(u32 *)(ch + 0x08u);
+        /* Unlock non-DFS UNII-1 (ch 36..48) and UNII-3 (ch 149..165) for SoftAP */
+        if ((freq >= 5180u && freq <= 5240u) || (freq >= 5745u && freq <= 5825u)) {
+            *(u32 *)(ch + 0x08u) = 0u; /* flags = 0 (clear NO_IR / NO_80MHZ / DISABLED) */
+            *(u32 *)(ch + 0x1cu) = 0u; /* orig_flags = 0 */
+            unlocked++;
+        }
+    }
+
+    /* Configure MT6630 AP bandwidth & HT40 secondary-channel offset (SCO) accurately
+     * for the requested frequency & Linux 3.18 nl80211_chan_width:
+     *   - 2.4 GHz or explicit 20 MHz (width 0=20_NOHT, 1=20): bw=0, sco=0 (CHNL_EXT_SCN)
+     *   - 5 GHz 40/80 MHz (or init default width=0xFFFFFFFF): bw=2 (80MHz) or 1 (40MHz) + SCA/SCB */
+    prGlueInfo = *(void **)((u8 *)wiphy + 0x1e0u);
+    prAdapter  = prGlueInfo ? *(void **)((u8 *)prGlueInfo + 0x6e4u) : NULL;
+    if (prAdapter) {
+        u8 *p_ap_bw  = (u8 *)prAdapter + 0x316bfu;
+        u8 *p_p2p_bw = (u8 *)prAdapter + 0x316c0u;
+        u8 *p_ap_sco = (u8 *)prAdapter + 0x316bau;
+        u8 *p_en5g   = (u8 *)prAdapter + 0x31cf7u;
+        u16 *p_cc    = (u16 *)((u8 *)prAdapter + 0x117a8u);
+        u32 *p_dom   = (u32 *)((u8 *)prAdapter + 0x319d8u);
+        u32 *p_rtype = (u32 *)((u8 *)prGlueInfo + 0x428u);
+        u8 old_ap = *p_ap_bw, old_en5g = *p_en5g, old_sco = *p_ap_sco;
+        u16 old_cc = *p_cc;
+        u32 old_rt = *p_rtype;
+        *p_en5g = 1u;       /* fgEnable5GBand = TRUE */
+        if ((target_freq >= 2400u && target_freq < 2500u) ||
+            (target_freq >= 5000u && (chan_width == 0u || chan_width == 1u))) {
+            *p_ap_bw  = 0u; /* 20 MHz */
+            *p_ap_sco = 0u; /* CHNL_EXT_SCN */
+        } else {
+            u8 want_bw = (chan_width == 2u) ? 1u : 2u; /* 40MHz vs 80MHz */
+            *p_ap_bw = want_bw;
+            if (*p_p2p_bw < want_bw) *p_p2p_bw = want_bw;
+            if (target_freq == 5200u || target_freq == 5240u ||
+                target_freq == 5765u || target_freq == 5805u) {
+                *p_ap_sco = 3u; /* CHNL_EXT_SCB (HT40-) */
+            } else {
+                *p_ap_sco = 1u; /* CHNL_EXT_SCA (HT40+) */
+            }
+        }
+        if (*p_cc != 0x5553u || *p_rtype != 0u) {
+            *p_cc    = 0x5553u; /* "US": UNII-1 ch36+40+44+48 & UNII-3 legal */
+            *p_rtype = 0u;      /* Force lookup by u2CountryCode="US" */
+            *p_dom   = 0u;      /* Force rlmDomainGetDomainInfo() reload */
+        }
+        printk(KERN_INFO "[s5_sae] chcfg freq=%u w=%u ch36=0x%x->0 ap_bw=%u->%u en5g=%u->1 sco=%u->%u rtype=%u->0 cc=0x%04x\n",
+               (u32)target_freq, chan_width, ch36_before, (u32)old_ap, (u32)*p_ap_bw,
+               (u32)old_en5g, (u32)old_sco, (u32)*p_ap_sco, old_rt, (u32)old_cc);
+    } else {
+        printk(KERN_INFO "[s5_sae] 5GHz VHT80 ready: ch36_flags=0x%x->0 unlocked=%u (adapter=NULL)\n",
+               ch36_before, unlocked);
+    }
+}
+
+static int s5_wiphy_register_hook(void *wiphy)
+{
+    int rc;
+    int pinned = (p_try_module_get && p_try_module_get(&__this_module)) ? 1 : 0;
+    __sync_fetch_and_add(&g_active_hooks, 1);
+    if (wiphy) {
+        u32 *p_features = (u32 *)((u8 *)wiphy + 0x2cu);
+        *p_features |= 0x20u; /* NL80211_FEATURE_SAE */
+        s5_patch_wiphy_5g_vht(wiphy);
+        printk(KERN_INFO "[s5_sae] wiphy_register(%p): features=0x%08x (+SAE +VHT)\n",
+               wiphy, *p_features);
+    }
+    rc = p_wiphy_register(wiphy);
+    if (rc == 0 && wiphy) {
+        /* Clear world-regdom NO_IR flags applied during wiphy_register() */
+        s5_patch_wiphy_5g_chans(wiphy, 0u, 0xffffffffu);
+    }
+    __sync_fetch_and_sub(&g_active_hooks, 1);
+    if (pinned && p_module_put) p_module_put(&__this_module);
+    return rc;
+}
+
+/* =========================================================================
+ * Hook 5: RX SAE Auth intercept + STA_RECORD_T STA_STATE_2 sync
+ * ========================================================================= */
+int s5_handle_rx_sae_auth(void *prAdapter, void *prSwRfb, u8 *prAuthFrame)
+{
+    void *prBssInfo;
+    void *prGlueInfo;
+    u16 seq, status;
+
+    if (!prAdapter || !prSwRfb || !prAuthFrame)
+        return 0;
+
+    __sync_fetch_and_add(&g_active_hooks, 1);
+
+    /* Check if BSSID (frame + 16) matches an active AP/P2P BSS */
+    prBssInfo = p_p2pFuncBSSIDFindBssInfo(prAdapter, prAuthFrame + 16);
+    if (!prBssInfo || *((u8 *)prBssInfo + 0x19) == 0) { /* fgIsNetActive */
+        __sync_fetch_and_sub(&g_active_hooks, 1);
+        return 0;
+    }
+
+    seq    = *(u16 *)(prAuthFrame + 26);
+    status = *(u16 *)(prAuthFrame + 28);
+
+    if (seq == 1)
+        g_sae_rx_commit_cnt++;
+    else if (seq == 2)
+        g_sae_rx_confirm_cnt++;
+
+    if (g_sae_auth_log_cnt < 32u) {
+        g_sae_auth_log_cnt++;
+        printk(KERN_INFO "[s5_sae] RX SAE Auth seq=%u status=%u sa=%02x:%02x:%02x:%02x:%02x:%02x\n",
+               (u32)seq, (u32)status,
+               prAuthFrame[10], prAuthFrame[11], prAuthFrame[12],
+               prAuthFrame[13], prAuthFrame[14], prAuthFrame[15]);
+    }
+
+    /* Forward raw 802.11 Auth frame to hostapd_sae via cfg80211_rx_mgmt */
+    prGlueInfo = *(void **)((u8 *)prAdapter + 0x7980u);
+    if (prGlueInfo)
+        p_kalP2PIndicateRxMgmtFrame(prGlueInfo, prSwRfb);
+
+    if (seq == 2 && status == 0) {
+        u8 bss_idx = *((u8 *)prBssInfo + 0x1au);
+        void *existing = p_cnmGetStaRecByAddress
+            ? p_cnmGetStaRecByAddress(prAdapter, bss_idx, prAuthFrame + 10)
+            : NULL;
+        /* Check existing STA_STATE_3 BEFORE calling p2pFuncValidateAuth, because
+         * p2pFuncValidateAuth unconditionally resets an existing STA_STATE_3 entry
+         * back to STA_STATE_1 and calls bssRemoveClient()! */
+        if (existing && *((u8 *)existing + 0x21u) >= 2u) {
+            if (g_sae_auth_log_cnt < 32u) {
+                g_sae_auth_log_cnt++;
+                printk(KERN_INFO "[s5_sae] Keep STA_STATE_3 prStaRec=%p on SAE seq=2 (SA Query active)\n",
+                       existing);
+            }
+        } else {
+            void *prStaRec = NULL;
+            u16 u2Status = 0;
+            u8 ok = p_p2pFuncValidateAuth(prAdapter, prBssInfo, prSwRfb, &prStaRec, &u2Status);
+            if (ok && prStaRec && u2Status == 0) {
+                void *prHifRxHdr = *(void **)((u8 *)prSwRfb + 0x20u);
+                if (prHifRxHdr)
+                    *((u8 *)prStaRec + 0x64u) = *((u8 *)prHifRxHdr + 9u); /* ucRCPI */
+                *(u32 *)((u8 *)prStaRec + 0x14u) = 7u; /* eAuthAssocState = AAA_STATE_SEND_AUTH2 */
+                p_cnmStaRecChangeState(prAdapter, prStaRec, 1u); /* STA_STATE_2 */
+                if (g_sae_auth_log_cnt < 32u) {
+                    g_sae_auth_log_cnt++;
+                    printk(KERN_INFO "[s5_sae] Prepared prStaRec=%p idx=%u -> STA_STATE_2\n",
+                           prStaRec, (u32)*((u8 *)prStaRec + 8u));
+                }
+            } else if (g_sae_auth_log_cnt < 32u) {
+                g_sae_auth_log_cnt++;
+                printk(KERN_ERR "[s5_sae] p2pFuncValidateAuth failed: ok=%u sta=%p st=%u\n",
+                       (u32)ok, prStaRec, (u32)u2Status);
+            }
+        }
+    }
+
+    __sync_fetch_and_sub(&g_active_hooks, 1);
+    return 1; /* Handled: skip stock aaaFsmRunEventRxAuth / saaFsmRunEventRxAuth */
+}
+
+__attribute__((naked))
+static void s5_auth_rx_stub(void)
+{
+    __asm__ __volatile__(
+        "ldrh   r2, [r5, #24]\n\t"
+        "cmp    r2, #3\n\t"
+        "bne    1f\n\t"
+        "push   {r0, r1, r2, r3, ip, lr}\n\t"
+        "mov    r1, r4\n\t"
+        "mov    r2, r5\n\t"
+        "bl     s5_handle_rx_sae_auth\n\t"
+        "cmp    r0, #0\n\t"
+        "pop    {r0, r1, r2, r3, ip, lr}\n\t"
+        "beq    1f\n\t"
+        "ldr    r2, 2f\n\t"
+        "ldr    pc, [r2]\n\t"           /* pc = g_auth_ret_addr */
+    "1:\n\t"
+        "ldrh   r2, [r5, #26]\n\t"      /* original instruction */
+        "ldr    r3, 3f\n\t"
+        "ldr    pc, [r3]\n\t"           /* pc = g_auth_cont_addr (r3 clobbered at +0xc8 anyway) */
+        ".align 2\n\t"
+    "2: .word   g_auth_ret_addr\n\t"
+    "3: .word   g_auth_cont_addr\n\t"
+    );
+}
+
+/* =========================================================================
+ * Hook 6: rsnParserCheckForRSNCCMPPSK+0xec — accept PSK, PSK-SHA256 & SAE
+ * ========================================================================= */
+__attribute__((naked))
+static void s5_check_akm_stub(void)
+{
+    __asm__ __volatile__(
+        /* r2 = au4AuthKeyMgtSuite[0], r3 = 0x02ac0f00 (WPA2-PSK) */
+        "cmp    r2, r3\n\t"
+        "beq    1f\n\t"
+        "ldr    r3, 3f\n\t"             /* 0x08ac0f00 (WPA3-SAE) */
+        "cmp    r2, r3\n\t"
+        "beq    1f\n\t"
+        "ldr    r3, 6f\n\t"             /* 0x06ac0f00 (WPA2-PSK-SHA256) */
+        "cmp    r2, r3\n\t"
+        "beq    1f\n\t"
+        "ldr    r3, 4f\n\t"
+        "ldr    pc, [r3]\n\t"           /* fail -> rsnParserCheckForRSNCCMPPSK+0xf4 (status 43) */
+    "1:\n\t"
+        "ldr    r3, 5f\n\t"
+        "ldr    pc, [r3]\n\t"           /* ok -> rsnParserCheckForRSNCCMPPSK+0xfc */
+        ".align 2\n\t"
+    "3: .word   0x08ac0f00\n\t"
+    "4: .word   g_akm_fail_addr\n\t"
+    "5: .word   g_akm_ok_addr\n\t"
+    "6: .word   0x06ac0f00\n\t"
+    );
+}
+
+/* =========================================================================
+ * Hook 7a/7b/7c: wlanoidSetAddP2PKey BIP/IGTK (alg=6, preserve GTK default ID)
+ * ========================================================================= */
+__attribute__((used))
+static u32 s5_log_bip_key(u32 key_idx)
+{
+    g_bip_key_cnt++;
+    printk(KERN_INFO "[s5_sae] AddP2PKey: key_idx=0x%08x -> CIPHER_SUITE_BIP (6)\n", key_idx);
+    return 6u;
+}
+
+__attribute__((naked))
+static void s5_addkey_alg_stub(void)
+{
+    __asm__ __volatile__(
+        /* Entered via beq when ulKeyLength == 16; r4 = prNewKey */
+        "ldr    r3, [r4, #4]\n\t"       /* prNewKey->u4KeyIndex */
+        "and    r3, r3, #0xff\n\t"
+        "cmp    r3, #4\n\t"
+        "blt    1f\n\t"
+        "push   {r0, r1, r2, ip, lr}\n\t"
+        "sub    sp, sp, #4\n\t"         /* 6 words = 24B -> 8B stack aligned */
+        "ldr    r0, [r4, #4]\n\t"
+        "bl     s5_log_bip_key\n\t"
+        "mov    r3, r0\n\t"             /* r3 = 6 (CIPHER_SUITE_BIP) */
+        "add    sp, sp, #4\n\t"
+        "pop    {r0, r1, r2, ip, lr}\n\t"
+        "b      2f\n\t"
+    "1:\n\t"
+        "mov    r3, #4\n\t"             /* CIPHER_SUITE_CCMP */
+    "2:\n\t"
+        "ldr    ip, 3f\n\t"
+        "ldr    pc, [ip]\n\t"           /* -> wlanoidSetAddP2PKey+0x26c (strb r3, [sp, #43]) */
+        ".align 2\n\t"
+    "3: .word   g_addkey_alg_ret\n\t"
+    );
+}
+
+__attribute__((naked))
+static void s5_addkey_gtk_stub(void)
+{
+    __asm__ __volatile__(
+        /* r3 = ucKeyId, r6 = prBssInfo */
+        "cmp    r3, #4\n\t"
+        "strltb r3, [r6, #102]\n\t"     /* Only update ucTxDefaultKeyID for GTK (<4) */
+        "ldr    ip, 1f\n\t"
+        "ldr    pc, [ip]\n\t"           /* -> wlanoidSetAddP2PKey+0x430 */
+        ".align 2\n\t"
+    "1: .word   g_addkey_gtk_ret\n\t"
+    );
+}
+
+__attribute__((naked))
+static void s5_addkey_def_stub(void)
+{
+    __asm__ __volatile__(
+        /* Entered via beq (prStaRec == NULL); r3 = ucKeyId, r6 = prBssInfo */
+        "cmp    r3, #4\n\t"
+        "strltb r3, [r6, #103]\n\t"     /* Only update [r6+0x67] for GTK (<4) */
+        "ldr    ip, 1f\n\t"
+        "ldr    pc, [ip]\n\t"           /* -> wlanoidSetAddP2PKey+0x580 */
+        ".align 2\n\t"
+    "1: .word   g_addkey_def_ret\n\t"
+    );
+}
+
+/* =========================================================================
+ * Hook 8: rsnCheckBipKeyInstalled — enable MFP check for AP/P2P BSS
+ * ========================================================================= */
+static u8 s5_rsnCheckBipKeyInstalled(void *prAdapter, void *prStaRec)
+{
+    u8 ucBssIdx;
+    void *prBssInfo;
+    u32 eNetType;
+    u8 ret = 0u;
+
+    if (!prAdapter || !prStaRec)
+        return 0;
+
+    __sync_fetch_and_add(&g_active_hooks, 1);
+    ucBssIdx = *((u8 *)prStaRec + 0x20u);
+    if (ucBssIdx < 5u) {
+        prBssInfo = *(void **)((u8 *)prAdapter + ((u32)ucBssIdx + 4u) * 4u);
+        if (prBssInfo) {
+            eNetType = *(u32 *)prBssInfo;
+            if (eNetType == 0u) {
+                /* AIS STA: exact stock behavior */
+                ret = *((u8 *)prAdapter + 0x312c0u);
+            } else if (eNetType == 1u) {
+                /* P2P / SoftAP: BIP active if MFPR set, or MFPC set and STA negotiated MFP */
+                u16 rsn_cap = *(u16 *)((u8 *)prBssInfo + 0xa4u);
+                u8 sta_state = *((u8 *)prStaRec + 0x21u);
+                if (sta_state == 2u) {
+                    if (rsn_cap & 0x0040u) {
+                        ret = 1u;
+                    } else if (rsn_cap & 0x0080u) {
+                        ret = s5_sta_mfp_get((const u8 *)prStaRec + 0x0au);
+                    }
+                }
+            }
+        }
+    }
+    __sync_fetch_and_sub(&g_active_hooks, 1);
+    return ret;
+}
+
+/* =========================================================================
+ * Hook 9: p2pFuncTxMgmtFrame+0x13c — set MSDU_OPT_PROTECTED_FRAME if FC.Protected
+ * ========================================================================= */
+static void s5_tx_mgmt_hook(void *prMsduInfo, u8 ucControlFlagMask, u8 fgSet)
+{
+    __sync_fetch_and_add(&g_active_hooks, 1);
+    p_nicTxConfigPktControlFlag(prMsduInfo, ucControlFlagMask, fgSet);
+    if (prMsduInfo) {
+        u8 *pvPkt = *(u8 **)((u8 *)prMsduInfo + 8u);
+        u16 flen  = *(u16 *)((u8 *)prMsduInfo + 56u);
+        if (pvPkt && flen >= 24u) {
+            u16 fc = *(u16 *)pvPkt;
+            u16 stype = fc & 0x00fcu;
+            if (g_tx_mgmt_log_cnt < 16u) {
+                if (stype == 0x00b0u && flen >= 30u) {
+                    u16 alg = *(u16 *)(pvPkt + 24u);
+                    u16 seq = *(u16 *)(pvPkt + 26u);
+                    u16 st  = *(u16 *)(pvPkt + 28u);
+                    u8  sidx = *((u8 *)prMsduInfo + 19u);
+                    g_tx_mgmt_log_cnt++;
+                    printk(KERN_INFO "[s5_sae] TX Auth alg=%u seq=%u st=%u sidx=%u len=%u da=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                           (u32)alg, (u32)seq, (u32)st, (u32)sidx, (u32)flen,
+                           pvPkt[4], pvPkt[5], pvPkt[6], pvPkt[7], pvPkt[8], pvPkt[9]);
+                } else if ((stype == 0x00c0u || stype == 0x00a0u) && flen >= 26u) {
+                    u16 reason = *(u16 *)(pvPkt + 24u);
+                    g_tx_mgmt_log_cnt++;
+                    printk(KERN_INFO "[s5_sae] TX Deauth/Disassoc fc=0x%04x reason=%u\n",
+                           (u32)fc, (u32)reason);
+                }
+            }
+            if (fc & 0x4000u) /* IEEE 802.11 Protected Frame bit */
+                p_nicTxConfigPktOption(prMsduInfo, 0x2000u, 1u);
+        }
+    }
+    __sync_fetch_and_sub(&g_active_hooks, 1);
+}
+
+static void s5_new_sta_hook(void *dev, const u8 *mac, void *sinfo, u32 gfp)
+{
+    __sync_fetch_and_add(&g_active_hooks, 1);
+    if (sinfo) {
+        const u8 *ies = *(const u8 **)((u8 *)sinfo + 0x60u);
+        u32 ie_len = *(u32 *)((u8 *)sinfo + 0x64u);
+        u32 pos = 0u, rsn_len = 0u, rsnxe_len = 0u;
+        u16 sta_rsn_cap = 0u;
+        if (ies && ie_len > 0u) {
+            while (pos + 2u <= ie_len) {
+                u8  tag  = ies[pos];
+                u32 elen = (u32)ies[pos + 1u];
+                if (pos + 2u + elen > ie_len)
+                    break;
+                if (tag == 0x30u) {
+                    rsn_len = 2u + elen;
+                    (void)s5_parse_rsn_cap(ies + pos, rsn_len, &sta_rsn_cap);
+                } else if (tag == 0xf4u) {
+                    rsnxe_len = 2u + elen;
+                }
+                pos += 2u + elen;
+            }
+            if (pos != ie_len)
+                *(u32 *)((u8 *)sinfo + 0x64u) = pos;
+        }
+        if (mac) {
+            s5_sta_mfp_set(mac, (sta_rsn_cap & 0x0080u) ? 1u : 0u);
+            printk(KERN_INFO "[s5_sae] new_sta %02x:%02x:%02x:%02x:%02x:%02x ie=%u->%u rsn=%u cap=%04x rsnxe=%u\n",
+                   mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+                   ie_len, pos, rsn_len, (u32)sta_rsn_cap, rsnxe_len);
+        }
+    }
+    p_cfg80211_new_sta(dev, mac, sinfo, gfp);
+    __sync_fetch_and_sub(&g_active_hooks, 1);
+}
+
+/* =========================================================================
+ * Hook 11: nicRxProcessActionFrame+0x298 — forward AP/P2P 802.11w SA Query
+ *          Action frames (Category 8) to hostapd_sae via cfg80211_rx_mgmt
+ * ========================================================================= */
+__attribute__((used))
+static void s5_handle_rx_sa_query(void *prAdapter, void *prSwRfb)
+{
+    if (!prAdapter || !prSwRfb)
+        return;
+    __sync_fetch_and_add(&g_active_hooks, 1);
+    {
+        void *prGlueInfo = *(void **)((u8 *)prAdapter + 0x7980u);
+        g_sa_query_rx_cnt++;
+        if (g_sa_query_rx_cnt <= 16u) {
+            printk(KERN_INFO "[s5_sae] RX SA Query cnt=%u -> hostapd\n", g_sa_query_rx_cnt);
+        }
+        if (prGlueInfo && p_kalP2PIndicateRxMgmtFrame)
+            p_kalP2PIndicateRxMgmtFrame(prGlueInfo, prSwRfb);
+    }
+    __sync_fetch_and_sub(&g_active_hooks, 1);
+}
+
+__attribute__((naked))
+static void s5_sa_query_rx_stub(void)
+{
+    __asm__ __volatile__(
+        /* Entered via bne when eNetworkType (r6) != 0; r4=prAdapter, r5=prSwRfb */
+        "cmp    r6, #1\n\t"
+        "bne    1f\n\t"
+        "push   {r0, r1, r2, r3, ip, lr}\n\t"
+        "mov    r0, r4\n\t"
+        "mov    r1, r5\n\t"
+        "bl     s5_handle_rx_sa_query\n\t"
+        "pop    {r0, r1, r2, r3, ip, lr}\n\t"
+    "1:\n\t"
+        "ldr    ip, 2f\n\t"
+        "ldr    pc, [ip]\n\t"           /* -> nicRxProcessActionFrame + 0x2f0 */
+        ".align 2\n\t"
+    "2: .word   g_sa_query_ret_addr\n\t"
+    );
+}
+
+/* =========================================================================
+ * Hook 12: Verbatim RSN IE (0x30) + RSNXE (0xF4, SAE H2E) capture & emission
+ *          Stock wlan_gen3.ko::p2pFuncParseBeaconContent + rsnGenerateRSNIE
+ *          drops RSNXE (0xF4), drops BIP Group Mgmt Cipher on AP/P2P, and only
+ *          keeps AKM[0]. All 3 Beacon/ProbeResp IE tables reserve 40B for
+ *          rsnGenerateRSNIE — plenty for exact RSN IE (22-28B) + RSNXE (3B).
+ * ========================================================================= */
+static void s5_scan_ies_buf(const u8 *buf, u32 len, u32 *out_rsn, u32 *out_rsnxe)
+{
+    u32 pos = 0u, k;
+    if (!buf || len < 2u || len > 1024u) return;
+    while (pos + 2u <= len) {
+        u8  tag  = buf[pos];
+        u32 elen = (u32)buf[pos + 1u];
+        u32 tlen = 2u + elen;
+        if (pos + tlen > len) break;
+        if (tag == 0x30u && *out_rsn == 0u && tlen >= 6u && tlen <= 36u) {
+            for (k = 0u; k < tlen; ++k) g_ap_rsn_ie[k] = buf[pos + k];
+            *out_rsn = tlen;
+        } else if (tag == 0xf4u && *out_rsnxe == 0u && tlen >= 3u && tlen <= 16u) {
+            for (k = 0u; k < tlen; ++k) g_ap_rsnxe_ie[k] = buf[pos + k];
+            *out_rsnxe = tlen;
+        }
+        pos += tlen;
+    }
+}
+
+static void s5_clear_ap_ies(void)
+{
+    g_ap_ie_seq++;
+    __asm__ __volatile__("dmb ish" ::: "memory");
+    g_ap_rsn_ie_len = 0u;
+    g_ap_rsnxe_len  = 0u;
+    __asm__ __volatile__("dmb ish" ::: "memory");
+    g_ap_ie_seq++;
+    __asm__ __volatile__("dmb ish" ::: "memory");
+}
+
+static void s5_capture_ap_ies(const u8 *head, u32 head_len, const u8 *tail, u32 tail_len)
+{
+    u32 rsn_len = 0u, rsnxe_len = 0u;
+    /* Lock-free seqlock: odd seq tells concurrent Beacon/ProbeResp TX to fall back cleanly */
+    g_ap_ie_seq++;
+    __asm__ __volatile__("dmb ish" ::: "memory");
+    g_ap_rsn_ie_len = 0u;
+    g_ap_rsnxe_len  = 0u;
+
+    s5_scan_ies_buf(tail, tail_len, &rsn_len, &rsnxe_len);
+    /* Beacon head has 24B 802.11 hdr + 12B fixed fields = 36B before IEs */
+    if (head && head_len > 36u && (rsn_len == 0u || rsnxe_len == 0u))
+        s5_scan_ies_buf(head + 36u, head_len - 36u, &rsn_len, &rsnxe_len);
+
+    g_ap_rsn_ie_len = rsn_len;
+    g_ap_rsnxe_len  = rsnxe_len;
+    __asm__ __volatile__("dmb ish" ::: "memory");
+    g_ap_ie_seq++;
+    __asm__ __volatile__("dmb ish" ::: "memory");
+
+    {
+        u16 ap_cap = 0u;
+        (void)s5_parse_rsn_cap(g_ap_rsn_ie, rsn_len, &ap_cap);
+        printk(KERN_INFO "[s5_sae] AP IEs: rsn=%u (cap=%04x) rsnxe=%u (b0=%02x)\n",
+               rsn_len, (u32)ap_cap, rsnxe_len,
+               (rsnxe_len >= 3u) ? (u32)g_ap_rsnxe_ie[2] : 0u);
+    }
+}
+
+static void s5_rsn_gen_ie_hook(void *prAdapter, void *prMsduInfo)
+{
+    int emitted = 0;
+    __sync_fetch_and_add(&g_active_hooks, 1);
+    if (prAdapter && prMsduInfo) {
+        u8 ucBssIdx = *((u8 *)prMsduInfo + 20u);
+        if (ucBssIdx < 5u) {
+            void *prBssInfo = *(void **)((u8 *)prAdapter + ((u32)ucBssIdx + 4u) * 4u);
+            if (prBssInfo && *(u32 *)prBssInfo == 1u) { /* eNetworkType == P2P/AP */
+                u32 seq1 = g_ap_ie_seq;
+                __asm__ __volatile__("dmb ish" ::: "memory");
+                if ((seq1 & 1u) == 0u) {
+                    u32 rsn_len   = g_ap_rsn_ie_len;
+                    u32 rsnxe_len = g_ap_rsnxe_len;
+                    if (rsn_len >= 6u && rsn_len <= 36u) {
+                        u8 tmp_rsn[36], tmp_rsnxe[16];
+                        u32 k;
+                        for (k = 0u; k < rsn_len; ++k) tmp_rsn[k] = g_ap_rsn_ie[k];
+                        if (rsnxe_len >= 3u && rsnxe_len <= 16u) {
+                            for (k = 0u; k < rsnxe_len; ++k) tmp_rsnxe[k] = g_ap_rsnxe_ie[k];
+                        } else {
+                            rsnxe_len = 0u;
+                        }
+                        __asm__ __volatile__("dmb ish" ::: "memory");
+                        if (g_ap_ie_seq == seq1) {
+                            u8 *pkt = *(u8 **)((u8 *)prMsduInfo + 8u);
+                            u16 flen = *(u16 *)((u8 *)prMsduInfo + 56u);
+                            if (pkt && flen <= 540u) {
+                                u8 *dst = pkt + flen;
+                                for (k = 0u; k < rsn_len; ++k) dst[k] = tmp_rsn[k];
+                                flen = (u16)(flen + rsn_len);
+                                if (rsnxe_len >= 3u && (rsn_len + rsnxe_len) <= 40u) {
+                                    dst = pkt + flen;
+                                    for (k = 0u; k < rsnxe_len; ++k) dst[k] = tmp_rsnxe[k];
+                                    flen = (u16)(flen + rsnxe_len);
+                                }
+                                *(u16 *)((u8 *)prMsduInfo + 56u) = flen;
+                                emitted = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!emitted && p_orig_rsnGenerateRSNIE)
+        p_orig_rsnGenerateRSNIE(prAdapter, prMsduInfo);
+    __sync_fetch_and_sub(&g_active_hooks, 1);
+}
+
+/* /proc/s5_dma: true WBWA cached Bank-0/Bank-1 DRAM read via __arm_ioremap(MT_DEVICE_CACHED)
+ * + ARMv7 DCIMVAC (L1+L2 invalidate to PoC) + __copy_to_user().
+ * Cuts single-core CPU3 s5netd copy load by ~80% vs uncached /dev/mem! */
+static int s5_dma_phys_allowed(u32 pa, u32 len)
+{
+    u32 end;
+    if (len == 0u || len > 0x200000u || (pa & 31u) != 0u) return 0;
+    end = pa + len;
+    if (end <= pa) return 0;
+    if (pa >= 0x87A60000u && end <= 0x87EE7000u) return 1;
+    if (pa >= 0x88A67000u && end <= 0xC0000000u) return 1;
+    if (pa >= 0xC0000000u && end <= 0xFFFE0000u) return 1;
+    return 0;
+}
+
+static s32 s5_proc_dma_write(void *file, const void *ubuf, u32 count, void *ppos)
+{
+    u32 req[3];
+    u32 pa, len, dst_va, page_phys, page_off, map_len, a, end_k;
+    u8 *kmap, *ksrc;
+    ulong rem;
+    (void)file;
+    (void)ppos;
+    if (!p_copy_from_user || !p_copy_to_user || !p_arm_ioremap || !p_arm_iounmap ||
+        !ubuf || count != 12u || (ulong)ubuf > 0xbf000000UL - 12UL)
+        return -22; /* -EINVAL */
+    if (p_copy_from_user(req, ubuf, 12u) != 0UL) return -14; /* -EFAULT */
+    pa     = req[0];
+    len    = req[1];
+    dst_va = req[2];
+    if (!s5_dma_phys_allowed(pa, len)) return -22;
+    if (dst_va < 0x10000u || dst_va >= 0xbf000000u || dst_va + len <= dst_va ||
+        dst_va + len >= 0xbf000000u)
+        return -22;
+
+    page_phys = pa & ~4095u;
+    page_off  = pa - page_phys;
+    map_len   = (page_off + len + 4095u) & ~4095u;
+    kmap = (u8 *)p_arm_ioremap(page_phys, map_len, 2u /* MT_DEVICE_CACHED */);
+    if (!kmap) return -12; /* -ENOMEM */
+
+    ksrc  = kmap + page_off;
+    end_k = (u32)(ulong)(ksrc + len);
+    /* Invalidate CPU3 Cortex-A7 64B L1+L2 cache lines to PoC before reading fresh CPU0 DRAM */
+    for (a = ((u32)(ulong)ksrc) & ~63u; a < end_k; a += 64u) {
+        __asm__ __volatile__("mcr p15, 0, %0, c7, c6, 1" :: "r"(a) : "memory");
+    }
+    __asm__ __volatile__("dsb sy" ::: "memory");
+
+    rem = p_copy_to_user((void *)(ulong)dst_va, ksrc, (ulong)len);
+    /* Invalidate again before unmapping so no cached RTOS DRAM lines linger in CPU3 L2 */
+    for (a = ((u32)(ulong)ksrc) & ~63u; a < end_k; a += 64u) {
+        __asm__ __volatile__("mcr p15, 0, %0, c7, c6, 1" :: "r"(a) : "memory");
+    }
+    __asm__ __volatile__("dsb sy" ::: "memory");
+    p_arm_iounmap(kmap);
+    if (rem != 0UL) return -14; /* -EFAULT */
+    return 12;
+}
+
+static void *g_dma_fops[32];
+
+static int s5_start_ap_hook(void *wiphy, void *dev, void *settings)
+{
+    int rc = -22;
+    u16 target_freq = 0u;
+    u32 chan_width  = 0xffffffffu;
+    int pinned = (p_try_module_get && p_try_module_get(&__this_module)) ? 1 : 0;
+    __sync_fetch_and_add(&g_active_hooks, 1);
+    /* Linux 3.18 struct cfg80211_ap_settings (verified against mtk_p2p_cfg80211_start_ap):
+     *   +0x00: chandef.chan (+0x04 = u16 center_freq)
+     *   +0x04: chandef.width (0=20_NOHT, 1=20, 2=40, 3=80)
+     *   +0x10: beacon.head, +0x14: beacon.tail
+     *   +0x28: beacon.head_len, +0x2c: beacon.tail_len */
+    g_tx_mgmt_log_cnt  = 0u;
+    g_sae_auth_log_cnt = 0u;
+    g_add_key_log_cnt  = 0u;
+    s5_sta_mfp_clear_all();
+    if (settings) {
+        u8 *chan = *(u8 **)settings;
+        const u8 *b_head = *(const u8 **)((u8 *)settings + 0x10u);
+        const u8 *b_tail = *(const u8 **)((u8 *)settings + 0x14u);
+        u32 b_head_len   = *(u32 *)((u8 *)settings + 0x28u);
+        u32 b_tail_len   = *(u32 *)((u8 *)settings + 0x2cu);
+        if (chan) target_freq = *(u16 *)(chan + 0x04u);
+        chan_width = *(u32 *)((u8 *)settings + 4u);
+        s5_capture_ap_ies(b_head, b_head_len, b_tail, b_tail_len);
+    } else {
+        s5_clear_ap_ies();
+    }
+    s5_patch_wiphy_5g_chans(wiphy, target_freq, chan_width);
+    if (p_orig_start_ap)
+        rc = p_orig_start_ap(wiphy, dev, settings);
+    if (rc != 0)
+        s5_clear_ap_ies();
+    __sync_fetch_and_sub(&g_active_hooks, 1);
+    if (pinned && p_module_put) p_module_put(&__this_module);
+    return rc;
+}
+
+static int s5_change_beacon_hook(void *wiphy, void *dev, void *info)
+{
+    int rc = -22;
+    u32 head_len = 0u, tail_len = 0u;
+    int pinned = (p_try_module_get && p_try_module_get(&__this_module)) ? 1 : 0;
+    __sync_fetch_and_add(&g_active_hooks, 1);
+    /* Linux 3.18 struct cfg80211_beacon_data (verified against mtk_p2p_cfg80211_change_beacon):
+     *   +0x00: head, +0x04: tail, +0x18: head_len, +0x1c: tail_len */
+    if (info) {
+        const u8 *head = *(const u8 **)((u8 *)info + 0x00u);
+        const u8 *tail = *(const u8 **)((u8 *)info + 0x04u);
+        head_len = *(u32 *)((u8 *)info + 0x18u);
+        tail_len = *(u32 *)((u8 *)info + 0x1cu);
+        if (head_len > 0u || tail_len > 0u)
+            s5_capture_ap_ies(head, head_len, tail, tail_len);
+    }
+    if (p_orig_change_beacon)
+        rc = p_orig_change_beacon(wiphy, dev, info);
+    /* Stock mtk_p2p_cfg80211_change_beacon falls through into mvn r0,#21 (-EINVAL)
+     * even after mboxSendMsg succeeds (0x48d44). Normalize valid updates to 0. */
+    if (rc == -22 && wiphy && dev && info && (head_len > 0u || tail_len > 0u))
+        rc = 0;
+    __sync_fetch_and_sub(&g_active_hooks, 1);
+    if (pinned && p_module_put) p_module_put(&__this_module);
+    return rc;
+}
+
+static int s5_stop_ap_hook(void *wiphy, void *dev)
+{
+    int rc = 0;
+    int pinned = (p_try_module_get && p_try_module_get(&__this_module)) ? 1 : 0;
+    __sync_fetch_and_add(&g_active_hooks, 1);
+    s5_clear_ap_ies();
+    s5_sta_mfp_clear_all();
+    if (p_orig_stop_ap)
+        rc = p_orig_stop_ap(wiphy, dev);
+    __sync_fetch_and_sub(&g_active_hooks, 1);
+    if (pinned && p_module_put) p_module_put(&__this_module);
+    return rc;
+}
+
+/* Silence unused warning */
+static void *resolve_sym(const char *name)
+{
+    ulong addr = kallsyms_lookup_name(name);
+    if (!addr)
+        printk(KERN_ERR "[s5_sae] missing symbol: %s\n", name);
+    return (void *)addr;
+}
+
+static void s5_drain_active_hooks(void)
+{
+    u32 wait;
+    __asm__ __volatile__("dmb ish" ::: "memory");
+    if (p_msleep) {
+        p_msleep(40u);
+        for (wait = 0u; wait < 100u && __sync_fetch_and_add(&g_active_hooks, 0) > 0; ++wait)
+            p_msleep(20u);
+    }
+}
+
+int init_module(void)
+{
+    u8 *fn_parse_beacon;
+    u8 *fn_create_wdev;
+    u8 *fn_auth_rx;
+    u8 *fn_rsn_check;
+    u8 *fn_add_p2p_key;
+    u8 *fn_bip_check;
+    u8 *fn_tx_mgmt;
+    u8 *fn_go_sta_upd;
+    u8 *fn_rx_action;
+    u8 *fn_bcn_upd;
+    u8 *fn_p2p_prsp;
+    void *fn_set_def_key;
+    u8 *mgmt_stypes;
+    u8 *mtk_p2p_ops;
+    u8 *tx_bcn_tbl;
+    u8 *p2p_prsp_tbl;
+    u32 insn_wiphy, insn_auth, insn_akm, insn_alg, insn_gtk, insn_def;
+    u32 insn_bip, insn_txm, insn_nsta, insn_saq;
+
+    printk(KERN_INFO "[s5_sae] init: resolving wlan_gen3.ko symbols...\n");
+
+    p_wiphy_register            = (fn_wiphy_register_t)resolve_sym("wiphy_register");
+    p_p2pFuncBSSIDFindBssInfo   = (fn_p2pFuncBSSIDFindBssInfo_t)resolve_sym("p2pFuncBSSIDFindBssInfo");
+    p_kalP2PIndicateRxMgmtFrame = (fn_kalP2PIndicateRxMgmtFrame_t)resolve_sym("kalP2PIndicateRxMgmtFrame");
+    p_p2pFuncValidateAuth       = (fn_p2pFuncValidateAuth_t)resolve_sym("p2pFuncValidateAuth");
+    p_cnmStaRecChangeState      = (fn_cnmStaRecChangeState_t)resolve_sym("cnmStaRecChangeState");
+    p_cnmGetStaRecByAddress     = (fn_cnmGetStaRecByAddress_t)resolve_sym("cnmGetStaRecByAddress");
+    p_orig_rsnGenerateRSNIE     = (fn_rsnGenerateRSNIE_t)resolve_sym("rsnGenerateRSNIE");
+    p_nicTxConfigPktControlFlag = (fn_nicTxConfigPktControlFlag_t)resolve_sym("nicTxConfigPktControlFlag");
+    p_nicTxConfigPktOption      = (fn_nicTxConfigPktOption_t)resolve_sym("nicTxConfigPktOption");
+    p_cfg80211_new_sta          = (fn_cfg80211_new_sta_t)resolve_sym("cfg80211_new_sta");
+    p_proc_create_data          = (fn_proc_create_data_t)kallsyms_lookup_name("proc_create_data");
+    p_remove_proc_entry         = (fn_remove_proc_entry_t)kallsyms_lookup_name("remove_proc_entry");
+    p_copy_from_user            = (fn_copy_from_user_t)kallsyms_lookup_name("__copy_from_user");
+    p_copy_to_user              = (fn_copy_to_user_t)kallsyms_lookup_name("__copy_to_user");
+    p_arm_ioremap               = (fn_arm_ioremap_t)kallsyms_lookup_name("__arm_ioremap");
+    p_arm_iounmap               = (fn_arm_iounmap_t)kallsyms_lookup_name("__arm_iounmap");
+    p_msleep                    = (fn_msleep_t)kallsyms_lookup_name("msleep");
+    p_find_module               = (fn_find_module_t)kallsyms_lookup_name("find_module");
+    p_try_module_get            = (fn_try_module_get_t)kallsyms_lookup_name("try_module_get");
+    p_module_put                = (fn_module_put_t)kallsyms_lookup_name("module_put");
+
+    /* Pin wlan_gen3 module refcount so stock netdevstop cannot unload wlan_gen3 out from
+     * under s5_sae.ko (prevents vmalloc unmapped write panic on subsequent rmmod s5_sae). */
+    g_wlan_mod = NULL;
+    if (p_find_module && p_try_module_get && p_module_put) {
+        void *wm = p_find_module("wlan_gen3");
+        if (wm && p_try_module_get(wm))
+            g_wlan_mod = wm;
+    }
+
+    fn_parse_beacon = (u8 *)resolve_sym("p2pFuncParseBeaconContent");
+    fn_create_wdev  = (u8 *)resolve_sym("glP2pCreateWirelessDevice");
+    fn_auth_rx      = (u8 *)resolve_sym("authCheckRxAuthFrameTransSeq");
+    fn_rsn_check    = (u8 *)resolve_sym("rsnParserCheckForRSNCCMPPSK");
+    fn_add_p2p_key  = (u8 *)resolve_sym("wlanoidSetAddP2PKey");
+    fn_bip_check    = (u8 *)resolve_sym("rsnCheckBipKeyInstalled");
+    fn_tx_mgmt      = (u8 *)resolve_sym("p2pFuncTxMgmtFrame");
+    fn_go_sta_upd   = (u8 *)resolve_sym("kalP2PGOStationUpdate");
+    fn_rx_action    = (u8 *)resolve_sym("nicRxProcessActionFrame");
+    fn_bcn_upd      = (u8 *)resolve_sym("bssUpdateBeaconContent");
+    fn_p2p_prsp     = (u8 *)resolve_sym("p2pFuncProcessP2pProbeRsp");
+    fn_set_def_key  = resolve_sym("mtk_p2p_cfg80211_set_default_key");
+
+    if (!p_wiphy_register || !p_p2pFuncBSSIDFindBssInfo || !p_kalP2PIndicateRxMgmtFrame ||
+        !p_p2pFuncValidateAuth || !p_cnmStaRecChangeState || !p_cnmGetStaRecByAddress ||
+        !p_orig_rsnGenerateRSNIE || !p_nicTxConfigPktControlFlag ||
+        !p_nicTxConfigPktOption || !p_cfg80211_new_sta ||
+        !fn_parse_beacon || !fn_create_wdev || !fn_auth_rx || !fn_rsn_check ||
+        !fn_add_p2p_key || !fn_bip_check || !fn_tx_mgmt || !fn_go_sta_upd ||
+        !fn_rx_action || !fn_bcn_upd || !fn_p2p_prsp ||
+        !fn_set_def_key) {
+        printk(KERN_ERR "[s5_sae] abort: wlan_gen3.ko not loaded or symbol mismatch\n");
+        if (g_wlan_mod && p_module_put) { p_module_put(g_wlan_mod); g_wlan_mod = NULL; }
+        return -2; /* -ENOENT */
+    }
+
+    /* Phase 1: Pre-validate ALL tables, ops, branch ranges, and code words BEFORE mutating
+     * a single byte of wlan_gen3.ko so any mismatch aborts with zero partial live hooks! */
+    mgmt_stypes  = *(u8 **)(fn_create_wdev + 0x148u);
+    mtk_p2p_ops  = *(u8 **)(fn_create_wdev + 0x13cu);
+    tx_bcn_tbl   = *(u8 **)(fn_bcn_upd + 0x130u);
+    p2p_prsp_tbl = *(u8 **)(fn_p2p_prsp + 0x63cu);
+
+    if (!mgmt_stypes || *(u16 *)(mgmt_stypes + 0x0eu) != 0x2010u ||
+        *(u16 *)(mgmt_stypes + 0x26u) != 0x2010u) {
+        printk(KERN_ERR "[s5_sae] mgmt_stypes mismatch @ %p (ap=0x%04x go=0x%04x)\n",
+               mgmt_stypes,
+               mgmt_stypes ? (u32)*(u16 *)(mgmt_stypes + 0x0eu) : 0u,
+               mgmt_stypes ? (u32)*(u16 *)(mgmt_stypes + 0x26u) : 0u);
+        goto fail;
+    }
+    if (!mtk_p2p_ops || *(void **)(mtk_p2p_ops + 0x24u) != fn_set_def_key ||
+        !*(void **)(mtk_p2p_ops + 0x2cu)) {
+        printk(KERN_ERR "[s5_sae] mtk_p2p_ops mismatch @ %p (+0x24=%p expected %p)\n",
+               mtk_p2p_ops,
+               mtk_p2p_ops ? *(void **)(mtk_p2p_ops + 0x24u) : NULL,
+               fn_set_def_key);
+        goto fail;
+    }
+    if (!tx_bcn_tbl || !p2p_prsp_tbl ||
+        *(void **)(tx_bcn_tbl + 0x74u) != (void *)p_orig_rsnGenerateRSNIE ||
+        *(void **)(tx_bcn_tbl + 0xf8u) != (void *)p_orig_rsnGenerateRSNIE ||
+        *(void **)(p2p_prsp_tbl + 0x38u) != (void *)p_orig_rsnGenerateRSNIE) {
+        printk(KERN_ERR "[s5_sae] IE table mismatch: bcn=%p prsp=%p\n",
+               tx_bcn_tbl, p2p_prsp_tbl);
+        goto fail;
+    }
+    if (encode_arm_branch((u32)(fn_create_wdev + 0xd4u), (u32)&s5_wiphy_register_hook, 0xeb000000u, &insn_wiphy) < 0 ||
+        encode_arm_branch((u32)(fn_auth_rx + 0xc4u),     (u32)&s5_auth_rx_stub,        0xea000000u, &insn_auth)  < 0 ||
+        encode_arm_branch((u32)(fn_rsn_check + 0xecu),   (u32)&s5_check_akm_stub,      0xea000000u, &insn_akm)   < 0 ||
+        encode_arm_branch((u32)(fn_add_p2p_key + 0x258u),(u32)&s5_addkey_alg_stub,     0x0a000000u, &insn_alg)   < 0 ||
+        encode_arm_branch((u32)(fn_add_p2p_key + 0x42cu),(u32)&s5_addkey_gtk_stub,     0xea000000u, &insn_gtk)   < 0 ||
+        encode_arm_branch((u32)(fn_add_p2p_key + 0x57cu),(u32)&s5_addkey_def_stub,     0x0a000000u, &insn_def)   < 0 ||
+        encode_arm_branch((u32)fn_bip_check,             (u32)&s5_rsnCheckBipKeyInstalled, 0xea000000u, &insn_bip) < 0 ||
+        encode_arm_branch((u32)(fn_tx_mgmt + 0x13cu),    (u32)&s5_tx_mgmt_hook,        0xeb000000u, &insn_txm)   < 0 ||
+        encode_arm_branch((u32)(fn_go_sta_upd + 0x80u),  (u32)&s5_new_sta_hook,        0xeb000000u, &insn_nsta)  < 0 ||
+        encode_arm_branch((u32)(fn_rx_action + 0x298u),  (u32)&s5_sa_query_rx_stub,    0x1a000000u, &insn_saq)   < 0)
+        goto fail_range;
+
+    if (*(u32 *)(fn_parse_beacon + 0x2acu) != 0xe28334feu ||
+        (*(u32 *)(fn_create_wdev + 0xd4u) & 0xff000000u) != 0xeb000000u ||
+        *(u32 *)(fn_auth_rx + 0xc4u)       != 0xe1d521bau ||
+        *(u32 *)(fn_rsn_check + 0xecu)     != 0xe1520003u ||
+        *(u32 *)(fn_add_p2p_key + 0x258u)  != 0x03a03004u ||
+        *(u32 *)(fn_add_p2p_key + 0x42cu)  != 0xe5c63066u ||
+        *(u32 *)(fn_add_p2p_key + 0x57cu)  != 0x05c63067u ||
+        *(u32 *)fn_bip_check               != 0xe3510000u ||
+        (*(u32 *)(fn_tx_mgmt + 0x13cu) & 0xff000000u)   != 0xeb000000u ||
+        (*(u32 *)(fn_go_sta_upd + 0x80u) & 0xff000000u) != 0xeb000000u ||
+        *(u32 *)(fn_rx_action + 0x298u)    != 0x1a000014u) {
+        printk(KERN_ERR "[s5_sae] abort: wlan_gen3.ko code site signature mismatch\n");
+        goto fail;
+    }
+
+    /* Phase 2: Set trampoline return addresses before enabling any hooks */
+    g_auth_cont_addr    = (u32)(fn_auth_rx + 0xc8u);
+    g_auth_ret_addr     = (u32)(fn_auth_rx + 0x120u);
+    g_akm_fail_addr     = (u32)(fn_rsn_check + 0xf4u);
+    g_akm_ok_addr       = (u32)(fn_rsn_check + 0xfcu);
+    g_addkey_alg_ret    = (u32)(fn_add_p2p_key + 0x26cu);
+    g_addkey_gtk_ret    = (u32)(fn_add_p2p_key + 0x430u);
+    g_addkey_def_ret    = (u32)(fn_add_p2p_key + 0x580u);
+    g_sa_query_ret_addr = (u32)(fn_rx_action + 0x2f0u);
+    __asm__ __volatile__("dmb ish" ::: "memory");
+
+    /* 1. Beacon/ProbeResp RSN AKM: add r3, r3, #-0x02000000 -> ldr r3, [sp, #68] */
+    if (apply_patch(PATCH_BEACON_AKM, (u32 *)(fn_parse_beacon + 0x2acu),
+                    0xe28334feu, 0xffffffffu, 0xe59d3044u) < 0)
+        goto fail;
+
+    /* 2. wiphy->mgmt_stypes: enable AUTH (0x00B0, bit 11) for AP[3] and P2P_GO[9] */
+    g_mgmt_ap_rx = (u16 *)(mgmt_stypes + 0x0eu);
+    g_mgmt_go_rx = (u16 *)(mgmt_stypes + 0x26u);
+    *g_mgmt_ap_rx = 0x2810u;
+    *g_mgmt_go_rx = 0x2810u;
+
+    /* 3. mtk_p2p_ops.{add_key, del_key, set_default_mgmt_key, start_ap, change_beacon, stop_ap} */
+    g_ops_add_key = (void **)(mtk_p2p_ops + 0x18u);
+    p_orig_add_key = (fn_add_key_t)(*g_ops_add_key);
+    if (p_orig_add_key) *g_ops_add_key = (void *)&s5_add_key_hook;
+    else                g_ops_add_key = NULL;
+
+    g_ops_del_key = (void **)(mtk_p2p_ops + 0x20u);
+    p_orig_del_key = (fn_del_key_t)(*g_ops_del_key);
+    if (p_orig_del_key) *g_ops_del_key = (void *)&s5_del_key_hook;
+    else                g_ops_del_key = NULL;
+
+    g_ops_set_def_mgmt_key = (void **)(mtk_p2p_ops + 0x28u);
+    p_orig_set_def_mgmt_key = *g_ops_set_def_mgmt_key;
+    *g_ops_set_def_mgmt_key = (void *)&s5_set_default_mgmt_key;
+
+    g_ops_start_ap = (void **)(mtk_p2p_ops + 0x2cu);
+    p_orig_start_ap = (fn_start_ap_t)(*g_ops_start_ap);
+    *g_ops_start_ap = (void *)&s5_start_ap_hook;
+
+    g_ops_change_beacon = (void **)(mtk_p2p_ops + 0x30u);
+    p_orig_change_beacon = (fn_change_beacon_t)(*g_ops_change_beacon);
+    if (p_orig_change_beacon) *g_ops_change_beacon = (void *)&s5_change_beacon_hook;
+    else                      g_ops_change_beacon = NULL;
+
+    g_ops_stop_ap = (void **)(mtk_p2p_ops + 0x34u);
+    p_orig_stop_ap = (fn_stop_ap_t)(*g_ops_stop_ap);
+    if (p_orig_stop_ap) *g_ops_stop_ap = (void *)&s5_stop_ap_hook;
+    else                g_ops_stop_ap = NULL;
+
+    /* 4. glP2pCreateWirelessDevice+0xd4: bl wiphy_register -> bl s5_wiphy_register_hook */
+    if (apply_patch(PATCH_WIPHY_REG, (u32 *)(fn_create_wdev + 0xd4u),
+                    0xeb000000u, 0xff000000u, insn_wiphy) < 0)
+        goto fail;
+
+    /* Also live-enable NL80211_FEATURE_SAE if P2P wiphy was already registered */
+    {
+        u8 *bss_sym = *(u8 **)(fn_create_wdev + 0x150u);
+        if (bss_sym) {
+            void *prP2pInfo = *(void **)(bss_sym + 4u);
+            if (prP2pInfo) {
+                void *wiphy = *(void **)prP2pInfo;
+                if (wiphy) {
+                    u32 *p_feat = (u32 *)((u8 *)wiphy + 0x2cu);
+                    g_live_bss_sym         = bss_sym;
+                    g_live_wiphy           = wiphy;
+                    g_live_wiphy_feat_ptr  = p_feat;
+                    g_live_wiphy_feat_orig = *p_feat;
+                    *p_feat |= 0x20u;
+                    printk(KERN_INFO "[s5_sae] live-patched existing wiphy=%p features=0x%08x\n",
+                           wiphy, *p_feat);
+                    s5_patch_wiphy_5g_chans(wiphy, 0u, 0xffffffffu);
+                }
+            }
+        }
+    }
+
+    /* 5..11. Remaining pre-validated code patches */
+    if (apply_patch(PATCH_AUTH_RX,     (u32 *)(fn_auth_rx + 0xc4u),     0xe1d521bau, 0xffffffffu, insn_auth) < 0 ||
+        apply_patch(PATCH_ASSOC_AKM,   (u32 *)(fn_rsn_check + 0xecu),   0xe1520003u, 0xffffffffu, insn_akm)  < 0 ||
+        apply_patch(PATCH_ADDKEY_ALG,  (u32 *)(fn_add_p2p_key + 0x258u),0x03a03004u, 0xffffffffu, insn_alg)  < 0 ||
+        apply_patch(PATCH_ADDKEY_GTK,  (u32 *)(fn_add_p2p_key + 0x42cu),0xe5c63066u, 0xffffffffu, insn_gtk)  < 0 ||
+        apply_patch(PATCH_ADDKEY_DEF,  (u32 *)(fn_add_p2p_key + 0x57cu),0x05c63067u, 0xffffffffu, insn_def)  < 0 ||
+        apply_patch(PATCH_BIP_CHECK,   (u32 *)fn_bip_check,             0xe3510000u, 0xffffffffu, insn_bip)  < 0 ||
+        apply_patch(PATCH_TX_MGMT,     (u32 *)(fn_tx_mgmt + 0x13cu),    0xeb000000u, 0xff000000u, insn_txm)  < 0 ||
+        apply_patch(PATCH_NEW_STA,     (u32 *)(fn_go_sta_upd + 0x80u),  0xeb000000u, 0xff000000u, insn_nsta) < 0 ||
+        apply_patch(PATCH_SA_QUERY_RX, (u32 *)(fn_rx_action + 0x298u),  0x1a000014u, 0xffffffffu, insn_saq)  < 0)
+        goto fail;
+
+    /* 12. Hook rsnGenerateRSNIE in all 3 Beacon/ProbeResp IE tables (40B reserved) */
+    g_ie_slot_bcn      = (void **)(tx_bcn_tbl + 0x74u);
+    g_ie_slot_prsp     = (void **)(tx_bcn_tbl + 0xf8u);
+    g_ie_slot_p2p_prsp = (void **)(p2p_prsp_tbl + 0x38u);
+    *g_ie_slot_bcn      = (void *)&s5_rsn_gen_ie_hook;
+    *g_ie_slot_prsp     = (void *)&s5_rsn_gen_ie_hook;
+    *g_ie_slot_p2p_prsp = (void *)&s5_rsn_gen_ie_hook;
+
+    if (p_proc_create_data && p_copy_from_user && p_copy_to_user &&
+        p_arm_ioremap && p_arm_iounmap) {
+        u32 k;
+        for (k = 0u; k < 32u; ++k) g_dma_fops[k] = NULL;
+        g_dma_fops[0] = (void *)&__this_module;     /* .owner @ +0x00 */
+        g_dma_fops[3] = (void *)&s5_proc_dma_write; /* .write @ +0x0c */
+        if (p_proc_create_data("s5_dma", 0200u, NULL, g_dma_fops, NULL))
+            g_proc_dma_created = 1u;
+    }
+
+    printk(KERN_INFO "[s5_sae] READY: 12 WPA3-SAE(H2E+H&P) + 802.11w MFP/SAQ + 5GHz VHT80 + dma=%u\n",
+           (u32)g_proc_dma_created);
+    return 0;
+
+fail_range:
+    printk(KERN_ERR "[s5_sae] abort: branch target out of +-32MB ARM range\n");
+fail:
+    revert_all_patches();
+    s5_drain_active_hooks();
+    if (g_wlan_mod && p_module_put) { p_module_put(g_wlan_mod); g_wlan_mod = NULL; }
+    return -22; /* -EINVAL */
+}
+
+void cleanup_module(void)
+{
+    revert_all_patches();
+    /* Drain any in-flight hook/stub calls on other CPUs before kernel frees module .text */
+    s5_drain_active_hooks();
+    if (g_wlan_mod && p_module_put) {
+        p_module_put(g_wlan_mod);
+        g_wlan_mod = NULL;
+    }
+    printk(KERN_INFO "[s5_sae] unloaded cleanly (commits=%u confirms=%u bip=%u saq=%u)\n",
+           g_sae_rx_commit_cnt, g_sae_rx_confirm_cnt, g_bip_key_cnt, g_sa_query_rx_cnt);
+}

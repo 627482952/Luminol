@@ -1,9 +1,9 @@
 #include "s5_sdk.h"
 
 /* 64-byte aligned (Cortex-A7 L1 D-Cache line) 16 KiB DMA bounce buffer for fast FAT32/exFAT hardware DMA */
-static uint8_t           s_dma_buf[16384] __attribute__((aligned(64)));
-static volatile uint32_t s_fs_io_lock = 0u;
-static volatile uint32_t s_log_lock   = 0u;
+static uint8_t       s_dma_buf[16384] __attribute__((aligned(64)));
+static S5TaskMutex   s_fs_io_lock = S5_TASK_MUTEX_INIT;
+static S5IrqSpinlock s_log_lock   = S5_IRQ_SPINLOCK_INIT;
 
 /* Fast 16-entry nibble IEEE 802.3 CRC32 table (64 B .rodata, ~4x faster than bit-loop) */
 static const uint32_t s_crc32_nib[16] = {
@@ -27,43 +27,19 @@ uint32_t s5_crc32_fast(const uint8_t *buf, uint32_t len) {
 }
 
 static void fs_io_lock(void) {
-#ifndef S5_HOST_TEST
-    while (__sync_lock_test_and_set(&s_fs_io_lock, 1u) != 0u) {
-        __asm__ volatile("yield" ::: "memory");
-    }
-    __asm__ volatile("dmb sy" ::: "memory");
-#else
-    (void)s_fs_io_lock;
-#endif
+    s5_mutex_lock(&s_fs_io_lock);
 }
 
 static void fs_io_unlock(void) {
-#ifndef S5_HOST_TEST
-    __asm__ volatile("dmb sy" ::: "memory");
-    __sync_lock_release(&s_fs_io_lock);
-#else
-    (void)s_fs_io_lock;
-#endif
+    s5_mutex_unlock(&s_fs_io_lock);
 }
 
-static void log_lock_acquire(void) {
-#ifndef S5_HOST_TEST
-    while (__sync_lock_test_and_set(&s_log_lock, 1u) != 0u) {
-        __asm__ volatile("yield" ::: "memory");
-    }
-    __asm__ volatile("dmb sy" ::: "memory");
-#else
-    (void)s_log_lock;
-#endif
+static uint32_t log_lock_acquire(void) {
+    return s5_irq_lock_acquire(&s_log_lock);
 }
 
-static void log_lock_release(void) {
-#ifndef S5_HOST_TEST
-    __asm__ volatile("dmb sy" ::: "memory");
-    __sync_lock_release(&s_log_lock);
-#else
-    (void)s_log_lock;
-#endif
+static void log_lock_release(uint32_t saved_cpsr) {
+    s5_irq_lock_release(&s_log_lock, saved_cpsr);
 }
 
 #ifndef S5_HOST_TEST
@@ -162,7 +138,7 @@ static uint32_t u8_to_ieee754_norm(uint8_t v) {
     if (v == 0u) return 0x00000000u;
     if (v == 255u) return 0x3F800000u;
     uint32_t m = (uint32_t)v;
-    int exp = 127 - 8;
+    int exp = 127 - 1;
     while ((m & 0x80u) == 0u) {
         m <<= 1;
         exp--;
@@ -176,10 +152,13 @@ void s5_gfx_rect_rgba8(int32_t x, int32_t y, int32_t w, int32_t h,
         u8_to_ieee754_norm(r), u8_to_ieee754_norm(g),
         u8_to_ieee754_norm(b), u8_to_ieee754_norm(a),
     };
+    uint32_t prev_clear[4] = { 0u, 0u, 0u, 0u };
     int32_t prev = s5_fw_vg_geti(0x1131u); /* VG_SCISSORING = 0x1131 */
+    s5_fw_vg_getfv(0x1121u, 4, prev_clear);
     if (prev != 0) s5_fw_vg_seti(0x1131u, 0);
     s5_fw_vg_setfv(0x1121u, 4, color);
     s5_fw_vg_clear(x, y, w, h);
+    s5_fw_vg_setfv(0x1121u, 4, prev_clear);
     if (prev != 0) s5_fw_vg_seti(0x1131u, prev);
 }
 
@@ -326,7 +305,30 @@ uint32_t s5_file_stream_read(uint32_t fd, void *dst, uint32_t len) {
     uint32_t off = 0u;
     fs_io_lock();
     while (off < len) {
-        uint32_t chunk = (len - off > sizeof(s_dma_buf)) ? (uint32_t)sizeof(s_dma_buf) : (len - off);
+        uint32_t rem = len - off;
+#ifndef S5_HOST_TEST
+        /* Fast zero-copy direct-DMA path for 64B-aligned Bank-0 Cached RAM (0x07000000..0x3FFFFFFF):
+         * reads up to 64 KiB per SD IPC directly into dst, eliminating 16 KiB bounce & memcpy. */
+        uintptr_t cur = (uintptr_t)(out + off);
+        if ((cur & 63u) == 0u && cur >= 0x07000000u && cur < 0x40000000u && rem >= 64u) {
+            uint32_t max_b0 = (uint32_t)(0x40000000u - cur);
+            uint32_t chunk = (rem < max_b0) ? rem : max_b0;
+            if (chunk > 65536u) chunk = 65536u;
+            chunk &= ~63u;
+            if (chunk >= 64u) {
+                s5_dcache_clean_inv((uint32_t)cur, chunk);
+                uint32_t stat[2] = { 0u, 0u };
+                if (s5_fw_fs_read(fd, out + off, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u)
+                    break;
+                uint32_t got = (stat[1] > chunk) ? chunk : stat[1];
+                s5_dcache_clean_inv((uint32_t)cur, chunk);
+                off += got;
+                if (got < chunk) break;
+                continue;
+            }
+        }
+#endif
+        uint32_t chunk = (rem > sizeof(s_dma_buf)) ? (uint32_t)sizeof(s_dma_buf) : rem;
         s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, chunk);
         uint32_t stat[2] = { 0u, 0u };
         if (s5_fw_fs_read(fd, s_dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u)
@@ -376,7 +378,33 @@ int s5_file_read_chunk(const char *path, uint32_t offset, void *dst, uint32_t ma
     uint32_t total = 0u;
     uint32_t eof = 0u;
     while (total < max_len) {
-        uint32_t chunk = (max_len - total > sizeof(s_dma_buf)) ? (uint32_t)sizeof(s_dma_buf) : (max_len - total);
+        uint32_t rem = max_len - total;
+#ifndef S5_HOST_TEST
+        uintptr_t cur = (uintptr_t)(out + total);
+        if ((cur & 63u) == 0u && cur >= 0x07000000u && cur < 0x40000000u && rem >= 64u) {
+            uint32_t max_b0 = (uint32_t)(0x40000000u - cur);
+            uint32_t chunk = (rem < max_b0) ? rem : max_b0;
+            if (chunk > 65536u) chunk = 65536u;
+            chunk &= ~63u;
+            if (chunk >= 64u) {
+                s5_dcache_clean_inv((uint32_t)cur, chunk);
+                uint32_t stat[2] = { 0u, 0u };
+                if (s5_fw_fs_read(fd, out + total, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u) {
+                    eof = 1u;
+                    break;
+                }
+                uint32_t got = (stat[1] > chunk) ? chunk : stat[1];
+                s5_dcache_clean_inv((uint32_t)cur, chunk);
+                total += got;
+                if (got < chunk) {
+                    eof = 1u;
+                    break;
+                }
+                continue;
+            }
+        }
+#endif
+        uint32_t chunk = (rem > sizeof(s_dma_buf)) ? (uint32_t)sizeof(s_dma_buf) : rem;
         s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, chunk);
         uint32_t stat[2] = { 0u, 0u };
         if (s5_fw_fs_read(fd, s_dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u) {
@@ -408,6 +436,57 @@ static int is_fat83_char(char c) {
     return 0;
 }
 
+int s5_file_validate_83(const char *path) {
+    if (!path) return S5_ERR_INVAL;
+    if (!((path[0] == 'A' || path[0] == 'B') && path[1] == ':' && path[2] == '\\'))
+        return S5_ERR_INVAL;
+    uint32_t total_len = 0u;
+    while (path[total_len]) {
+        if (++total_len >= 64u) return S5_ERR_INVAL;
+    }
+    const char *p = path + 3;
+    if (*p == '\0') return S5_ERR_INVAL;
+    while (*p) {
+        const char *seg_start = p;
+        uint32_t base_len = 0u, ext_len = 0u;
+        int in_ext = 0;
+        while (*p && *p != '\\') {
+            if (*p == '/') return S5_ERR_INVAL;
+            if (*p == '.') {
+                if (in_ext || base_len == 0u) return S5_ERR_INVAL;
+                in_ext = 1;
+            } else {
+                if (!is_fat83_char(*p)) return S5_ERR_INVAL;
+                if (!in_ext) {
+                    if (++base_len > 8u) return S5_ERR_INVAL;
+                } else {
+                    if (++ext_len > 3u) return S5_ERR_INVAL;
+                }
+            }
+            p++;
+        }
+        if (base_len == 0u) return S5_ERR_INVAL;
+        if (in_ext && ext_len == 0u) return S5_ERR_INVAL; /* Reject trailing dot (e.g. A:\FOO.) */
+        /* Defense-in-depth: NEVER allow creating/accessing factory-mode MC801E.UPD */
+        if (base_len == 6u && ext_len == 3u) {
+            static const char k_mc801e[] = "MC801E.UPD";
+            int is_factory_upd = 1;
+            for (uint32_t i = 0u; i < 10u; ++i) {
+                char c = seg_start[i];
+                if (c >= 'a' && c <= 'z') c = (char)(c - ('a' - 'A'));
+                if (c != k_mc801e[i]) { is_factory_upd = 0; break; }
+            }
+            if (is_factory_upd) return S5_ERR_INVAL;
+        }
+        if (*p == '\\') {
+            if (in_ext) return S5_ERR_INVAL; /* Directory segments must not have extension */
+            p++;
+            if (*p == '\0') return S5_ERR_INVAL;
+        }
+    }
+    return S5_OK;
+}
+
 /* Native 20-byte specification struct for s5_fw_fs_find_first (0x065D3C72) */
 typedef struct {
     const char *pattern;
@@ -431,6 +510,8 @@ static uint16_t dir_rd16(const uint8_t *p) {
 static uint32_t dir_rd32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
+
+static volatile uint32_t s_dir_list_busy = 0u;
 
 static int dir_fw_cb(const uint8_t *raw128, const uintptr_t *info) {
     if (!raw128 || !info || !info[1]) return 0;
@@ -464,7 +545,13 @@ static int dir_fw_cb(const uint8_t *raw128, const uintptr_t *info) {
     ent.minute = dir_rd16(raw128 + 0x64u);
     ent.second = dir_rd16(raw128 + 0x66u);
     br->count++;
-    return br->cb(&ent, br->ctx) ? 1 : 0;
+    /* Release s_fs_io_lock while executing user callback so callbacks can safely
+     * open/read files without self-deadlocking; recursive s5_dir_list() is rejected
+     * with S5_ERR_BUSY via s_dir_list_busy! */
+    fs_io_unlock();
+    int cont = br->cb(&ent, br->ctx) ? 1 : 0;
+    fs_io_lock();
+    return cont;
 }
 
 int s5_dir_list(const char *dir_path, s5_dir_cb cb, void *ctx) {
@@ -472,8 +559,10 @@ int s5_dir_list(const char *dir_path, s5_dir_cb cb, void *ctx) {
     if (!((dir_path[0] == 'A' || dir_path[0] == 'B') && dir_path[1] == ':' && dir_path[2] == '\\'))
         return S5_ERR_INVAL;
 
-    /* Validate FAT32 strict 8.3 directory segments and build "<dir>\*" within 63 chars
-     * (stock 0x063E9110 copies "A:" + pattern into a fixed 64-byte stack buffer!) */
+    /* Validate FAT32 strict 8.3 directory segments and build "<dir>\*.*" within 63 chars
+     * (stock 0x063E9110 copies "A:" + pattern into a fixed 64-byte stack buffer;
+     *  on <=32 GB FAT32 SDHC, "*" matches extensionless dirs only whereas "*.*"
+     *  matches both dirs and files uniformly on FAT32 and exFAT!) */
     char pat[64];
     pat[0] = dir_path[0];
     pat[1] = ':';
@@ -483,7 +572,7 @@ int s5_dir_list(const char *dir_path, s5_dir_cb cb, void *ctx) {
     while (*p) {
         uint32_t seg = 0u;
         while (*p && *p != '\\') {
-            if (!is_fat83_char(*p) || ++seg > 8u || plen + 3u >= sizeof(pat))
+            if (!is_fat83_char(*p) || ++seg > 8u || plen + 5u >= sizeof(pat))
                 return S5_ERR_INVAL;
             pat[plen++] = *p++;
         }
@@ -494,9 +583,12 @@ int s5_dir_list(const char *dir_path, s5_dir_cb cb, void *ctx) {
         }
     }
     if (pat[plen - 1u] != '\\') {
-        if (plen + 2u >= sizeof(pat)) return S5_ERR_INVAL;
+        if (plen + 4u >= sizeof(pat)) return S5_ERR_INVAL;
         pat[plen++] = '\\';
     }
+    if (plen + 3u >= sizeof(pat)) return S5_ERR_INVAL;
+    pat[plen++] = '*';
+    pat[plen++] = '.';
     pat[plen++] = '*';
     pat[plen]   = '\0';
 
@@ -504,10 +596,15 @@ int s5_dir_list(const char *dir_path, s5_dir_cb cb, void *ctx) {
     const char *rel = 0;
     uint16_t flag = 0u;
     fs_io_lock();
+    if (s_dir_list_busy) {
+        fs_io_unlock();
+        return S5_ERR_BUSY;
+    }
     if (s5_fw_fs_parse_path(pat, &drv, &rel, &flag) != 0u) {
         fs_io_unlock();
         return S5_ERR_IO;
     }
+    s_dir_list_busy = 1u;
     S5DirBridge br;
     br.cb    = cb;
     br.ctx   = ctx;
@@ -523,10 +620,43 @@ int s5_dir_list(const char *dir_path, s5_dir_cb cb, void *ctx) {
 
     uint32_t rc = s5_fw_fs_find_first(drv, &spec, &hnd, 0, &found, 0, &extra);
     (void)s5_fw_fs_find_close(hnd, extra);
+    s_dir_list_busy = 0u;
     fs_io_unlock();
 
     if (rc != 0u && rc != 0xA508u) return S5_ERR_IO;
     return br.count;
+}
+
+/* Verified 1 ms monotonic RTOS wall-clock tick (0x08AB6394, incremented by Core-0 timer ISR). */
+#define S5_RTOS_SYSTIM_MS_VA 0x08AB6394u
+
+uint32_t s5_sys_tick_ms(void) {
+#ifdef S5_HOST_TEST
+    return 0u;
+#else
+    return *(const volatile uint32_t *)(uintptr_t)S5_RTOS_SYSTIM_MS_VA;
+#endif
+}
+
+void s5_fmt_str(char *buf, uint32_t *pos, uint32_t cap, const char *s) {
+    if (!buf || !pos || cap == 0u) return;
+    if (s) {
+        while (*s && *pos + 1u < cap) buf[(*pos)++] = *s++;
+    }
+    if (*pos < cap) buf[*pos] = '\0';
+}
+
+void s5_fmt_u32(char *buf, uint32_t *pos, uint32_t cap, uint32_t v) {
+    if (!buf || !pos || cap == 0u) return;
+    char tmp[12];
+    uint32_t n = 0u;
+    do {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0u && n < sizeof(tmp));
+    while (n > 0u && *pos + 1u < cap)
+        buf[(*pos)++] = tmp[--n];
+    if (*pos < cap) buf[*pos] = '\0';
 }
 
 /* Warm-reboot-persistent ring log @ 0x07202040 (S5_PERSIST_LOG_ADDR: header 16B + 4 KiB ring body) */
@@ -537,8 +667,9 @@ typedef struct {
     uint32_t seq;
 } S5RingLogHdr;
 
-#define S5_RING_LOG_MAGIC 0x474C3553u /* "S5LG" */
-#define S5_RING_LOG_CAP   4096u
+#define S5_RING_LOG_MAGIC   0x474C3553u /* "S5LG" */
+#define S5_RING_LOG_CAP     4096u
+#define S5_RING_LOG_MAX_MSG 256u        /* Bound IRQ spinlock hold time (< 20 us) */
 
 #ifdef S5_HOST_TEST
 static uint8_t s_host_ring[sizeof(S5RingLogHdr) + S5_RING_LOG_CAP];
@@ -546,7 +677,7 @@ static uint8_t s_host_ring[sizeof(S5RingLogHdr) + S5_RING_LOG_CAP];
 
 void s5_log_str(const char *msg) {
     if (!msg) return;
-    log_lock_acquire();
+    uint32_t irq_flags = log_lock_acquire();
 #ifdef S5_HOST_TEST
     volatile S5RingLogHdr *hdr = (volatile S5RingLogHdr *)s_host_ring;
     volatile uint8_t *body = (volatile uint8_t *)(s_host_ring + sizeof(S5RingLogHdr));
@@ -563,7 +694,7 @@ void s5_log_str(const char *msg) {
     uint32_t h0 = hdr->head % S5_RING_LOG_CAP;
     uint32_t h = h0;
     uint32_t written = 0u;
-    while (*msg) {
+    while (*msg && written < S5_RING_LOG_MAX_MSG) {
         body[h] = (uint8_t)(*msg++);
         h = (h + 1u) % S5_RING_LOG_CAP;
         written++;
@@ -588,13 +719,13 @@ void s5_log_str(const char *msg) {
     (void)h0;
     (void)written;
 #endif
-    log_lock_release();
+    log_lock_release(irq_flags);
 }
 
 uint32_t s5_log_read_linear(char *dst, uint32_t cap, uint32_t *out_seq) {
     if (out_seq) *out_seq = 0u;
     if (!dst || cap == 0u) return 0u;
-    log_lock_acquire();
+    uint32_t irq_flags = log_lock_acquire();
 #ifdef S5_HOST_TEST
     const volatile S5RingLogHdr *hdr = (const volatile S5RingLogHdr *)s_host_ring;
     const volatile uint8_t *body = (const volatile uint8_t *)(s_host_ring + sizeof(S5RingLogHdr));
@@ -604,7 +735,7 @@ uint32_t s5_log_read_linear(char *dst, uint32_t cap, uint32_t *out_seq) {
 #endif
     if (hdr->magic != S5_RING_LOG_MAGIC || hdr->capacity != S5_RING_LOG_CAP) {
         dst[0] = '\0';
-        log_lock_release();
+        log_lock_release(irq_flags);
         return 0u;
     }
     uint32_t head = hdr->head % S5_RING_LOG_CAP;
@@ -619,6 +750,6 @@ uint32_t s5_log_read_linear(char *dst, uint32_t cap, uint32_t *out_seq) {
         uint8_t c = body[(start + skip + i) % S5_RING_LOG_CAP];
         dst[i] = (c == 0u) ? ' ' : (char)c;
     }
-    log_lock_release();
+    log_lock_release(irq_flags);
     return n;
 }
