@@ -96,7 +96,7 @@ LUT17 用 `S5_PHOTO_FLAG_96MP_JPEG` 接收 3:2 XL，用 `S5_PHOTO_FLAG_HIGHRES_J
 
 | 图像算子类型 | Pass 1（抽稀估算）策略 | Pass 2（剩余行相）策略 |
 | :--- | :--- | :--- |
-| **逐像素 3D-LUT + 2×2 Bayer** | 正常烘焙 Phase 0（`dith_mul = k & 1, dith_add = 0`），让码控看到真实调色熵 | 遍历 `plan.slices[0..slice_count-1]` 烘焙其余行相与 Phase 0 尾行，每物理行**严格处理一次** |
+| **逐像素 3D-LUT + 4×4 Bayer** | 正常烘焙 Phase 0（按 `phys_row = sl->phys_row0 + row * sl->phys_step` 取 `ph = phys_row & 3u`），让码控看到真实调色熵；开启时按 `pass->photo_style` 自动选择标准 / V-Log 强抖动 | 遍历 `plan.slices[0..slice_count-1]` 烘焙其余行相与 Phase 0 尾行，跨 Pass 保持 4×4 Bayer 相位与 `(c_phase, (x >> 1) & 3)` 2D 色度网格无缝连续，每物理行**严格处理一次** |
 | **全局线性光学场（柔焦 / Halation）** | 用 `plan.phys_h = bake_h * k` 保持 35mm 全画幅物理尺度，从 Pass 1 **未调色原始抽稀行**提取并求解光学场缓存 | 直接复用 Pass 1 缓存，按 `phys_row = sl->phys_row0 + row * sl->phys_step` 注入；若缓存被连拍冲掉，从**未调色的 `slices[0]`**重算 |
 | **胶片颗粒 / 扫描仪 USM** | 正常叠加并保存本帧 `seed_base` | 复用同一 `seed_base` 与 `phys_row` |
 | **几何叠加层（日期水印 / 画框）** | **跳过**（仅当 `!raw.decimated` 时绘制）：估算视图纵向抽稀会压扁几何形状 | 仅在 Pass 2 全帧一次性绘制，且 `need_inv = (!do_lut \|\| plan.skip_step > 1u)`、`post_fp` 取 `do_inv = do_lut ? 0 : 1` |
@@ -192,3 +192,24 @@ Core 按槽位顺序拼接所有激活插件的非空标注，输出 `"Ver.#.# |
 - **流式解析与切换时一次 Rebake**：借助 Core 暴露的流式文件接口 `file_open / file_read / file_write / file_seek / file_close`，切换槽位时按 `4 KiB` 分块流式解析（支持高达 `65³` 大 `.CUBE`），以纯定点 Q15 六面体插值在机内生成 **`9³ 0xBEEF`（Live View）+ `17³ / 33³ Direct-YCbCr`（SOOC JPEG）**，同时在堆内保留 100% 原表 `ycbcr_raw` 与 `beef9`，调整强度时仅做内存线性混合，零 SD 重读。
 - **生效格调「匹配当前格调」（按 LUT 标注的照片风格筛选与生效）**：每个 LUT 可标注其适用的机身照片风格，标注名沿用松下 LUMIX Real Time LUT 约定（`STD` `VIVD` `NAT` `LCLASN` `FLAT` `LAND` `PORT` `MONO` `LMONO` `LMONOD` `LMONOS` `CNED2` `CNEV2` `709L` `2100HLG` `VLOG`）——来源依次为 `.S5L` 头 `+0x3F photo_style` 字节（`0` 未知，`1..16` 见 `plugins/lut17.c` `LUT_STYLE_*`；[`tools/bake_s5l.py`](../../tools/bake_s5l.py) 自动读取 `.cube` 的 `#LUMIXPHOTOSTYLE <TAG>` 行，或用 `--style` 手动指定）、`.CUB` / `.CUBE` 文件头的 `#LUMIXPHOTOSTYLE <TAG>` 行，以及标题后缀 `(TAG)`（兜底，如 `Warm Skin (STD)`）。`生效格调` 选「匹配当前格调」时：取景快捷选择器只列出与当前照片风格（`0x08CC1864`，映射表见 `lut17_style_of_ps()`）匹配的 LUT 与未标注 LUT，已选 LUT 仅在相机处于其标注风格时生效（不符时直出原图，HUD 角标变灰并提示「格调不符」）；当前风格无匹配 LUT 或未归类时仅列出未标注 LUT。旧 `.S5L` 该字节恒为 `0`（未标注），「仅V-Log/自定」「全部照片格调」两档行为不变。
 - **持久化缓存 (`A:\LUT\CACHE\*.S5L`)**：首次 Rebake 后自动按严格 FAT32 8.3 规范写回 `<A|B>:\LUT\CACHE\<id>.S5L`（`.VLT` 用后缀 `V`、`.CUB` 用 `C`、`.CUBE` 用 `E`；长名/含空格文件自动哈希为 `4字母+4HEX`，在 `reserved[0..19]` 写入 `"CACH"` + `src_size` + 首尾 `4 KiB` CRC32）；后续切回同一文件时通过 `S5_SEEK_SET` / `S5_SEEK_END` 做 O(1) 校验直接命中缓存，源文件大小或首尾变化时自动失效重烘（若仅原地修改超大 `.CUBE` 正文中间行且字节数完全不变，删去缓存文件后重新切入即可重建）。
+
+---
+
+## 七、4×4 Bayer 防断层内核与实时预览 AVIO 硬件边界
+
+### 1. 4×4 有序 Bayer 与独立 2D 色度网格（`plugins/lut17.c`）
+
+- **问题根因**：33³ Direct-YCbCr 节点为 8-bit 整数且每格步长 `8`（仅 3-bit 小数余数 `acc % 8`）。当 LUT 含陡峭影调曲线（如 V-Log → Rec.709）时，约 `37%–40%` 的灰阶步进落在精确整数节点上，旧版 2×2 亚像素抖动（`{1,5,7,3}`，幅度 `±0.375 LSB`）无法跨越整数边界导致抖动完全失效（zero-dither 坍缩），同时旧版 NV16 NEON 内核将单一标量 `d0` 广播至整行 8 个色度对，色度退化为 1D 水平条带。
+- **实现方案**：
+  - 全路径（NV16 / NV12 × 17³ / 33³ × 彩色 / 单色 × NEON / 标量尾）升级为**精确零直流偏置（`mean = 3.5 / 7.5`）对称 4×4 有序 Bayer**；UI 保持简洁的「开启 / 关闭」开关（`s_dither = 0/1`），开启时在 `lut17_on_photo_pass()` 中依据 `s5_photo_style_is_vlog(pass->photo_style)` 自动选择内部抖动档位：
+    - `关闭`（`LUT_DITHER_OFF`）：恒定 `+4`（33³）/ `+8`（17³），Identity 100% 0-LSB 精确无损；
+    - `开启 · 非 V-Log`（`LUT_DITHER_STD`）：`[-1..+8]`（33³）/ `[-2..+17]`（17³），幅度 `±0.625 LSB`，零平面坍缩且保持 `RMSE ≈ 0.52 LSB`；
+    - `开启 · V-Log`（`LUT_DITHER_STRONG`）：`[-8..+15]`（33³）/ `[-16..+31]`（17³），幅度 `±1.50 LSB`（整数节点精确 `5:6:5` 分布），自动桥接 V-Log 陡曲线 2–3 LSB 跳阶。
+  - NEON 侧以单周期饱和移位指令 **`vqshrun_n_s16`** 替代 `vshrn_n_u16`，自动将负值与 `> 255` 钳位至 `[0, 255]`，标量尾采用等价有符号算术右移 + 钳位实现 0-LSB 奇偶一致。
+  - 色度通道使用独立 2D 降采样坐标 `(c_phase, (x >> 1) & 3)`（NV16 复用 `ph = (phys_row0 + row * phys_step) & 3u`；NV12 使用 `c_phase = (pr >> 1) & 3u` 避免 2 行 `vhadd_u8` 垂直抵消），彻底消除色度水平条带。
+
+### 2. 实时预览 AVIO 3D-LUT 硬件边界（反汇编 + DC-S5 实机 MMIO 实证）
+
+- **硬件规格与字节对齐**：原厂 `AVIO_ReadLUTFile`（`0x067BE1BE`）→ `AVIO_ViewAssistSet`（`0x067BE50A`）→ SRAM 上传器（`0x065F3FEC` → `0x7C051E00`）仅支持 **`9³`（729 节点）× 6-bit RGB（`0..63`）** 的 8-octant 布局；`lut17.c` 与 `tools/bake_s5l.py` 的 `BEEF9_SLOT_OFF` 映射与原厂 `0x067BDF88` 经 `729/729` 全节点零差异核验。
+- **矩阵与精度差异**：AVIO CH0 结构体（`0x090DB808`，步长 `0x2190`）指向 HW MMIO 基址 **`0x7C050800`**。V-Log 辅助视图（`type=1`）固定加载 BT.709 Full-Range `Y2R`/`R2Y` 矩阵（`0x06FE8B20` / `0x06FE8B44`），与照片 CDU 管线的 BT.601 33³/17³ 8-bit Direct-YCbCr 存在天然精度与矩阵偏差。
+- **半按快门（S1）变色根因**：在 DC-S5 实机 V-Log 模式下对 `0x7C050800 + 0xE4..+0x148`（26 个 3D-LUT/CSC/Gain 寄存器）及 `slot_ptrs[1]`（`0x070EF0C0`）做待机 vs 半按 S1 快照对比，**所有 AVIO 3D-LUT 寄存器零比特变化**；变化发生在上游传感器/ISP——半按 S1 时实时取景帧率由 **`60 fps` 切换为 `240 fps` DFD 对焦读出**（`0x08AA0298: 0x3C → 0xF0`），送入 AVIO 主视频平面（`CH0 +0x258`，Venus FBDC `fmt=0x1C43`）的原始画面本身已发生亮度与色彩偏移。因此无法通过“半按时切换第二张 9³ LUT”消除该现象，实时预览定位为构图与影调参考，最终色彩以直出 JPEG 为准。
