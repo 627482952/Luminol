@@ -1,6 +1,6 @@
 # 测试工作流与双层 QEMU 仿真指南（L0 ～ L3）
 
-> **定位（唯一权威来源）**：`Luminol` 全链路自动化验证（L0 `doctor` / `check_docs`、L1 Host 单测、L2 快速 HLE 16 套件、L3 `pvc03v` 全启动链与 `deploy`）及失败自动取证手册。  
+> **定位（唯一权威来源）**：`Luminol` 全链路自动化验证（L0 `doctor` / `check_docs`、L1 Host 单测、L2 快速 HLE 17 套件、L3 `pvc03v` 全启动链与 `deploy`）及失败自动取证手册。  
 > **文档路由**：总览见 [`README.md`](../../README.md)，AI Agent 速查见 [`AGENTS.md`](../../AGENTS.md)，`pvc03v` 硬件模型构建与 VNC 交互见 [`qemu/README.md`](../../qemu/README.md)。
 
 ---
@@ -13,7 +13,7 @@
 flowchart TB
     L0["L0 极速预检 (< 1s)<br/>tools/doctor.py + tools/check_docs.py<br/>工具链 / QEMU 能力 / 256 KiB MOD_CODE 余量 / 原生 FDL 零字体依赖 / 8.3 / 文档防漂移"]
     L1["L1 Host 原生单测 (< 1s)<br/>tests/host_mock_test.c (Gate 2)<br/>19/19 链式 Hook / UI / KV A-B 逻辑回归"]
-    L2["L2 快速 Cortex-A7 HLE (~2 min)<br/>-M none -cpu cortex-a7<br/>16 套件：core(14) + fdl_cjk(12) + neon(15) + vpatch(12) + lut17(15) + sfx(6) + flash(4) + shutoff(6) + menubg(5) + wfm(8) + custom(6) + lidareye(5) + devlink(10) + allplg(1) + netssh(6) + lumixlab(7)"]
+    L2["L2 快速 Cortex-A7 HLE (~2 min)<br/>-M none -cpu cortex-a7<br/>17 套件：core(14) + fdl_cjk(12) + neon(15) + vpatch(12) + lut17(15) + sfx(6) + flash(4) + shutoff(6) + sdfix(6) + menubg(5) + wfm(8) + custom(6) + lidareye(5) + devlink(10) + allplg(1) + netssh(6) + lumixlab(7)"]
     L3["L3 全启动链硬件级仿真 (~15s cached)<br/>-M pvc03v -smp 4<br/>loader1->loader2->loader3->program->287 RTOS 任务<br/>+ DMP 960x640 原厂 GUI + 6 活体 DRAM 锚点 + NAND PROGRAM=0"]
     L0 --> L1 --> L2 --> L3
 ```
@@ -86,6 +86,24 @@ flowchart TB
    - 终端直接打印 `Forensics bundle` 与 `Repro command`，可直接复制单跑定位。
 3. **实机边界声明**：
    - QEMU（包括 L2 与 L3）用于回归代码逻辑、内存布局、OpenVG 渲染、启动链稳定性与防变砖红线，**不能替代真机实测**（例如真实 Sensor/ISP、实际 SD 卡时序、电池供电与休眠唤醒硬件细节仍以真机验证为准）。
+
+### 5.1 `pvc03v` 高阶仿真开关、SVC 桥接与 GDB 单步调试
+
+`qemu/pvc03v.c` 内置了完整的外设与调试开关（详见 [`qemu/README.md`](../../qemu/README.md)）：
+
+- **L3 启动与审计环境变量**：
+  - 必需启动桩：`PVC03V_BOOT=loader1`、`PVC03V_FLASH`、`PVC03V_TICKLE_11C=1`、`PVC03V_SKIP_MEDIA_INIT=1`、`PVC03V_SKIP_RES_SVC=1`、`PVC03V_SKIP_PARK=1`、`PVC03V_SKIP_CONSOLE=1`、`PVC03V_SKIP_SVC_WAIT=1`（默认开启 `PVC03V_LINUX_HS_STUB`；**铁律**：绝不可绕过 `TCB#253` 直接预置 `*0x06F498B8`，须由其按 `*0x06F498B4=0x1F` 依次加载完 Bank 0..4）；
+  - **零写盘审计**：设置 `PVC03V_NAND_LOG_PROGRAM=1`（及 `PVC03V_NAND_LOG_ERASE=1` / `PVC03V_NAND_TRACE=1`），`test_pvc03v_fullchain.py` / `test_deploy_e2e.py` 通过检查 stderr 中 `"PROGRAM page="` 零命中完成审计；
+  - **带外 USB 服务模式 SVC 桥接**：启用 `PVC03V_SVC=1` 并附加 `-chardev socket,id=pvc03v-svc,path=/tmp/s5.svc,server=on,wait=off`（可配 `PVC03V_SVC_TRACE=1`），即可直接用 `python3 tools/s5_usb_deploy.py --qemu-svc /tmp/s5.svc ...`（或环境变量 `S5_QEMU_SVC`）完整演练 `0x5C/0x9B/0x9C` 协议；
+  - **`mk_flash_from_upd.py` 合成布局**：在零私有 dump 基础上自动施加 3 处启动垫片（`0x5C20`/`0x6CA0`/`0x13F6C`），于页 `128/192` 写入合成 BBT（`0xBB`），并将资源块 `L=0..566` 线性映射至物理块 `146 + L`（OOB `0xDD`）；`patches/0003-hw-timer-sp804-virtual-counter.patch` 为 SP804 补齐 `ENABLE=0` 虚拟递减计数与 `load-rearms-oneshot` 语义。
+- **已内置的扩展硬件仿真与诊断能力**：
+  - **AVIO DMA 音频抓录（M3b）**：`PVC03V_AUDIO_CAPTURE=/tmp/out.wav`（+ `PVC03V_AUDIO_TRACE=1`）透明监听 `0x7C140600..0x7C1408FF` DMA 通道 1 并导出 16-bit mono WAV（最多 `.01..32`、16 MiB 上限）；
+  - **Live View SMPTE 测试图（M5a）**：`PVC03V_LIVEVIEW_TEST_PATTERN=1` 将透明背景填充为 8 彩条 SMPTE + 灰阶，保留上层原厂/插件 HUD；
+  - **虚拟控制面板 MMIO `0x7F03E000`（M3a/M3c）**：`+0x00` 驱动拨盘（`PVC03V_DRIVE_DIAL`）、`+0x04` 模式拨盘（`PVC03V_MODE_DIAL`）、`+0x08` 主电池 ADC（`PVC03V_BATTERY_ADC`，`<0x255` 触发低电关机）、`+0x0C` 辅助 ADC（`PVC03V_AUX_ADC`）、`+0x10` 开关标志（`bit1` 触发固件关机，亦可用 `PVC03V_POWER_OFF=1` 或经 SVC `0x9C` 运行期写入）；
+  - **无 Host Loader NAND 冷启（M4a）**：`PVC03V_NAND_BOOT=1`（+ `PVC03V_NAND_BOOT_PAGE`/`SIZE`）从 NAND 页 256 直接解包 `program`；
+  - **DMP GPU 与外设追踪**：`PVC03V_DMP_PC_TRACE=1`（记录提交时的 guest `PC/LR` 与 `cmd1/cmd2` 范围）、`PVC03V_DMP_TRACE=1`、`PVC03V_OSD_SELFTEST=1`、`PVC03V_OSD_SENTINEL=1`、`PVC03V_RTC_TRACE=1`、`PVC03V_I2C_TRACE=1`、`PVC03V_SP804_TRACE=1`、`PVC03V_KEY_TRACE=1`；
+  - **按键去抖时序与标签说明**：TCG 下按键轮询 `0x06544974` 约 `4 Hz` 且需连续采样 3 次，因此 `qemu/keys.py` 默认 `--hold 1500` ms；`pvc03v.c` 内 GPIO/ADC 按键标签已与 [`hardware-and-fw.md`](../reference/hardware-and-fw.md) 第三节实机验证值对齐。
+- **GDB 单步调试**：运行 `./qemu/run_gdb.sh`（默认 `-gdb tcp::1234 -S` 暂停在复位向量，`PVC03V_GDB_WAIT=0` 可立即启动），另开终端用 `gdb-multiarch -ex "set architecture arm" -ex "target remote :1234"` 即可对 `loader1..3` / `03_program` / Core / 插件打硬件断点与反汇编追踪。
 
 ---
 

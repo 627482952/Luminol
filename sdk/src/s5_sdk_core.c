@@ -627,6 +627,75 @@ int s5_dir_list(const char *dir_path, s5_dir_cb cb, void *ctx) {
     return br.count;
 }
 
+static int validate_dir_path_83(const char *dir_path) {
+    if (!dir_path) return S5_ERR_INVAL;
+    if (!((dir_path[0] == 'A' || dir_path[0] == 'B') && dir_path[1] == ':' && dir_path[2] == '\\'))
+        return S5_ERR_INVAL;
+    uint32_t len = 3u;
+    const char *p = dir_path + 3;
+    while (*p) {
+        uint32_t seg = 0u;
+        while (*p && *p != '\\') {
+            if (!is_fat83_char(*p) || ++seg > 8u || ++len >= 63u)
+                return S5_ERR_INVAL;
+            p++;
+        }
+        if (seg == 0u) return S5_ERR_INVAL;
+        if (*p == '\\') {
+            if (++len >= 63u) return S5_ERR_INVAL;
+            p++;
+        }
+    }
+    return S5_OK;
+}
+
+int s5_file_unlink(const char *path) {
+    if (s5_file_validate_83(path) != S5_OK)
+        return S5_ERR_INVAL;
+    fs_io_lock();
+    int32_t rc = s5_fw_fs_unlink(path);
+    fs_io_unlock();
+    return (rc == 0) ? S5_OK : S5_ERR_IO;
+}
+
+int s5_file_exists(const char *path) {
+    if (s5_file_validate_83(path) != S5_OK)
+        return 0;
+    fs_io_lock();
+    int32_t rc = s5_fw_fs_file_exists(path);
+    fs_io_unlock();
+    return (rc != 0) ? 1 : 0;
+}
+
+int s5_dir_exists(const char *dir_path) {
+    if (validate_dir_path_83(dir_path) != S5_OK)
+        return 0;
+    fs_io_lock();
+    int32_t rc = s5_fw_fs_dir_exists(dir_path);
+    fs_io_unlock();
+    return (rc != 0) ? 1 : 0;
+}
+
+static uint8_t s_fstat_buf[0x240] __attribute__((aligned(8)));
+
+int s5_file_size64(uint32_t fd, uint64_t *out_size) {
+    if (!out_size) return S5_ERR_INVAL;
+    fs_io_lock();
+    /* Call raw FAT/exFAT fstat (0x063EBA6E) directly on the 0x067DC0D4 fd;
+     * 64-bit file size is populated at stat_buf + 0x208 for both FAT32 & exFAT. */
+    uint32_t rc = s5_fw_fs_fstat_raw(fd, s_fstat_buf);
+    uint64_t sz = 0u;
+    if (rc == 0u) {
+        uint32_t lo = *(const uint32_t *)(const void *)(s_fstat_buf + 0x208u);
+        uint32_t hi = *(const uint32_t *)(const void *)(s_fstat_buf + 0x20Cu);
+        sz = ((uint64_t)hi << 32) | (uint64_t)lo;
+    }
+    fs_io_unlock();
+    if (rc != 0u) return S5_ERR_IO;
+    *out_size = sz;
+    return S5_OK;
+}
+
 /* Verified 1 ms monotonic RTOS wall-clock tick (0x08AB6394, incremented by Core-0 timer ISR). */
 #define S5_RTOS_SYSTIM_MS_VA 0x08AB6394u
 

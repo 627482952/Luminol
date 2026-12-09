@@ -71,13 +71,13 @@ python3 tools/build_devkit.py --mod-only --all-tests       # 构建 S5_DK.BIN + 
 python3 tools/build_devkit.py --official <S5___V29.bin>    # 基于官方 V2.90 构建安全底座固件
 ```
 
-构建前与提 PR 前，请先阅读 [`AGENTS.md`](AGENTS.md)和 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+构建前与提 PR 前，请先阅读 [`AGENTS.md`](AGENTS.md) 和 [`CONTRIBUTING.md`](CONTRIBUTING.md)。**所有代码提交与新增模块在合入或上实机前，均须按 [`docs/guides/ai-code-review.md`](docs/guides/ai-code-review.md) 完成 AI Code Review，并解决审阅报出的全部非「设计如此」问题**（确属设计如此的条目须在 PR 描述或代码注释中给出明确依据）。
 
 ## 文档
 全部专题文档见 [`docs/README.md`](docs/README.md)：
 - **相机用户**：[`新机安装与救砖`](docs/user/install-and-rescue.md) · [`内置插件手册`](docs/user/plugins.md) · [`闪光灯指南`](docs/user/flash-guide.md)
 - **插件与核心开发**：[`插件开发指南`](docs/guides/plugin-development.md) · [`ABI v3 规范`](docs/reference/abi-v3.md) · [`权威内存版图`](docs/reference/memory-map.md) · [`核心工程手册`](docs/guides/core-engineering.md)
-- **AI Agent 与贡献者**：[`AGENTS.md`](AGENTS.md)（含 [`core/`](core/AGENTS.md) · [`plugins/`](plugins/AGENTS.md) · [`tools/`](tools/AGENTS.md) · [`linux/`](linux/AGENTS.md) 局部规则）· [`CONTRIBUTING.md`](CONTRIBUTING.md)
+- **AI Agent 与贡献者**：[`AGENTS.md`](AGENTS.md)（含 [`core/`](core/AGENTS.md) · [`plugins/`](plugins/AGENTS.md) · [`tools/`](tools/AGENTS.md) · [`linux/`](linux/AGENTS.md) 局部规则）· [`AI Code Review 指南`](docs/guides/ai-code-review.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md)
 
 ## 反馈与支持
 

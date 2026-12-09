@@ -36,11 +36,11 @@
     ```
   - **绝对禁止 `-mfloat-abi=hard`**（会破坏与 `S5CoreApi` 及原厂 Thumb-2 函数的浮点传参 ABI）。
 - **5 道强制自动化门禁**：
-  1. **Gate 1**：解包 Safe-Updater v2.1 基线，核验 SSOT 注册表 **`69` 函数符号 + `8` RAM 变量 + `20` Hook 指纹**与内存版图零重叠（原生官方 FDL 字库，0 TTF 构建步骤）。
+  1. **Gate 1**：解包 Safe-Updater v2.1 基线，核验 SSOT 注册表 **`124` 函数符号 + `23` RAM 变量 + `30` Hook 指纹**（与 `47+2` 保护红线）及内存版图零重叠（原生官方 FDL 字库，0 TTF 构建步骤）。
   2. **Gate 2**：Host 原生单元测试（Thumb-16/32 序言分类器、链式 Hook 增删/回滚、UI 框架、A/B KV 存储、DevLink PTP、托管动态 DRAM 堆 `s5_heap`）。
   3. **Gate 3**：ARMv7 交叉编译 + 5 项二进制审计——**FAT32 8.3 文件名**、**Zero-FPU（除非 Opt-in `S5_ALLOW_NEON`）**、**Zero-ARM-BLX**、**单函数静态栈 `<= 1024 B`（禁 VLA）**、**重定位白名单（仅 PC 相对 + 4B 对齐 `R_ARM_ABS32`/`R_ARM_TARGET1`，零未定义符号）**，以及 `.bss` 起始偏移零填充与 `> 64 KiB` 静态 `.bss` 膨胀警告。
   4. **Gate 4**：零依赖 5 轮 AES-128-CBC 重打包 + `safe-updater v2.1 --strict`（`FAIL=0, WARN=0`）硬门禁。
-  5. **Gate 5**：真实 `qemu-system-arm` (Cortex-A7) 14 场景仿真 + 11 个专项 L2 套件（`fdl_cjk`/`neon`/`vpatch`/`lut17`/`sfx`/`flash`/`menubg`/`wfm`/`custom`/`lidareye`/`devlink` 含官方 1.75 GiB DRAM 后端验证）与 L3 `pvc03v` / `deploy`（详见 [`testing-and-qemu.md`](testing-and-qemu.md)）。
+  5. **Gate 5**：真实 `qemu-system-arm` (Cortex-A7) 14 场景仿真 + **16 个 L2 套件**（含官方 1.75 GiB DRAM 后端验证）与 L3 `pvc03v` / `deploy`（详见 [`testing-and-qemu.md`](testing-and-qemu.md)）。
 
 ---
 
@@ -61,7 +61,7 @@
 | **11** | **EGL/OpenVG 单线程 + 上下文生命周期绑定** | EGL 仅绑定于 `uiTSK018`；休眠/模式切换销毁重创上下文后 DMP 从 slot 0 重分句柄，`vgSetPaint` 先减旧引用再验新句柄 `[反汇编][实机]` | 后台线程只改状态 + `commit_ui()`；GPU 句柄必须绑定 `(dpy, ctx, epoch)`，Hook `eglTerminate`/`eglDestroyContext` 失效旧句柄且绝不 `vgDestroy*` |
 | **12** | **DMP 位图 128B 对齐 + Zero-Copy 同步** | `vgCreateImageStandardDataDMP` (`0x065E7BFE`) 强检 `addr & 0x7F == 0`，否则返回 0；且 GPU 异步零拷贝读该缓冲（注：Core 文本已切至原生 FDL 矢量字库，此铁律仍适用于自定义 DMP 位图插件）`[反汇编][实机]` | 任何 DMP 纹理像素缓冲必须 `__attribute__((aligned(128)))`、16×8 尺寸对齐、改像素后 `dcache_clean`；覆写旧槽前必调 `vgFinish()` |
 | **13** | **区分显存 `1024×768` 与可见区 `960×640`** | 后屏 LCD (Mode 0) Surface 瓦片对齐为 `1024×768`，但硬件扫描输出仅左上角 `960×640`（`0x0B352DE8`）`[反汇编][实机]` | `vgClear` 与 OpenVG Y 翻转用 `surf_w × surf_h`，所有可见 UI 排版/右对齐/弹窗居中/HUD 严格约束在 `vp_w × vp_h` (`960×640`) 内 |
-| **14** | **警惕 `postboot` 异步加载与热重载** | `05_postboot1` 开机异步 DMA 载入可能晚于 Core 初始化；`07_postboot3` 切回放/模式可能重载覆写代码 `[实机][反汇编]` | 优先把业务 Hook 全部落在常驻 `03_program`；若必须挂 `05_postboot1` 须验序言并周期自愈；挂 `07_postboot3` 须容错延迟重试，切勿导致插件回滚 |
+| **14** | **警惕 `postboot` 异步加载时序** | `05_postboot1`/`07_postboot3`/`09_postboot5` 由 `TID 254` 开机异步 DMA 载入可能晚于 Core 初始化（注：`07_postboot3` 加载点 `0x06549440` 仅开机调用一次，运行期不重载）`[实机][反汇编]` | 优先把业务 Hook 全部落在常驻 `03_program`；挂 `postboot1/3/5` 前必须验 `"LOAD"` 魔数与序言并允许周期自愈，切勿因早启动未就绪导致插件回滚 |
 | **15** | **关机 `dram_sleep` 纯内存自清理** | 拨开关机经 `0x0644F9BE` 让 LPDDR4 自刷新，下次开机 `loader3` 跳过重读 `03_program` 导致旧 Core/插件滞留 `[反汇编][实机]` | 关机 Hook 内（此时 SD 已卸载，禁任何 SD I/O）执行纯内存原子卸载全 Hook + 清 `env->loaded` + D-Cache Clean，实现「免拔电池开关机热更新」 |
 
 ---
@@ -123,13 +123,14 @@
      4. 全套 Paint/Image 必须全部创建成功且无 `vgGetError()` 之后才允许执行 `vgClear()`（失败时回收半成品直接退出，绝不先清黑再崩）；
      5. 零拷贝缓存淘汰覆写前必调 `vgFinish()`；
      6. 遇 `VG_BAD_HANDLE_ERROR (0x1000)` 自动复位缓存并记事件环日志。
-2. **电源开关关机（LPDDR4 自刷新热启）清理** `[反汇编][实机][QEMU]`：
-   - 拨动电源开关经 `0x0644F9BE` 进入 `dram_sleep(1)` 保持 LPDDR4 不断电；下次开机 `loader3` 读 SRAM `*(u8*)0x70029CF4 == 1` 直接跳过重载 `03_program`，导致旧运行时与旧 Hook 滞留。
-   - Core 在 `0x0644F9BE` 安装尾插清理钩子（插件若需关机善后推荐注册 `api->register_deinit()`，将由 `s5_plugin_deinit_all()` 统一先于 Core 拆卸执行）：**严禁任何 SD 卡 I/O（此时 FS 已卸载）**，只做纯内存日志落黑匣子 → 关 UI → `s5_plugin_deinit_all()`（排空 SMP/CDU、恢复 ISP/音频/视频表）→ `s5_hook_remove_all()` 原子还原全代码并同步 4 核 I-Cache → `s5_heap_shutdown()` 归还官方 `16 MiB` DRAM 句柄并清零 `0x07200000` → 清 `env->loaded` 并 Clean D-Cache → 跳原厂。
+2. **电源开关关机（EEPROM 预刷写顺序与 LPDDR4 自刷新热启）清理** `[反汇编][实机][QEMU]`：
+   - **重要时序边界**：原厂关机状态机（`0x08AA10FC`，State 4 `0x066C0D9C` / State 6 `0x066C113C`）会**先**调用 `0x066BFE9A` 将 RAM 中的 EEPROM 镜像刷写回 NAND（`mode==1` 时含 `eep_adj + eep_fix`），**之后**才进入 `0x0644F9BE` (`dram_sleep`)！因此，凡在运行期修改过 `eep_fix` 内存镜像（如 `0x063029D0`）或需在 SD 卸载前介入关机流程（如 `shutoff.s5p`）的插件，必须在 `0x066C0D9C`/`0x066C113C` 提前恢复，切勿等到 `dram_sleep`。
+   - 拨动电源开关最终经 `0x0644F9BE` 进入 `dram_sleep(1)` 保持 LPDDR4 不断电；下次开机 `loader3` 读 SRAM `*(u8*)0x70029CF4 == 1` 直接跳过重载 `03_program`，导致旧运行时与旧 Hook 滞留。
+   - Core 在 `0x0644F9BE` 安装尾插清理钩子（插件通用纯内存善后注册 `S5PluginDesc::on_deinit`，将由 `s5_plugin_deinit_all()` 统一先于 Core 拆卸执行）：**严禁任何 SD 卡 I/O（此时 FS 已卸载）**，只做纯内存日志落黑匣子 → 关 UI → `s5_plugin_deinit_all()`（排空 SMP/CDU、恢复 ISP/音频/视频表）→ `s5_hook_remove_all()` 原子还原全代码并同步 4 核 I-Cache → `s5_heap_shutdown()` 归还官方 `16 MiB` DRAM 句柄并清零 `0x07200000` → 清 `env->loaded` 并 Clean D-Cache → 跳原厂。
 
 ### 3.4 统一 A/B 乒乓 KV 用户数据持久化（`s5_kv`）
 
-- **设计依据**：机身 EEPROM 属硬锁校准红线，原生 FS 又缺少 `readdir`/`unlink` 且受 8.3 限制。Core 因此提供单一双槽容灾容器 **`A:\S5_UD_A.BIN` / `A:\S5_UD_B.BIN`**（`"S5KV"` + 单调递增 `generation` + IEEE CRC32 + 逐字节小端序列化）。
+- **设计依据**：机身 EEPROM 属硬锁校准红线，SD 卡 FAT32 受 8.3 文件名约束且单文件覆写易因断电损坏（注：Core 已接入原生 `dir_list 0x065D3C72/D62`，底层 VFS 亦已核验 `unlink 0x065C6CD2` / `file_exists 0x065C6C68` 与 64-bit VFS `0x0685C661..C905` 供后续扩展）。Core 因此提供单一双槽容灾容器 **`A:\S5_UD_A.BIN` / `A:\S5_UD_B.BIN`**（`"S5KV"` + 单调递增 `generation` + IEEE CRC32 + 逐字节小端序列化）。
 - **核心用法**：
   - `s_kv = api->kv_open_self();` 自动按 `LIST.TXT` 规范化插件名（去 `.s5p` 转小写）分配隔离命名空间，跨插件零越权。
   - 支持 `i32 / u32 / i64 / str / blob`（单值上限 `1024 B`，单插件配额 `4 KB`，全局静态池 `16 KB`），同时自动托管勾选 `S5_UI_FLAG_PERSIST` 的 UI 控件（键名 `_ui.<item_id>`）。
@@ -164,7 +165,7 @@
 ```
 
 #### (2) 融合版 `v_patch.c` 6 处红线安全 Hook + 零 Hook `0x067E6DD8` 格式表直写
-> 严禁挂钩保护红线区 `0x065439C0..0x06549620`（`0x06547BA4` / `0x06547F4C`）；`07_postboot3 @ 0x077C1110` 切模式会重载；`0x067E6DA4` 无需挂钩，直接原地改写 13 处 `0x067E6DD8` 格式跳转表（`0x03FA -> 0x03FC`）。
+> 严禁挂钩保护红线区 `0x065439C0..0x06549620`（`0x06547BA4` / `0x06547F4C`）；`07_postboot3` 开机由 `TID 254` 异步载入（需校验 `"LOAD"` 魔数）；`0x067E6DA4` 无需挂钩，直接原地改写 13 处 `0x067E6DD8` 格式跳转表（`0x03FA -> 0x03FC`）。
 
 | 目标地址 | 类型 | 作用与关键要点 |
 | :--- | :---: | :--- |
@@ -192,11 +193,11 @@
 
 - **为什么不用 DMP GPU 做 24MP 滤镜**：DC-S5 的 **DMP SMAPH-H GPU** 为固定管线 OpenVG 1.1 / OpenGL ES-CM 1.1（**无 Shader、无 Compute**），且受 UI 线程单上下文与纹理尺寸限制，**24MP 图像处理应使用 CPU 3 核 SMP + Opt-in NEON (`softfp`)** `[反汇编][实机]`。
 - **3 核 SMP uITRON 并行原语**（`03_program`，`[反汇编][QEMU]`）：
-  - `cre_tsk (0x063BF4AD)`（传静态 `.bss` 栈跳过堆分配）、`set_tsk_affinity (0x06479F67)`、`sta_tsk (0x0647ED1D)`、`wup_tsk (0x0674E755)`、`tslp_tsk (0x066F2485)`、`get_pri (0x0675B789)`；1ms Tick 计数器 `0x08AB6398`。
+  - `cre_tsk (0x063BF4AD)`（传静态 `.bss` 栈跳过堆分配）、`set_tsk_affinity (0x06479F67)`、`sta_tsk (0x0647ED1D)`、`wup_tsk (0x0674E755)`、`tslp_tsk (0x066F2485)`、`get_pri (0x0675B789)`；非阻塞/超时信号量 `twai_sem (0x0677BAE2)`（优先于无限阻塞 `0x066C23AC` 防 UI 死锁）；**1 ms SYSTIM Tick 计数器 `0x08AB6394`**（注：`0x08AB6398` 为中断嵌套深度）。
   - 典型模式：主拍照任务与 2 个绑核 Worker 线程采用 16 行静态原子 work-stealing 分片，配合行级 `dcache_clean_inv`/`dcache_clean`，显著压缩 24MP 处理耗时。
 - **自定义提示音 / 音频 DMA 护栏** `[反汇编][实机]`：
-  - 28 项内置提示音表位于 `0x06E35100`（32B/项，44100 Hz 单声道 16-bit signed LE PCM）。
-  - 播放 ID 1/2/3 时驱动将环形 DMA 设为 `2 × size` 并靠异步 Timer 停止，**自定义 PCM 数据末尾必须额外填充 `>= 2 KiB` 全零静音区**，否则 DMA 越界读取紧邻内存产生爆音。
+  - 28 项内置提示音表位于 `0x06E35100`（32B/项，**48,000 Hz** 单声道 16-bit signed LE PCM；`+0x0C/+0x10` 为 Bank B；主动取消/停止可用 `0x064783DA` / `0x06479ACE` / `0x064A5D94`）。
+  - 播放 ID 1/2/3 时驱动将环形 DMA 设为 `2 × size` 并靠异步 Timer #3 按 `1 × size` 停止，**自定义 PCM 数据末尾必须额外填充 `>= 2 KiB` 全零静音区**，否则 DMA 越界读取紧邻内存产生爆音。
 
 ---
 
@@ -243,3 +244,17 @@
 | 14 | 通道 4 任意卡槽均可；`0x0681E9DE` 可改 `0xE009` | 槽 1 有卡即不查槽 2；`0xE009` 带着 `r0=0` 返回打废全部镜头升级 | 救砖卡放槽 1 且禁 `MC801e.upd`；`0x0681E9DE` 仅允许 `0xD009` 或 `0xE00A` |
 | 15 | 固件 48 分区里只有 `loader`/EEPROM 不能动，其余皆可通道 4 救回 | **`[32] usbcharge`** 是外部 STM32 Cortex-M0 充电芯片固件，Phase D 在写 NAND 前烧录，坏即硬件砖；`hdr[0x20..23]` 改错会跳 Phase C 抹校准 | 严格执行 Safe-Updater v2.1 23 硬锁分区 + 48 保护区（`1,965,678 B`）+ 头硬锁 |
 | 16 | DC-S5 RTOS 不保存 VFP，绝不能用 NEON | 反汇编内核 + 实机 15/15 验证 RTOS 完整保存 `d0..d31` + `FPSCR` | 默认保持 Zero-FPU；重算力插件可 Opt-in `/* S5_ALLOW_NEON */` (`softfp`) |
+
+---
+
+## 七、已知限制、架构权衡与待实机核验清单
+
+下表集中记录当前版本有意保留的架构边界，以及已通过反汇编与 L2/L3 QEMU 验证、但仍待实机最终闭环的新增能力（避免后续误判或重复踩坑）：
+
+| 项目 | 类别 | 当前状态与技术依据 / 待实机核验点 |
+| :--- | :---: | :--- |
+| **单文件流式 `4 GiB` 上限** | 已知限制 / 权衡 | `S5FsSvc` v2 的 `file_size64` 底层调用原生 FAT32/exFAT `fstat (0x063EBA6E, +0x208)`，可正确读出 `>4 GiB` 文件长度；但 `file_seek` 仍绑定 32-bit `0x067ADAC8`，故 `lumixlab` / `netssh get_file` 单文件流式传输上限仍为 `4 GiB`。64-bit VFS 族（`0x0685C660..0x0685C904`）已收入 SSOT 注册表，待后续需要大视频直传时再扩展句柄层封装。 |
+| **`koutei` 硬件 JPEG 编解码** | 有意延后 | `0x067C0F7A` / `0x0654EB86` / `0x067C08A0` 已收入 SSOT，暂未接入 `menu_bg` / `lumixlab`；接入前须在实机确认共享临时缓冲 `0x00F00140` 生命周期与显示管理器并发锁。 |
+| **Boot 期 `vfs_mount` 挂点** | 架构权衡 | `0x0646F8DC` / `0x0646FE98` 虽位于 49 保护区之外，但有意**不改动 Stage-1 NAND Loader**，以免强制存量用户重刷 NAND；当前继续沿用物理键/首次挂载零重刷加载路径。 |
+| **实验性插件实机闭环** | 待实机联调 | `lidareye.s5p`（S5 + DJI LiDAR 实机联调待完成）、`spktr.s5p`（Beta，持续实机回归中）。 |
+| **P0/P1 新增能力实机回测** | 局部待实机 | 已在实机 DC-S5 V2.90（64 GB SDXC，USB-C DevLink）验证通过：`A:\S5_DK.LOG` `0x7C0151F4`/`0x7C015200` 遥测（`rst=00000000 fpc=00000000`）、`ui_fdl_sem_lock` `twai_sem(50)` FDL 中文字库渲染、`sfx.s5p` Bank A+B 静音与 `0x064783DA` 取消还原、`dualiso.s5p` + `shutoff.s5p` S4/S6 链式挂接与热卸载还原、`cam_info` 硬件地址与 `0x070D58E4` GL 符号表。仍待实机连网/下电回测：`netssh` Wi-Fi 侧 `rm`/`stat`（`0x063EBA6E` exFAT 大文件）与 `dualiso` 锁高/低增益状态下的完整拨开关机 EEPROM 实测。 |

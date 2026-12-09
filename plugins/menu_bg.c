@@ -3,7 +3,7 @@
  *
  * Beautifies ALL OFFICIAL Panasonic Lumix DC-S5 dark menus (NOT Luminol's own menu!)
  * using Core's managed DRAM heap (api->heap_alloc / api->heap_free: 16 MiB Bank-0
- * official DRAM slab on real HW, automatic 4.92 MiB 07_postboot3 cave fallback):
+ * official DRAM slab on real HW, automatic 4.53 MiB 07_postboot3 cave fallback):
  *   - Lazy allocation: 0 B consumed when disabled; 1,228,800 B (1.17 MiB) allocated
  *     on demand when enabled and freed immediately when switched off or hot-unloaded
  *

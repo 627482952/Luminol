@@ -503,12 +503,15 @@ static int ui_fdl_wait_render_idle(void) {
     return (s_render_busy == 0u && s_fdl_draw_busy == 0u) ? 1 : 0;
 }
 
+#define S5_FDL_SEM_TIMEOUT_MS 50
+
 static int ui_fdl_sem_lock(uint32_t *out_sem) {
     if (out_sem) *out_sem = 0u;
     uint32_t sem = *(const volatile uint32_t *)(uintptr_t)S5_FDL_SEM_ID_VA;
     if (sem < 1u || sem > 0x7FFEu)
         return 0;
-    if (s5_fw_rtos_wai_sem(sem) != 0)
+    /* Bounded timed wait (0x0677BAE2) prevents indefinite UI deadlock if stock holds FDL sem */
+    if (s5_fw_rtos_twai_sem(sem, S5_FDL_SEM_TIMEOUT_MS) != 0)
         return 0;
     if (out_sem) *out_sem = sem;
     return 1;

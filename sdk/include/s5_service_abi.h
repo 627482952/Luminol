@@ -80,7 +80,7 @@ typedef struct {
     void     (*get_stats)(S5HeapStats *out_stats);
 } S5HeapSvc;
 
-/* --- 5. Filesystem & Directory Enumeration --- */
+/* --- 5. Filesystem & Directory Enumeration (v2 adds unlink / exists / dir_exists / size64) --- */
 typedef struct {
     uint32_t version;
     uint32_t struct_size;
@@ -93,6 +93,11 @@ typedef struct {
     void     (*close)(uint32_t fd);
     int      (*dir_list)(const char *dir_path, s5_dir_cb cb, void *ctx);
     int      (*validate_83)(const char *path);
+    /* v2 extensions (backward-compatible via struct_size) */
+    int      (*unlink)(const char *path);
+    int      (*file_exists)(const char *path);
+    int      (*dir_exists)(const char *dir_path);
+    int      (*size64)(uint32_t fd, uint64_t *out_size);
 } S5FsSvc;
 
 /* --- 6. Scoped Persistent A/B Key-Value Store --- */

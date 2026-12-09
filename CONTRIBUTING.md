@@ -51,6 +51,7 @@ python3 tools/build_devkit.py --official <path/to/S5___V29.bin> --all-tests
 node safe-updater/tools/verify_s5_v29_flash_safety.mjs out/S5___V29_DEVKIT_BASE.bin --strict
 ```
 
+- **强制 AI Code Review 门禁**：**所有代码提交与 PR**（含新增模块、功能改动与缺陷修复）在提交前均须按 [`docs/guides/ai-code-review.md`](docs/guides/ai-code-review.md) 执行 AI Code Review，并**解决审阅报出的全部非「设计如此」问题**；若某条确属「设计如此（By Design）」，须在 PR 描述或代码注释中写明技术理由与边界前提。
 - 新增插件请配套 L2 QEMU 回归脚本并接入 `tools/run_qemu_suite.py`；修复 Bug 请补 Host/QEMU 回归断言（测试桩按原厂反汇编建模，禁止“循环自证”）。
 - Commit / PR 标题推荐 Conventional Commits：`feat(lut17): ...` / `fix(v_patch): ...` / `refactor(sdk): ...` / `docs(user): ...`。
 
@@ -63,4 +64,5 @@ node safe-updater/tools/verify_s5_v29_flash_safety.mjs out/S5___V29_DEVKIT_BASE.
 - [ ] **仓库与文档卫生**：无媒体/固件/构建产物；无重复或孤立文档；`python3 tools/check_docs.py` 通过。
 - [ ] **内存与生命周期**：栈 `<= 1,024 B`、`>= 16 KiB` 走 `api->heap_alloc()`、DMA `64 B`（纹理 `128 B`）对齐、已实现 `on_deinit` 且多轮热卸载无泄漏。
 - [ ] **UI 体验（如涉及）**：符合 `960×640` 视口与整体风格，已附截屏/实拍对比。
+- [ ] **AI Code Review（全提交必检）**：本次全部改动已按 [`docs/guides/ai-code-review.md`](docs/guides/ai-code-review.md) 完成 AI Code Review，已解决所有非「设计如此」问题（如有设计如此保留项已在 PR 中写明理由）。
 - [ ] **自测结果**：`doctor.py` / `build_devkit.py --mod-only --all-tests` 结果，及实机验证范围（机型、SD 卡格式与场景；未实机测试请如实注明）。

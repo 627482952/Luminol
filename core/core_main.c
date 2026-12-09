@@ -83,7 +83,7 @@ static const S5HeapSvc g_svc_heap = {
 };
 
 static const S5FsSvc g_svc_fs = {
-    .version     = 1u,
+    .version     = 2u,
     .struct_size = (uint32_t)sizeof(S5FsSvc),
     .read_all    = s5_file_read_all,
     .write_all   = s5_file_write_all,
@@ -94,6 +94,10 @@ static const S5FsSvc g_svc_fs = {
     .close       = s5_file_stream_close,
     .dir_list    = s5_dir_list,
     .validate_83 = s5_file_validate_83,
+    .unlink      = s5_file_unlink,
+    .file_exists = s5_file_exists,
+    .dir_exists  = s5_dir_exists,
+    .size64      = s5_file_size64,
 };
 
 static const S5KvSvc g_svc_kv = {
@@ -220,7 +224,7 @@ static void core_register_services(void) {
     (void)s5_service_register(S5_SVC_SCHED, 1u, &g_svc_sched);
     (void)s5_service_register(S5_SVC_HOOK,  1u, &g_svc_hook);
     (void)s5_service_register(S5_SVC_HEAP,  1u, &g_svc_heap);
-    (void)s5_service_register(S5_SVC_FS,    1u, &g_svc_fs);
+    (void)s5_service_register(S5_SVC_FS,    g_svc_fs.version, &g_svc_fs);
     (void)s5_service_register(S5_SVC_KV,    1u, &g_svc_kv);
     (void)s5_service_register(S5_SVC_UI,    1u, &g_svc_ui);
     (void)s5_service_register(S5_SVC_KEY,   1u, &g_svc_key);
@@ -339,6 +343,23 @@ static void core_append_hex8(char *buf, uint32_t *pos, uint32_t cap, uint32_t v)
     buf[*pos] = '\0';
 }
 
+#ifndef S5_HOST_TEST
+static int core_va_readable(uint32_t va) {
+    uint32_t sctlr = 0u;
+    __asm__ volatile("mrc p15, 0, %0, c1, c0, 0" : "=r"(sctlr));
+    if ((sctlr & 1u) == 0u)
+        return 1;
+    uint32_t par = 1u;
+    __asm__ volatile(
+        "mcr p15, 0, %1, c7, c8, 0\n\t"
+        "isb\n\t"
+        "mrc p15, 0, %0, c7, c4, 0"
+        : "=r"(par) : "r"(va) : "memory"
+    );
+    return ((par & 1u) == 0u) ? 1 : 0;
+}
+#endif
+
 static void core_write_diag_log(volatile S5BootstrapEnv *env) {
     char log[224];
     uint32_t pos = 0u;
@@ -361,6 +382,18 @@ static void core_write_diag_log(volatile S5BootstrapEnv *env) {
     core_append_hex8(log, &pos, sizeof(log), *(const volatile uint32_t *)(uintptr_t)0x073636F2u);
     core_append_str(log, &pos, sizeof(log), " om=");
     core_append_hex8(log, &pos, sizeof(log), *(const volatile uint32_t *)(uintptr_t)0x0685942Au);
+#ifndef S5_HOST_TEST
+    /* Read-only boot-chain crash/AON telemetry (0x7C0151F4 flags/DFSR, 0x7C015200 Fault PC),
+     * guarded by ARMv7 ATS1CPR so minimal L2 QEMU page tables without 0x7Cxxxxxx never abort. */
+    if (core_va_readable(0x7C0151F4u) && core_va_readable(0x7C015200u)) {
+        uint32_t rst_fl = *(const volatile uint32_t *)(uintptr_t)0x7C0151F4u;
+        uint32_t flt_pc = *(const volatile uint32_t *)(uintptr_t)0x7C015200u;
+        core_append_str(log, &pos, sizeof(log), " rst=");
+        core_append_hex8(log, &pos, sizeof(log), rst_fl);
+        core_append_str(log, &pos, sizeof(log), " fpc=");
+        core_append_hex8(log, &pos, sizeof(log), flt_pc);
+    }
+#endif
     core_append_str(log, &pos, sizeof(log), "\n");
     const char *lp = (env->drive_idx == 0u) ? "A:\\S5_DK.LOG" : "B:\\S5_DK.LOG";
     (void)s5_file_write_all(lp, log, pos);

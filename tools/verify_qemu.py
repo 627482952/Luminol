@@ -752,6 +752,31 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
     def fs_close(g: GDB):
         open_fds.pop(g.rreg(0), None); g.wreg(0, 0)
 
+    def fs_file_exists(g: GDB):
+        p = rcstr(g, g.rreg(0))
+        g.wreg(0, 1 if p in virtual_sd else 0)
+
+    def fs_unlink(g: GDB):
+        p = rcstr(g, g.rreg(0))
+        if p in virtual_sd:
+            del virtual_sd[p]
+            g.wreg(0, 0)
+        else:
+            g.wreg(0, 0xFFFFFFFF)
+
+    def fs_dir_exists(g: GDB):
+        p = rcstr(g, g.rreg(0))
+        pfx = p if p.endswith("\\") else (p + "\\")
+        g.wreg(0, 1 if any(k.startswith(pfx) for k in virtual_sd) else 0)
+
+    def fs_fstat_raw(g: GDB):
+        fd, buf_p = g.rreg(0), g.rreg(1)
+        if fd not in open_fds or buf_p == 0:
+            g.wreg(0, 0xA401); return
+        fsize = len(virtual_sd.get(open_fds[fd][0], b""))
+        g.wmem(buf_p + 0x208, struct.pack("<Q", fsize))
+        g.wreg(0, 0)
+
     def fs_find_first(g: GDB):
         counts["fs_find"] += 1
         drv, spec_p, out_hnd_p, out_entries_p = g.rreg(0), g.rreg(1), g.rreg(2), g.rreg(3)
@@ -1057,9 +1082,14 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         0x065D3C72: fs_find_first,
         0x065D3D62: fs_find_close,
         0x065C6CFC: inc("fs_mkdir", 0),
+        0x065C6C68: fs_file_exists,
+        0x065C6CD2: fs_unlink,
+        0x065C6D46: fs_dir_exists,
+        0x063EBA6E: fs_fstat_raw,
         0x066C23E8: rtos_dly_tsk,
         0x066AE6BC: lv_lut_apply,
         0x06479B38: inc("audio_play", 0),
+        0x064783DA: inc("audio_cancel", 0),
         0x064C0D74: egl_get_error,
         0x064C2180: egl_q,
         0x064C2386: egl_query_api,

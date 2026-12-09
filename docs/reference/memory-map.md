@@ -56,5 +56,6 @@
 ## 四、绝对禁区（写入或 Hook 即崩溃 / 变砖）
 
 1. **`0x0F000000..0x0F9FFFFF`（`20_osdover.bin` 10 MiB 映射）**：含原厂字库与英文字符串指针表（`0x0F300000`），**严禁任何写入或放置代码**。
-2. **49 个运行时 Hook 保护红线（`sdk/include/generated/s5_redlines.h`）**：含 47 个官方固件核心保护区（早启动、RTOS 内核/IRQ、Phase C 校准保活、EEPROM、加解密、NAND/SD 驱动）+ `0x070F8000` Safe-Updater v2.1 门禁 + `0x070FA000` Stage-1 引导器。
-3. **Bank 1 物理地址（`>= 0x40000000`）**：无低 VA 直接映射，高分辨率拍照等场景访问高 Bank 物理帧必须经 `+0x80000000` Uncached High-VA 别名并配合 `dsb sy`。
+2. **`0x062A0000..0x063AFFFF`（活体 EEPROM / 历史 / `lens_hist` 镜像）**：含 `eep_ow_a/b`、`eep_adj`、`eep_fix`、`eep_act`（`0x06320000`）、`[17] history`（`0x06320400..0x063503FF`，192 KiB）及 **`[18] lens_hist` 实时 DMA 镜像（`0x06360000..0x063AFFFF`，320 KiB，每次 `0x068324CA` 均写回 NAND）**——**严禁当作代码洞使用**；另 `0x00F00140` 为 `koutei` 共享临时缓冲 VA，切勿碰撞。
+3. **49 个运行时 Hook 保护红线（`sdk/include/generated/s5_redlines.h`）**：含 47 个官方固件核心保护区（早启动、RTOS 内核/IRQ、Phase C 校准保活、EEPROM、加解密、NAND/SD 驱动）+ `0x070F8000` Safe-Updater v2.1 门禁 + `0x070FA000` Stage-1 引导器。
+4. **Bank 1 物理地址（`>= 0x40000000`）**：无低 VA 直接映射，高分辨率拍照等场景访问高 Bank 物理帧必须经 `+0x80000000` Uncached High-VA 别名并配合 `dsb sy`。
