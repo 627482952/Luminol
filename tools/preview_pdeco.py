@@ -184,10 +184,10 @@ def main() -> None:
         cases = [
             ("pdeco_1_modern_lumix.png",     1, 0, 0, 0, "Kodak Portra 400"),
             ("pdeco_2_polaroid_minimal.png", 2, 0, 0, 0, ""),
-            ("pdeco_3_vert45_polaroid.png",  3, 0, 0, 0, ""),
-            ("pdeco_4_film_dust_stamp.png",  4, 0, 2, 2, ""),
-            ("pdeco_5_stamp_standalone.png", 0, 0, 0, 2, ""),
-            ("pdeco_6_modern_portrait.png",  1, 1, 0, 0, "L.CLASSIC NEO"),
+            ("pdeco_3_film_dust_stamp.png",  3, 0, 2, 2, ""),
+            ("pdeco_4_stamp_standalone.png", 0, 0, 0, 2, ""),
+            ("pdeco_5_modern_portrait.png",  1, 1, 0, 0, "L.CLASSIC NEO"),
+            ("pdeco_6_polaroid_portrait.png",2, 1, 0, 0, ""),
         ]
 
         thumbs: list[Image.Image] = []

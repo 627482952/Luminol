@@ -10,14 +10,13 @@
  * Styles:
  *   0 = OFF      (standalone Quartz Date Stamp still works -> 100% lut17 parity)
  *   1 = MODERN   (semi-utils white bottom bar: LUMIX logo + Av/Tv/ISO + Filter + Date)
- *   2 = POLAROID (minimalist pure-white textless Polaroid frame: equal bezels + classic chin)
- *   3 = PORT_MAT (vertical 4:5 Polaroid / gallery mat: vertical card even on 3:2 landscape shots!)
- *   4 = FILM     (35mm film border + rounded sprockets + amber edge text + dust & aging)
+ *   2 = POLAROID (centered minimalist textless frame: generous white mat + small rounded corners + soft drop shadow)
+ *   3 = FILM     (35mm film border + rounded sprockets + amber edge text + dust & aging)
  *
  * Key geometric invariant:
- *   Every asymmetric border shifts the inner photo IN-PLACE (zero extra 48MB frame
- *   buffer!) so the original optical center (W/2, H/2) lands EXACTLY on the inner
- *   window center ("画心").
+ *   Every border keeps the original optical center (W/2, H/2) aligned EXACTLY on
+ *   the inner window center ("画心") — asymmetric styles shift in-place with zero
+ *   extra frame buffer, while symmetric styles preserve 1:1 untouched optical center.
  * ============================================================================ */
 
 #include <stdint.h>
@@ -40,10 +39,9 @@
 enum {
     PF_STYLE_OFF      = 0,
     PF_STYLE_MODERN   = 1,
-    PF_STYLE_POLAROID = 2, /* Minimalist pure-white textless Polaroid */
-    PF_STYLE_PORT_MAT = 3, /* Vertical 4:5 Polaroid / gallery mat */
-    PF_STYLE_FILM     = 4, /* Vintage 35mm film rebate + sprockets */
-    PF_STYLE_COUNT    = 5,
+    PF_STYLE_POLAROID = 2, /* Centered minimalist textless gallery/Polaroid (generous mat + small rounded corners + soft shadow) */
+    PF_STYLE_FILM     = 3, /* Vintage 35mm film rebate + sprockets */
+    PF_STYLE_COUNT    = 4,
 };
 
 enum {
@@ -227,48 +225,14 @@ static inline void pf_compute_layout(uint32_t w, uint32_t h, int32_t style, int3
         break;
     }
     case PF_STYLE_POLAROID: {
-        /* Minimalist pure-white textless Polaroid: balanced equal top/left/right bezels + classic chin */
-        uint32_t m   = pf_round_even((short_s * 50u) / 1000u);
-        uint32_t bot = pf_round_even((lh * ((lh > lw) ? 185u : 190u)) / 1000u);
-        if (m   < 16u) m   = 16u;
-        if (bot < 64u) bot = 64u;
+        /* Centered minimalist textless gallery/Polaroid mat:
+         * Generous equal whitespace on all 4 sides (~10.8% of short side), centered 1:1 (shift == 0)! */
+        uint32_t m = pf_round_even((short_s * 108u) / 1000u);
+        if (m < 32u) m = 32u;
         lo->left  = m;
         lo->right = m;
         lo->top   = m;
-        lo->bot   = bot;
-        break;
-    }
-    case PF_STYLE_PORT_MAT: {
-        /* Vertical 4:5 Polaroid / Gallery Mat:
-         * - On Landscape (3:2): crisp white side mats frame a true 4:5 vertical portrait card!
-         * - On Portrait  (2:3): seamless full-bleed 4:5 vertical Polaroid card! */
-        uint32_t m = pf_round_even((short_s * 50u) / 1000u);
-        if (m < 16u) m = 16u;
-        if (lw >= lh) {
-            uint32_t top   = m;
-            uint32_t bot   = pf_round_even((lh * 150u) / 1000u);
-            if (bot < 56u) bot = 56u;
-            uint32_t in_h  = (lh > top + bot + 64u) ? (lh - top - bot) : (lh / 2u);
-            uint32_t tgt_w = pf_round_even((in_h * 4u) / 5u);
-            uint32_t side  = (lw > tgt_w + 32u) ? (((lw - tgt_w) / 2u) & ~1u) : m;
-            if (side < m) side = m;
-            lo->top   = top;
-            lo->bot   = bot;
-            lo->left  = side;
-            lo->right = side;
-        } else {
-            uint32_t side  = m;
-            uint32_t top   = m;
-            uint32_t in_w  = (lw > side * 2u + 64u) ? (lw - side * 2u) : (lw / 2u);
-            uint32_t tgt_h = pf_round_even((in_w * 5u) / 4u);
-            uint32_t bot   = (lh > top + tgt_h + 48u) ? ((lh - top - tgt_h) & ~1u)
-                                                      : pf_round_even((lh * 185u) / 1000u);
-            if (bot < 64u) bot = 64u;
-            lo->top   = top;
-            lo->bot   = bot;
-            lo->left  = side;
-            lo->right = side;
-        }
+        lo->bot   = m;
         break;
     }
     case PF_STYLE_FILM: {
@@ -972,24 +936,177 @@ static PF_NOINLINE void pf_render_modern(const PfFrame *fr, const PfLayout *lo,
     }
 }
 
-/* Style 2 & 3 (Minimalist Pure-White Textless Polaroid & Vertical 4:5 Polaroid Gallery Mat):
- * Pure smooth neutral white (Y=252, Cb=0, Cr=0, 100% NEON fast path), zero text, zero grain,
- * zero heavy drop shadow, with a single ultra-subtle 1-2px neutral inner hairline (Y=238). */
-static PF_NOINLINE void pf_render_polaroid_minimal(const PfFrame *fr, const PfLayout *lo) {
-    pf_fill_log_rect(fr, 0u, 0u, lo->lw, lo->top,                252u, 0, 0, 0, 0u);
-    pf_fill_log_rect(fr, 0u, lo->lh - lo->bot, lo->lw, lo->lh,   252u, 0, 0, 0, 0u);
-    pf_fill_log_rect(fr, 0u, lo->top, lo->left, lo->lh - lo->bot, 252u, 0, 0, 0, 0u);
-    pf_fill_log_rect(fr, lo->lw - lo->right, lo->top, lo->lw, lo->lh - lo->bot, 252u, 0, 0, 0, 0u);
+/* Exact integer square root for smooth sub-pixel anti-aliased rounded-corner & shadow SDF */
+static inline uint32_t pf_isqrt32(uint32_t n) {
+    uint32_t x = n;
+    uint32_t c = 0u;
+    uint32_t d = 1u << 30;
+    while (d > x) d >>= 2;
+    while (d != 0u) {
+        if (x >= c + d) {
+            x -= c + d;
+            c = (c >> 1) + d;
+        } else {
+            c >>= 1;
+        }
+        d >>= 2;
+    }
+    return c;
+}
 
-    /* Ultra-subtle 1-2px neutral inner gallery hairline so bright highlights separate cleanly */
+/* Smooth cubic shadow attenuation (d_q8 in [0 .. sh_r*256]): returns luma drop [0..max_drop] */
+static inline uint32_t pf_shadow_drop(uint32_t d_q8, uint32_t sh_r_q8, uint32_t max_drop) {
+    if (d_q8 >= sh_r_q8 || sh_r_q8 == 0u) return 0u;
+    uint32_t u = ((sh_r_q8 - d_q8) * 255u) / sh_r_q8; /* 255 at edge -> 0 at sh_r */
+    uint32_t u2 = (u * u) >> 8;
+    uint32_t u3 = (u2 * u) >> 8;
+    /* Blend quadratic + cubic for silky natural Gaussian-like ambient drop shadow */
+    uint32_t w = (u2 + u3 * 2u) / 3u;
+    return (max_drop * w + 128u) >> 8;
+}
+
+/* Style 2 (Centered Minimalist Textless Gallery/Polaroid):
+ * Generous pure-white mat (Y=252, Cb=0, Cr=0, NEON fast path), centered photo with
+ * small anti-aliased rounded corners and a subtle floating outward drop shadow! */
+static PF_NOINLINE void pf_render_polaroid_minimal(const PfFrame *fr, const PfLayout *lo) {
+    const uint8_t MAT_Y = 252u;
     uint32_t ix0 = lo->left, iy0 = lo->top;
     uint32_t ix1 = lo->lw - lo->right, iy1 = lo->lh - lo->bot;
-    uint32_t hl  = (lo->lh >= 2000u || lo->lw >= 2000u) ? 2u : 1u;
-    if (ix0 >= hl && iy0 >= hl && ix1 + hl <= lo->lw && iy1 + hl <= lo->lh) {
-        pf_fill_log_rect(fr, ix0 - hl, iy0 - hl, ix1 + hl, iy0,      238u, 0, 0, 0, 0u);
-        pf_fill_log_rect(fr, ix0 - hl, iy1,      ix1 + hl, iy1 + hl, 238u, 0, 0, 0, 0u);
-        pf_fill_log_rect(fr, ix0 - hl, iy0,      ix0,      iy1,      238u, 0, 0, 0, 0u);
-        pf_fill_log_rect(fr, ix1,      iy0,      ix1 + hl, iy1,      238u, 0, 0, 0, 0u);
+    uint32_t short_s = (lo->lw < lo->lh) ? lo->lw : lo->lh;
+
+    /* 1. Fill generous pure-white gallery mat (100% NEON solid fill) */
+    pf_fill_log_rect(fr, 0u,  0u,  lo->lw, iy0,    MAT_Y, 0, 0, 0, 0u);
+    pf_fill_log_rect(fr, 0u,  iy1, lo->lw, lo->lh, MAT_Y, 0, 0, 0, 0u);
+    pf_fill_log_rect(fr, 0u,  iy0, ix0,    iy1,    MAT_Y, 0, 0, 0, 0u);
+    pf_fill_log_rect(fr, ix1, iy0, lo->lw, iy1,    MAT_Y, 0, 0, 0, 0u);
+
+    /* Subtle rounded corner radius (~1.2% of short_s) & refined ambient drop shadow */
+    uint32_t r     = (short_s * 12u) / 1000u;
+    uint32_t sh_r  = (short_s * 24u) / 1000u;
+    uint32_t sh_dy = (short_s * 6u)  / 1000u;
+    if (r     < 8u)  r     = 8u;
+    if (r     > 72u) r     = 72u;
+    if (sh_r  < 12u) sh_r  = 12u;
+    if (sh_r  > 112u) sh_r = 112u;
+    if (sh_dy < 2u)  sh_dy = 2u;
+    if (sh_dy > 28u) sh_dy = 28u;
+    if (r * 4u > lo->in_w) r = lo->in_w / 4u;
+    if (r * 4u > lo->in_h) r = lo->in_h / 4u;
+    if (sh_r + sh_dy + 4u > lo->bot) sh_r = (lo->bot > sh_dy + 4u) ? (lo->bot - sh_dy - 4u) : 8u;
+
+    const uint32_t MAX_DROP = 44u; /* Subtle refined ambient elevation: Y=252 -> ~208 peak */
+    const uint32_t sh_r_q8  = sh_r << 8;
+
+    /* 2. Fast 1D NEON shadow bands along the 4 straight interior spans (outside the 4 corner patches) */
+    uint32_t sx0 = ix0 + r;
+    uint32_t sx1 = (ix1 > r) ? (ix1 - r) : sx0;
+    uint32_t sy0 = iy0 + r + sh_dy;
+    uint32_t sy1 = (iy1 > r) ? (iy1 - r) : sy0;
+
+    if (sx1 > sx0) {
+        /* Top straight ambient shadow (fainter because shadow is shifted downward by sh_dy) */
+        for (uint32_t k = 0u; k < sh_r && k < iy0; ++k) {
+            uint32_t d = k + sh_dy;
+            if (d >= sh_r) break;
+            uint32_t drop = pf_shadow_drop((d << 8) + 128u, sh_r_q8, MAX_DROP);
+            if (drop == 0u) break;
+            pf_fill_log_rect(fr, sx0, iy0 - 1u - k, sx1, iy0 - k, (uint8_t)(MAT_Y - drop), 0, 0, 0, 0u);
+        }
+        /* Bottom straight ambient shadow (softest & richest elevation beneath photo) */
+        for (uint32_t k = 0u; k < sh_r + sh_dy && iy1 + k < lo->lh; ++k) {
+            uint32_t d = (k > sh_dy) ? (k - sh_dy) : 0u;
+            uint32_t drop = pf_shadow_drop((d << 8) + 128u, sh_r_q8, MAX_DROP);
+            if (drop == 0u) break;
+            pf_fill_log_rect(fr, sx0, iy1 + k, sx1, iy1 + k + 1u, (uint8_t)(MAT_Y - drop), 0, 0, 0, 0u);
+        }
+    }
+    if (sy1 > sy0) {
+        /* Left & right straight ambient shadows */
+        for (uint32_t k = 0u; k < sh_r; ++k) {
+            uint32_t drop = pf_shadow_drop((k << 8) + 128u, sh_r_q8, MAX_DROP);
+            if (drop == 0u) break;
+            uint8_t sy = (uint8_t)(MAT_Y - drop);
+            if (ix0 > k)
+                pf_fill_log_rect(fr, ix0 - 1u - k, sy0, ix0 - k, sy1, sy, 0, 0, 0, 0u);
+            if (ix1 + k < lo->lw)
+                pf_fill_log_rect(fr, ix1 + k, sy0, ix1 + k + 1u, sy1, sy, 0, 0, 0, 0u);
+        }
+    }
+
+    /* 3. Exact anti-aliased rounded photo corners + smooth rounded-SDF shadow wrap-around in the 4 corner patches */
+    const uint32_t pad_top = sh_r;
+    const uint32_t pad_bot = sh_r + sh_dy;
+    const uint32_t pad_lr  = sh_r;
+
+    for (int corner = 0; corner < 4; ++corner) {
+        int is_right = corner & 1;
+        int is_bot   = (corner >> 1) & 1;
+
+        /* Photo corner circle center in logical coords (x2 for half-pixel accuracy) */
+        int32_t pcx = is_right ? (int32_t)(ix1 - r) : (int32_t)(ix0 + r);
+        int32_t pcy = is_bot   ? (int32_t)(iy1 - r) : (int32_t)(iy0 + r);
+        /* Shadow rounded-box corner circle center (shifted down by sh_dy) */
+        int32_t scy = pcy + (int32_t)sh_dy;
+
+        uint32_t bx0 = is_right ? (ix1 - r) : ((ix0 > pad_lr) ? (ix0 - pad_lr) : 0u);
+        uint32_t bx1 = is_right ? ((ix1 + pad_lr < lo->lw) ? (ix1 + pad_lr) : lo->lw) : (ix0 + r);
+        uint32_t by0 = is_bot   ? (iy1 - r) : ((iy0 > pad_top) ? (iy0 - pad_top) : 0u);
+        uint32_t by1 = is_bot   ? ((iy1 + pad_bot < lo->lh) ? (iy1 + pad_bot) : lo->lh) : (iy0 + r + sh_dy);
+
+        uint32_t r_q8 = r << 8;
+
+        for (uint32_t y = by0; y < by1; ++y) {
+            int32_t py_d = is_bot ? ((int32_t)y - pcy) : (pcy - 1 - (int32_t)y);
+            int32_t sy_d = is_bot ? ((int32_t)y - scy) : (scy - 1 - (int32_t)y);
+            uint32_t py_cl = (py_d > 0) ? (uint32_t)py_d : 0u;
+            uint32_t sy_cl = (sy_d > 0) ? (uint32_t)sy_d : 0u;
+            int in_photo_y = (y >= iy0 && y < iy1);
+
+            for (uint32_t x = bx0; x < bx1; ++x) {
+                int32_t px_d = is_right ? ((int32_t)x - pcx) : (pcx - 1 - (int32_t)x);
+                uint32_t px_cl = (px_d > 0) ? (uint32_t)px_d : 0u;
+                int in_photo_x = (x >= ix0 && x < ix1);
+
+                /* Compute sub-pixel distance outside the photo rounded-rect (in Q8) */
+                uint32_t out_a = 255u; /* 255 = pure mat/shadow, 0 = pure photo */
+                if (in_photo_x && in_photo_y) {
+                    if (px_cl == 0u || py_cl == 0u) {
+                        out_a = 0u; /* Strictly inside straight edge of photo */
+                    } else {
+                        /* Scale by 16 before isqrt for smooth 1/16-px anti-aliasing! */
+                        uint32_t dist_q4 = pf_isqrt32((px_cl * px_cl + py_cl * py_cl) << 8);
+                        uint32_t r_q4    = r << 4;
+                        if (dist_q4 + 8u <= r_q4) {
+                            out_a = 0u;
+                        } else if (dist_q4 >= r_q4 + 8u) {
+                            out_a = 255u;
+                        } else {
+                            out_a = ((dist_q4 + 8u - r_q4) * 255u) >> 4;
+                        }
+                    }
+                }
+                if (out_a == 0u) continue;
+
+                /* Compute shadow SDF distance outside the shifted shadow rounded-rect (Q4 -> Q8, overflow-free!) */
+                uint32_t sd_q8;
+                if (px_cl > 0u && sy_cl > 0u) {
+                    uint32_t dist_q8 = pf_isqrt32((px_cl * px_cl + sy_cl * sy_cl) << 8) << 4;
+                    sd_q8 = (dist_q8 > r_q8) ? (dist_q8 - r_q8) : 0u;
+                } else {
+                    int32_t ox = (int32_t)px_cl - (int32_t)r;
+                    int32_t oy = (int32_t)sy_cl - (int32_t)r;
+                    int32_t m  = (ox > oy) ? ox : oy;
+                    sd_q8 = (m > 0) ? ((uint32_t)m << 8) : 0u;
+                }
+
+                uint32_t drop = pf_shadow_drop(sd_q8, sh_r_q8, MAX_DROP);
+                uint8_t bg_y  = (uint8_t)(MAT_Y - drop);
+                /* Avoid double-writing untouched pure-white outer mat corners */
+                if (out_a == 255u && drop == 0u && !(in_photo_x && in_photo_y))
+                    continue;
+                pf_blend_log_px(fr, x, y, bg_y, 0, 0, out_a);
+            }
+        }
     }
 }
 
@@ -1827,7 +1944,7 @@ static inline void pf_render_full_single(const PfFrame *fr, const PfConfig *cfg,
 
     if (cfg->style == PF_STYLE_MODERN)
         pf_render_modern(fr, &lo, exp, color_note, cfg->show_filter);
-    else if (cfg->style == PF_STYLE_POLAROID || cfg->style == PF_STYLE_PORT_MAT)
+    else if (cfg->style == PF_STYLE_POLAROID)
         pf_render_polaroid_minimal(fr, &lo);
     else if (cfg->style == PF_STYLE_FILM)
         pf_render_film_border(fr, &lo, exp, seed);

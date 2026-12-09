@@ -194,7 +194,6 @@ static void pdeco_format_exif_note(char *out, uint32_t cap) {
     switch (s_cfg.style) {
     case PF_STYLE_MODERN:   pf_str_append(out, &pos, cap, "Frame:Modern");   break;
     case PF_STYLE_POLAROID: pf_str_append(out, &pos, cap, "Frame:Polaroid"); break;
-    case PF_STYLE_PORT_MAT: pf_str_append(out, &pos, cap, "Frame:Vert4x5");  break;
     case PF_STYLE_FILM:     pf_str_append(out, &pos, cap, "Frame:Film");     break;
     default: break;
     }
@@ -335,7 +334,7 @@ static void pdeco_on_photo_pass(void *ctx, S5PhotoPass *pass) {
         /* 3. Border / Frame overlay */
         if (s_cfg.style == PF_STYLE_MODERN)
             pf_render_modern(&fr, &lo, exp, color_note, s_cfg.show_filter);
-        else if (s_cfg.style == PF_STYLE_POLAROID || s_cfg.style == PF_STYLE_PORT_MAT)
+        else if (s_cfg.style == PF_STYLE_POLAROID)
             pf_render_polaroid_minimal(&fr, &lo);
         else if (s_cfg.style == PF_STYLE_FILM)
             pf_render_film_border(&fr, &lo, exp, seed);
@@ -494,8 +493,7 @@ static void pdeco_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
 static const char *const STYLE_LABELS[PF_STYLE_COUNT] = {
     "关闭",
     "现代白底 (LUMIX)",
-    "极简拍立得",
-    "竖版拍立得 (4:5)",
+    "极简白框 (留白)",
     "老式胶片 (35mm)",
 };
 
@@ -791,7 +789,7 @@ static int pdeco_on_register(const S5PluginCtx *ctx) {
     if (api->ui_register_item(l1, &it_stat)   < 0) return -17;
 
     pdeco_sync_state();
-    api->log_str("[pdeco] initialized (ABI v3 S5P3 + POST_COMPOSE + LUMIX/Polaroid/Vert4x5/Film + Stamp + HUD)\n");
+    api->log_str("[pdeco] initialized (ABI v3 S5P3 + POST_COMPOSE + LUMIX/MinimalMat/Film + Stamp + HUD)\n");
     return 0;
 }
 

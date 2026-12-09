@@ -9,19 +9,17 @@ against real stock MC801 V2.90 `03_program.bin` + `05_postboot1.bin` + `07_postb
   2. Modern White LUMIX Bar (`semi-utils`) + Exact Optical-Center Alignment (画心)
      + Two-Stage `POST_COMPOSE` Ordering (`pdeco.s5p` BEFORE `lut17.s5p` + `0x06475E62`
      ABI v3 deferred boot hydration) + Pass-1 Decimated Skip + Pass-3 Dedup + PB3 EXIF `0x0131`.
-  3. Minimalist Pure-White Textless Polaroid (`极简拍立得`, style=2): pure smooth white
-     (`Y>=248, |Cb|,|Cr|<=2`), equal top/left/right bezels, zero text in chin, exact 画心 shift.
-  4. Vertical 4:5 Polaroid / Gallery Mat (`竖版拍立得 (4:5)`, style=3) on Horizontal 3:2 shot:
-     wide gallery-white side mats framing a 4:5 vertical inner window + exact 画心 shift
-     + Live View HUD 4:5 vertical safety-frame preview (`out/pdeco_hud_vert45.png`).
-  5. Vintage 35mm Film Frame (style=4, auto-dust=2) + Sprockets + Dynamic ISO Edge Markings
+  3. Centered Minimalist White Mat (`极简白框 (留白)`, style=2): generous equal margins,
+     centered 1:1 optical center (zero shift), pure textless outer white (`Y=252, Cb=Cr=0`),
+     small anti-aliased rounded photo corners, and soft outward floating drop shadow.
+  4. Vintage 35mm Film Frame (style=3, auto-dust=2) + Sprockets + Dynamic ISO Edge Markings
      + Dust & Aging + In-Window Quartz Red Date Stamp.
-  6. Standalone Migrated Quartz Red Date Stamp (`风格=关闭`) across NV16 (4:2:2), NV12 (4:2:0),
+  5. Standalone Migrated Quartz Red Date Stamp (`风格=关闭`) across NV16 (4:2:2), NV12 (4:2:0),
      Portrait 90° CW (EXIF 6), and Portrait 270° CCW (EXIF 8) — verifying authentic corner
      placement, outside-ROI bit-exactness, Pass-2 dedup, and PB3 EXIF `"Ver.2.9 | TimeStamp"`.
-  7. True Portrait 90° CW (EXIF 6) & 270° CCW (EXIF 8) Modern LUMIX + Viewfinder Safety-Frame
+  6. True Portrait 90° CW (EXIF 6) & 270° CCW (EXIF 8) Modern LUMIX + Viewfinder Safety-Frame
      HUD + Context Gating (Menu/Video/Movie REC) + Unified A/B KV Persistence + DevLink
-     Hot-Unload Zero-Leak + `dram_sleep` (`0x0644F9BE` / `S5_DEINIT_POWER_OFF`) Atomic Restore.
+     Hot-Unload Zero-Leak + `core_shutdown` Atomic Restore.
 """
 
 from __future__ import annotations
@@ -537,92 +535,64 @@ def main() -> None:
             qb.__exit__(None, None, None)
 
         # =====================================================================
-        # Test 3: Minimalist Pure-White Textless Polaroid (`极简拍立得`, style=2)
-        # Test 4: Vertical 4:5 Polaroid / Gallery Mat (`竖版拍立得 (4:5)`, style=3) + HUD
-        # Test 5: Vintage 35mm Film (style=4, auto-dust=2) + Dynamic ISO + In-Window Stamp
-        # Test 6: Standalone Quartz Red Date Stamp (NV16 + NV12 + Portrait 90 & 270 + EXIF)
+        # Test 3: Centered Minimalist White Mat (style=2: generous mat + rounded corners + soft shadow)
+        # Test 4: Vintage 35mm Film (style=3, auto-dust=2) + Dynamic ISO + In-Window Stamp
+        # Test 5: Standalone Quartz Red Date Stamp (NV16 + NV12 + Portrait 90 & 270 + EXIF)
         # =====================================================================
         qb, g, h, c, canvas, sd, toggle_panel, key, reset_frame, run_shot, render_hud = boot_session(["pdeco.s5p"])
         try:
             read_exif_sw = setup_exif_stubs(g, h)
 
-            # --- Test 3: Minimalist Pure-White Textless Polaroid (style=2) ---
+            # --- Test 3: Centered Minimalist White Mat (style=2) ---
             toggle_panel()
             key(b0=0)
             key(b0=K_SET); key(b0=0)  # 0 -> 1 (Modern)
-            key(b0=K_SET); key(b0=0)  # 1 -> 2 (极简拍立得)
+            key(b0=K_SET); key(b0=0)  # 1 -> 2 (极简白框 留白)
             key(b0=K_BACK)
 
             reset_frame(nv12=False)
             pol_y, pol_c = run_shot(w=W, hgt=H, site=VA_CDU_B)
 
-            pol_m = round_even((H * 50) // 1000)    # 52 (equal top/left/right!)
-            pol_bot = round_even((H * 190) // 1000) # 196
-            pol_shift = ((pol_bot - pol_m) // 2) & ~1  # 72
+            pol_m = round_even((H * 108) // 1000)  # 110 px equal all 4 sides, shift == 0!
 
-            # Verify pure smooth neutral white (Y=252, Cb=0, Cr=0) AND ZERO text anywhere in chin!
-            chin_ys = [pol_y[py * W + px] for py in range(H - pol_bot + 8, H - 8, 4) for px in range(20, W - 20, 8)]
-            chin_cbs = [
+            # Outer generous mat away from shadow MUST be pure smooth textless white (Y=252, Cb=Cr=0)
+            outer_ys = [pol_y[py * W + px] for py in range(H - 36, H - 6, 4) for px in range(20, W - 20, 8)]
+            outer_cbs = [
                 abs(pol_c[py * W + px] if pol_c[py * W + px] < 128 else pol_c[py * W + px] - 256)
-                for py in range(H - pol_bot + 8, H - 8, 8) for px in range(20, W - 20, 16)
+                for py in range(H - 36, H - 6, 8) for px in range(20, W - 20, 16)
             ]
-            assert min(chin_ys) == 252 and max(chin_ys) == 252 and max(chin_cbs) == 0, (
-                f"Minimalist Polaroid chin not pure smooth textless white! minY={min(chin_ys)}, maxCb={max(chin_cbs)}"
+            assert min(outer_ys) == 252 and max(outer_ys) == 252 and max(outer_cbs) == 0, (
+                f"Minimalist mat outer white not pure textless Y=252! minY={min(outer_ys)}, maxCb={max(outer_cbs)}"
             )
-            # Equal left/top bezel check
-            assert pol_y[10 * W + 10] == 252 and pol_y[(H // 2) * W + (pol_m - 6)] == 252
+            # Small rounded corner check: exact top-left photo bbox corner (pol_m, pol_m) is rounded off into white/shadow!
+            corner_y = pol_y[pol_m * W + pol_m]
+            interior_y = pol_y[(pol_m + 20) * W + (pol_m + 20)]
+            assert corner_y >= 210 and interior_y < 140, (
+                f"Rounded corner missing! corner_y={corner_y}, interior_y={interior_y}"
+            )
+            # Soft outward drop shadow check: just beneath bottom edge (iy1 + 3) darker than outer white (252)
+            iy1 = H - pol_m
+            sh_near = pol_y[(iy1 + 3) * W + (W // 2)]
+            sh_far  = pol_y[(iy1 + 60) * W + (W // 2)]
+            assert 195 <= sh_near <= 235 and sh_far == 252, (
+                f"Soft outward shadow mismatch! sh_near={sh_near}, sh_far={sh_far}"
+            )
+            # Optical center stays EXACTLY centered at (W/2, H/2) (zero shift!)
             cx_p, cy_p = find_bullseye_center(
-                pol_y, W, H, W // 2 - 40, W // 2 + 40, H // 2 - pol_shift - 30, H // 2 - pol_shift + 30
+                pol_y, W, H, W // 2 - 30, W // 2 + 30, H // 2 - 30, H // 2 + 30
             )
-            assert abs(cy_p - (H // 2 - pol_shift - 0.5)) <= 1.5
+            assert abs(cx_p - (W // 2 - 0.5)) <= 1.5 and abs(cy_p - (H // 2 - 0.5)) <= 1.5
             exif_pol = read_exif_sw()
             assert exif_pol == "Ver.2.9 | Frame:Polaroid\x00", f"Polaroid EXIF mismatch: {exif_pol!r}"
             print(
-                f"[PASS] QEMU Test 3 (Minimalist Pure-White Textless Polaroid: bezel={pol_m}px, chin={pol_bot}px, "
-                f"shift=-{pol_shift}px, 100% textless Y=252): EXIF='{exif_pol[:-1]}'"
+                f"[PASS] QEMU Test 3 (Centered Minimalist White Mat: m={pol_m}px, shift=0, "
+                f"rounded corner_y={corner_y}, soft shadow={sh_near}->{sh_far}): EXIF='{exif_pol[:-1]}'"
             )
 
-            # --- Test 4: Vertical 4:5 Polaroid / Gallery Mat (style=3) on Horizontal 3:2 + HUD ---
+            # --- Test 4: Vintage 35mm Film (style=3, auto-dust=2) + Dynamic ISO + In-Window Stamp ---
             toggle_panel()
             key(b0=0)
-            key(b0=K_SET); key(b0=0)  # 2 -> 3 (竖版拍立得 4:5)
-            key(b0=K_BACK)
-
-            reset_frame(nv12=False, tag_byte=(orig_y[0] ^ 0x11))
-            vmat_y, vmat_c = run_shot(w=W, hgt=H, site=VA_CDU_B)
-
-            vm_top = round_even((H * 50) // 1000)       # 52
-            vm_bot = round_even((H * 150) // 1000)      # 154
-            vm_in_h = H - vm_top - vm_bot               # 818
-            vm_tgt_w = round_even((vm_in_h * 4) // 5)   # 654
-            vm_side = ((W - vm_tgt_w) // 2) & ~1        # 440
-            vm_shift = ((vm_bot - vm_top) // 2) & ~1    # 50
-
-            # Left & right wide gallery mats MUST be pure smooth white Y=252!
-            assert vmat_y[(H // 2) * W + 100] == 252 and vmat_y[(H // 2) * W + (W - 100)] == 252
-            assert vmat_y[(H // 2) * W + (vm_side - 8)] == 252 and vmat_y[(H // 2) * W + (W - vm_side + 8)] == 252
-            # Center bullseye inside 4:5 vertical inner window shifted up by exact vm_shift!
-            cx_v, cy_v = find_bullseye_center(
-                vmat_y, W, H, W // 2 - 40, W // 2 + 40, H // 2 - vm_shift - 30, H // 2 - vm_shift + 30
-            )
-            assert abs(cx_v - (W // 2 - 0.5)) <= 1.5 and abs(cy_v - (H // 2 - vm_shift - 0.5)) <= 1.5
-            # Render Live View HUD for 4:5 vertical mat!
-            set_camera_state(g, screen_id=0x1001, menu_open=0, video_mode=False, movie_rec=False)
-            draws_vmat = render_hud()
-            assert draws_vmat >= 12, f"Vert 4:5 HUD did not render: draws={draws_vmat}"
-            vmat_hud_path = DEVKIT_ROOT / "out" / "pdeco_hud_vert45.png"
-            canvas.save_png(vmat_hud_path)
-            exif_vm = read_exif_sw()
-            assert exif_vm == "Ver.2.9 | Frame:Vert4x5\x00", f"Vert4x5 EXIF mismatch: {exif_vm!r}"
-            print(
-                f"[PASS] QEMU Test 4 (Vertical 4:5 Polaroid Mat on 3:2: side={vm_side}px, inner={vm_tgt_w}x{vm_in_h}, "
-                f"shift=-{vm_shift}px, HUD draws={draws_vmat}) -> {vmat_hud_path}"
-            )
-
-            # --- Test 5: Vintage 35mm Film (style=4, auto-dust=2) + Dynamic ISO + In-Window Stamp ---
-            toggle_panel()
-            key(b0=0)
-            key(b0=K_SET); key(b0=0)                     # Row 0: 3 -> 4 (老式胶片 35mm, auto-sets dust=2)
+            key(b0=K_SET); key(b0=0)                     # Row 0: 2 -> 3 (老式胶片 35mm, auto-sets dust=2)
             for _ in range(3): key(b0=K_DOWN); key(b0=0) # Row 3: 时间水印
             key(b1=0x02); key(b0=0)                      # 0 -> 1 ('26 5 18)
             key(b1=0x02); key(b0=0)                      # 1 -> 2 (5 18 '26)
@@ -648,14 +618,14 @@ def main() -> None:
                     if cb < st_min_cb: st_min_cb = cb
             assert st_max_cr >= 35 and st_min_cb <= -15, f"In-window Quartz stamp missing! Cr={st_max_cr}, Cb={st_min_cb}"
             print(
-                f"[PASS] QEMU Test 5 (35mm Film + Sprockets maxY={sprocket_max} + Dynamic ISO + "
+                f"[PASS] QEMU Test 4 (35mm Film + Sprockets maxY={sprocket_max} + Dynamic ISO + "
                 f"In-Window Quartz Stamp maxCr={st_max_cr}, minCb={st_min_cb})"
             )
 
-            # --- Test 6: Standalone Quartz Red Date Stamp (Style=OFF: NV16 + NV12 + Portrait 90 & 270 + EXIF) ---
+            # --- Test 5: Standalone Quartz Red Date Stamp (Style=OFF: NV16 + NV12 + Portrait 90 & 270 + EXIF) ---
             toggle_panel()
             key(b0=0)
-            key(b0=K_SET); key(b0=0)  # Row 0: 4 -> 0 (关闭, auto-resets dust=0; stamp_fmt stays 2!)
+            key(b0=K_SET); key(b0=0)  # Row 0: 3 -> 0 (关闭, auto-resets dust=0; stamp_fmt stays 2!)
             key(b0=K_BACK)
 
             # 6A. Landscape NV16 + Outside-ROI bit-exact + Pass-2 dedup
@@ -726,14 +696,14 @@ def main() -> None:
             exif_ts = read_exif_sw()
             assert exif_ts == "Ver.2.9 | TimeStamp\x00", f"Standalone stamp EXIF mismatch: {exif_ts!r}"
             print(
-                f"[PASS] QEMU Test 6 (Standalone Quartz Stamp: NV16 Cr={max_cr16}, NV12 Cr={max_cr12}, "
+                f"[PASS] QEMU Test 5 (Standalone Quartz Stamp: NV16 Cr={max_cr16}, NV12 Cr={max_cr12}, "
                 f"Port90 Cr={pr90_cr_right}, Port270 Cr={pr270_cr_right}, Dedup, EXIF='{exif_ts[:-1]}')"
             )
         finally:
             qb.__exit__(None, None, None)
 
         # =====================================================================
-        # Test 7: True Portrait 90° CW & 270° CCW Modern LUMIX (NEON Shift) +
+        # Test 6: True Portrait 90° CW & 270° CCW Modern LUMIX (NEON Shift) +
         #         Viewfinder HUD + Context Gating + KV + Hot-Unload + Power-Off
         # =====================================================================
         qb, g, h, c, canvas, sd, toggle_panel, key, reset_frame, run_shot, render_hud = boot_session(["pdeco.s5p"])
@@ -807,7 +777,7 @@ def main() -> None:
                 "CDU hooks not atomically restored to stock after core_shutdown!"
             )
             print(
-                f"[PASS] QEMU Test 7 (Portrait 90°/270° NEON Shift ±{port_shift}px + HUD draws={draws_live} "
+                f"[PASS] QEMU Test 6 (Portrait 90°/270° NEON Shift ±{port_shift}px + HUD draws={draws_live} "
                 f"+ Context-Gating + KV + Hot-Unload Zero-Leak + core_shutdown Restore) -> {hud_path}"
             )
         finally:
@@ -816,8 +786,8 @@ def main() -> None:
         # Save visual 2x3 QEMU output contact sheet -> out/pdeco_qemu_sheet.png
         im_mod = nv16_to_pil(mod_y, mod_c, W, H, scale=2)
         im_pol = nv16_to_pil(pol_y, pol_c, W, H, scale=2)
-        im_vm  = nv16_to_pil(vmat_y, vmat_c, W, H, scale=2)
         im_flm = nv16_to_pil(film_y, film_c, W, H, scale=2)
+        im_st  = nv16_to_pil(st16_y, st16_c, W, H, scale=2)
         im_prt_raw = nv16_to_pil(port_y, port_c, W, H, scale=2).rotate(-90, expand=True)
         im_stp_raw = nv16_to_pil(stp90_y, stp90_c, W, H, scale=2).rotate(-90, expand=True)
         tw, th = im_mod.width, im_mod.height
@@ -827,13 +797,13 @@ def main() -> None:
         sheet = Image.new("RGB", (tw * 3 + 24, th * 2 + 12), (24, 24, 24))
         sheet.paste(im_mod, (0, 0))
         sheet.paste(im_pol, (tw + 12, 0))
-        sheet.paste(im_vm,  (tw * 2 + 24, 0))
-        sheet.paste(im_flm, (0, th + 12))
+        sheet.paste(im_flm, (tw * 2 + 24, 0))
+        sheet.paste(im_st,  (0, th + 12))
         sheet.paste(im_prt_fit, (tw + 12 + (tw - pr_w) // 2, th + 12))
         sheet.paste(im_stp_fit, (tw * 2 + 24 + (tw - pr_w) // 2, th + 12))
         sheet_path = DEVKIT_ROOT / "out" / "pdeco_qemu_sheet.png"
         sheet.save(sheet_path)
-        print(f"[DONE] All 7/7 pdeco.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {sheet_path}")
+        print(f"[DONE] All 6/6 pdeco.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {sheet_path}")
 
 
 if __name__ == "__main__":
