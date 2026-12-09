@@ -962,7 +962,7 @@ static inline uint32_t pf_isqrt32(uint32_t n) {
     return c;
 }
 
-/* Smooth cubic shadow attenuation (d_q8 in [0 .. sh_r*256]): returns luma drop [0..max_drop] */
+/* Smooth cubic shadow attenuation (d_q8 in [0 .. sh_r*256]): returns drop/alpha [0..max_drop] */
 static inline uint32_t pf_shadow_drop(uint32_t d_q8, uint32_t sh_r_q8, uint32_t max_drop) {
     if (d_q8 >= sh_r_q8 || sh_r_q8 == 0u) return 0u;
     uint32_t u = ((sh_r_q8 - d_q8) * 255u) / sh_r_q8; /* 255 at edge -> 0 at sh_r */
@@ -973,24 +973,195 @@ static inline uint32_t pf_shadow_drop(uint32_t d_q8, uint32_t sh_r_q8, uint32_t 
     return (max_drop * w + 128u) >> 8;
 }
 
-/* Style 2 (Centered Minimalist Textless Gallery/Polaroid):
- * Generous pure-white mat (Y=252, Cb=0, Cr=0, NEON fast path), centered photo with
- * small anti-aliased rounded corners and selectable shadow:
- *   PF_SHADOW_INSET  (0, default): Recessed mat board casting soft inward shadow onto photo
- *   PF_SHADOW_OUTSET (1)         : Floating photo card casting soft outward shadow onto white mat
- *   PF_SHADOW_NONE   (2)         : Pure flat white mat with rounded corners, zero shadow */
+/* Exact pixel-center Inigo Quilez 2D rounded-box SDF in Q8 pixels:
+ *   > 0 strictly inside rounded window, < 0 outside in paper mat, 0 on exact boundary.
+ *   Uses 2x pixel-center coordinates (2*x + 1, 2*y + 1) -> exact C1 continuity at tangents!
+ *   Also optionally outputs the exact analytical 2D pixel-square AA half-width `out_hw_q8`
+ *   (128 = 0.50px on straight edges, smoothly expanding to 181 = 0.707px at 45° corners!). */
+static inline int32_t pf_rrect_sdf_q8(int32_t lx, int32_t ly,
+                                      int32_t mid_x2, int32_t mid_y2,
+                                      int32_t bx2, int32_t by2, uint32_t r,
+                                      int32_t *out_hw_q8) {
+    int32_t px2 = (lx << 1) + 1;
+    int32_t py2 = (ly << 1) + 1;
+    int32_t dx2 = px2 - mid_x2; if (dx2 < 0) dx2 = -dx2;
+    int32_t dy2 = py2 - mid_y2; if (dy2 < 0) dy2 = -dy2;
+    int32_t qx2 = dx2 - bx2;
+    int32_t qy2 = dy2 - by2;
+
+    int32_t outside_q8;
+    int32_t hw = 128;
+    if (qx2 > 0 && qy2 > 0) {
+        uint32_t ux = (uint32_t)qx2;
+        uint32_t uy = (uint32_t)qy2;
+        uint32_t s2 = ux * ux + uy * uy;
+        uint32_t d_q8 = (s2 <= 262143u) ? pf_isqrt32(s2 << 14) : (pf_isqrt32(s2 << 8) << 3);
+        outside_q8 = (int32_t)d_q8;
+        if (out_hw_q8 && d_q8 > 0u) {
+            hw = (int32_t)(((ux + uy) * 16384u) / d_q8);
+            if (hw < 128) hw = 128;
+            if (hw > 184) hw = 184;
+        }
+    } else {
+        int32_t m = (qx2 > qy2) ? qx2 : qy2;
+        outside_q8 = m * 128;
+    }
+    if (out_hw_q8) *out_hw_q8 = hw;
+    return ((int32_t)r << 8) - outside_q8;
+}
+
+/* Smoothstep outer coverage [0..255] from exact Q8 SDF and pixel-footprint half-width */
+static inline uint32_t pf_sdf_out_alpha(int32_t sdf_q8, int32_t hw_q8) {
+    if (sdf_q8 <= -hw_q8) return 255u;
+    if (sdf_q8 >=  hw_q8) return 0u;
+    uint32_t t = (uint32_t)((hw_q8 - sdf_q8) * 255) / (uint32_t)(hw_q8 * 2);
+    return (t * t * (765u - 2u * t) + 32512u) / 65025u;
+}
+
+/* Authentic warm archival Polaroid cotton paper luma at logical (lx, ly):
+ *   - Warm ivory base (Y~247, Cb=-2, Cr=+1 -> RGB #F8F7F4, never harsh clinical digital white)
+ *   - Whisper-soft top-left -> bottom-right natural sheet illumination (250 -> 243) in Q4
+ *   - 2-octave organic cotton paper tooth (+-1.5 luma fine stipple + soft fiber, zero banding)
+ *   Deterministic per (lx, ly) so outer strips, bevel lip, corners & shadows match seamlessly! */
+static inline uint8_t pf_polaroid_paper_y(uint32_t lx, uint32_t ly,
+                                          uint32_t inv_lw_q16, uint32_t inv_lh_q16) {
+    int32_t base_q4 = (250 << 4) - (int32_t)(((lx * inv_lw_q16) >> 16) + ((ly * inv_lh_q16) >> 16));
+    uint32_t h1 = (lx * 374761393u + ly * 668265263u) ^ 0x5BF03635u;
+    h1 = (h1 ^ (h1 >> 13)) * 1274126177u;
+    uint32_t h2 = ((lx >> 1) * 374761393u + (ly >> 1) * 668265263u) ^ 0x27D4EB2Fu;
+    h2 = (h2 ^ (h2 >> 13)) * 1274126177u;
+    int32_t g1 = (int32_t)((h1 >> 27) & 31u) - 15; /* fine paper tooth [-15..+16] Q4 */
+    int32_t g2 = (int32_t)((h2 >> 28) & 15u) - 7;  /* soft cotton fiber [-7..+8] Q4 */
+    return pf_clamp_u8((base_q4 + g1 + g2 + 8) >> 4);
+}
+
+/* Fast warm archival Polaroid paper fill over logical rect [lx0, lx1) x [ly0, ly1) */
+static PF_NOINLINE void pf_fill_polaroid_paper_rect(const PfFrame *fr, const PfLayout *lo,
+                                                    uint32_t lx0, uint32_t ly0,
+                                                    uint32_t lx1, uint32_t ly1,
+                                                    uint32_t inv_lw_q16, uint32_t inv_lh_q16) {
+    const int8_t PAPER_CB = -2;
+    const int8_t PAPER_CR =  1;
+    if (lx0 >= lx1 || ly0 >= ly1) return;
+    if (lx1 > lo->lw) lx1 = lo->lw;
+    if (ly1 > lo->lh) ly1 = lo->lh;
+
+    /* Fill chroma plane at full NEON speed first */
+    uint32_t px0, py0, px1, py1;
+    if (fr->orient == PF_ORIENT_LAND) {
+        px0 = lx0; px1 = lx1; py0 = ly0; py1 = ly1;
+    } else if (fr->orient == PF_ORIENT_PORT_R) {
+        px0 = ly0; px1 = ly1;
+        py0 = (lx1 < fr->h) ? (fr->h - lx1) : 0u;
+        py1 = (lx0 < fr->h) ? (fr->h - lx0) : 0u;
+    } else {
+        px0 = (ly1 < fr->w) ? (fr->w - ly1) : 0u;
+        px1 = (ly0 < fr->w) ? (fr->w - ly0) : 0u;
+        py0 = lx0; py1 = lx1;
+    }
+    if (px1 > fr->w) px1 = fr->w;
+    if (py1 > fr->h) py1 = fr->h;
+    uint32_t cx0 = px0 & ~1u;
+    uint32_t cx1 = (px1 + 1u) & ~1u;
+    if (cx1 > fr->w) cx1 = fr->w & ~1u;
+    for (uint32_t py = py0; py < py1; ++py) {
+        if (fr->is_nv16 || (py & 1u) == 0u) {
+            uint32_t cy = fr->is_nv16 ? py : (py >> 1);
+            int8_t *cr = fr->c_base + cy * fr->cs;
+            uint32_t x = cx0;
+#if PF_HAS_NEON
+            int8x8x2_t vc_pair;
+            vc_pair.val[0] = vdup_n_s8(PAPER_CB);
+            vc_pair.val[1] = vdup_n_s8(PAPER_CR);
+            for (; x + 16u <= cx1; x += 16u)
+                vst2_s8(cr + x, vc_pair);
+#endif
+            for (; x < cx1; x += 2u) {
+                cr[x]      = PAPER_CB;
+                cr[x + 1u] = PAPER_CR;
+            }
+        }
+    }
+
+    /* Fill luma plane with warm archival cotton paper texture (division-free!) */
+    if (fr->orient == PF_ORIENT_LAND) {
+        for (uint32_t ly = ly0; ly < ly1; ++ly) {
+            uint8_t *yr = fr->y_base + ly * fr->ys;
+            int32_t row_base_q4 = (250 << 4) - (int32_t)((ly * inv_lh_q16) >> 16);
+            uint32_t hy1 = ly * 668265263u;
+            uint32_t hy2 = (ly >> 1) * 668265263u;
+            for (uint32_t lx = lx0; lx < lx1; ++lx) {
+                int32_t bq4 = row_base_q4 - (int32_t)((lx * inv_lw_q16) >> 16);
+                uint32_t h1 = (lx * 374761393u + hy1) ^ 0x5BF03635u;
+                h1 = (h1 ^ (h1 >> 13)) * 1274126177u;
+                uint32_t h2 = ((lx >> 1) * 374761393u + hy2) ^ 0x27D4EB2Fu;
+                h2 = (h2 ^ (h2 >> 13)) * 1274126177u;
+                int32_t g = (int32_t)((h1 >> 27) & 31u) + (int32_t)((h2 >> 28) & 15u) - 22;
+                yr[lx] = pf_clamp_u8((bq4 + g + 8) >> 4);
+            }
+        }
+    } else {
+        /* Contiguous physical-row walk for Portrait 90°/270° (cache-friendly!) */
+        for (uint32_t py = py0; py < py1; ++py) {
+            uint8_t *yr = fr->y_base + py * fr->ys;
+            uint32_t lx = (fr->orient == PF_ORIENT_PORT_R) ? (fr->h - 1u - py) : py;
+            int32_t col_base_q4 = (250 << 4) - (int32_t)((lx * inv_lw_q16) >> 16);
+            uint32_t hx1 = lx * 374761393u;
+            uint32_t hx2 = (lx >> 1) * 374761393u;
+            for (uint32_t px = px0; px < px1; ++px) {
+                uint32_t ly = (fr->orient == PF_ORIENT_PORT_R) ? px : (fr->w - 1u - px);
+                int32_t bq4 = col_base_q4 - (int32_t)((ly * inv_lh_q16) >> 16);
+                uint32_t h1 = (hx1 + ly * 668265263u) ^ 0x5BF03635u;
+                h1 = (h1 ^ (h1 >> 13)) * 1274126177u;
+                uint32_t h2 = (hx2 + (ly >> 1) * 668265263u) ^ 0x27D4EB2Fu;
+                h2 = (h2 ^ (h2 >> 13)) * 1274126177u;
+                int32_t g = (int32_t)((h1 >> 27) & 31u) + (int32_t)((h2 >> 28) & 15u) - 22;
+                yr[px] = pf_clamp_u8((bq4 + g + 8) >> 4);
+            }
+        }
+    }
+}
+
+/* Unified dual-layer continuous SDF inset shadow alpha [0..255]:
+ * Used identically on all 4 straight edges AND all 4 corner patches -> mathematically ZERO seams! */
+static inline uint32_t pf_inset_shadow_alpha(int32_t sdf0, int32_t sdir,
+                                             uint32_t sh_ao_q8, uint32_t sh_cast_q8,
+                                             uint32_t a_ao, uint32_t a_cast) {
+    uint32_t a1 = (sdf0 < (int32_t)sh_ao_q8)
+                      ? pf_shadow_drop((sdf0 > 0) ? (uint32_t)sdf0 : 0u, sh_ao_q8, a_ao)
+                      : 0u;
+    uint32_t a2 = (sdir < (int32_t)sh_cast_q8)
+                      ? pf_shadow_drop((sdir > 0) ? (uint32_t)sdir : 0u, sh_cast_q8, a_cast)
+                      : 0u;
+    return a1 + ((a2 * (255u - a1)) >> 8);
+}
+
+/* Style 2 (Centered Minimalist Textless Polaroid / Gallery Mat):
+ *   - Warm archival cotton paper base (Y~247, Cb=-2, Cr=+1 -> #F8F7F4) with whisper-soft
+ *     natural sheet illumination and 2-octave organic cotton paper tooth.
+ *   - Exact pixel-center Q8 rounded-box SDF with analytical 2D pixel-square smoothstep AA
+ *     (zero stairstepping, zero tangent clipping, zero corner seams!).
+ *   - Selectable shadow mode:
+ *       PF_SHADOW_INSET  (0, default): Physical Polaroid recessed die-cut mat — crisp
+ *         bottom/right bevel catch-light lip + unified continuous dual-layer SDF inset shadow
+ *         (tight recessed contact AO + soft top-left overhead cast shadow).
+ *       PF_SHADOW_OUTSET (1)         : Floating photo card casting soft outward drop shadow.
+ *       PF_SHADOW_NONE   (2)         : Pure flat archival cotton mat with smooth rounded window. */
 static PF_NOINLINE void pf_render_polaroid_minimal(const PfFrame *fr, const PfLayout *lo,
                                                    int32_t shadow_mode) {
-    const uint8_t MAT_Y = 252u;
+    const int8_t PAPER_CB = -2;
+    const int8_t PAPER_CR =  1;
     uint32_t ix0 = lo->left, iy0 = lo->top;
     uint32_t ix1 = lo->lw - lo->right, iy1 = lo->lh - lo->bot;
     uint32_t short_s = (lo->lw < lo->lh) ? lo->lw : lo->lh;
+    uint32_t inv_lw_q16 = (lo->lw > 0u) ? ((48u << 16) / lo->lw) : 0u;
+    uint32_t inv_lh_q16 = (lo->lh > 0u) ? ((64u << 16) / lo->lh) : 0u;
 
-    /* 1. Fill generous pure-white gallery mat (100% NEON solid fill) */
-    pf_fill_log_rect(fr, 0u,  0u,  lo->lw, iy0,    MAT_Y, 0, 0, 0, 0u);
-    pf_fill_log_rect(fr, 0u,  iy1, lo->lw, lo->lh, MAT_Y, 0, 0, 0, 0u);
-    pf_fill_log_rect(fr, 0u,  iy0, ix0,    iy1,    MAT_Y, 0, 0, 0, 0u);
-    pf_fill_log_rect(fr, ix1, iy0, lo->lw, iy1,    MAT_Y, 0, 0, 0, 0u);
+    /* 1. Fill generous warm archival cotton paper mat */
+    pf_fill_polaroid_paper_rect(fr, lo, 0u,  0u,  lo->lw, iy0,    inv_lw_q16, inv_lh_q16);
+    pf_fill_polaroid_paper_rect(fr, lo, 0u,  iy1, lo->lw, lo->lh, inv_lw_q16, inv_lh_q16);
+    pf_fill_polaroid_paper_rect(fr, lo, 0u,  iy0, ix0,    iy1,    inv_lw_q16, inv_lh_q16);
+    pf_fill_polaroid_paper_rect(fr, lo, ix1, iy0, lo->lw, iy1,    inv_lw_q16, inv_lh_q16);
 
     /* Subtle rounded corner radius (~1.2% of short_s) */
     uint32_t r = (short_s * 12u) / 1000u;
@@ -999,149 +1170,216 @@ static PF_NOINLINE void pf_render_polaroid_minimal(const PfFrame *fr, const PfLa
     if (r * 4u > lo->in_w) r = lo->in_w / 4u;
     if (r * 4u > lo->in_h) r = lo->in_h / 4u;
 
-    /* --- Mode A: Recessed Inward Shadow (Default!) or Flat No-Shadow --- */
-    if (shadow_mode != PF_SHADOW_OUTSET) {
-        uint32_t sh_in = (shadow_mode == PF_SHADOW_INSET) ? ((short_s * 18u) / 1000u) : 0u;
-        if (shadow_mode == PF_SHADOW_INSET) {
-            if (sh_in < 10u) sh_in = 10u;
-            if (sh_in > 80u) sh_in = 80u;
-            if (sh_in * 4u > lo->in_w) sh_in = lo->in_w / 4u;
-            if (sh_in * 4u > lo->in_h) sh_in = lo->in_h / 4u;
-        }
-        uint32_t sh_lr  = (sh_in * 3u) / 4u;
-        uint32_t sh_bot = (sh_in * 45u) / 100u;
-        const uint32_t A_TOP = 76u;  /* Soft recessed overhead shadow along top bezel (~30% peak) */
-        const uint32_t A_LR  = 44u;  /* Balanced subtle side bevel shadow (~17% peak) */
-        const uint32_t A_BOT = 24u;  /* Whisper-light contact lip along bottom (~9% peak) */
+    int32_t mid_x2 = (int32_t)(ix0 + ix1);
+    int32_t mid_y2 = (int32_t)(iy0 + iy1);
+    int32_t bx2    = (int32_t)(ix1 - ix0) - (int32_t)(r * 2u);
+    int32_t by2    = (int32_t)(iy1 - iy0) - (int32_t)(r * 2u);
 
-        uint32_t cbox = r + sh_in; /* Corner patch spans photo corner + full inward shadow reach */
+    /* --- Mode A: Recessed Polaroid Die-Cut Mat (Default!) or Flat No-Shadow --- */
+    if (shadow_mode != PF_SHADOW_OUTSET) {
+        uint32_t sh_ao   = 0u;
+        uint32_t sh_cast = 0u;
+        uint32_t off_x   = 0u;
+        uint32_t off_y   = 0u;
+        uint32_t bevel_w = 0u;
+
+        if (shadow_mode == PF_SHADOW_INSET) {
+            sh_ao   = (short_s * 50u) / 10000u;
+            if (sh_ao < 5u)  sh_ao = 5u;
+            if (sh_ao > 22u) sh_ao = 22u;
+
+            sh_cast = (short_s * 18u) / 1000u;
+            if (sh_cast < 10u) sh_cast = 10u;
+            if (sh_cast > 76u) sh_cast = 76u;
+
+            off_y   = (short_s * 80u) / 10000u;
+            if (off_y < 4u)  off_y = 4u;
+            if (off_y > 32u) off_y = 32u;
+
+            off_x   = (short_s * 40u) / 10000u;
+            if (off_x < 2u)  off_x = 2u;
+            if (off_x > 16u) off_x = 16u;
+
+            bevel_w = (short_s * 22u) / 10000u;
+            if (bevel_w < 2u) bevel_w = 2u;
+            if (bevel_w > 9u) bevel_w = 9u;
+            if (bevel_w + 2u > lo->top) bevel_w = (lo->top > 2u) ? (lo->top - 2u) : 0u;
+        }
+
+        const uint32_t A_AO   = 42u; /* Tight contact recess lip (~16% peak — defines edge even on white!) */
+        const uint32_t A_CAST = 68u; /* Soft top-left overhead cast shadow (~27% peak) */
+        uint32_t sh_ao_q8   = (sh_ao   > 0u) ? (sh_ao   << 8) : 1u;
+        uint32_t sh_cast_q8 = (sh_cast > 0u) ? (sh_cast << 8) : 1u;
+        uint32_t bev_q8     = (bevel_w > 0u) ? (bevel_w << 8) : 1u;
+
+        /* Inner reach of inset shadow from each straight edge (covers full shifted SDF!) */
+        uint32_t reach_in = sh_cast + off_y;
+        if (reach_in < sh_ao) reach_in = sh_ao;
+        if (reach_in * 3u > lo->in_w) reach_in = lo->in_w / 3u;
+        if (reach_in * 3u > lo->in_h) reach_in = lo->in_h / 3u;
+
+        uint32_t cbox = r + reach_in;
         if (cbox * 2u > lo->in_w) cbox = lo->in_w / 2u;
         if (cbox * 2u > lo->in_h) cbox = lo->in_h / 2u;
 
-        /* 2A. Straight interior recessed shadow bands (between corner patches) */
-        if (sh_in > 0u) {
-            uint32_t sx0 = ix0 + cbox;
-            uint32_t sx1 = (ix1 > cbox) ? (ix1 - cbox) : sx0;
-            uint32_t sy0 = iy0 + cbox;
-            uint32_t sy1 = (iy1 > cbox) ? (iy1 - cbox) : sy0;
+        uint32_t sx0 = ix0 + cbox;
+        uint32_t sx1 = (ix1 > cbox) ? (ix1 - cbox) : sx0;
+        uint32_t sy0 = iy0 + cbox;
+        uint32_t sy1 = (iy1 > cbox) ? (iy1 - cbox) : sy0;
 
+        /* 2A. Straight interior dual-layer inset shadow bands (100% identical formula to corners!) */
+        if (shadow_mode == PF_SHADOW_INSET) {
             if (sx1 > sx0) {
-                uint32_t sh_top_q8 = sh_in << 8;
-                for (uint32_t k = 0u; k < sh_in; ++k) {
-                    uint32_t a = pf_shadow_drop((k << 8) + 128u, sh_top_q8, A_TOP);
+                /* Top edge: sdir = sdf0 - off_y */
+                for (uint32_t k = 0u; k < reach_in; ++k) {
+                    int32_t s0 = (int32_t)((k << 8) + 128u);
+                    uint32_t a = pf_inset_shadow_alpha(s0, s0 - (int32_t)(off_y << 8),
+                                                       sh_ao_q8, sh_cast_q8, A_AO, A_CAST);
                     if (a == 0u) break;
                     for (uint32_t x = sx0; x < sx1; ++x)
                         pf_blend_log_px(fr, x, iy0 + k, 0u, 0, 0, a);
                 }
-                if (sh_bot > 0u) {
-                    uint32_t sh_bot_q8 = sh_bot << 8;
-                    for (uint32_t k = 0u; k < sh_bot; ++k) {
-                        uint32_t a = pf_shadow_drop((k << 8) + 128u, sh_bot_q8, A_BOT);
-                        if (a == 0u) break;
-                        for (uint32_t x = sx0; x < sx1; ++x)
-                            pf_blend_log_px(fr, x, iy1 - 1u - k, 0u, 0, 0, a);
+                /* Bottom edge: sdir = sdf0 + off_y (matches shifted cutout SDF identically!) */
+                for (uint32_t k = 0u; k < reach_in; ++k) {
+                    int32_t s0 = (int32_t)((k << 8) + 128u);
+                    uint32_t a = pf_inset_shadow_alpha(s0, s0 + (int32_t)(off_y << 8),
+                                                       sh_ao_q8, sh_cast_q8, A_AO, A_CAST);
+                    if (a == 0u) break;
+                    for (uint32_t x = sx0; x < sx1; ++x)
+                        pf_blend_log_px(fr, x, iy1 - 1u - k, 0u, 0, 0, a);
+                }
+                /* Outer die-cut paper bevel lip: top crease (-8), bottom catch-light (+10) */
+                for (uint32_t k = 0u; k < bevel_w; ++k) {
+                    uint32_t d_q8 = (k << 8) + 128u;
+                    int32_t dt = -(int32_t)pf_shadow_drop(d_q8, bev_q8, 8u);
+                    int32_t db =  (int32_t)pf_shadow_drop(d_q8, bev_q8, 10u);
+                    if (dt != 0) {
+                        uint32_t ty_row = iy0 - 1u - k;
+                        for (uint32_t x = sx0; x < sx1; ++x) {
+                            uint8_t py = pf_clamp_u8((int32_t)pf_polaroid_paper_y(x, ty_row, inv_lw_q16, inv_lh_q16) + dt);
+                            pf_blend_log_px(fr, x, ty_row, py, PAPER_CB, PAPER_CR, 255u);
+                        }
+                    }
+                    if (db != 0) {
+                        uint32_t by_row = iy1 + k;
+                        for (uint32_t x = sx0; x < sx1; ++x) {
+                            uint8_t py = pf_clamp_u8((int32_t)pf_polaroid_paper_y(x, by_row, inv_lw_q16, inv_lh_q16) + db);
+                            pf_blend_log_px(fr, x, by_row, py, PAPER_CB, PAPER_CR, 255u);
+                        }
                     }
                 }
             }
-            if (sy1 > sy0 && sh_lr > 0u) {
-                uint32_t sh_lr_q8 = sh_lr << 8;
-                for (uint32_t k = 0u; k < sh_lr; ++k) {
-                    uint32_t a = pf_shadow_drop((k << 8) + 128u, sh_lr_q8, A_LR);
+            if (sy1 > sy0) {
+                /* Left edge: sdir = sdf0 - off_x */
+                for (uint32_t k = 0u; k < reach_in; ++k) {
+                    int32_t s0 = (int32_t)((k << 8) + 128u);
+                    uint32_t a = pf_inset_shadow_alpha(s0, s0 - (int32_t)(off_x << 8),
+                                                       sh_ao_q8, sh_cast_q8, A_AO, A_CAST);
                     if (a == 0u) break;
-                    for (uint32_t y = sy0; y < sy1; ++y) {
-                        pf_blend_log_px(fr, ix0 + k,      y, 0u, 0, 0, a);
+                    for (uint32_t y = sy0; y < sy1; ++y)
+                        pf_blend_log_px(fr, ix0 + k, y, 0u, 0, 0, a);
+                }
+                /* Right edge: sdir = sdf0 + off_x (matches shifted cutout SDF identically!) */
+                for (uint32_t k = 0u; k < reach_in; ++k) {
+                    int32_t s0 = (int32_t)((k << 8) + 128u);
+                    uint32_t a = pf_inset_shadow_alpha(s0, s0 + (int32_t)(off_x << 8),
+                                                       sh_ao_q8, sh_cast_q8, A_AO, A_CAST);
+                    if (a == 0u) break;
+                    for (uint32_t y = sy0; y < sy1; ++y)
                         pf_blend_log_px(fr, ix1 - 1u - k, y, 0u, 0, 0, a);
+                }
+                /* Outer die-cut paper bevel lip on left (-5 crease) & right (+7 catch-light) */
+                for (uint32_t k = 0u; k < bevel_w; ++k) {
+                    uint32_t d_q8 = (k << 8) + 128u;
+                    int32_t dl = -(int32_t)pf_shadow_drop(d_q8, bev_q8, 5u);
+                    int32_t dr =  (int32_t)pf_shadow_drop(d_q8, bev_q8, 7u);
+                    if (dl != 0) {
+                        uint32_t lx_col = ix0 - 1u - k;
+                        for (uint32_t y = sy0; y < sy1; ++y) {
+                            uint8_t py = pf_clamp_u8((int32_t)pf_polaroid_paper_y(lx_col, y, inv_lw_q16, inv_lh_q16) + dl);
+                            pf_blend_log_px(fr, lx_col, y, py, PAPER_CB, PAPER_CR, 255u);
+                        }
+                    }
+                    if (dr != 0) {
+                        uint32_t rx_col = ix1 + k;
+                        for (uint32_t y = sy0; y < sy1; ++y) {
+                            uint8_t py = pf_clamp_u8((int32_t)pf_polaroid_paper_y(rx_col, y, inv_lw_q16, inv_lh_q16) + dr);
+                            pf_blend_log_px(fr, rx_col, y, py, PAPER_CB, PAPER_CR, 255u);
+                        }
                     }
                 }
             }
         }
 
-        /* 3A. 4 rounded-corner patches: seamless inward recessed shadow + anti-aliased rounded cutout! */
-        uint32_t r_q4 = r << 4;
-        uint32_t sh_top_q8 = (sh_in  > 0u) ? (sh_in  << 8) : 1u;
-        uint32_t sh_lr_q8  = (sh_lr  > 0u) ? (sh_lr  << 8) : 1u;
-        uint32_t sh_bot_q8 = (sh_bot > 0u) ? (sh_bot << 8) : 1u;
-
+        /* 3A. 4 unified Q8-SDF corner patches: razor-smooth AA cutout + 100% seamless inset shadow + bevel! */
         for (int corner = 0; corner < 4; ++corner) {
             int is_right = corner & 1;
             int is_bot   = (corner >> 1) & 1;
 
-            int32_t pcx = is_right ? (int32_t)(ix1 - r) : (int32_t)(ix0 + r);
-            int32_t pcy = is_bot   ? (int32_t)(iy1 - r) : (int32_t)(iy0 + r);
+            uint32_t bx0 = is_right ? (ix1 - cbox) : ((ix0 > bevel_w) ? (ix0 - bevel_w) : 0u);
+            uint32_t bx1 = is_right ? ((ix1 + bevel_w < lo->lw) ? (ix1 + bevel_w) : lo->lw) : (ix0 + cbox);
+            uint32_t by0 = is_bot   ? (iy1 - cbox) : ((iy0 > bevel_w) ? (iy0 - bevel_w) : 0u);
+            uint32_t by1 = is_bot   ? ((iy1 + bevel_w < lo->lh) ? (iy1 + bevel_w) : lo->lh) : (iy0 + cbox);
 
-            uint32_t bx0 = is_right ? (ix1 - cbox) : ix0;
-            uint32_t bx1 = is_right ? ix1          : (ix0 + cbox);
-            uint32_t by0 = is_bot   ? (iy1 - cbox) : iy0;
-            uint32_t by1 = is_bot   ? iy1          : (iy0 + cbox);
+            int32_t ccx2 = is_right ? (int32_t)((ix1 - r) << 1) : (int32_t)((ix0 + r) << 1);
+            int32_t ccy2 = is_bot   ? (int32_t)((iy1 - r) << 1) : (int32_t)((iy0 + r) << 1);
 
             for (uint32_t y = by0; y < by1; ++y) {
-                int32_t py_d = is_bot ? ((int32_t)y - pcy) : (pcy - 1 - (int32_t)y);
-                uint32_t py_cl = (py_d > 0) ? (uint32_t)py_d : 0u;
-                uint32_t dy_edge = is_bot ? (iy1 - 1u - y) : (y - iy0);
-
                 for (uint32_t x = bx0; x < bx1; ++x) {
-                    int32_t px_d = is_right ? ((int32_t)x - pcx) : (pcx - 1 - (int32_t)x);
-                    uint32_t px_cl = (px_d > 0) ? (uint32_t)px_d : 0u;
-                    uint32_t dx_edge = is_right ? (ix1 - 1u - x) : (x - ix0);
+                    int32_t hw_q8 = 128;
+                    int32_t sdf0 = pf_rrect_sdf_q8((int32_t)x, (int32_t)y, mid_x2, mid_y2, bx2, by2, r, &hw_q8);
+                    uint32_t out_a = pf_sdf_out_alpha(sdf0, hw_q8);
 
-                    /* Compute rounded-corner outer alpha (0=inside photo, 255=pure white mat) */
-                    uint32_t out_a = 0u;
-                    uint32_t in_d_q8 = 0u;
-                    if (px_cl > 0u && py_cl > 0u) {
-                        uint32_t dist_q4 = pf_isqrt32((px_cl * px_cl + py_cl * py_cl) << 8);
-                        if (dist_q4 >= r_q4 + 8u) {
-                            out_a = 255u;
-                        } else if (dist_q4 + 8u > r_q4) {
-                            out_a = ((dist_q4 + 8u - r_q4) * 255u) >> 4;
-                            in_d_q8 = 0u;
-                        } else {
-                            in_d_q8 = (r_q4 - dist_q4) << 4;
+                    /* Compute paper color (with smooth die-cut bevel highlight/crease near outer rim) */
+                    uint8_t paper_y = 0u;
+                    if (out_a > 0u) {
+                        int32_t py = (int32_t)pf_polaroid_paper_y(x, y, inv_lw_q16, inv_lh_q16);
+                        if (bevel_w > 0u && sdf0 < 0) {
+                            uint32_t dout_q8 = (uint32_t)(-sdf0);
+                            if (dout_q8 < bev_q8) {
+                                int32_t vx = ((int32_t)x * 2 + 1) - ccx2;
+                                int32_t vy = ((int32_t)y * 2 + 1) - ccy2;
+                                if (!is_right && vx > 0) vx = 0;
+                                if ( is_right && vx < 0) vx = 0;
+                                if (!is_bot   && vy > 0) vy = 0;
+                                if ( is_bot   && vy < 0) vy = 0;
+                                int32_t ax = (vx < 0) ? -vx : vx;
+                                int32_t ay = (vy < 0) ? -vy : vy;
+                                int32_t den = ax + ay;
+                                int32_t peak = 0;
+                                if (den > 0) {
+                                    int32_t px_b = is_right ? 7 : -5;
+                                    int32_t py_b = is_bot   ? 10 : -8;
+                                    peak = (px_b * ax + py_b * ay) / den;
+                                }
+                                if (peak > 0)
+                                    py += (int32_t)pf_shadow_drop(dout_q8, bev_q8, (uint32_t)peak);
+                                else if (peak < 0)
+                                    py -= (int32_t)pf_shadow_drop(dout_q8, bev_q8, (uint32_t)(-peak));
+                            }
                         }
-                    } else {
-                        uint32_t dmin = (dx_edge < dy_edge) ? dx_edge : dy_edge;
-                        in_d_q8 = (dmin << 8) + 128u;
+                        paper_y = pf_clamp_u8(py);
                     }
 
                     if (out_a == 255u) {
-                        pf_blend_log_px(fr, x, y, MAT_Y, 0, 0, 255u);
+                        if ((x >= ix0 && x < ix1 && y >= iy0 && y < iy1) || (bevel_w > 0u && sdf0 > -(int32_t)bev_q8))
+                            pf_blend_log_px(fr, x, y, paper_y, PAPER_CB, PAPER_CR, 255u);
                         continue;
                     }
 
-                    /* Apply soft inward recessed shadow strictly inside the rounded photo cutout */
-                    if (sh_in > 0u) {
-                        uint32_t a_v = 0u, a_h = 0u;
-                        if (px_cl > 0u && py_cl > 0u) {
-                            /* Smooth directional interpolation around the rounded corner arc */
-                            uint32_t sum_cl = px_cl + py_cl;
-                            uint32_t v_w    = (py_cl * 256u) / sum_cl; /* 256 = pure top/bot, 0 = pure side */
-                            uint32_t max_a  = is_bot
-                                ? ((A_BOT * v_w + A_LR * (256u - v_w)) >> 8)
-                                : ((A_TOP * v_w + A_LR * (256u - v_w)) >> 8);
-                            uint32_t rng_q8 = is_bot
-                                ? ((sh_bot_q8 * v_w + sh_lr_q8 * (256u - v_w)) >> 8)
-                                : ((sh_top_q8 * v_w + sh_lr_q8 * (256u - v_w)) >> 8);
-                            a_v = pf_shadow_drop(in_d_q8, rng_q8, max_a);
-                        } else {
-                            if (is_bot) {
-                                if (dy_edge < sh_bot)
-                                    a_v = pf_shadow_drop((dy_edge << 8) + 128u, sh_bot_q8, A_BOT);
-                            } else {
-                                if (dy_edge < sh_in)
-                                    a_v = pf_shadow_drop((dy_edge << 8) + 128u, sh_top_q8, A_TOP);
-                            }
-                            if (dx_edge < sh_lr)
-                                a_h = pf_shadow_drop((dx_edge << 8) + 128u, sh_lr_q8, A_LR);
-                        }
-                        /* Combine orthogonal shadow components smoothly without corner double-darkening */
-                        uint32_t sh_a = (a_v > a_h) ? (a_v + ((a_h * (255u - a_v)) >> 9))
-                                                    : (a_h + ((a_v * (255u - a_h)) >> 9));
+                    /* Single unified continuous dual-layer SDF inset shadow (ZERO seam possible!) */
+                    if (shadow_mode == PF_SHADOW_INSET) {
+                        int32_t sdir = pf_rrect_sdf_q8((int32_t)x - (int32_t)off_x,
+                                                       (int32_t)y - (int32_t)off_y,
+                                                       mid_x2, mid_y2, bx2, by2, r, 0);
+                        uint32_t sh_a = pf_inset_shadow_alpha(sdf0, sdir, sh_ao_q8, sh_cast_q8, A_AO, A_CAST);
                         if (sh_a > 0u)
                             pf_blend_log_px(fr, x, y, 0u, 0, 0, sh_a);
                     }
 
-                    /* Anti-aliased rounded mat cutout edge over the shadowed photo pixel */
+                    /* Anti-aliased rounded paper cutout over shadowed photo */
                     if (out_a > 0u)
-                        pf_blend_log_px(fr, x, y, MAT_Y, 0, 0, out_a);
+                        pf_blend_log_px(fr, x, y, paper_y, PAPER_CB, PAPER_CR, out_a);
                 }
             }
         }
@@ -1157,10 +1395,10 @@ static PF_NOINLINE void pf_render_polaroid_minimal(const PfFrame *fr, const PfLa
     if (sh_dy > 28u) sh_dy = 28u;
     if (sh_r + sh_dy + 4u > lo->bot) sh_r = (lo->bot > sh_dy + 4u) ? (lo->bot - sh_dy - 4u) : 8u;
 
-    const uint32_t MAX_DROP = 44u; /* Subtle refined ambient elevation: Y=252 -> ~208 peak */
+    const uint32_t MAX_DROP = 44u; /* Subtle refined ambient elevation over warm cotton paper */
     const uint32_t sh_r_q8  = sh_r << 8;
 
-    /* 2B. Fast 1D NEON shadow bands along the 4 straight interior spans (outside the 4 corner patches) */
+    /* 2B. Fast 1D shadow bands along the 4 straight spans (preserving warm paper texture!) */
     uint32_t sx0 = ix0 + r;
     uint32_t sx1 = (ix1 > r) ? (ix1 - r) : sx0;
     uint32_t sy0 = iy0 + r + sh_dy;
@@ -1172,28 +1410,45 @@ static PF_NOINLINE void pf_render_polaroid_minimal(const PfFrame *fr, const PfLa
             if (d >= sh_r) break;
             uint32_t drop = pf_shadow_drop((d << 8) + 128u, sh_r_q8, MAX_DROP);
             if (drop == 0u) break;
-            pf_fill_log_rect(fr, sx0, iy0 - 1u - k, sx1, iy0 - k, (uint8_t)(MAT_Y - drop), 0, 0, 0, 0u);
+            uint32_t y_row = iy0 - 1u - k;
+            for (uint32_t x = sx0; x < sx1; ++x) {
+                uint8_t py = pf_clamp_u8((int32_t)pf_polaroid_paper_y(x, y_row, inv_lw_q16, inv_lh_q16) - (int32_t)drop);
+                pf_blend_log_px(fr, x, y_row, py, PAPER_CB, PAPER_CR, 255u);
+            }
         }
         for (uint32_t k = 0u; k < sh_r + sh_dy && iy1 + k < lo->lh; ++k) {
             uint32_t d = (k > sh_dy) ? (k - sh_dy) : 0u;
             uint32_t drop = pf_shadow_drop((d << 8) + 128u, sh_r_q8, MAX_DROP);
             if (drop == 0u) break;
-            pf_fill_log_rect(fr, sx0, iy1 + k, sx1, iy1 + k + 1u, (uint8_t)(MAT_Y - drop), 0, 0, 0, 0u);
+            uint32_t y_row = iy1 + k;
+            for (uint32_t x = sx0; x < sx1; ++x) {
+                uint8_t py = pf_clamp_u8((int32_t)pf_polaroid_paper_y(x, y_row, inv_lw_q16, inv_lh_q16) - (int32_t)drop);
+                pf_blend_log_px(fr, x, y_row, py, PAPER_CB, PAPER_CR, 255u);
+            }
         }
     }
     if (sy1 > sy0) {
         for (uint32_t k = 0u; k < sh_r; ++k) {
             uint32_t drop = pf_shadow_drop((k << 8) + 128u, sh_r_q8, MAX_DROP);
             if (drop == 0u) break;
-            uint8_t sy = (uint8_t)(MAT_Y - drop);
-            if (ix0 > k)
-                pf_fill_log_rect(fr, ix0 - 1u - k, sy0, ix0 - k, sy1, sy, 0, 0, 0, 0u);
-            if (ix1 + k < lo->lw)
-                pf_fill_log_rect(fr, ix1 + k, sy0, ix1 + k + 1u, sy1, sy, 0, 0, 0, 0u);
+            if (ix0 > k) {
+                uint32_t lx_col = ix0 - 1u - k;
+                for (uint32_t y = sy0; y < sy1; ++y) {
+                    uint8_t py = pf_clamp_u8((int32_t)pf_polaroid_paper_y(lx_col, y, inv_lw_q16, inv_lh_q16) - (int32_t)drop);
+                    pf_blend_log_px(fr, lx_col, y, py, PAPER_CB, PAPER_CR, 255u);
+                }
+            }
+            if (ix1 + k < lo->lw) {
+                uint32_t rx_col = ix1 + k;
+                for (uint32_t y = sy0; y < sy1; ++y) {
+                    uint8_t py = pf_clamp_u8((int32_t)pf_polaroid_paper_y(rx_col, y, inv_lw_q16, inv_lh_q16) - (int32_t)drop);
+                    pf_blend_log_px(fr, rx_col, y, py, PAPER_CB, PAPER_CR, 255u);
+                }
+            }
         }
     }
 
-    /* 3B. Exact anti-aliased rounded photo corners + smooth rounded-SDF outward shadow wrap-around */
+    /* 3B. Exact Q8-SDF anti-aliased rounded photo corners + outward shadow wrap-around */
     const uint32_t pad_top = sh_r;
     const uint32_t pad_bot = sh_r + sh_dy;
     const uint32_t pad_lr  = sh_r;
@@ -1202,81 +1457,40 @@ static PF_NOINLINE void pf_render_polaroid_minimal(const PfFrame *fr, const PfLa
         int is_right = corner & 1;
         int is_bot   = (corner >> 1) & 1;
 
-        int32_t pcx = is_right ? (int32_t)(ix1 - r) : (int32_t)(ix0 + r);
-        int32_t pcy = is_bot   ? (int32_t)(iy1 - r) : (int32_t)(iy0 + r);
-        int32_t scy = pcy + (int32_t)sh_dy;
+        uint32_t cx0 = is_right ? (ix1 - r) : ((ix0 > pad_lr) ? (ix0 - pad_lr) : 0u);
+        uint32_t cx1 = is_right ? ((ix1 + pad_lr < lo->lw) ? (ix1 + pad_lr) : lo->lw) : (ix0 + r);
+        uint32_t cy0 = is_bot   ? (iy1 - r) : ((iy0 > pad_top) ? (iy0 - pad_top) : 0u);
+        uint32_t cy1 = is_bot   ? ((iy1 + pad_bot < lo->lh) ? (iy1 + pad_bot) : lo->lh) : (iy0 + r + sh_dy);
 
-        uint32_t bx0 = is_right ? (ix1 - r) : ((ix0 > pad_lr) ? (ix0 - pad_lr) : 0u);
-        uint32_t bx1 = is_right ? ((ix1 + pad_lr < lo->lw) ? (ix1 + pad_lr) : lo->lw) : (ix0 + r);
-        uint32_t by0 = is_bot   ? (iy1 - r) : ((iy0 > pad_top) ? (iy0 - pad_top) : 0u);
-        uint32_t by1 = is_bot   ? ((iy1 + pad_bot < lo->lh) ? (iy1 + pad_bot) : lo->lh) : (iy0 + r + sh_dy);
-
-        uint32_t r_q8 = r << 8;
-
-        for (uint32_t y = by0; y < by1; ++y) {
-            int32_t py_d = is_bot ? ((int32_t)y - pcy) : (pcy - 1 - (int32_t)y);
-            int32_t sy_d = is_bot ? ((int32_t)y - scy) : (scy - 1 - (int32_t)y);
-            uint32_t py_cl = (py_d > 0) ? (uint32_t)py_d : 0u;
-            uint32_t sy_cl = (sy_d > 0) ? (uint32_t)sy_d : 0u;
-            int in_photo_y = (y >= iy0 && y < iy1);
-
-            for (uint32_t x = bx0; x < bx1; ++x) {
-                int32_t px_d = is_right ? ((int32_t)x - pcx) : (pcx - 1 - (int32_t)x);
-                uint32_t px_cl = (px_d > 0) ? (uint32_t)px_d : 0u;
-                int in_photo_x = (x >= ix0 && x < ix1);
-
-                uint32_t out_a = 255u;
-                if (in_photo_x && in_photo_y) {
-                    if (px_cl == 0u || py_cl == 0u) {
-                        out_a = 0u;
-                    } else {
-                        uint32_t dist_q4 = pf_isqrt32((px_cl * px_cl + py_cl * py_cl) << 8);
-                        uint32_t r_q4    = r << 4;
-                        if (dist_q4 + 8u <= r_q4) {
-                            out_a = 0u;
-                        } else if (dist_q4 >= r_q4 + 8u) {
-                            out_a = 255u;
-                        } else {
-                            out_a = ((dist_q4 + 8u - r_q4) * 255u) >> 4;
-                        }
-                    }
-                }
+        for (uint32_t y = cy0; y < cy1; ++y) {
+            for (uint32_t x = cx0; x < cx1; ++x) {
+                int32_t hw_q8 = 128;
+                int32_t sdf0  = pf_rrect_sdf_q8((int32_t)x, (int32_t)y, mid_x2, mid_y2, bx2, by2, r, &hw_q8);
+                uint32_t out_a = pf_sdf_out_alpha(sdf0, hw_q8);
                 if (out_a == 0u) continue;
 
-                uint32_t sd_q8;
-                if (px_cl > 0u && sy_cl > 0u) {
-                    uint32_t dist_q8 = pf_isqrt32((px_cl * px_cl + sy_cl * sy_cl) << 8) << 4;
-                    sd_q8 = (dist_q8 > r_q8) ? (dist_q8 - r_q8) : 0u;
-                } else {
-                    int32_t ox = (int32_t)px_cl - (int32_t)r;
-                    int32_t oy = (int32_t)sy_cl - (int32_t)r;
-                    int32_t m  = (ox > oy) ? ox : oy;
-                    sd_q8 = (m > 0) ? ((uint32_t)m << 8) : 0u;
-                }
-
-                uint32_t drop = pf_shadow_drop(sd_q8, sh_r_q8, MAX_DROP);
-                uint8_t bg_y  = (uint8_t)(MAT_Y - drop);
-                if (out_a == 255u && drop == 0u && !(in_photo_x && in_photo_y))
+                int32_t sdf_sh = pf_rrect_sdf_q8((int32_t)x, (int32_t)y - (int32_t)sh_dy,
+                                                 mid_x2, mid_y2, bx2, by2, r, 0);
+                uint32_t sd_q8 = (sdf_sh < 0) ? (uint32_t)(-sdf_sh) : 0u;
+                uint32_t drop  = pf_shadow_drop(sd_q8, sh_r_q8, MAX_DROP);
+                if (out_a == 255u && drop == 0u && !(x >= ix0 && x < ix1 && y >= iy0 && y < iy1))
                     continue;
-                pf_blend_log_px(fr, x, y, bg_y, 0, 0, out_a);
+                uint8_t bg_y = pf_clamp_u8((int32_t)pf_polaroid_paper_y(x, y, inv_lw_q16, inv_lh_q16) - (int32_t)drop);
+                pf_blend_log_px(fr, x, y, bg_y, PAPER_CB, PAPER_CR, out_a);
             }
         }
     }
 }
 
-/* Helper: draw anti-aliased rounded rectangle (used for 35mm sprocket holes) */
+/* Helper: draw razor-smooth pixel-center Q8-SDF anti-aliased rounded rectangle (35mm sprockets) */
 static inline void pf_draw_rrect_log(const PfFrame *fr, uint32_t x0, uint32_t y0,
                                      uint32_t w, uint32_t h, uint32_t r,
                                      uint8_t ty, int8_t tcb, int8_t tcr) {
     if (w < 4u || h < 4u) return;
     if (r * 2u > w) r = w / 2u;
     if (r * 2u > h) r = h / 2u;
-    int32_t ir = (int32_t)r;
-    int32_t r_in2  = (ir > 1) ? ((ir - 1) * (ir - 1)) : 0;
-    int32_t r_out2 = (ir + 1) * (ir + 1);
-    int32_t r_den  = (r_out2 > r_in2) ? (r_out2 - r_in2) : 1;
 
-    /* Fast interior solid fill (center band avoids per-pixel corner math!) */
+    /* Fast interior solid fill */
     if (h > r * 2u)
         pf_fill_log_rect(fr, x0, y0 + r, x0 + w, y0 + h - r, ty, tcb, tcr, 0, 0u);
     if (w > r * 2u) {
@@ -1284,15 +1498,19 @@ static inline void pf_draw_rrect_log(const PfFrame *fr, uint32_t x0, uint32_t y0
         pf_fill_log_rect(fr, x0 + r, y0 + h - r, x0 + w - r, y0 + h, ty, tcb, tcr, 0, 0u);
     }
 
-    /* 4 anti-aliased rounded corners */
+    /* 4 exact pixel-center Q8-SDF anti-aliased rounded corners */
+    int32_t mid_x2 = (int32_t)(x0 + x0 + w);
+    int32_t mid_y2 = (int32_t)(y0 + y0 + h);
+    int32_t bx2    = (int32_t)w - (int32_t)(r * 2u);
+    int32_t by2    = (int32_t)h - (int32_t)(r * 2u);
+
     for (uint32_t dy = 0u; dy < r; ++dy) {
-        int32_t cy = ir - (int32_t)dy;
-        int32_t cy2 = cy * cy;
         for (uint32_t dx = 0u; dx < r; ++dx) {
-            int32_t cx = ir - (int32_t)dx;
-            int32_t d2 = cx * cx + cy2;
-            if (d2 >= r_out2) continue;
-            uint32_t a = (d2 <= r_in2) ? 255u : (uint32_t)(((r_out2 - d2) * 255) / r_den);
+            int32_t hw_q8 = 128;
+            int32_t sdf = pf_rrect_sdf_q8((int32_t)(x0 + dx), (int32_t)(y0 + dy),
+                                          mid_x2, mid_y2, bx2, by2, r, &hw_q8);
+            uint32_t a = 255u - pf_sdf_out_alpha(sdf, hw_q8);
+            if (a == 0u) continue;
             pf_blend_log_px(fr, x0 + dx,           y0 + dy,           ty, tcb, tcr, a);
             pf_blend_log_px(fr, x0 + w - 1u - dx,  y0 + dy,           ty, tcb, tcr, a);
             pf_blend_log_px(fr, x0 + dx,           y0 + h - 1u - dy,  ty, tcb, tcr, a);

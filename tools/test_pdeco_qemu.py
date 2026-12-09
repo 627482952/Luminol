@@ -557,28 +557,44 @@ def main() -> None:
             pol_m = round_even((H * 108) // 1000)  # 110 px equal all 4 sides, shift == 0!
             iy1 = H - pol_m
 
-            # 3A. Default INWARD shadow: outer mat MUST be 100% pure white (Y=252, Cb=Cr=0) right up to edge!
-            outer_ys = [pol_y[py * W + px] for py in range(iy1 + 1, H - 6, 4) for px in range(20, W - 20, 8)]
+            # 3A. Default INWARD shadow: outer mat is warm archival cotton paper (Y~241..252, Cb=-2, Cr=+1)
+            #     with ZERO outward drop shadow outside the thin die-cut bevel lip!
+            outer_ys = [pol_y[py * W + px] for py in range(iy1 + 12, H - 6, 4) for px in range(20, W - 20, 8)]
             outer_cbs = [
-                abs(pol_c[py * W + px] if pol_c[py * W + px] < 128 else pol_c[py * W + px] - 256)
-                for py in range(iy1 + 1, H - 6, 8) for px in range(20, W - 20, 16)
+                (pol_c[py * W + px] if pol_c[py * W + px] < 128 else pol_c[py * W + px] - 256)
+                for py in range(iy1 + 12, H - 6, 8) for px in range(20, W - 20, 16)
             ]
-            assert min(outer_ys) == 252 and max(outer_ys) == 252 and max(outer_cbs) == 0, (
-                f"Default inset mat outer white not pure Y=252! minY={min(outer_ys)}, maxCb={max(outer_cbs)}"
+            outer_crs = [
+                (pol_c[py * W + px + 1] if pol_c[py * W + px + 1] < 128 else pol_c[py * W + px + 1] - 256)
+                for py in range(iy1 + 12, H - 6, 8) for px in range(20, W - 20, 16)
+            ]
+            assert min(outer_ys) >= 240 and max(outer_ys) <= 253, (
+                f"Default inset archival cotton paper luma out of range! [{min(outer_ys)}..{max(outer_ys)}]"
             )
-            # Small rounded corner check: exact top-left photo bbox corner (pol_m, pol_m) is rounded into white!
+            assert set(outer_cbs) == {-2} and set(outer_crs) == {1}, (
+                f"Archival warm cotton paper chroma mismatch! Cb={set(outer_cbs)}, Cr={set(outer_crs)}"
+            )
+            # Paper grain & gentle sheet lighting must produce organic variation (not dead flat solid fill)
+            assert (max(outer_ys) - min(outer_ys)) >= 3, "Polaroid cotton paper texture missing!"
+            # Small rounded corner check: exact top-left photo bbox corner (pol_m, pol_m) is rounded into paper!
             corner_y = pol_y[pol_m * W + pol_m]
             interior_y = pol_y[(pol_m + 30) * W + (pol_m + 30)]
-            assert corner_y == 252 and interior_y < 140, (
+            assert 238 <= corner_y <= 254 and interior_y < 140, (
                 f"Rounded corner missing! corner_y={corner_y}, interior_y={interior_y}"
             )
             # Inward recessed shadow check: top interior edge (pol_m + 2) darkened vs orig_y; deep interior untouched!
             orig_top_edge = orig_y[(pol_m + 2) * W + (W // 2)]
             pol_top_edge  = pol_y[(pol_m + 2) * W + (W // 2)]
-            orig_deep     = orig_y[(pol_m + 40) * W + (W // 2)]
-            pol_deep      = pol_y[(pol_m + 40) * W + (W // 2)]
+            orig_deep     = orig_y[(pol_m + 50) * W + (W // 2)]
+            pol_deep      = pol_y[(pol_m + 50) * W + (W // 2)]
             assert (orig_top_edge - pol_top_edge) >= 12 and pol_deep == orig_deep, (
                 f"Inward recessed shadow mismatch! top={orig_top_edge}->{pol_top_edge}, deep={orig_deep}->{pol_deep}"
+            )
+            # Die-cut bevel catch-light on bottom rim (iy1) brighter than far bottom paper (iy1 + 40)
+            bevel_bot_avg = sum(pol_y[iy1 * W + x] for x in range(W // 2 - 40, W // 2 + 40)) / 80.0
+            far_bot_avg   = sum(pol_y[(iy1 + 40) * W + x] for x in range(W // 2 - 40, W // 2 + 40)) / 80.0
+            assert (bevel_bot_avg - far_bot_avg) >= 3.0, (
+                f"Polaroid die-cut bevel catch-light missing! rim={bevel_bot_avg:.1f}, far={far_bot_avg:.1f}"
             )
             # Optical center stays EXACTLY centered at (W/2, H/2) (zero shift!)
             cx_p, cy_p = find_bullseye_center(
@@ -598,14 +614,15 @@ def main() -> None:
             sh_near = pol_out_y[(iy1 + 3) * W + (W // 2)]
             sh_far  = pol_out_y[(iy1 + 60) * W + (W // 2)]
             pol_out_top = pol_out_y[(pol_m + 2) * W + (W // 2)]
-            assert 195 <= sh_near <= 235 and sh_far == 252 and pol_out_top == orig_top_edge, (
+            assert 190 <= sh_near <= 230 and 240 <= sh_far <= 253 and pol_out_top == orig_top_edge, (
                 f"Outward shadow toggle mismatch! sh_near={sh_near}, sh_far={sh_far}, top={pol_out_top}!={orig_top_edge}"
             )
 
             exif_pol = read_exif_sw()
             assert exif_pol == "Ver.2.9 | Frame:Polaroid\x00", f"Polaroid EXIF mismatch: {exif_pol!r}"
             print(
-                f"[PASS] QEMU Test 3 (Centered Minimalist White Mat: m={pol_m}px, shift=0, "
+                f"[PASS] QEMU Test 3 (Centered Archival Polaroid Mat: m={pol_m}px, shift=0, "
+                f"cotton paper+bevel={bevel_bot_avg:.1f}/{far_bot_avg:.1f}, "
                 f"default inset={orig_top_edge}->{pol_top_edge}, toggled outset={sh_near}->{sh_far}): EXIF='{exif_pol[:-1]}'"
             )
 
