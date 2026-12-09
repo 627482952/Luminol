@@ -324,6 +324,16 @@ int32_t  s5_fw_icc_write(uint16_t ch, const void *buf, uint32_t len, int32_t tim
 }
 int32_t  s5_fw_icc_reg_cb(uint16_t ch, void *cb) { (void)ch; (void)cb; return 0; }
 void     s5_ui_render_overlay(uint32_t dpy, uint32_t surf) { (void)dpy; (void)surf; }
+int      s5_ui_render_check_truncated(uint8_t focus_zone, int has_l2, int show_chevron,
+                                      const char *label, const char *value,
+                                      int *out_lbl_trunc, int *out_val_trunc) {
+    (void)focus_zone; (void)has_l2; (void)show_chevron;
+    int lt = (label && strlen(label) > 24) ? 1 : 0;
+    int vt = (value && strlen(value) > 24) ? 1 : 0;
+    if (out_lbl_trunc) *out_lbl_trunc = lt;
+    if (out_val_trunc) *out_val_trunc = vt;
+    return (lt || vt) ? 1 : 0;
+}
 
 /* Real C function chain simulation for LIST.TXT tail-appended order */
 typedef int (*chain_fn)(int v);
@@ -623,6 +633,27 @@ static void test_ui_framework(void) {
     assert(s5_ui_handle_key(S5_UI_KEY_LEFT) == 1);  /* L2 -> L1 */
     assert(s5_ui_handle_key(S5_UI_KEY_UP) == 1);    /* L1 -> "插件功能" */
     assert(s5_ui_handle_key(S5_UI_KEY_RIGHT) == 1); /* L1 -> LIST (cursor=0, LiveCounter index 3 is visible!) */
+
+    /* 3d. DISP full-text viewer (replaces global reset shortcut; only pops modal on truncated text!) */
+    assert(s5_ui_handle_key(S5_UI_KEY_DISP) == 1);
+    assert(s5_ui_is_dialog_open() == 0); /* Short item -> toast only, NO accidental reset dialog! */
+    S5UiItemSpec long_it = {
+        .plugin_fourcc = 0x54535431u, .item_id = 99u, .kind = S5_UI_INFO,
+        .label = "VeryLongPluginLabelThatExceedsColumnWidth",
+    };
+    S5UiHandle long_h = s5_ui_register_item(s5_ui_get_current_page(), &long_it);
+    assert(long_h >= 0);
+    /* Jump to newly appended long_it (UP wraps from 0 -> last item) */
+    assert(s5_ui_handle_key(S5_UI_KEY_UP) == 1);
+    assert(s5_ui_handle_key(S5_UI_KEY_DISP) == 1);
+    assert(s5_ui_is_dialog_open() == 1);
+    assert(s5_ui_get_active_dialog()->btn_count == 1u);
+    assert(strstr(s5_ui_get_active_dialog()->message, "VeryLongPluginLabelThatExceedsColumnWidth") != NULL);
+    /* Pressing DISP again dismisses the single-button full-text dialog cleanly */
+    assert(s5_ui_handle_key(S5_UI_KEY_DISP) == 1);
+    assert(s5_ui_is_dialog_open() == 0);
+    assert(s5_ui_unregister_item(long_h) == 0);
+    assert(s5_ui_handle_key(S5_UI_KEY_DOWN) == 1); /* wrap back to cursor=0 */
     /* Snapshot LiveCounter hash once via initial 100ms tick before measuring 3 no-change skips */
     s5_ui_on_poll_tick(100u);
     g_ui_state.live_diff_redraws = 0u;

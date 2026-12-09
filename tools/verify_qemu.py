@@ -553,7 +553,9 @@ class OpenVGCanvas:
         self.bound_paints[2] = 0xDEAD0001  # forces caller to rebind its persistent fill paint!
         img_a = Image.new("L", (self.w, self.h), 0)
         dr = ImageDraw.Draw(img_a)
-        dr.text((x, y_top), text, fill=255, font=self._get_pil_font(size_px))
+        # Calibrate PIL NotoSansCJK internal top ascender padding (~0.30*em) to match real DC-S5 FDL ink center!
+        y_draw = y_top - int(round(size_px * 0.30))
+        dr.text((x, y_draw), text, fill=255, font=self._get_pil_font(size_px))
         mask = np.asarray(img_a, dtype=np.float32) / 255.0
         if np.any(mask > 0.0):
             rgba = np.array([r, g, b, a], dtype=np.float32)

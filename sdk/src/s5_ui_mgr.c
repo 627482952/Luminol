@@ -1100,7 +1100,83 @@ static void ui_adjust_item(S5UiHandle item, int dir, int is_set) {
     s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
 }
 
-static void ui_sys_on_reset_defaults(void *ctx);
+extern int  s5_ui_render_check_truncated(uint8_t focus_zone, int has_l2, int show_chevron,
+                                         const char *label, const char *value,
+                                         int *out_lbl_trunc, int *out_val_trunc);
+
+/* DISP key: inspect full untruncated text whenever the focused L1/L2/L3 item is ellipsized with "...".
+ * Pressing DISP on a non-truncated item gives a quiet non-intrusive toast instead of accidentally resetting settings. */
+static void ui_on_disp_full_text(uint32_t l1_cnt, uint32_t l2_cnt) {
+    char msg[S5_UI_DIALOG_MSG_MAX];
+    char title_buf[S5_UI_DIALOG_TITLE_MAX];
+    const char *dlg_title = "完整内容";
+    msg[0] = '\0';
+
+    if (s_focus_zone == S5_UI_FOCUS_L1) {
+        if (l1_cnt == 0u || s_l1_sel >= l1_cnt) return;
+        const char *t = s5_ui_get_page_title(s_mgr_l1_ids[s_l1_sel]);
+        if (!t || !t[0]) return;
+        if (!s5_ui_render_check_truncated(S5_UI_FOCUS_L1, l2_cnt > 0u ? 1 : 0, 0, t, 0, 0, 0)) {
+            s5_ui_toast("当前文本已完整显示", 1200u);
+            return;
+        }
+        dlg_title = "完整名称";
+        ui_strcpy_lim(msg, t, sizeof(msg));
+    } else if (s_focus_zone == S5_UI_FOCUS_L2) {
+        if (l2_cnt == 0u || s_l2_sel >= l2_cnt) return;
+        const char *t = s5_ui_get_page_title(s_mgr_l2_ids[s_l2_sel]);
+        if (!t || !t[0]) return;
+        if (!s5_ui_render_check_truncated(S5_UI_FOCUS_L2, 1, 0, t, 0, 0, 0)) {
+            s5_ui_toast("当前文本已完整显示", 1200u);
+            return;
+        }
+        dlg_title = "完整名称";
+        ui_strcpy_lim(msg, t, sizeof(msg));
+    } else {
+        if (g_ui_state.nav_depth == 0u || !s_items) return;
+        S5UiNavFrame *top = &s_nav[g_ui_state.nav_depth - 1u];
+        uint32_t count = s5_ui_collect_visible_items(top->page, s_mgr_vis_ids, S5_UI_PAGE_MAX_VIS);
+        if (count == 0u || top->cursor >= count) return;
+        S5UiHandle cur_id = s_mgr_vis_ids[top->cursor];
+        if (cur_id < 0 || (uint32_t)cur_id >= s_item_cap || !s_items[cur_id].used) return;
+        const S5UiItemSpec *sp = &s_items[cur_id].spec;
+        char vbuf[S5_UI_VAL_TEXT_MAX];
+        int is_act = 0;
+        s5_ui_format_item_value(cur_id, vbuf, sizeof(vbuf), &is_act);
+        int lbl_t = 0, val_t = 0;
+        if (!s5_ui_render_check_truncated(S5_UI_FOCUS_LIST, l2_cnt > 0u ? 1 : 0,
+                                          sp->kind != S5_UI_INFO ? 1 : 0,
+                                          sp->label, vbuf, &lbl_t, &val_t)) {
+            s5_ui_toast("当前文本已完整显示", 1200u);
+            return;
+        }
+        uint32_t llen = 0u;
+        if (sp->label) {
+            while (sp->label[llen]) llen++;
+        }
+        if (val_t && !lbl_t && sp->label && llen < (uint32_t)sizeof(title_buf)) {
+            ui_strcpy_lim(title_buf, sp->label, sizeof(title_buf));
+            dlg_title = title_buf;
+            ui_strcpy_lim(msg, vbuf, sizeof(msg));
+        } else {
+            ui_strcpy_lim(msg, sp->label ? sp->label : "", sizeof(msg));
+            if (vbuf[0]) {
+                ui_strcat_lim(msg, "\n", sizeof(msg));
+                ui_strcat_lim(msg, vbuf, sizeof(msg));
+            }
+        }
+    }
+
+    S5UiDialogSpec dlg;
+    for (uint32_t i = 0u; i < sizeof(dlg); ++i) ((uint8_t *)&dlg)[i] = 0u;
+    dlg.title       = dlg_title;
+    dlg.message     = msg;
+    dlg.btn_left    = "关闭";
+    dlg.btn_right   = 0;
+    dlg.default_btn = 0u;
+    dlg.on_result   = 0;
+    (void)s5_ui_show_dialog(&dlg);
+}
 
 void s5_ui_reset_defaults(void) {
     s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
@@ -1188,7 +1264,7 @@ int s5_ui_handle_key(uint32_t key) {
             ui_commit_now(1);
             return 1;
         }
-        if (ui_is_back_key(key)) {
+        if (ui_is_back_key(key) || (s_dialog.btn_count == 1u && key == S5_UI_KEY_DISP)) {
             void (*cb)(void *, int32_t) = s_dialog_cb;
             void *ctx = s_dialog_ctx;
             (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
@@ -1260,7 +1336,7 @@ int s5_ui_handle_key(uint32_t key) {
                 s_focus_zone = S5_UI_FOCUS_LIST;
             }
         } else if (key == S5_UI_KEY_DISP) {
-            ui_sys_on_reset_defaults(0);
+            ui_on_disp_full_text(l1_cnt, l2_cnt);
         } else if (ui_is_back_key(key)) {
             s5_ui_close(1);
             return 1;
@@ -1283,7 +1359,7 @@ int s5_ui_handle_key(uint32_t key) {
         } else if (key == S5_UI_KEY_LEFT) {
             s_focus_zone = S5_UI_FOCUS_L1;
         } else if (key == S5_UI_KEY_DISP) {
-            ui_sys_on_reset_defaults(0);
+            ui_on_disp_full_text(l1_cnt, l2_cnt);
         } else if (ui_is_back_key(key)) {
             s5_ui_close(1);
             return 1;
@@ -1329,7 +1405,7 @@ int s5_ui_handle_key(uint32_t key) {
     } else if ((key == S5_UI_KEY_SET || key == S5_UI_KEY_CENTER) && count > 0u && top->cursor < count) {
         ui_adjust_item(s_mgr_vis_ids[top->cursor], +1, 1);
     } else if (key == S5_UI_KEY_DISP) {
-        ui_sys_on_reset_defaults(0);
+        ui_on_disp_full_text(l1_cnt, l2_cnt);
     } else if (ui_is_back_key(key)) {
         if (g_ui_state.nav_depth > 1u) {
             g_ui_state.nav_depth--;
