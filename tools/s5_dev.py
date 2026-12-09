@@ -305,10 +305,10 @@ class S5PtpClient:
             if n <= 0:
                 raise PtpError("USB Bulk OUT stalled / zero bytes written")
             off += n
-        # USB PTP Bulk requires a short/zero-length packet if transfer is exact multiple of wMaxPacketSize
-        mps = self.ep_out.wMaxPacketSize or 512
-        if len(data) > 0 and (len(data) % mps) == 0:
-            self.ep_out.write(b"", timeout=self.timeout_ms)
+        # Per PIMA 15740 §7.1.1 & verified on live DC-S5 (04da:2382), fixed-length PTP containers
+        # (ContainerLength != 0xFFFFFFFF) terminate at exact byte count; sending a trailing ZLP
+        # when len(data) % wMaxPacketSize == 0 causes Bulk-OUT timeout because the camera already
+        # moved to the Response phase without arming another OUT TRB.
 
     def _read_container(self) -> tuple[int, int, int, bytes]:
         """Read one full PTP Bulk-IN container -> (ctype, code, tid, payload)."""
