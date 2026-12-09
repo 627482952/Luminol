@@ -70,5 +70,5 @@ PVC03V_VNC=:1 ./qemu/run_full.sh /tmp/s5.uart
   - `PVC03V_LIVEVIEW_TEST_PATTERN=1`: fills transparent Live View background with SMPTE color bars + grayscale ramp under the native HUD.
   - Virtual control panel MMIO at `0x7F03E000`: `+0x00` Drive Dial (`PVC03V_DRIVE_DIAL`), `+0x04` Mode Dial (`PVC03V_MODE_DIAL`), `+0x08` Battery ADC (`PVC03V_BATTERY_ADC`), `+0x0C` Aux ADC (`PVC03V_AUX_ADC`), `+0x10` flags (`bit 1` = power-off; also `PVC03V_POWER_OFF=1`).
 - **DMP GPU & Peripheral Tracing**: `PVC03V_DMP_PC_TRACE=1`, `PVC03V_DMP_TRACE=1`, `PVC03V_OSD_SELFTEST=1`, `PVC03V_OSD_SENTINEL=1`, `PVC03V_RTC_TRACE=1`, `PVC03V_I2C_TRACE=1`, `PVC03V_SP804_TRACE=1`, `PVC03V_KEY_TRACE=1`.
-- **GDB Debugging**: Append `-gdb tcp::1234 -S` to QEMU and attach with `gdb-multiarch -ex "set architecture arm" -ex "target remote :1234"`.
-- **Hardware Mapping Note**: Some legacy internal GPIO/ADC symbol names inside `pvc03v.c` reflect early guesses; for real DC-S5 hardware pin assignments, always consult [`docs/reference/hardware-and-fw.md`](../docs/reference/hardware-and-fw.md).
+- **GDB Debugging**: Run `./qemu/run_gdb.sh` (listens on `tcp::1234`, paused at reset; set `PVC03V_GDB_WAIT=0` to boot immediately) and attach with `gdb-multiarch -ex "set architecture arm" -ex "target remote :1234"`.
+- **Hardware Mapping Note**: GPIO/ADC button labels in `pvc03v.c` are aligned with verified real DC-S5 hardware pin assignments documented in [`docs/reference/hardware-and-fw.md`](../docs/reference/hardware-and-fw.md).

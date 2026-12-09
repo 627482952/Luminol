@@ -100,11 +100,25 @@ def main() -> None:
             vq.enable_normal_mmu(g, trap=RET_TRAP)
 
             h, _c, _cv = vq.make_hle(sd, None)
-            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
+            poff_chain_hits: list[int] = []
+
+            def hle_poff_save(gdb: vq.GDB) -> None:
+                poff_chain_hits.append(gdb.rreg(0))
+                gdb.wreg(0, 0)
+
+            h[0x06839C02] = hle_poff_save
+            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E, 0x066C0DA0, 0x066C1140]:
                 g.bp(a)
 
             g.wmem(TRIGGER, struct.pack("<II", 3, 1))  # (slot, drv) boot request
             vq.run_thumb(g, 0x064759C6, RET_TRAP, {0x064759CA}, h, r0=TRIGGER)
+
+            # Verify dualiso.s5p + shutoff.s5p chained S4/S6 power-off tail-calls reach stock 0x06839C02(8) cleanly
+            vq.run_thumb(g, 0x066C0D9A, 0x0A002FE0, {0x066C0DA0}, h)
+            vq.run_thumb(g, 0x066C113A, 0x0A002FE0, {0x066C1140}, h)
+            assert poff_chain_hits == [8, 8], (
+                f"Chained dualiso+shutoff S4/S6 power-off hooks did not reach 0x06839C02(8): {poff_chain_hits}"
+            )
 
             led = vq.read_ledger(g, ledger_addr)
             ui = vq.read_ui_state(g, ui_state_addr)

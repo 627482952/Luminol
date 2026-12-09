@@ -16,6 +16,7 @@
 #include "common/s5_photo_cdu.h"
 #include "common/s5_lv_lut.h"
 #include "common/s5_smp_pool.h"
+#include "common/s5_gl_lookup.h"
 #include "../plugins/lumixlab_inc/s5_lab_ble_codec.h"
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -3919,12 +3920,37 @@ static void test_fs_v2_ops(void) {
     assert(s5_file_exists("A:\\MODS\\TMP.BIN") == 0);
 }
 
+static void test_gl_lookup(void) {
+    /* Synthetic firmware string pool + symbol table covering valid, OOB, and Thumb-bit cases */
+    uint8_t img[256];
+    memset(img, 0, sizeof(img));
+    const uint32_t base = S5_FW_PROG_VA_LO;
+    memcpy(img + 0x10, "eglSwapBuffers", 15u);
+    memcpy(img + 0x30, "vgDrawPath", 11u);
+    memcpy(img + 0x50, "glDrawArrays", 13u);
+
+    const S5FwGlSymEntry tbl[5] = {
+        { 0x00000000u,  base + 0xA0u },         /* OOB name_va -> skipped */
+        { base + 0x10u, 0x09000000u  },         /* OOB fn_va   -> skipped */
+        { base + 0x10u, base + 0x80u },         /* even fn_va  -> Thumb bit 0 set */
+        { base + 0x30u, base + 0x91u },         /* odd fn_va   -> preserved */
+        { base + 0x50u, base + 0xB4u },
+    };
+    assert(s5_gl_lookup_in_image(tbl, tbl + 5, img, base, sizeof(img), NULL) == 0u);
+    assert(s5_gl_lookup_in_image(tbl, tbl + 5, img, base, sizeof(img), "") == 0u);
+    assert(s5_gl_lookup_in_image(tbl, tbl + 5, img, base, sizeof(img), "missingSym") == 0u);
+    assert(s5_gl_lookup_in_image(tbl, tbl + 5, img, base, sizeof(img), "eglSwapBuffers") == (uintptr_t)(base + 0x81u));
+    assert(s5_gl_lookup_in_image(tbl, tbl + 5, img, base, sizeof(img), "vgDrawPath")     == (uintptr_t)(base + 0x91u));
+    assert(s5_gl_lookup_in_image(tbl, tbl + 5, img, base, sizeof(img), "glDrawArrays")   == (uintptr_t)(base + 0xB5u));
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
     test_kv_service();
     test_net_and_stream_fs();
     test_fs_v2_ops();
+    test_gl_lookup();
     test_devlink_and_ownership();
     test_heap_service();
     test_highres_jpeg_layouts();

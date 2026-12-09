@@ -102,8 +102,8 @@ flowchart TB
   - **虚拟控制面板 MMIO `0x7F03E000`（M3a/M3c）**：`+0x00` 驱动拨盘（`PVC03V_DRIVE_DIAL`）、`+0x04` 模式拨盘（`PVC03V_MODE_DIAL`）、`+0x08` 主电池 ADC（`PVC03V_BATTERY_ADC`，`<0x255` 触发低电关机）、`+0x0C` 辅助 ADC（`PVC03V_AUX_ADC`）、`+0x10` 开关标志（`bit1` 触发固件关机，亦可用 `PVC03V_POWER_OFF=1` 或经 SVC `0x9C` 运行期写入）；
   - **无 Host Loader NAND 冷启（M4a）**：`PVC03V_NAND_BOOT=1`（+ `PVC03V_NAND_BOOT_PAGE`/`SIZE`）从 NAND 页 256 直接解包 `program`；
   - **DMP GPU 与外设追踪**：`PVC03V_DMP_PC_TRACE=1`（记录提交时的 guest `PC/LR` 与 `cmd1/cmd2` 范围）、`PVC03V_DMP_TRACE=1`、`PVC03V_OSD_SELFTEST=1`、`PVC03V_OSD_SENTINEL=1`、`PVC03V_RTC_TRACE=1`、`PVC03V_I2C_TRACE=1`、`PVC03V_SP804_TRACE=1`、`PVC03V_KEY_TRACE=1`；
-  - **按键去抖时序与标签说明**：TCG 下按键轮询 `0x06544974` 约 `4 Hz` 且需连续采样 3 次，因此 `qemu/keys.py` 默认 `--hold 1500` ms；另注意 `pvc03v.c` 内部部分旧 GPIO/ADC 注释沿用了早期假名，真机按键映射一律以 [`hardware-and-fw.md`](../reference/hardware-and-fw.md) 第三节为准。
-- **GDB 单步调试**：启动 QEMU 时附加 `-gdb tcp::1234 -S` 暂停在复位向量，另开终端用 `gdb-multiarch -ex "set architecture arm" -ex "target remote :1234"` 即可对 `loader1..3` / `03_program` / Core / 插件打硬件断点与反汇编追踪。
+  - **按键去抖时序与标签说明**：TCG 下按键轮询 `0x06544974` 约 `4 Hz` 且需连续采样 3 次，因此 `qemu/keys.py` 默认 `--hold 1500` ms；`pvc03v.c` 内 GPIO/ADC 按键标签已与 [`hardware-and-fw.md`](../reference/hardware-and-fw.md) 第三节实机验证值对齐。
+- **GDB 单步调试**：运行 `./qemu/run_gdb.sh`（默认 `-gdb tcp::1234 -S` 暂停在复位向量，`PVC03V_GDB_WAIT=0` 可立即启动），另开终端用 `gdb-multiarch -ex "set architecture arm" -ex "target remote :1234"` 即可对 `loader1..3` / `03_program` / Core / 插件打硬件断点与反汇编追踪。
 
 ---
 

@@ -8,7 +8,7 @@
  *                   or trusted local dev LAN — never expose to untrusted networks)
  *       Auth      : constant-time token (default "lumixs5", optional A:\SSH.CFG override)
  *                   with global cross-session backoff lockout on repeated failures
- *   - Commands  : status, reboot, ls, get_file, send_file, crc32, mem_read/dump/find/snap/diff,
+ *   - Commands  : status, reboot, get_file, send_file, rm, stat, crc32, mem_read/dump/find/snap/diff,
  *                 patch/poke (49-redline guarded), trace_*, watch_*, call, udp_echo, bt_*, log
  *   - Control Center UI: L1 tab "网络调试" (GB2312 L1 + ASCII -> 0B font bloat)
  */

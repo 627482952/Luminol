@@ -29,26 +29,38 @@ static inline int s5_gl_streq(const char *a, const char *b) {
     return (*a == '\0' && *b == '\0');
 }
 
-/* Resolve any native egl* / gl* / vg*DMP symbol by exact ASCII name.
- * Returns Thumb function pointer (bit 0 set) or 0 if not found. */
-static inline uintptr_t s5_fw_gl_lookup(const char *name) {
-    if (!name || !name[0]) return 0u;
-    const volatile S5FwGlSymEntry *cur =
-        (const volatile S5FwGlSymEntry *)(uintptr_t)S5_FW_GL_SYMTAB_START;
-    const volatile S5FwGlSymEntry *end =
-        (const volatile S5FwGlSymEntry *)(uintptr_t)S5_FW_GL_SYMTAB_END;
+/* Pure image-relative lookup helper (also host-unit-testable under ASan/UBSan).
+ * Returns Thumb function VA (bit 0 set) or 0 if not found. */
+static inline uintptr_t s5_gl_lookup_in_image(
+    const S5FwGlSymEntry *cur, const S5FwGlSymEntry *end,
+    const uint8_t *prog_img, uint32_t prog_va_lo, uint32_t prog_size,
+    const char *name) {
+    if (!cur || !end || !prog_img || !name || !name[0]) return 0u;
+    uint32_t prog_va_hi = prog_va_lo + prog_size;
     for (; cur < end; ++cur) {
         uint32_t nva = cur->name_va;
         uint32_t fva = cur->fn_va;
-        if (nva < S5_FW_PROG_VA_LO || nva >= S5_FW_PROG_VA_HI)
+        if (nva < prog_va_lo || nva >= prog_va_hi)
             continue;
-        if (fva < S5_FW_PROG_VA_LO || fva >= S5_FW_PROG_VA_HI)
+        if (fva < prog_va_lo || fva >= prog_va_hi)
             continue;
-        const char *sym = (const char *)(uintptr_t)nva;
+        const char *sym = (const char *)(prog_img + (nva - prog_va_lo));
         if (s5_gl_streq(sym, name))
             return (uintptr_t)(fva | 1u);
     }
     return 0u;
+}
+
+/* Resolve any native egl* / gl* / vg*DMP symbol by exact ASCII name.
+ * Returns Thumb function pointer (bit 0 set) or 0 if not found. */
+static inline uintptr_t s5_fw_gl_lookup(const char *name) {
+    return s5_gl_lookup_in_image(
+        (const S5FwGlSymEntry *)(uintptr_t)S5_FW_GL_SYMTAB_START,
+        (const S5FwGlSymEntry *)(uintptr_t)S5_FW_GL_SYMTAB_END,
+        (const uint8_t *)(uintptr_t)S5_FW_PROG_VA_LO,
+        S5_FW_PROG_VA_LO,
+        S5_FW_PROG_VA_HI - S5_FW_PROG_VA_LO,
+        name);
 }
 
 #endif /* S5_GL_LOOKUP_H */

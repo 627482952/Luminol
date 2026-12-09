@@ -135,6 +135,10 @@ def check_facts() -> list[str]:
         (r"\bS5P1\b", "stale ABI v2 magic 'S5P1' (current ABI v3 magic is 'S5P3')"),
         (r"\bs5_plugin_init\b", "stale ABI v2 entrypoint 's5_plugin_init' (current ABI v3 uses s5_plugin_entry() -> on_register)"),
         (r"4\.92\s*Mi?B", "stale PB3 fallback size '4.92 MiB' (current SSOT size is 4.53 MiB @ 0x07A60000)"),
+        (r"44,?100\s*Hz", "incorrect audio sample rate 44,100 Hz (DC-S5 native PCM audio is 48,000 Hz)"),
+        (r"\bBearSSL\b", "retired TLS library 'BearSSL' (lumixlab uses freestanding RFC 8439 + P-256 TLS 1.2)"),
+        (r"\bplg_list\b", "nonexistent netssh command 'plg_list' (use 'status' or 'mods')"),
+        (r"0x08AB6398[^\n]{0,40}(?:tick|SYSTIM|毫秒|1\s*ms)", "misidentified 0x08AB6398 as tick counter (1 ms SYSTIM tick is 0x08AB6394; 0x08AB6398 is IRQ nesting depth)"),
     )
     for p in docs:
         rel_posix = p.relative_to(DEVKIT_ROOT).as_posix()
