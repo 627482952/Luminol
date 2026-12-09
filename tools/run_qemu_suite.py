@@ -67,6 +67,7 @@ SUITE_META = (
     ("sfx",    "L2", " ~5s", "6 28-slot custom WAV SFX + 3.50 MiB PB3 cave + 48kHz streaming + warm-reboot tests"),
     ("flash",  "L2", " ~4s", "4 4-in-1 flash optimizer (TTL + FLASH120 + MBURST + Fn2) UI + hot-unload + warm-reboot tests"),
     ("shutoff","L2", " ~6s", "6 Power-Off Shutter Curtain Close (Off/Once one-shot, real stock MSHUT, guards, teardown) tests"),
+    ("sdfix",  "L2", " ~3s", "5 SD Driver Speed Fix (sd_fix.s5p: UHS-I 200mA->800mA, Slot1 cache, Wi-Fi UHS-II, unload) tests"),
     ("menubg", "L2", " ~4s", "5 1.42 MiB PB3 cave zero-copy OpenVG menu wallpaper + make_bg.py + hot-unload tests"),
     ("wfm",    "L2", " ~4s", "8 Hardware Waveform & Vectorscope (wfm.s5p) PB1 self-heal, opacity pulse & HDMI rect tests"),
     ("custom", "L2", " ~6s", "6 5-plugin custom suite (lut17 + v_patch + wfm + cinhud + dualiso) tests"),
@@ -81,7 +82,7 @@ SUITE_META = (
 ALL_SUITES = tuple(s[0] for s in SUITE_META)
 TIER_MAP = {
     "all": ALL_SUITES,
-    "l2": ("core", "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff", "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab"),
+    "l2": ("core", "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff", "sdfix", "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab"),
     "l3": ("pvc03v", "deploy"),
 }
 
@@ -152,6 +153,7 @@ def _save_failure_bundle(
             "cinhud.s5p": _sha256_if_exists(mods_dir / "cinhud.s5p"),
             "dualiso.s5p": _sha256_if_exists(mods_dir / "dualiso.s5p"),
             "shutoff.s5p": _sha256_if_exists(mods_dir / "shutoff.s5p"),
+            "sd_fix.s5p": _sha256_if_exists(mods_dir / "sd_fix.s5p"),
             "neontst.s5p": _sha256_if_exists(mods_dir / "neontst.s5p"),
             "netssh.s5p": _sha256_if_exists(mods_dir / "netssh.s5p"),
             "lumixlab.s5p": _sha256_if_exists(mods_dir / "lumixlab.s5p"),
@@ -185,6 +187,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_flash_qemu.py"), *common]
     if suite == "shutoff":
         return [sys.executable, str(TOOLS_DIR / "test_shutoff_qemu.py"), *common]
+    if suite == "sdfix":
+        return [sys.executable, str(TOOLS_DIR / "test_sdfix_qemu.py"), *common]
     if suite == "menubg":
         return [sys.executable, str(TOOLS_DIR / "test_menubg_qemu.py"), *common]
     if suite == "wfm":

@@ -136,6 +136,13 @@ A:\ (卡槽 1，缺失时自动回退卡槽 2 B:\)
 ### 13. LidarEye 激光对焦测试 — `lidareye.s5p` [不稳定测试版]（可选）
 绕过原厂 S5D 专属 USB-C PTP 对焦门禁并可选临时伪装机型为 `DC-S5D`，用于老款 S5 测试 DJI LiDAR 激光对焦。当前仅通过 QEMU 仿真验证，尚未完成真机联调，默认在 `LIST.TXT` 中关闭。
 
+### 14. SD 卡驱动加速与诊断 — `sd_fix.s5p`（可选）
+针对 DC-S5 原生 SDD 驱动实锤 Bug 提供零刷机热插拔修复与双槽实时诊断面板（详见 [`sd-driver-speed-analysis.md`](../design/sd-driver-speed-analysis.md)）：
+- **UHS-I 电流限制修复**（默认开启）：修复原厂请求 `0x40` 失败后漏降级致 UHS-I 卡锁死 `200 mA` 的 Bug，自动经 `SDD_Ioctl(0x33)` 热切并在热插拔时回退至 `800 / 600 / 400 mA`。
+- **槽 1 UHS-I 缓存修复**（默认开启）：将槽 1 UHS-I 卡错误缓存的 `0x41`（UHS-II）修正为 `0x21`，消除每次重初始化 ~85+ ms 的 UHS-II 盲探开销。
+- **Wi-Fi 保持 UHS-II**（默认关闭，实验开关）：阻止开启 Wi-Fi/BT 时将槽 1 UHS-II 卡强制降级为 UHS-I。
+- **双槽诊断面板**：实时只读显示槽 1 / 槽 2 协议速度档、电流上限（mA）、分频、`TRAN_SPEED`、槽 1 缓存与 Wi-Fi 降级引用计数。
+
 ---
 
 ## 四、常见问题速查
