@@ -183,12 +183,12 @@ def main() -> None:
 
         # (filename, style, orient, dust, stamp_fmt, mat_shadow, filter_note)
         cases = [
-            ("pdeco_1_modern_lumix.png",     1, 0, 0, 0, 0, "Kodak Portra 400"),
-            ("pdeco_2a_mat_inset.png",       2, 0, 0, 0, 0, ""),
-            ("pdeco_2b_mat_outset.png",      2, 0, 0, 0, 1, ""),
-            ("pdeco_2c_mat_flat.png",        2, 0, 0, 0, 2, ""),
-            ("pdeco_3_film_dust_stamp.png",  3, 0, 2, 2, 0, ""),
-            ("pdeco_4_mat_inset_port.png",   2, 1, 0, 0, 0, ""),
+            ("pdeco_1_modern_lumix.png",      1, 0, 0, 0, 0, "Kodak Portra 400"),
+            ("pdeco_2_mat_centered.png",      2, 0, 0, 0, 0, ""),
+            ("pdeco_3a_polaroid_land.png",    3, 0, 0, 0, 0, ""),
+            ("pdeco_3b_polaroid_outset.png",  3, 0, 0, 0, 1, ""),
+            ("pdeco_4_film_dust_stamp.png",   4, 0, 2, 2, 0, ""),
+            ("pdeco_5_polaroid_port.png",     3, 1, 0, 0, 0, ""),
         ]
 
         thumbs: list[Image.Image] = []

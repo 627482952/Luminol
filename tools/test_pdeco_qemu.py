@@ -535,27 +535,27 @@ def main() -> None:
             qb.__exit__(None, None, None)
 
         # =====================================================================
-        # Test 3: Centered Minimalist White Mat (style=2: generous mat + rounded corners +
-        #         default INWARD recessed shadow + selectable OUTWARD shadow)
-        # Test 4: Vintage 35mm Film (style=3, auto-dust=2) + Dynamic ISO + In-Window Stamp
+        # Test 3: Centered Archival White Mat (style=2: inset + outset) &
+        #         Classic Asymmetric Polaroid (style=3: heavy chin + exact 画心 upward shift)
+        # Test 4: Vintage 35mm Film (style=4, auto-dust=2) + Dynamic ISO + In-Window Stamp
         # Test 5: Standalone Quartz Red Date Stamp (NV16 + NV12 + Portrait 90 & 270 + EXIF)
         # =====================================================================
         qb, g, h, c, canvas, sd, toggle_panel, key, reset_frame, run_shot, render_hud = boot_session(["pdeco.s5p"])
         try:
             read_exif_sw = setup_exif_stubs(g, h)
 
-            # --- Test 3: Centered Minimalist White Mat (style=2) ---
+            # --- Test 3A/B: Centered Minimalist White Mat (style=2) ---
             toggle_panel()
             key(b0=0)
             key(b0=K_SET); key(b0=0)  # 0 -> 1 (Modern)
-            key(b0=K_SET); key(b0=0)  # 1 -> 2 (极简白框 留白, default mat_shadow=0 向内)
+            key(b0=K_SET); key(b0=0)  # 1 -> 2 (极简白框 居中, default mat_shadow=0 向内)
             key(b0=K_BACK)
 
             reset_frame(nv12=False)
             pol_y, pol_c = run_shot(w=W, hgt=H, site=VA_CDU_B)
 
-            pol_mx = round_even((W * 145) // 1000)  # 222 px left/right (exact 3:2 inner 1092x728, shift == 0!)
-            pol_my = round_even((H * 145) // 1000)  # 148 px top/bottom
+            pol_mx = round_even((W *  98) // 1000)  # 150 px left/right (balanced near-uniform bezel, shift == 0!)
+            pol_my = round_even((H * 131) // 1000)  # 134 px top/bottom
             iy1 = H - pol_my
 
             # 3A. Default INWARD shadow: outer mat is warm archival cotton paper (Y~241..252, Cb=-2, Cr=+1)
@@ -575,15 +575,12 @@ def main() -> None:
             assert set(outer_cbs) == {-2} and set(outer_crs) == {1}, (
                 f"Archival warm cotton paper chroma mismatch! Cb={set(outer_cbs)}, Cr={set(outer_crs)}"
             )
-            # Paper grain & gentle sheet lighting must produce organic variation (not dead flat solid fill)
             assert (max(outer_ys) - min(outer_ys)) >= 3, "Polaroid cotton paper texture missing!"
-            # Small rounded corner check: exact top-left photo bbox corner (pol_mx, pol_my) is rounded into paper!
             corner_y = pol_y[pol_my * W + pol_mx]
             interior_y = pol_y[(pol_my + 30) * W + (pol_mx + 30)]
             assert 238 <= corner_y <= 254 and interior_y < 140, (
                 f"Rounded corner missing! corner_y={corner_y}, interior_y={interior_y}"
             )
-            # Inward recessed shadow check: top interior edge (pol_my + 2) darkened vs orig_y; deep interior untouched!
             orig_top_edge = orig_y[(pol_my + 2) * W + (W // 2)]
             pol_top_edge  = pol_y[(pol_my + 2) * W + (W // 2)]
             orig_deep     = orig_y[(pol_my + 50) * W + (W // 2)]
@@ -591,17 +588,17 @@ def main() -> None:
             assert (orig_top_edge - pol_top_edge) >= 12 and pol_deep == orig_deep, (
                 f"Inward recessed shadow mismatch! top={orig_top_edge}->{pol_top_edge}, deep={orig_deep}->{pol_deep}"
             )
-            # Die-cut bevel catch-light on bottom rim (iy1) brighter than far bottom paper (iy1 + 40)
             bevel_bot_avg = sum(pol_y[iy1 * W + x] for x in range(W // 2 - 40, W // 2 + 40)) / 80.0
             far_bot_avg   = sum(pol_y[(iy1 + 40) * W + x] for x in range(W // 2 - 40, W // 2 + 40)) / 80.0
             assert (bevel_bot_avg - far_bot_avg) >= 3.0, (
                 f"Polaroid die-cut bevel catch-light missing! rim={bevel_bot_avg:.1f}, far={far_bot_avg:.1f}"
             )
-            # Optical center stays EXACTLY centered at (W/2, H/2) (zero shift!)
             cx_p, cy_p = find_bullseye_center(
                 pol_y, W, H, W // 2 - 30, W // 2 + 30, H // 2 - 30, H // 2 + 30
             )
             assert abs(cx_p - (W // 2 - 0.5)) <= 1.5 and abs(cy_p - (H // 2 - 0.5)) <= 1.5
+            exif_mat = read_exif_sw()
+            assert exif_mat == "Ver.2.9 | Frame:WhiteMat\x00", f"WhiteMat EXIF mismatch: {exif_mat!r}"
 
             # 3B. Switch 白框阴影 (Row 5 when style=2, stamp_fmt=0): 0 (向内) -> 1 (向外)
             toggle_panel()
@@ -619,18 +616,39 @@ def main() -> None:
                 f"Outward shadow toggle mismatch! sh_near={sh_near}, sh_far={sh_far}, top={pol_out_top}!={orig_top_edge}"
             )
 
-            exif_pol = read_exif_sw()
-            assert exif_pol == "Ver.2.9 | Frame:Polaroid\x00", f"Polaroid EXIF mismatch: {exif_pol!r}"
-            print(
-                f"[PASS] QEMU Test 3 (Centered Archival Polaroid Mat: m={pol_mx}x{pol_my}px 3:2, shift=0, "
-                f"cotton paper+bevel={bevel_bot_avg:.1f}/{far_bot_avg:.1f}, "
-                f"default inset={orig_top_edge}->{pol_top_edge}, toggled outset={sh_near}->{sh_far}): EXIF='{exif_pol[:-1]}'"
-            )
-
-            # --- Test 4: Vintage 35mm Film (style=3, auto-dust=2) + Dynamic ISO + In-Window Stamp ---
+            # 3C. Switch style 2 -> 3 (经典拍立得 下宽) + restore mat_shadow 1 -> 0 (向内) & verify exact 画心 shift!
             toggle_panel()
             key(b0=0)
-            key(b0=K_SET); key(b0=0)                     # Row 0: 2 -> 3 (老式胶片 35mm, auto-sets dust=2)
+            key(b0=K_SET); key(b0=0)                      # Row 0: 2 -> 3 (经典拍立得 下宽)
+            for _ in range(5): key(b0=K_DOWN); key(b0=0) # Row 5: 白框阴影 (also visible on style=3!)
+            key(b0=K_SET); key(b0=0)                      # 1 -> 2 (关闭)
+            key(b0=K_SET); key(b0=0)                      # 2 -> 0 (向内 默认)
+            key(b0=K_BACK)
+
+            reset_frame(nv12=False, tag_byte=(orig_y[0] ^ 0x19))
+            inst_y, _ = run_shot(w=W, hgt=H, site=VA_CDU_B)
+            inst_top = round_even((H *  72) // 1000)      # 74 px
+            inst_bot = round_even((H * 222) // 1000)      # 228 px (3.1x thicker bottom chin!)
+            inst_shift = ((inst_bot - inst_top) // 2) & ~1  # 76 px upward shift to 画心!
+            cx_i, cy_i = find_bullseye_center(
+                inst_y, W, H, W // 2 - 40, W // 2 + 40, H // 2 - inst_shift - 30, H // 2 - inst_shift + 30
+            )
+            assert abs(cx_i - (W // 2 - 0.5)) <= 1.5 and abs(cy_i - (H // 2 - inst_shift - 0.5)) <= 1.5, (
+                f"Classic Polaroid 画心 shift mismatch! ({cx_i:.1f},{cy_i:.1f}) != ({W//2-0.5},{H//2-inst_shift-0.5})"
+            )
+            chin_ys = [inst_y[py * W + px] for py in range(H - inst_bot + 16, H - 10, 8) for px in range(40, W - 40, 16)]
+            assert min(chin_ys) >= 240 and max(chin_ys) <= 253, f"Classic Polaroid chin not cotton paper: {min(chin_ys)}..{max(chin_ys)}"
+            exif_pol = read_exif_sw()
+            assert exif_pol == "Ver.2.9 | Frame:Polaroid\x00", f"Classic Polaroid EXIF mismatch: {exif_pol!r}"
+            print(
+                f"[PASS] QEMU Test 3 (WhiteMat {pol_mx}x{pol_my}px inset={orig_top_edge}->{pol_top_edge}/outset={sh_near}->{sh_far} "
+                f"+ Classic Polaroid chin={inst_bot}px shift=-{inst_shift}px): EXIF='{exif_pol[:-1]}'"
+            )
+
+            # --- Test 4: Vintage 35mm Film (style=4, auto-dust=2) + Dynamic ISO + In-Window Stamp ---
+            toggle_panel()
+            key(b0=0)
+            key(b0=K_SET); key(b0=0)                     # Row 0: 3 -> 4 (老式胶片 35mm, auto-sets dust=2)
             for _ in range(3): key(b0=K_DOWN); key(b0=0) # Row 3: 时间水印
             key(b1=0x02); key(b0=0)                      # 0 -> 1 ('26 5 18)
             key(b1=0x02); key(b0=0)                      # 1 -> 2 (5 18 '26)

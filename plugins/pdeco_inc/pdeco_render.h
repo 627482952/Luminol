@@ -10,8 +10,9 @@
  * Styles:
  *   0 = OFF      (standalone Quartz Date Stamp still works -> 100% lut17 parity)
  *   1 = MODERN   (semi-utils white bottom bar: LUMIX logo + Av/Tv/ISO + Filter + Date)
- *   2 = POLAROID (centered minimalist textless frame: generous white mat + small rounded corners + soft drop shadow)
- *   3 = FILM     (35mm film border + rounded sprockets + amber edge text + dust & aging)
+ *   2 = POLAROID (centered minimalist archival white mat: warm cotton paper + rounded corners + bevel)
+ *   3 = INSTANT  (classic asymmetric Polaroid/Instax: heavy bottom chin + 画心 upward shift)
+ *   4 = FILM     (35mm film border + rounded sprockets + amber edge text + dust & aging)
  *
  * Key geometric invariant:
  *   Every border keeps the original optical center (W/2, H/2) aligned EXACTLY on
@@ -39,9 +40,10 @@
 enum {
     PF_STYLE_OFF      = 0,
     PF_STYLE_MODERN   = 1,
-    PF_STYLE_POLAROID = 2, /* Centered minimalist textless gallery/Polaroid (generous mat + small rounded corners + soft shadow) */
-    PF_STYLE_FILM     = 3, /* Vintage 35mm film rebate + sprockets */
-    PF_STYLE_COUNT    = 4,
+    PF_STYLE_POLAROID = 2, /* Centered minimalist archival white mat (rounded corners + cotton paper) */
+    PF_STYLE_INSTANT  = 3, /* Classic asymmetric Polaroid / Instax (heavy bottom chin + 画心 shift) */
+    PF_STYLE_FILM     = 4, /* Vintage 35mm film rebate + sprockets */
+    PF_STYLE_COUNT    = 5,
 };
 
 enum {
@@ -217,6 +219,7 @@ static inline void pf_compute_layout(uint32_t w, uint32_t h, int32_t style, int3
     uint32_t lw = (orient == PF_ORIENT_LAND) ? w : h;
     uint32_t lh = (orient == PF_ORIENT_LAND) ? h : w;
     uint32_t short_s = (lw < lh) ? lw : lh;
+    uint32_t long_s  = (lw > lh) ? lw : lh;
     lo->lw    = lw;
     lo->lh    = lh;
     lo->top   = 0u;
@@ -233,18 +236,42 @@ static inline void pf_compute_layout(uint32_t w, uint32_t h, int32_t style, int3
         break;
     }
     case PF_STYLE_POLAROID: {
-        /* Centered minimalist archival Polaroid / gallery mat:
-         * Generous proportional whitespace (~14.5% per edge -> ~71%x71% = 50% canvas area)
-         * preserving exact native camera aspect ratio (3:2 landscape / 2:3 portrait / 4:3 / 1:1)
-         * with 1:1 optical center alignment (shift == 0)! */
-        uint32_t mx = pf_round_even((lw * 145u) / 1000u);
-        uint32_t my = pf_round_even((lh * 145u) / 1000u);
-        if (mx < 32u) mx = 32u;
-        if (my < 32u) my = 32u;
-        lo->left  = mx;
-        lo->right = mx;
-        lo->top   = my;
-        lo->bot   = my;
+        /* Centered minimalist archival white mat:
+         * Balanced near-uniform bezel (13.1% short-axis, 9.8% long-axis -> ~59% inner area,
+         * 168x188px on 1920x1280) with 1:1 optical center alignment (shift == 0)! */
+        uint32_t m_s = pf_round_even((short_s * 131u) / 1000u);
+        uint32_t m_l = pf_round_even((long_s  *  98u) / 1000u);
+        if (m_s < 32u) m_s = 32u;
+        if (m_l < 32u) m_l = 32u;
+        if (lw >= lh) {
+            lo->left = lo->right = m_l;
+            lo->top  = lo->bot   = m_s;
+        } else {
+            lo->left = lo->right = m_s;
+            lo->top  = lo->bot   = m_l;
+        }
+        break;
+    }
+    case PF_STYLE_INSTANT: {
+        /* Classic asymmetric Polaroid 600 / Instax Wide & Mini proportions + 画心 upward shift:
+         *   Landscape (Instax Wide feel) : slim top (7.2% H) & sides (7.5% W), heavy chin (22.2% H)
+         *   Portrait  (Polaroid 600/Mini): uniform slim top/left/right (7.5% W), iconic chin (22.1% H) */
+        if (lw >= lh) {
+            lo->left  = pf_round_even((lw *  75u) / 1000u);
+            lo->right = lo->left;
+            lo->top   = pf_round_even((lh *  72u) / 1000u);
+            lo->bot   = pf_round_even((lh * 222u) / 1000u);
+        } else {
+            uint32_t rim = pf_round_even((lw * 75u) / 1000u);
+            lo->left  = rim;
+            lo->right = rim;
+            lo->top   = rim;
+            lo->bot   = pf_round_even((lh * 221u) / 1000u);
+        }
+        if (lo->left  < 24u) lo->left  = 24u;
+        if (lo->right < 24u) lo->right = 24u;
+        if (lo->top   < 24u) lo->top   = 24u;
+        if (lo->bot   < 64u) lo->bot   = 64u;
         break;
     }
     case PF_STYLE_FILM: {
@@ -2320,7 +2347,7 @@ static inline void pf_render_full_single(const PfFrame *fr, const PfConfig *cfg,
 
     if (cfg->style == PF_STYLE_MODERN)
         pf_render_modern(fr, &lo, exp, color_note, cfg->show_filter);
-    else if (cfg->style == PF_STYLE_POLAROID)
+    else if (cfg->style == PF_STYLE_POLAROID || cfg->style == PF_STYLE_INSTANT)
         pf_render_polaroid_minimal(fr, &lo, cfg->mat_shadow);
     else if (cfg->style == PF_STYLE_FILM)
         pf_render_film_border(fr, &lo, exp, seed);
