@@ -233,14 +233,18 @@ static inline void pf_compute_layout(uint32_t w, uint32_t h, int32_t style, int3
         break;
     }
     case PF_STYLE_POLAROID: {
-        /* Centered minimalist textless gallery/Polaroid mat:
-         * Generous equal whitespace on all 4 sides (~10.8% of short side), centered 1:1 (shift == 0)! */
-        uint32_t m = pf_round_even((short_s * 108u) / 1000u);
-        if (m < 32u) m = 32u;
-        lo->left  = m;
-        lo->right = m;
-        lo->top   = m;
-        lo->bot   = m;
+        /* Centered minimalist archival Polaroid / gallery mat:
+         * Generous proportional whitespace (~14.5% per edge -> ~71%x71% = 50% canvas area)
+         * preserving exact native camera aspect ratio (3:2 landscape / 2:3 portrait / 4:3 / 1:1)
+         * with 1:1 optical center alignment (shift == 0)! */
+        uint32_t mx = pf_round_even((lw * 145u) / 1000u);
+        uint32_t my = pf_round_even((lh * 145u) / 1000u);
+        if (mx < 32u) mx = 32u;
+        if (my < 32u) my = 32u;
+        lo->left  = mx;
+        lo->right = mx;
+        lo->top   = my;
+        lo->bot   = my;
         break;
     }
     case PF_STYLE_FILM: {

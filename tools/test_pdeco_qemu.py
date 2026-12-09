@@ -554,8 +554,9 @@ def main() -> None:
             reset_frame(nv12=False)
             pol_y, pol_c = run_shot(w=W, hgt=H, site=VA_CDU_B)
 
-            pol_m = round_even((H * 108) // 1000)  # 110 px equal all 4 sides, shift == 0!
-            iy1 = H - pol_m
+            pol_mx = round_even((W * 145) // 1000)  # 222 px left/right (exact 3:2 inner 1092x728, shift == 0!)
+            pol_my = round_even((H * 145) // 1000)  # 148 px top/bottom
+            iy1 = H - pol_my
 
             # 3A. Default INWARD shadow: outer mat is warm archival cotton paper (Y~241..252, Cb=-2, Cr=+1)
             #     with ZERO outward drop shadow outside the thin die-cut bevel lip!
@@ -576,17 +577,17 @@ def main() -> None:
             )
             # Paper grain & gentle sheet lighting must produce organic variation (not dead flat solid fill)
             assert (max(outer_ys) - min(outer_ys)) >= 3, "Polaroid cotton paper texture missing!"
-            # Small rounded corner check: exact top-left photo bbox corner (pol_m, pol_m) is rounded into paper!
-            corner_y = pol_y[pol_m * W + pol_m]
-            interior_y = pol_y[(pol_m + 30) * W + (pol_m + 30)]
+            # Small rounded corner check: exact top-left photo bbox corner (pol_mx, pol_my) is rounded into paper!
+            corner_y = pol_y[pol_my * W + pol_mx]
+            interior_y = pol_y[(pol_my + 30) * W + (pol_mx + 30)]
             assert 238 <= corner_y <= 254 and interior_y < 140, (
                 f"Rounded corner missing! corner_y={corner_y}, interior_y={interior_y}"
             )
-            # Inward recessed shadow check: top interior edge (pol_m + 2) darkened vs orig_y; deep interior untouched!
-            orig_top_edge = orig_y[(pol_m + 2) * W + (W // 2)]
-            pol_top_edge  = pol_y[(pol_m + 2) * W + (W // 2)]
-            orig_deep     = orig_y[(pol_m + 50) * W + (W // 2)]
-            pol_deep      = pol_y[(pol_m + 50) * W + (W // 2)]
+            # Inward recessed shadow check: top interior edge (pol_my + 2) darkened vs orig_y; deep interior untouched!
+            orig_top_edge = orig_y[(pol_my + 2) * W + (W // 2)]
+            pol_top_edge  = pol_y[(pol_my + 2) * W + (W // 2)]
+            orig_deep     = orig_y[(pol_my + 50) * W + (W // 2)]
+            pol_deep      = pol_y[(pol_my + 50) * W + (W // 2)]
             assert (orig_top_edge - pol_top_edge) >= 12 and pol_deep == orig_deep, (
                 f"Inward recessed shadow mismatch! top={orig_top_edge}->{pol_top_edge}, deep={orig_deep}->{pol_deep}"
             )
@@ -613,7 +614,7 @@ def main() -> None:
             pol_out_y, _ = run_shot(w=W, hgt=H, site=VA_CDU_B)
             sh_near = pol_out_y[(iy1 + 3) * W + (W // 2)]
             sh_far  = pol_out_y[(iy1 + 60) * W + (W // 2)]
-            pol_out_top = pol_out_y[(pol_m + 2) * W + (W // 2)]
+            pol_out_top = pol_out_y[(pol_my + 2) * W + (W // 2)]
             assert 190 <= sh_near <= 230 and 240 <= sh_far <= 253 and pol_out_top == orig_top_edge, (
                 f"Outward shadow toggle mismatch! sh_near={sh_near}, sh_far={sh_far}, top={pol_out_top}!={orig_top_edge}"
             )
@@ -621,7 +622,7 @@ def main() -> None:
             exif_pol = read_exif_sw()
             assert exif_pol == "Ver.2.9 | Frame:Polaroid\x00", f"Polaroid EXIF mismatch: {exif_pol!r}"
             print(
-                f"[PASS] QEMU Test 3 (Centered Archival Polaroid Mat: m={pol_m}px, shift=0, "
+                f"[PASS] QEMU Test 3 (Centered Archival Polaroid Mat: m={pol_mx}x{pol_my}px 3:2, shift=0, "
                 f"cotton paper+bevel={bevel_bot_avg:.1f}/{far_bot_avg:.1f}, "
                 f"default inset={orig_top_edge}->{pol_top_edge}, toggled outset={sh_near}->{sh_far}): EXIF='{exif_pol[:-1]}'"
             )
