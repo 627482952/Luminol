@@ -247,6 +247,54 @@ uint32_t s5_fw_fs_find_close(uint32_t handle, uint32_t extra) {
     v_find_close_calls++;
     return 0u;
 }
+int32_t s5_fw_fs_file_exists(const char *path) {
+    if (!v_sd_present || !path) return 0;
+    for (uint32_t i = 0u; i < VSD_MAX_FILES; ++i) {
+        if (v_files[i].used && strcmp(v_files[i].path, path) == 0) return 1;
+    }
+    return 0;
+}
+int32_t s5_fw_fs_unlink(const char *path) {
+    if (!v_sd_present || !path) return -1;
+    for (uint32_t i = 0u; i < VSD_MAX_FILES; ++i) {
+        if (v_files[i].used && strcmp(v_files[i].path, path) == 0) {
+            v_files[i].used = 0;
+            v_files[i].len = 0u;
+            return 0;
+        }
+    }
+    return -1;
+}
+int32_t s5_fw_fs_dir_exists(const char *path) {
+    if (!v_sd_present || !path) return 0;
+    size_t n = strlen(path);
+    if (n < 3u) return 0;
+    char pfx[68];
+    if (n >= sizeof(pfx) - 2u) return 0;
+    memcpy(pfx, path, n);
+    if (pfx[n - 1u] != '\\') pfx[n++] = '\\';
+    pfx[n] = '\0';
+    for (uint32_t i = 0u; i < VSD_MAX_FILES; ++i) {
+        if (v_files[i].used && strncmp(v_files[i].path, pfx, n) == 0) return 1;
+    }
+    return 0;
+}
+uint32_t s5_fw_fs_fstat_raw(uint32_t fd, void *stat_buf_576) {
+    if (!stat_buf_576 || v_open_slot < 0 || v_open_slot >= (int)VSD_MAX_FILES || !v_files[v_open_slot].used)
+        return 0xA406u;
+    (void)fd;
+    memset(stat_buf_576, 0, 0x240u);
+    uint64_t sz = (uint64_t)v_files[v_open_slot].len;
+    uint32_t lo = (uint32_t)(sz & 0xFFFFFFFFu);
+    uint32_t hi = (uint32_t)(sz >> 32);
+    memcpy((uint8_t *)stat_buf_576 + 0x208u, &lo, 4u);
+    memcpy((uint8_t *)stat_buf_576 + 0x20Cu, &hi, 4u);
+    return 0u;
+}
+int32_t s5_fw_rtos_twai_sem(uint32_t sem_id, int32_t timeout_ticks) {
+    (void)sem_id; (void)timeout_ticks;
+    return 0;
+}
 uint32_t s5_fw_egl_query_surface(uint32_t d, uint32_t s, uint32_t a, int32_t *v) { (void)d; (void)s; *v = (a == 0x3057u) ? 960 : 640; return 1u; }
 void     s5_fw_vg_seti(uint32_t p, int32_t v) { (void)p; (void)v; }
 int32_t  s5_fw_vg_geti(uint32_t p) { (void)p; return 1; }
@@ -3848,11 +3896,35 @@ static void test_sched_and_sync(void) {
     s5_heap_shutdown();
 }
 
+static void test_fs_v2_ops(void) {
+    vsd_reset();
+    static const uint8_t payload[12] = "HELLO_FS_V2";
+    assert(s5_file_write_all("A:\\MODS\\TMP.BIN", payload, 12u) == S5_OK);
+    assert(s5_file_exists("A:\\MODS\\TMP.BIN") == 1);
+    assert(s5_file_exists("A:\\MODS\\NOPE.BIN") == 0);
+    assert(s5_file_exists("A:\\MODS\\TOOLONGNAME.BIN") == 0);
+    assert(s5_dir_exists("A:\\MODS") == 1);
+    assert(s5_dir_exists("A:\\NOPE") == 0);
+
+    uint32_t fd = 0u;
+    uint64_t sz64 = 0u;
+    assert(s5_file_open("A:\\MODS\\TMP.BIN", S5_FOPEN_READ, &fd) == S5_OK);
+    assert(s5_file_size64(fd, &sz64) == S5_OK && sz64 == 12u);
+    s5_file_stream_close(fd);
+
+    /* Unlink enforces 8.3 & MC801E.UPD safety firewall */
+    assert(s5_file_unlink("A:\\MC801E.UPD") == S5_ERR_INVAL);
+    assert(s5_file_unlink("A:\\TOOLONGFILE.BIN") == S5_ERR_INVAL);
+    assert(s5_file_unlink("A:\\MODS\\TMP.BIN") == S5_OK);
+    assert(s5_file_exists("A:\\MODS\\TMP.BIN") == 0);
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
     test_kv_service();
     test_net_and_stream_fs();
+    test_fs_v2_ops();
     test_devlink_and_ownership();
     test_heap_service();
     test_highres_jpeg_layouts();

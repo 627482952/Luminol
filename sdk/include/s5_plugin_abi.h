@@ -1,6 +1,7 @@
 #ifndef S5_PLUGIN_ABI_H
 #define S5_PLUGIN_ABI_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "s5_memmap.h"
 #include "s5_service_abi.h"
@@ -252,6 +253,11 @@ typedef struct {
     int           (*sched_set_timer_enabled)(S5SchedHandle h, int enabled);
     int           (*sched_post_deferred)(uint32_t delay_ms, uint8_t prio, s5_sched_job_cb cb, void *ctx);
     void          (*sched_get_stats)(S5SchedStats *out_stats);
+    /* FS v2 (ABI v3.1) */
+    int           (*file_unlink)(const char *path);
+    int           (*file_exists)(const char *path);
+    int           (*dir_exists)(const char *dir_path);
+    int           (*file_size64)(uint32_t fd, uint64_t *out_size);
 } S5CoreApi;
 
 static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
@@ -293,11 +299,15 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
     if (hp && hp->struct_size >= (uint32_t)sizeof(S5HeapSvc)) {
         out->heap_alloc = hp->alloc; out->heap_free = hp->free; out->heap_get_stats = hp->get_stats;
     }
-    if (fs && fs->struct_size >= (uint32_t)sizeof(S5FsSvc)) {
+    if (fs && fs->struct_size >= (uint32_t)(offsetof(S5FsSvc, validate_83) + sizeof(fs->validate_83))) {
         out->file_read_all = fs->read_all; out->file_write_all = fs->write_all;
         out->file_open = fs->open; out->file_read = fs->read; out->file_write = fs->write;
         out->file_seek = fs->seek; out->file_close = fs->close;
         out->dir_list = fs->dir_list; out->file_validate_83 = fs->validate_83;
+        if (fs->struct_size >= (uint32_t)(offsetof(S5FsSvc, size64) + sizeof(fs->size64))) {
+            out->file_unlink = fs->unlink; out->file_exists = fs->file_exists;
+            out->dir_exists  = fs->dir_exists; out->file_size64 = fs->size64;
+        }
     }
     if (kv && kv->struct_size >= (uint32_t)sizeof(S5KvSvc)) {
         out->kv_open_self = kv->open_self; out->kv_mod_name = kv->mod_name;

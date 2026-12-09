@@ -206,14 +206,20 @@ def main() -> None:
             vg = vq.OpenVGCanvas(960, 640)
             h, _c, canvas = vq.make_hle(sd, vg)
 
-            # Intercept AUDIO_PlaySound (0x06479B38) to record preview invocations (vol MUST be 1 or 2, NEVER 0!)
+            # Intercept AUDIO_PlaySound (0x06479B38) & audio_post_cancel (0x064783DA)
             preview_calls: list[tuple[int, int]] = []
+            cancel_calls: list[int] = [0]
 
             def hle_audio_play(g_in: vq.GDB):
                 preview_calls.append((g_in.rreg(0), g_in.rreg(1)))
                 g_in.wreg(0, 0)
 
+            def hle_audio_cancel(g_in: vq.GDB):
+                cancel_calls[0] += 1
+                g_in.wreg(0, 0)
+
             h[VA_AUDIO_PLAY] = hle_audio_play
+            h[0x064783DA] = hle_audio_cancel
             for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
                 g.bp(a)
 
@@ -257,6 +263,7 @@ def main() -> None:
                 assert e[1] == sil_va, f"Slot {sid} silence addr 0x{e[1]:08X} != 0x{sil_va:08X}!"
                 assert (e[1] & 127) == 0, f"Slot {sid} silence addr 0x{e[1]:08X} not 128B aligned!"
                 assert e[2] == e[1], f"Slot {sid} addr2 0x{e[2]:08X} != addr 0x{e[1]:08X}"
+                assert e[3] == sil_va and e[4] == sil_va, f"Slot {sid} Bank B (+0x0C/+0x10) not muted: 0x{e[3]:08X}/0x{e[4]:08X}"
                 assert e[5] == st[5] and e[5] > 0, f"Slot {sid} size changed ({e[5]} != stock {st[5]}) — DMA wedge risk!"
                 sil_bytes = g.rmem(e[1], SFX_SILENCE_BYTES)
                 assert sil_bytes == b"\x00" * SFX_SILENCE_BYTES, f"Slot {sid} 32 KiB silence buffer contains non-zero byte!"
@@ -375,7 +382,8 @@ def main() -> None:
             assert g.rmem(VA_SOUND_TABLE, SOUND_SLOTS * SOUND_ENTRY_SZ) == stock_tbl_bytes, (
                 "Restore-all did not restore all 28 slots byte-for-byte!"
             )
-            print("[PASS] QEMU Test 4 (28-Slot Tab): AUDIO_PlaySound(1,2) preview OK, single-slot & full 28-slot restore byte-exact -> out/sfx_ui_slots.png")
+            assert cancel_calls[0] >= 1, f"Expected active audio_post_cancel (0x064783DA) call, got {cancel_calls[0]}"
+            print(f"[PASS] QEMU Test 4 (28-Slot Tab): AUDIO_PlaySound(1,2) preview OK, active cancel={cancel_calls[0]}, single-slot & full 28-slot restore byte-exact -> out/sfx_ui_slots.png")
 
         # ======================================================================
         # Run B: 5-Plugin Multi-Segment Coexistence (~487 KB > old 380 KB!) across

@@ -4,7 +4,7 @@
  *   - 0 bytes modified in NAND, ZERO touches to 0x0F000000 (20_osdover.bin FDL Font!)
  *   - Allocates DMA-safe silence (32 KiB, 128B aligned) and per-slot custom PCM buffers
  *     on demand from Core's managed DRAM heap (api->heap_alloc / api->heap_free:
- *     16 MiB Bank-0 official DRAM slab on real HW, automatic 4.92 MiB PB3 cave fallback)
+ *     16 MiB Bank-0 official DRAM slab on real HW, automatic 4.53 MiB PB3 cave fallback)
  *     -> up to 3.0 s per slot at native 48,000 Hz 16-bit mono, with ~5.5 KiB plugin .bss!
  *   - Built-in 4 KiB streaming RIFF/WAVE loader & 16.16 fixed-point linear resampler
  *     directly to native hardware 48,000 Hz mono s16le (verified from 0x064C034A SP804
@@ -22,6 +22,7 @@
 /* Verified MC801 V2.9 03_program.bin audio, FS & power-off addresses (outside all 49 redlines) */
 #define VA_SOUND_TABLE          0x06E35100u /* 28 x 32B sound descriptor table */
 #define VA_AUDIO_PLAY           0x06479B38u /* AUDIO_PlaySound(id, vol: 1=low, 2=high; 0=mute!) */
+#define VA_AUDIO_POST_CANCEL    0x064783DAu /* Non-blocking audio queue cancel msg=1 (front) */
 #define VA_POWER_OFF_DRAM_SLEEP 0x0644F9BEu /* dram_sleep power-off entry */
 #define VA_FS_PARSE_PATH        0x06426DA6u
 #define VA_FS_OPEN              0x067DC0D4u
@@ -42,13 +43,13 @@
 
 typedef struct {
     uint32_t id;
-    uint32_t addr;
-    uint32_t addr2;
-    uint32_t pad0;
-    uint32_t pad1;
-    uint32_t size;
-    uint32_t cfg_ptr;
-    uint32_t flags;
+    uint32_t addr;         /* +0x04: Bank A primary PCM */
+    uint32_t addr2;        /* +0x08: Bank A secondary PCM (bank_mode == 1) */
+    uint32_t bank_b_addr;  /* +0x0C: Bank B primary PCM (variant == 3 -> 2*size bytes!) */
+    uint32_t bank_b_addr2; /* +0x10: Bank B secondary PCM (variant == 3 && bank_mode == 1) */
+    uint32_t size;         /* +0x14: Base PCM length (Bank A: 1*size; Bank B variant 3: 2*size) */
+    uint32_t cfg_ptr;      /* +0x18: Per-slot gain/envelope halfword in 0x0631ACB0/AEE0 */
+    uint32_t flags;        /* +0x1C */
 } S5SoundEntry;
 
 typedef struct {
@@ -66,6 +67,7 @@ typedef struct {
 } WavReader;
 
 typedef void     (*audio_play_fn)(uint32_t id, uint32_t vol);
+typedef int32_t  (*audio_cancel_fn)(void);
 typedef void     (*power_off_fn)(void);
 typedef uint32_t (*fs_parse_fn)(const char *path, uint32_t *out_drv, const char **out_rel, uint16_t *out_flag);
 typedef uint32_t (*fs_open_fn)(uint32_t drv, uint32_t *out_fd, const char *rel, uint32_t mode);
@@ -113,21 +115,21 @@ static void sfx_note_dma_play(uint32_t byte_len) {
     s_dma_active = 1u;
 }
 
-/* Wait for any active audio DMA playback to finish before freeing PCM buffers.
- * Bounded iteration count guarantees we never spin forever if SYSTIM is frozen (e.g. QEMU). */
+/* Actively cancel any in-flight audio playback via 0x064783DA and wait a short bounded
+ * hardware DMA settle window before freeing PCM buffers (replaces up to 3.2 s blind wait). */
 static void sfx_wait_dma_idle(uint32_t min_settle_ms) {
     if (!s_api || !s_api->yield_ms) return;
     uint32_t wait_ms = min_settle_ms;
     if (s_dma_active) {
         int32_t rem = (int32_t)(s_dma_busy_until_ms - sfx_now_ms());
         if (rem > 0) {
-            uint32_t urem = (uint32_t)rem;
-            if (urem > 3200u) urem = 3200u;
-            if (urem > wait_ms) wait_ms = urem;
+            audio_cancel_fn cancel = (audio_cancel_fn)(uintptr_t)(VA_AUDIO_POST_CANCEL | 1u);
+            (void)cancel();
+            if (wait_ms < 80u) wait_ms = 80u;
         }
     }
     uint32_t steps = (wait_ms + 9u) / 10u;
-    if (steps > 320u) steps = 320u;
+    if (steps > 40u) steps = 40u;
     for (uint32_t i = 0u; i < steps; ++i)
         s_api->yield_ms(10u);
     s_dma_active = 0u;
@@ -256,14 +258,14 @@ static void sfx_snapshot_stock(void) {
     if (s_stock_saved) return;
     const volatile S5SoundEntry *tbl = (const volatile S5SoundEntry *)(uintptr_t)VA_SOUND_TABLE;
     for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i) {
-        s_stock_tbl[i].id      = tbl[i].id;
-        s_stock_tbl[i].addr    = tbl[i].addr;
-        s_stock_tbl[i].addr2   = tbl[i].addr2;
-        s_stock_tbl[i].pad0    = tbl[i].pad0;
-        s_stock_tbl[i].pad1    = tbl[i].pad1;
-        s_stock_tbl[i].size    = tbl[i].size;
-        s_stock_tbl[i].cfg_ptr = tbl[i].cfg_ptr;
-        s_stock_tbl[i].flags   = tbl[i].flags;
+        s_stock_tbl[i].id           = tbl[i].id;
+        s_stock_tbl[i].addr         = tbl[i].addr;
+        s_stock_tbl[i].addr2        = tbl[i].addr2;
+        s_stock_tbl[i].bank_b_addr  = tbl[i].bank_b_addr;
+        s_stock_tbl[i].bank_b_addr2 = tbl[i].bank_b_addr2;
+        s_stock_tbl[i].size         = tbl[i].size;
+        s_stock_tbl[i].cfg_ptr      = tbl[i].cfg_ptr;
+        s_stock_tbl[i].flags        = tbl[i].flags;
     }
     s_stock_saved = 1u;
 }
@@ -307,19 +309,32 @@ static void sfx_sync_slot_hw(uint32_t slot) {
             keep_sz = 0x3880u;
         tbl[slot].addr  = sil_va;
         tbl[slot].addr2 = (s_stock_tbl[slot].addr2 != 0u) ? sil_va : 0u;
+        /* Mute Bank B (+0x0C/+0x10) too when 2*keep_sz + tail fits in 32 KiB silence buf
+         * (0x06479E5E multiplies size by 2 for variant==3 -> 2*0x3880 + 2048 = 30,976 <= 32,768). */
+        if ((keep_sz * 2u) + SFX_TAIL_BYTES <= SFX_SILENCE_BYTES) {
+            tbl[slot].bank_b_addr  = (s_stock_tbl[slot].bank_b_addr  != 0u) ? sil_va : 0u;
+            tbl[slot].bank_b_addr2 = (s_stock_tbl[slot].bank_b_addr2 != 0u) ? sil_va : 0u;
+        } else {
+            tbl[slot].bank_b_addr  = s_stock_tbl[slot].bank_b_addr;
+            tbl[slot].bank_b_addr2 = s_stock_tbl[slot].bank_b_addr2;
+        }
         tbl[slot].size  = keep_sz;
     } else if (s_slot_has_custom[slot] && s_slot_pcm_ptr[slot] != 0 && s_slot_pcm_size[slot] > 0u) {
-        /* 0x064C034A SP804 Timer #3 counts 1 x entry.size (page_size) for ALL 28 slots;
-         * round up to 128B hardware alignment (safely inside 2,048 B zero tail). */
+        /* 0x064C034A SP804 Timer #3 counts 1 x entry.size (page_size) for Bank A;
+         * keep Bank B (+0x0C/+0x10) on stock ROM because variant==3 reads 2 x entry.size! */
         uint32_t pcm_va  = (uint32_t)(uintptr_t)s_slot_pcm_ptr[slot];
         uint32_t hw_size = (s_slot_pcm_size[slot] + 127u) & ~127u;
-        tbl[slot].addr  = pcm_va;
-        tbl[slot].addr2 = (s_stock_tbl[slot].addr2 != 0u) ? pcm_va : 0u;
-        tbl[slot].size  = hw_size;
+        tbl[slot].addr         = pcm_va;
+        tbl[slot].addr2        = (s_stock_tbl[slot].addr2 != 0u) ? pcm_va : 0u;
+        tbl[slot].bank_b_addr  = s_stock_tbl[slot].bank_b_addr;
+        tbl[slot].bank_b_addr2 = s_stock_tbl[slot].bank_b_addr2;
+        tbl[slot].size         = hw_size;
     } else {
-        tbl[slot].addr  = s_stock_tbl[slot].addr;
-        tbl[slot].addr2 = s_stock_tbl[slot].addr2;
-        tbl[slot].size  = s_stock_tbl[slot].size;
+        tbl[slot].addr         = s_stock_tbl[slot].addr;
+        tbl[slot].addr2        = s_stock_tbl[slot].addr2;
+        tbl[slot].bank_b_addr  = s_stock_tbl[slot].bank_b_addr;
+        tbl[slot].bank_b_addr2 = s_stock_tbl[slot].bank_b_addr2;
+        tbl[slot].size         = s_stock_tbl[slot].size;
     }
     sfx_clean_entry(slot);
 }
@@ -335,9 +350,11 @@ static void sfx_restore_all_stock_ram(int free_heap) {
     volatile S5SoundEntry *tbl = (volatile S5SoundEntry *)(uintptr_t)VA_SOUND_TABLE;
     /* 1. Restore hardware sound descriptor table FIRST so DMA never reads freed memory */
     for (uint32_t i = 0u; i < SFX_SLOT_COUNT; ++i) {
-        tbl[i].addr  = s_stock_tbl[i].addr;
-        tbl[i].addr2 = s_stock_tbl[i].addr2;
-        tbl[i].size  = s_stock_tbl[i].size;
+        tbl[i].addr         = s_stock_tbl[i].addr;
+        tbl[i].addr2        = s_stock_tbl[i].addr2;
+        tbl[i].bank_b_addr  = s_stock_tbl[i].bank_b_addr;
+        tbl[i].bank_b_addr2 = s_stock_tbl[i].bank_b_addr2;
+        tbl[i].size         = s_stock_tbl[i].size;
     }
     if (s_api) {
         s_api->dcache_clean(VA_SOUND_TABLE, SFX_SLOT_COUNT * (uint32_t)sizeof(S5SoundEntry));
