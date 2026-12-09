@@ -21,12 +21,14 @@ typedef struct {
     uint32_t fn_va;
 } S5FwGlSymEntry;
 
-static inline int s5_gl_streq(const char *a, const char *b) {
+static inline int s5_gl_streq_n(const char *a, uint32_t max_a, const char *b) {
     if (!a || !b) return 0;
-    while (*a && *b) {
-        if (*a++ != *b++) return 0;
+    uint32_t i = 0u;
+    while (i < max_a && a[i] != '\0' && b[i] != '\0') {
+        if (a[i] != b[i]) return 0;
+        ++i;
     }
-    return (*a == '\0' && *b == '\0');
+    return (i < max_a && a[i] == '\0' && b[i] == '\0');
 }
 
 /* Pure image-relative lookup helper (also host-unit-testable under ASan/UBSan).
@@ -44,8 +46,9 @@ static inline uintptr_t s5_gl_lookup_in_image(
             continue;
         if (fva < prog_va_lo || fva >= prog_va_hi)
             continue;
-        const char *sym = (const char *)(prog_img + (nva - prog_va_lo));
-        if (s5_gl_streq(sym, name))
+        uint32_t off = nva - prog_va_lo;
+        const char *sym = (const char *)(prog_img + off);
+        if (s5_gl_streq_n(sym, prog_size - off, name))
             return (uintptr_t)(fva | 1u);
     }
     return 0u;

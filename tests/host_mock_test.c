@@ -3928,20 +3928,24 @@ static void test_gl_lookup(void) {
     memcpy(img + 0x10, "eglSwapBuffers", 15u);
     memcpy(img + 0x30, "vgDrawPath", 11u);
     memcpy(img + 0x50, "glDrawArrays", 13u);
+    /* Non-NUL-terminated string touching exact end of image (ASan bounds check!) */
+    memcpy(img + sizeof(img) - 4u, "glXX", 4u);
 
-    const S5FwGlSymEntry tbl[5] = {
+    const S5FwGlSymEntry tbl[6] = {
         { 0x00000000u,  base + 0xA0u },         /* OOB name_va -> skipped */
         { base + 0x10u, 0x09000000u  },         /* OOB fn_va   -> skipped */
+        { base + (uint32_t)(sizeof(img) - 4u), base + 0xC0u }, /* unterminated EOF -> must not match or OOB read */
         { base + 0x10u, base + 0x80u },         /* even fn_va  -> Thumb bit 0 set */
         { base + 0x30u, base + 0x91u },         /* odd fn_va   -> preserved */
         { base + 0x50u, base + 0xB4u },
     };
-    assert(s5_gl_lookup_in_image(tbl, tbl + 5, img, base, sizeof(img), NULL) == 0u);
-    assert(s5_gl_lookup_in_image(tbl, tbl + 5, img, base, sizeof(img), "") == 0u);
-    assert(s5_gl_lookup_in_image(tbl, tbl + 5, img, base, sizeof(img), "missingSym") == 0u);
-    assert(s5_gl_lookup_in_image(tbl, tbl + 5, img, base, sizeof(img), "eglSwapBuffers") == (uintptr_t)(base + 0x81u));
-    assert(s5_gl_lookup_in_image(tbl, tbl + 5, img, base, sizeof(img), "vgDrawPath")     == (uintptr_t)(base + 0x91u));
-    assert(s5_gl_lookup_in_image(tbl, tbl + 5, img, base, sizeof(img), "glDrawArrays")   == (uintptr_t)(base + 0xB5u));
+    assert(s5_gl_lookup_in_image(tbl, tbl + 6, img, base, sizeof(img), NULL) == 0u);
+    assert(s5_gl_lookup_in_image(tbl, tbl + 6, img, base, sizeof(img), "") == 0u);
+    assert(s5_gl_lookup_in_image(tbl, tbl + 6, img, base, sizeof(img), "missingSym") == 0u);
+    assert(s5_gl_lookup_in_image(tbl, tbl + 6, img, base, sizeof(img), "glXX") == 0u);
+    assert(s5_gl_lookup_in_image(tbl, tbl + 6, img, base, sizeof(img), "eglSwapBuffers") == (uintptr_t)(base + 0x81u));
+    assert(s5_gl_lookup_in_image(tbl, tbl + 6, img, base, sizeof(img), "vgDrawPath")     == (uintptr_t)(base + 0x91u));
+    assert(s5_gl_lookup_in_image(tbl, tbl + 6, img, base, sizeof(img), "glDrawArrays")   == (uintptr_t)(base + 0xB5u));
 }
 
 int main(void) {

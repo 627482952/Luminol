@@ -1089,6 +1089,7 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         0x066C23E8: rtos_dly_tsk,
         0x066AE6BC: lv_lut_apply,
         0x06479B38: inc("audio_play", 0),
+        0x064783DA: inc("audio_cancel", 0),
         0x064C0D74: egl_get_error,
         0x064C2180: egl_q,
         0x064C2386: egl_query_api,

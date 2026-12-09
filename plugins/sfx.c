@@ -115,19 +115,19 @@ static void sfx_note_dma_play(uint32_t byte_len) {
     s_dma_active = 1u;
 }
 
-/* Actively cancel any in-flight audio playback via 0x064783DA and wait a short bounded
- * hardware DMA settle window before freeing PCM buffers (replaces up to 3.2 s blind wait). */
+/* Actively cancel ANY in-flight audio playback (preview or stock-triggered) via 0x064783DA
+ * and wait a short bounded hardware DMA settle window before freeing PCM buffers. */
 static void sfx_wait_dma_idle(uint32_t min_settle_ms) {
     if (!s_api || !s_api->yield_ms) return;
+    audio_cancel_fn cancel = (audio_cancel_fn)(uintptr_t)(VA_AUDIO_POST_CANCEL | 1u);
+    (void)cancel();
     uint32_t wait_ms = min_settle_ms;
     if (s_dma_active) {
         int32_t rem = (int32_t)(s_dma_busy_until_ms - sfx_now_ms());
-        if (rem > 0) {
-            audio_cancel_fn cancel = (audio_cancel_fn)(uintptr_t)(VA_AUDIO_POST_CANCEL | 1u);
-            (void)cancel();
-            if (wait_ms < 80u) wait_ms = 80u;
-        }
+        if (rem > 0 && wait_ms < 120u)
+            wait_ms = 120u;
     }
+    if (wait_ms < 80u) wait_ms = 80u;
     uint32_t steps = (wait_ms + 9u) / 10u;
     if (steps > 40u) steps = 40u;
     for (uint32_t i = 0u; i < steps; ++i)
@@ -305,13 +305,13 @@ static void sfx_sync_slot_hw(uint32_t slot) {
         if (!sfx_ensure_silence_buf()) return;
         uint32_t sil_va  = (uint32_t)(uintptr_t)s_silence_buf;
         uint32_t keep_sz = s_stock_tbl[slot].size;
-        if (keep_sz == 0u || keep_sz + SFX_TAIL_BYTES > SFX_SILENCE_BYTES)
+        if (keep_sz == 0u || keep_sz > (SFX_SILENCE_BYTES - SFX_TAIL_BYTES))
             keep_sz = 0x3880u;
         tbl[slot].addr  = sil_va;
         tbl[slot].addr2 = (s_stock_tbl[slot].addr2 != 0u) ? sil_va : 0u;
         /* Mute Bank B (+0x0C/+0x10) too when 2*keep_sz + tail fits in 32 KiB silence buf
          * (0x06479E5E multiplies size by 2 for variant==3 -> 2*0x3880 + 2048 = 30,976 <= 32,768). */
-        if ((keep_sz * 2u) + SFX_TAIL_BYTES <= SFX_SILENCE_BYTES) {
+        if (keep_sz <= (SFX_SILENCE_BYTES - SFX_TAIL_BYTES) / 2u) {
             tbl[slot].bank_b_addr  = (s_stock_tbl[slot].bank_b_addr  != 0u) ? sil_va : 0u;
             tbl[slot].bank_b_addr2 = (s_stock_tbl[slot].bank_b_addr2 != 0u) ? sil_va : 0u;
         } else {
