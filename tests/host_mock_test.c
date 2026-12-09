@@ -22,6 +22,7 @@
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "../plugins/lumixlab_inc/s5_lab_http.h"
 #pragma GCC diagnostic pop
+#include "../plugins/burst_inc/s5_burst_logic.h"
 
 extern int s5_hook_test_thumb16_safe(uint16_t hw);
 extern int s5_hook_test_thumb32_safe(uint16_t hw1, uint16_t hw2);
@@ -3948,6 +3949,130 @@ static void test_gl_lookup(void) {
     assert(s5_gl_lookup_in_image(tbl, tbl + 6, img, base, sizeof(img), "glDrawArrays")   == (uintptr_t)(base + 0xB5u));
 }
 
+static void test_burst_logic(void) {
+    /* 1. Override decision matrix & strict passthrough guards */
+    assert(burst_compute_used_vd(4u, BURST_MODE_STOCK, 1u, 0u, 1u, 0u) == 4u);
+    assert(burst_compute_used_vd(4u, BURST_MODE_0VD,   1u, 0u, 1u, 0u) == 0u);
+    assert(burst_compute_used_vd(4u, BURST_MODE_1VD,   1u, 0u, 1u, 0u) == 1u);
+    assert(burst_compute_used_vd(4u, BURST_MODE_2VD,   1u, 0u, 1u, 0u) == 2u);
+    assert(burst_compute_used_vd(0u, BURST_MODE_2VD,   1u, 0u, 1u, 0u) == 0u); /* never raises orig_vd */
+    assert(burst_compute_used_vd(1u, BURST_MODE_2VD,   1u, 0u, 1u, 0u) == 1u);
+    assert(burst_compute_used_vd(1u, BURST_MODE_0VD,   0u, 0u, 1u, 0u) == 1u); /* M-SH passthrough */
+    assert(burst_compute_used_vd(4u, BURST_MODE_0VD,   1u, 1u, 1u, 0u) == 4u); /* AFC passthrough */
+    assert(burst_compute_used_vd(6u, BURST_MODE_0VD,   1u, 0u, 0u, 0u) == 6u); /* Burst-M/L passthrough */
+    assert(burst_compute_used_vd(4u, BURST_MODE_0VD,   1u, 0u, 1u, 1u) == 4u); /* deinited passthrough */
+
+    /* 2. delta_us: SP804 normal, 32-bit wrap, glitch fallback, tick fallback, clamp */
+    uint8_t hw_used = 0u;
+    /* 84000 us * 1.6875 MHz = 141750 ticks */
+    uint32_t dt = burst_delta_us(1000u, 500000u, 1u, 1084u, 500000u - 141750u, 1u, &hw_used);
+    assert(hw_used == 1u && dt == 84000u);
+    /* 32-bit down-counter wraparound: raw0=100, raw1=100 - 141750 mod 2^32 */
+    dt = burst_delta_us(2000u, 100u, 1u, 2084u, (uint32_t)(100u - 141750u), 1u, &hw_used);
+    assert(hw_used == 1u && dt == 84000u);
+    /* SP804 reload glitch (> 20 ms disagreement with d_ms=10ms -> fallback to tick) */
+    dt = burst_delta_us(3000u, 1000000u, 1u, 3010u, 1000000u - 168750u, 1u, &hw_used);
+    assert(hw_used == 0u && dt == 10000u);
+    /* d_ms >= 2000 uses RTOS tick even when hw=1; clamp > 4000000ms; uint32 ms wrap */
+    dt = burst_delta_us(1000u, 900000u, 1u, 3500u, 100000u, 1u, &hw_used);
+    assert(hw_used == 0u && dt == 2500000u);
+    dt = burst_delta_us(100u, 0u, 0u, 4500100u, 0u, 0u, &hw_used);
+    assert(hw_used == 0u && dt == BURST_MAX_FALLBACK_MS * 1000u);
+    dt = burst_delta_us(0xFFFFFFF0u, 0u, 0u, 0x00000010u, 0u, 0u, &hw_used);
+    assert(hw_used == 0u && dt == 32000u);
+
+    /* 3. Formatting helpers (overflow safety + nearest-hundredth rounding + tiny caps) */
+    char sbuf[32];
+    uint32_t pos = 0u;
+    burst_append_ms_1dec(sbuf, &pos, sizeof(sbuf), 150049u);
+    assert(strcmp(sbuf, "150.0") == 0);
+    pos = 0u;
+    burst_append_ms_1dec(sbuf, &pos, sizeof(sbuf), 150050u);
+    assert(strcmp(sbuf, "150.1") == 0);
+    pos = 0u;
+    burst_append_ms_1dec(sbuf, &pos, sizeof(sbuf), 0xFFFFFFFFu); /* no wraparound UB */
+    assert(strcmp(sbuf, "4294967.2") == 0 || strcmp(sbuf, "4294967.3") == 0);
+
+    pos = 0u;
+    burst_append_fps_2dec(sbuf, &pos, sizeof(sbuf), 0u);
+    assert(strcmp(sbuf, "0.00") == 0);
+    pos = 0u;
+    burst_append_fps_2dec(sbuf, &pos, sizeof(sbuf), 150000u);
+    assert(strcmp(sbuf, "6.67") == 0);
+    pos = 0u;
+    burst_append_fps_2dec(sbuf, &pos, sizeof(sbuf), 84000u);
+    assert(strcmp(sbuf, "11.90") == 0);
+    pos = 0u;
+    burst_append_fps_2dec(sbuf, &pos, sizeof(sbuf), 50000000u);
+    assert(strcmp(sbuf, "0.02") == 0);
+    pos = 0u;
+    burst_append_fps_2dec(sbuf, &pos, sizeof(sbuf), 0xFFFFFFFFu);
+    assert(strcmp(sbuf, "0.00") == 0);
+
+    char tiny[4] = { 'X', 'X', 'X', 'X' };
+    assert(burst_format_log(NULL, 0, tiny, sizeof(tiny)) == 0u);
+    BurstSession dummy;
+    s5_memzero(&dummy, (uint32_t)sizeof(dummy));
+    burst_format_session_summary(&dummy, tiny, sizeof(tiny));
+    assert(tiny[3] == '\0' || strlen(tiny) < sizeof(tiny));
+
+    /* 4. Session & frame state machine: unshot reuse, gap split, shot_idx reset, rings, saturation */
+    static BurstState st;
+    burst_state_reset(&st);
+    assert(burst_find_latest_measured_session(&st) == NULL);
+
+    /* Multiple unshot mode dials reuse slot 0 (session_id stays 1) */
+    (void)burst_open_session(&st, BURST_MODE_STOCK, 1u, 0u, 1u, 1u, 4u, 4u);
+    (void)burst_open_session(&st, BURST_MODE_1VD,   1u, 0u, 1u, 1u, 4u, 1u);
+    assert(st.sess_head == 1u);
+    /* Shoot 20 sessions x 5 frames to exercise 16-session ring and 64-frame ring */
+    uint32_t tick_ms = 10000u;
+    for (uint32_t s = 0u; s < 20u; ++s) {
+        uint8_t m = (s == 0u) ? BURST_MODE_STOCK : BURST_MODE_0VD;
+        uint8_t uvd = (s == 0u) ? 4u : 0u;
+        uint32_t wms = (s == 0u) ? 65u : 0u;
+        uint32_t bms = (s == 0u) ? 85u : 84u;
+        (void)burst_open_session(&st, m, 1u, 0u, 1u, 1u, 4u, uvd);
+        for (uint32_t f = 0u; f < 5u; ++f) {
+            if (f > 0u) tick_ms += wms;
+            burst_record_shot_start(&st, tick_ms, 0u, 0u, f, 1u, uvd, m);
+            tick_ms += bms;
+            burst_record_shot_end(&st, tick_ms, 0u, 0u, uvd, uvd);
+        }
+        tick_ms += 4000u;
+    }
+    assert(st.sess_head == 20u && st.total_frames == 100u && st.frame_head == 100u);
+    const BurstSession *latest = burst_find_latest_measured_session(&st);
+    assert(latest != NULL && latest->session_id == 20u && latest->interval_cnt == 4u);
+    assert(latest->sum_dt_us / latest->interval_cnt == 84000u);
+
+    /* Gap > 3000ms without explicit wait_vd call auto-splits session, and shot_idx reset splits too */
+    uint32_t pre_head = st.sess_head;
+    tick_ms += BURST_SESSION_GAP_MS + 10u;
+    burst_record_shot_start(&st, tick_ms, 0u, 0u, 1u, 1u, 0u, BURST_MODE_0VD);
+    assert(st.sess_head == pre_head + 1u);
+    tick_ms += 84u;
+    burst_record_shot_start(&st, tick_ms, 0u, 0u, 0u, 1u, 0u, BURST_MODE_0VD);
+    assert(st.sess_head == pre_head + 2u);
+
+    /* Format full 16-session + 64-frame log and verify no truncation within BURST_LOG_CAP */
+    static char full_log[BURST_LOG_CAP];
+    uint32_t log_len = burst_format_log(&st, BURST_MODE_0VD, full_log, sizeof(full_log));
+    assert(log_len > 1000u && log_len < BURST_LOG_CAP - 1u);
+    assert(strstr(full_log, "S20 mode=1(UNLOCK)") != NULL);
+    assert(strstr(full_log, "avg=84.0ms (11.90fps)") != NULL);
+    assert(strstr(full_log, "S1 ") == NULL); /* earliest 4 evicted cleanly */
+
+    /* Saturation safety: sum_dt_us near UINT32_MAX refuses to wrap and keeps interval_cnt matched */
+    burst_state_reset(&st);
+    (void)burst_open_session(&st, BURST_MODE_0VD, 1u, 0u, 1u, 1u, 4u, 0u);
+    burst_record_shot_start(&st, 100u, 0u, 0u, 0u, 1u, 0u, BURST_MODE_0VD);
+    st.sessions[st.cur_sess_slot].sum_dt_us = 0xFFFFFFF0u;
+    burst_record_shot_start(&st, 200u, 0u, 0u, 1u, 1u, 0u, BURST_MODE_0VD);
+    assert(st.sessions[st.cur_sess_slot].sum_dt_us == 0xFFFFFFF0u);
+    assert(st.sessions[st.cur_sess_slot].interval_cnt == 0u);
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
@@ -3955,6 +4080,7 @@ int main(void) {
     test_net_and_stream_fs();
     test_fs_v2_ops();
     test_gl_lookup();
+    test_burst_logic();
     test_devlink_and_ownership();
     test_heap_service();
     test_highres_jpeg_layouts();

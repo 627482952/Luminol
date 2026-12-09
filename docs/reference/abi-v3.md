@@ -15,7 +15,7 @@
 | **核心运行时** (`A:\S5_DK.BIN`) | `payload ≈ 80 KiB` + `bss ≈ 49 KiB` = `~129 / 256 KiB`（余量 `> 125 KiB`，UI/KV 采用按需两级动态表，含 11 域 Service Registry、`s5_sched`、`s5_sync`、`s5_heap`、`s5_net`/`s5_bt`、`s5_key` 与 USB-C PTP DevLink）；官方原生 FDL 矢量字库（0 TTF 依赖）；`Zero-FPU` / `Zero-ARM-BLX` / `max_stack <= 1,024 B` |
 | **插件竞技场与托管动态 DRAM 堆** | 3 段 Best-Fit **可合并**插件竞技场总容量 **`1,012 KiB`** = Arena 0 `0x07205000` (`392K`) + Arena 1 `0x07140000` (`512K`) + Arena 2 `0x070DD000` (`108K`)；独立 **`256 KiB` DevLink 暂存区**（`0x071C0000`，详见 [`docs/guides/devlink-debugging.md`](../guides/devlink-debugging.md)）；**Core 托管 `16 MiB` Bank-0 Cached 动态 DRAM 堆**（按需向官方 `0x067E2E80` 批发 1 句柄，带 `0x07200000` `"S5HP"` 热重启防泄漏守卫，QEMU/早启动自动回退 `4.53 MiB` `07_postboot3` 尾洞 `0x07A60000..0x07EE6FFF`，与 `0x87A00000..0x87A5FFFF` 384 KiB `s5_net` 共享区完全隔离）；最多 `24` 个并发插件 |
 | **运行时防火墙** (`s5_redlines.h`) | **`49` 个不可 Hook 红线区间**（47 固件红线 + `0x070F8000` 门禁 + `0x070FA000` Loader）；动态 Hook 上限 `128` 站 / `256` 节点 |
-| **自动化验证矩阵** | `doctor.py` 12 项体检 + 18 大 QEMU 套件（L2: `core` 14 / `fdl_cjk` 12 / `neon` 15 / `vpatch` 12 / `lut17` 16 / `sfx` 6 / `flash` 5 / `shutoff` 6 / `menubg` 5 / `wfm` 8 / `custom` 6 / `lidareye` 5 / `devlink` 10 / `allplg` 1 / `netssh` 6 / `lumixlab` 7；L3: `pvc03v` 6 实机锚点 + `deploy`） |
+| **自动化验证矩阵** | `doctor.py` 12 项体检 + 19 大 QEMU 套件（L2: `core` 14 / `fdl_cjk` 12 / `neon` 15 / `vpatch` 12 / `lut17` 16 / `sfx` 6 / `flash` 5 / `shutoff` 6 / `burst` 7 / `menubg` 5 / `wfm` 8 / `custom` 6 / `lidareye` 5 / `devlink` 10 / `allplg` 1 / `netssh` 6 / `lumixlab` 7；L3: `pvc03v` 6 实机锚点 + `deploy`） |
 
 ---
 
@@ -117,7 +117,7 @@ UI 注册接口（`add_l1_tab` / `add_l2_tab` / `create_page` / `register_item` 
 | `S5_UI_MAX_ITEMS` | `320` | 菜单条目合计；默认 `32` 槽内联，按需动态升阶（`total_item_count` 为 `uint32_t`） |
 | `S5_UI_MAX_HUDS` | `16` | 全屏 HUD 叠加层 |
 
-**插件数量不是唯一约束，UI 槽位才是。** `plugins/` 下全部 14 个内置插件同时启用时合计约需 `30+` 页 / `130+` 项；动态表架构将其无缝扩容至 `64` 页 / `320` 项，同时将 Core `.bss` 压降至 `~49 KiB`。若超出上限，`on_register()` 内 `add_l2_tab()` / `register_item()` 返回负值，被账本记为 `S5_PLG_ERR_INIT (6)`。
+**插件数量不是唯一约束，UI 槽位才是。** `plugins/` 下全部 15 个内置插件同时启用时合计约需 `30+` 页 / `140+` 项；动态表架构将其无缝扩容至 `64` 页 / `320` 项，同时将 Core `.bss` 压降至 `~49 KiB`。若超出上限，`on_register()` 内 `add_l2_tab()` / `register_item()` 返回负值，被账本记为 `S5_PLG_ERR_INIT (6)`。
 
 排障要点：
 
@@ -136,6 +136,7 @@ UI 注册接口（`add_l1_tab` / `add_l2_tab` / `create_page` / `register_item` 
 | **`sfx.s5p`** | 可选 (`--enable-sfx`) | **28 槽原生 48 kHz 流式机身提示音管理与 DMA 安全对焦音静音**：内置纯整数 RIFF/WAV 解析与 4 KiB 流式 16.16 定点在线重采样（静音缓冲与各槽 PCM 均按需经 `api->heap_alloc()` 落入 `16 MiB` 官方动态 DRAM 堆，自身 `.bss` 仅 `5.4 KiB`），从 `A:\SFX\00.WAV..27.WAV`（回退 `DEF.WAV` / `B:\`）加载自定义 16-bit WAV（自动附加 `>= 2 KiB` 静音尾防 2× 环形 DMA 爆音），支持单槽试听、KV 持久化与一键还原 |
 | **`flash.s5p`** | 可选 | **闪光灯四合一优化**（详见 [`docs/user/flash-guide.md`](../user/flash-guide.md)）：TTL 延迟优化（自适应 v4.5 / 稳妥单闪 / 双闪提速）、120Hz 传感器帧率策略（FLASH120）、M 档机械高速连拍修复（MBURST v1.4）、Fn2 环境光实时预览与机内曝光参数调校，通过 `api->register_deinit()` 与 `0x0644F9BE` 双保险在热卸载/关机前自动逐字节还原原厂指令 |
 | **`shutoff.s5p`** | 可选 | **单次关机关闭机械快门帘（换镜头防尘，零 SD I/O）**：在 Luminol 菜单新增 `关机快门帘` 子菜单，仅保留单一 RAM-only 选项（`关` / `仅下一次关机`）与 2 行只读状态/硬件安全快照；启动初始化校验 9 处 MC801 V2.90 序言指纹后链式 BL 挂接关机状态机 State 4 (`0x066C0D9C`) / State 6 (`0x066C113C`)，以零栈帧 Thumb 尾调用（`bx ip`）无损透传 `r0..r3`；仅在允许原因码（`0x01`/`0x03`）且实时物理电源开关确认为 OFF（`0x08CA96AC` bit 0 == 0）时，以 `cb_thumb=0`（零插件指针驻留固件 RAM）同步驱动原厂 MSHUT 二段式关帘（`0x0657A54E` + `0x0657A618`），内置 `6.80 V..12.00 V` 电压门控、校准时序与 `0x08AB0EB5` 校验、单调时钟确认 PI 预热与 `0x067B0A18` + 绕过锁定直写急停，下次开机由原厂 `task67` 自动重上弦；`Zero-FPU`、`.bss = 56 B`、支持热卸载与 `dram_sleep` 完整还原 |
+| **`burst.s5p`** | 可选 | **电子快门 H 档连拍解锁与高精度帧率遥测**：初始化校验 11 处 MC801 V2.90 序言指纹后链式 BL 挂接 `0x064A847C`（`BL 0x064A7FFA` 帧间额外等待 VD 查找）、`0x064A7428`（单帧开始）与 `0x064A64D6`（单帧结束/VD 重载）；在不修改 `14_eep_fix` 红线 RAM 的前提下，仅对电子快门 + H 档 + AFS/MF 将原厂 `wait_vds = 4` 解锁至 `0 / 1 / 2 / 原厂 4` VD，严格透传机械快门、EFC、AFC、M/L 档并保留 1000 张热保护护栏；集成 SP804 1.6875 MHz / 1 ms SYSTIM 交叉校验计时、`S5_UI_FLAG_PERSIST` 配置持久化、`A:\BURST.LOG`（回退 `B:\BURST.LOG`）导出及热卸载/关机 100% 原子还原 |
 | **`menu_bg.s5p`** | 可选 | **官方松下菜单 `960×640` RGB565 NEON 动态背景**：挂接 `05_postboot1` 页面合成器（`0x072895F8`/`0x0728962E`），启用时按需经 `api->heap_alloc()` 申请 `1.17 MiB` 壁纸缓冲（关闭或热卸载立即归还堆内存），从 `A:\BG\01.S5B..08.S5B`（[`tools/make_bg.py`](../../tools/make_bg.py) 生成）加载壁纸，提供 NEON 8 像素缓存条带混合（`15~22 ms`）、半透明磨砂斑马纹（`0x111111`）、精确 `alpha=0xFE` 哨兵防重染与 4 角 LiveView 零功耗门控 + LVF/非 `960×640` 自动停用 |
 | **`wfm.s5p`** | 可选 (`--enable-wfm`) | **硬件波形图与矢量示波器（`AVIO_SetWfm`）**：共 **3 处链式 BL Hook**（`05_postboot1 @ 0x0727BEC2` 每帧调度 + `03_program @ 0x0678DA14` WFM / `0x0678D9AC` VSC 硬件透明度钩子，0 裸写 SMC、`.bss` 仅 `64 B`），内置 PB1 延迟加载自愈与冷启空框门控，直驱 Venus Engine 硬件叠加层 `0x0678DA82` 并支持 **100%/75%/50% 硬件透明度调节**（仅改透明度时自动 `AVIO_SetWfm(0,0,0,0,0)` 脉冲绕过原厂 5 参数去重；`OFF` 态原厂透传），覆盖亮度波形图与矢量示波器（LCD/EVF 圆形自适应、HDMI 精确对齐实发硬件矩形）、4 角停靠、拍照/菜单/回放自动避让、可选 OpenVG 外部 1px 边框 + IRE/十字刻度、KV 持久化与纯 RAM 热卸载/关机复原 |
 | **`cinhud.s5p`** | 可选 | **电影录制监控 HUD**：基于 `ui_register_hud()` + 1 处轻量 `0x06475E62` 心跳钩子（拍照待机空闲时暂停 2 Hz GPU 重绘省电）提供录制红框指示、多画幅辅助线（自适应 3:2 Open Gate / 4:3 变形 / 17:9 C4K / 16:9，带 `vw/vh < 64` 护栏）与**顶部状态栏**（默认顶部，可选底部；含电池电压、主板 NTC Table-B 实时温度、高温 `HOT` 告警、10h+ 录制计时与自动隐藏），`Zero-FPU` 极简 `.bss` |
