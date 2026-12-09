@@ -31,6 +31,7 @@ lut17.s5p
 v_patch.s5p
 sfx.s5p
 shutoff.s5p
+sd_fix.s5p
 ```
 
 ```text

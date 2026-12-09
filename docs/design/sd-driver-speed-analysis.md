@@ -198,7 +198,7 @@ flowchart TD
 
 1. **Bug #1 与 Bug #3 实机 100% 实锤**：
    - 原始未启用插件状态直读槽 1 `SddHandle @ 0x08AB07A4 -> 0x08AF57C8`：`uhs2[+0x34C] = 0`、`req[+0x408/+0x40C] = (0x4, 0x40)`、**`mode[+0xE8] = 0x04`（SDR50 100 MHz + 200 mA 限流锁定）**、`slot1_cache @ 0x08AB07A0 = 0x41`（UHS-II 盲探错误缓存）。
-2. **`sd_fix.s5p`（ABI v3，`4,564 B` / `.bss = 64 B` / `max_stack = 48 B` / `Zero-FPU`）实机验证通过**：
+2. **`sd_fix.s5p`（ABI v3，`4,572 B` / `.bss = 64 B` / `max_stack = 48 B` / `Zero-FPU`）实机验证通过**：
    - 热加载后经 50 ms 延迟任务调用 `SDD_Ioctl(handle, 0x33, 3→2→1, 0)`，**槽 1 与槽 2 双卡均在线无断电升档至 `0x34`（`SDR50 800 mA`）**，槽 1 缓存同步修正为 **`0x21`**；
    - 800 mA 模式下回读 `A:\S5_DK.BIN`（`80,608 B`）耗时 `16.1 ms`，SHA-256 逐字节一致，960×640 菜单 `SD卡加速` 渲染清晰无泄漏；
    - 热卸载后双槽恢复 `0x04`（200 mA）、缓存恢复 `0x41`，4 处 Hook（`0x064BBE6A` / `0x063CA3AE` / `0x063E5EF4` / `0x064335AA`）逐字节恢复原厂指令。

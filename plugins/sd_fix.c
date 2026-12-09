@@ -66,7 +66,6 @@
 #define VA_SLOT1_HANDLE         0x08AB07A4u /* { SddCardCtx *ctx (0x08AF57C8); u8 unit=1; } */
 #define VA_SLOT2_HANDLE         0x08AB076Cu /* { SddCardCtx *ctx (0x08AF5BF0); u8 unit=2; } */
 #define VA_SLOT1_MODE_CACHE     0x08AB07A0u /* [0x08AB0774 + 0x2C]: 0x41=UHS-II, 0x21=UHS-I */
-#define VA_WIFI_UHS_REFCNT      0x08A67056u /* [0x08A67050 + 0x06]: u16 Wi-Fi UHS downgrade ref */
 
 /* SddCardCtx field offsets (verified from 03_program.bin & live DC-S5 dump) */
 #define CTX_OFF_SECTORS         0x008u      /* u32 total 512B sectors (0 if unmounted) */
@@ -375,11 +374,11 @@ static uint32_t sdfix_hook_pb_uhs2(uint32_t slot_idx, uint32_t mode) {
         }
         if (slot == 0u) {
             uint32_t ctx = sdfix_get_slot_ctx(0u, 0);
-            if (ctx != 0u) {
+            if (ctx != 0u && rd_u32(ctx + CTX_OFF_SECTORS) > 0u) {
                 uint8_t ocr_hi = rd_u8(ctx + CTX_OFF_OCR_HI);
                 uint8_t uhs2   = rd_u8(ctx + CTX_OFF_UHS2_ACTIVE);
-                if ((ocr_hi & 0x20u) == 0u && uhs2 == 0u) {
-                    /* Non-UHS-II card (OCR[29] == 0): skip false-positive SCR.SD_SPEC4 remount. */
+                /* Only skip when ACMD41 OCR is valid (bit7=Ready=1) AND UHS-II Status (bit5=OCR[29]) == 0. */
+                if ((ocr_hi & 0xA0u) == 0x80u && uhs2 == 0u) {
                     s_pb_skip_hits++;
                     return 0u;
                 }

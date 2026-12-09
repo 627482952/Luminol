@@ -281,9 +281,12 @@ def main() -> None:
             # 4d: Real UHS-II card downclocked to UHS-I (OCR[29]=1 -> 0xE1) mode=2 -> PASSTHROUGH!
             g.wmem(VA_SLOT1_CTX + 0x031, b"\xE1")
             vq.run_thumb(g, VA_HOOK_PB_BL, 0x0A002FE0, {VA_HOOK_PB_BL + 4}, h, r0=0, r1=2)
+            # 4e: Unpopulated OCR (0x00, bit7 Ready==0) fails safe -> PASSTHROUGH!
+            g.wmem(VA_SLOT1_CTX + 0x031, b"\x00")
+            vq.run_thumb(g, VA_HOOK_PB_BL, 0x0A002FE0, {VA_HOOK_PB_BL + 4}, h, r0=0, r1=2)
             g.wmem(VA_SLOT1_CTX + 0x031, b"\xC1")  # restore UHS-I OCR
-            assert pb_bus_calls == [(0, 1), (0, 2)], f"Expected passthrough [(0,1),(0,2)], got {pb_bus_calls}"
-            print("[PASS] Test 4 (Playback UHS-II Guard 0x064335AA): UHS-I Slot1/Slot2 skipped, UHS-II(OCR29=1) & mode=1 passthrough OK")
+            assert pb_bus_calls == [(0, 1), (0, 2), (0, 2)], f"Expected passthrough [(0,1),(0,2),(0,2)], got {pb_bus_calls}"
+            print("[PASS] Test 4 (Playback UHS-II Guard 0x064335AA): UHS-I Slot1/Slot2 skipped, UHS-II(OCR29=1)/OCR=0/mode=1 passthrough OK")
 
             # ------------------------------------------------------------------
             # Test 5: Wi-Fi Coexistence Hook (0x063E5EF4) + Playback Toggle OFF + OpenVG UI
