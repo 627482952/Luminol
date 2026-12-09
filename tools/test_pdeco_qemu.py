@@ -535,7 +535,8 @@ def main() -> None:
             qb.__exit__(None, None, None)
 
         # =====================================================================
-        # Test 3: Centered Minimalist White Mat (style=2: generous mat + rounded corners + soft shadow)
+        # Test 3: Centered Minimalist White Mat (style=2: generous mat + rounded corners +
+        #         default INWARD recessed shadow + selectable OUTWARD shadow)
         # Test 4: Vintage 35mm Film (style=3, auto-dust=2) + Dynamic ISO + In-Window Stamp
         # Test 5: Standalone Quartz Red Date Stamp (NV16 + NV12 + Portrait 90 & 270 + EXIF)
         # =====================================================================
@@ -547,46 +548,65 @@ def main() -> None:
             toggle_panel()
             key(b0=0)
             key(b0=K_SET); key(b0=0)  # 0 -> 1 (Modern)
-            key(b0=K_SET); key(b0=0)  # 1 -> 2 (极简白框 留白)
+            key(b0=K_SET); key(b0=0)  # 1 -> 2 (极简白框 留白, default mat_shadow=0 向内)
             key(b0=K_BACK)
 
             reset_frame(nv12=False)
             pol_y, pol_c = run_shot(w=W, hgt=H, site=VA_CDU_B)
 
             pol_m = round_even((H * 108) // 1000)  # 110 px equal all 4 sides, shift == 0!
+            iy1 = H - pol_m
 
-            # Outer generous mat away from shadow MUST be pure smooth textless white (Y=252, Cb=Cr=0)
-            outer_ys = [pol_y[py * W + px] for py in range(H - 36, H - 6, 4) for px in range(20, W - 20, 8)]
+            # 3A. Default INWARD shadow: outer mat MUST be 100% pure white (Y=252, Cb=Cr=0) right up to edge!
+            outer_ys = [pol_y[py * W + px] for py in range(iy1 + 1, H - 6, 4) for px in range(20, W - 20, 8)]
             outer_cbs = [
                 abs(pol_c[py * W + px] if pol_c[py * W + px] < 128 else pol_c[py * W + px] - 256)
-                for py in range(H - 36, H - 6, 8) for px in range(20, W - 20, 16)
+                for py in range(iy1 + 1, H - 6, 8) for px in range(20, W - 20, 16)
             ]
             assert min(outer_ys) == 252 and max(outer_ys) == 252 and max(outer_cbs) == 0, (
-                f"Minimalist mat outer white not pure textless Y=252! minY={min(outer_ys)}, maxCb={max(outer_cbs)}"
+                f"Default inset mat outer white not pure Y=252! minY={min(outer_ys)}, maxCb={max(outer_cbs)}"
             )
-            # Small rounded corner check: exact top-left photo bbox corner (pol_m, pol_m) is rounded off into white/shadow!
+            # Small rounded corner check: exact top-left photo bbox corner (pol_m, pol_m) is rounded into white!
             corner_y = pol_y[pol_m * W + pol_m]
-            interior_y = pol_y[(pol_m + 20) * W + (pol_m + 20)]
-            assert corner_y >= 210 and interior_y < 140, (
+            interior_y = pol_y[(pol_m + 30) * W + (pol_m + 30)]
+            assert corner_y == 252 and interior_y < 140, (
                 f"Rounded corner missing! corner_y={corner_y}, interior_y={interior_y}"
             )
-            # Soft outward drop shadow check: just beneath bottom edge (iy1 + 3) darker than outer white (252)
-            iy1 = H - pol_m
-            sh_near = pol_y[(iy1 + 3) * W + (W // 2)]
-            sh_far  = pol_y[(iy1 + 60) * W + (W // 2)]
-            assert 195 <= sh_near <= 235 and sh_far == 252, (
-                f"Soft outward shadow mismatch! sh_near={sh_near}, sh_far={sh_far}"
+            # Inward recessed shadow check: top interior edge (pol_m + 2) darkened vs orig_y; deep interior untouched!
+            orig_top_edge = orig_y[(pol_m + 2) * W + (W // 2)]
+            pol_top_edge  = pol_y[(pol_m + 2) * W + (W // 2)]
+            orig_deep     = orig_y[(pol_m + 40) * W + (W // 2)]
+            pol_deep      = pol_y[(pol_m + 40) * W + (W // 2)]
+            assert (orig_top_edge - pol_top_edge) >= 12 and pol_deep == orig_deep, (
+                f"Inward recessed shadow mismatch! top={orig_top_edge}->{pol_top_edge}, deep={orig_deep}->{pol_deep}"
             )
             # Optical center stays EXACTLY centered at (W/2, H/2) (zero shift!)
             cx_p, cy_p = find_bullseye_center(
                 pol_y, W, H, W // 2 - 30, W // 2 + 30, H // 2 - 30, H // 2 + 30
             )
             assert abs(cx_p - (W // 2 - 0.5)) <= 1.5 and abs(cy_p - (H // 2 - 0.5)) <= 1.5
+
+            # 3B. Switch 白框阴影 (Row 5 when style=2, stamp_fmt=0): 0 (向内) -> 1 (向外)
+            toggle_panel()
+            key(b0=0)
+            for _ in range(5): key(b0=K_DOWN); key(b0=0) # Row 5: 白框阴影
+            key(b0=K_SET); key(b0=0)                      # 0 (向内 默认) -> 1 (向外)
+            key(b0=K_BACK)
+
+            reset_frame(nv12=False, tag_byte=(orig_y[0] ^ 0x11))
+            pol_out_y, _ = run_shot(w=W, hgt=H, site=VA_CDU_B)
+            sh_near = pol_out_y[(iy1 + 3) * W + (W // 2)]
+            sh_far  = pol_out_y[(iy1 + 60) * W + (W // 2)]
+            pol_out_top = pol_out_y[(pol_m + 2) * W + (W // 2)]
+            assert 195 <= sh_near <= 235 and sh_far == 252 and pol_out_top == orig_top_edge, (
+                f"Outward shadow toggle mismatch! sh_near={sh_near}, sh_far={sh_far}, top={pol_out_top}!={orig_top_edge}"
+            )
+
             exif_pol = read_exif_sw()
             assert exif_pol == "Ver.2.9 | Frame:Polaroid\x00", f"Polaroid EXIF mismatch: {exif_pol!r}"
             print(
                 f"[PASS] QEMU Test 3 (Centered Minimalist White Mat: m={pol_m}px, shift=0, "
-                f"rounded corner_y={corner_y}, soft shadow={sh_near}->{sh_far}): EXIF='{exif_pol[:-1]}'"
+                f"default inset={orig_top_edge}->{pol_top_edge}, toggled outset={sh_near}->{sh_far}): EXIF='{exif_pol[:-1]}'"
             )
 
             # --- Test 4: Vintage 35mm Film (style=3, auto-dust=2) + Dynamic ISO + In-Window Stamp ---

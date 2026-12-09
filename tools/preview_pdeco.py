@@ -50,7 +50,8 @@ int main(int argc, char **argv) {
     cfg.stamp_fmt   = atoi(argv[10]);
     cfg.stamp_size  = 1;
     cfg.show_filter = 1;
-    const char *flt = (argc >= 12) ? argv[11] : "";
+    cfg.mat_shadow  = (argc >= 12) ? atoi(argv[11]) : 0;
+    const char *flt = (argc >= 13) ? argv[12] : "";
 
     uint32_t stride = (w + 127u) & ~127u;
     uint8_t *ybuf = (uint8_t *)calloc((size_t)stride * h, 1);
@@ -180,24 +181,25 @@ def main() -> None:
         in_y.write_bytes(y_raw)
         in_c.write_bytes(c_raw)
 
-        # (filename, style, orient, dust, stamp_fmt, filter_note)
+        # (filename, style, orient, dust, stamp_fmt, mat_shadow, filter_note)
         cases = [
-            ("pdeco_1_modern_lumix.png",     1, 0, 0, 0, "Kodak Portra 400"),
-            ("pdeco_2_polaroid_minimal.png", 2, 0, 0, 0, ""),
-            ("pdeco_3_film_dust_stamp.png",  3, 0, 2, 2, ""),
-            ("pdeco_4_stamp_standalone.png", 0, 0, 0, 2, ""),
-            ("pdeco_5_modern_portrait.png",  1, 1, 0, 0, "L.CLASSIC NEO"),
-            ("pdeco_6_polaroid_portrait.png",2, 1, 0, 0, ""),
+            ("pdeco_1_modern_lumix.png",     1, 0, 0, 0, 0, "Kodak Portra 400"),
+            ("pdeco_2a_mat_inset.png",       2, 0, 0, 0, 0, ""),
+            ("pdeco_2b_mat_outset.png",      2, 0, 0, 0, 1, ""),
+            ("pdeco_2c_mat_flat.png",        2, 0, 0, 0, 2, ""),
+            ("pdeco_3_film_dust_stamp.png",  3, 0, 2, 2, 0, ""),
+            ("pdeco_4_mat_inset_port.png",   2, 1, 0, 0, 0, ""),
         ]
 
         thumbs: list[Image.Image] = []
-        for fname, style, orient, dust, stamp_fmt, flt in cases:
+        for fname, style, orient, dust, stamp_fmt, mat_shadow, flt in cases:
             out_y = td_p / "out.y"
             out_c = td_p / "out.c"
             subprocess.run(
                 [
                     str(exe), str(in_y), str(in_c), str(out_y), str(out_c),
-                    str(w), str(h), str(style), str(orient), str(dust), str(stamp_fmt), flt,
+                    str(w), str(h), str(style), str(orient), str(dust), str(stamp_fmt),
+                    str(mat_shadow), flt,
                 ],
                 check=True,
             )

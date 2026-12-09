@@ -12,8 +12,7 @@
  *          window center with 1:1 pixel sharpness.
  *   2. Curated Styles:
  *        - Modern White Bar (semi-utils inspired: LUMIX logo + DC-S5 + Av/Tv/ISO + Filter + Time)
- *        - Minimalist Textless Polaroid (pure gallery white, equal bezels, zero text/grain)
- *        - Vertical 4:5 Polaroid / Gallery Mat (true 4:5 vertical card even on 3:2 landscape shots!)
+ *        - Minimalist Textless White Mat (centered generous mat + subtle rounded corners + selectable inset/outset shadow)
  *        - Vintage 35mm Film (matte black rebate + rounded sprockets + dynamic ISO + dust & aging)
  *   3. Standalone & Overlaid 35mm Retro Quartz Red Date/Time Stamp (migrated from lut17.s5p):
  *        - Exact NEON optical PSF + H-D photographic shoulder glow (NV16 & NV12, Landscape & Portrait).
@@ -68,6 +67,7 @@ static PfConfig s_cfg = {
     .stamp_fmt    = 0,
     .stamp_size   = 1,
     .show_filter  = 1,
+    .mat_shadow   = PF_SHADOW_INSET,
 };
 static int32_t s_hud_guide = 1; /* Live View composition safety frame (auto-hidden when style==OFF) */
 static int32_t s_smp_en    = 1; /* 3-Core SMP acceleration toggle */
@@ -335,7 +335,7 @@ static void pdeco_on_photo_pass(void *ctx, S5PhotoPass *pass) {
         if (s_cfg.style == PF_STYLE_MODERN)
             pf_render_modern(&fr, &lo, exp, color_note, s_cfg.show_filter);
         else if (s_cfg.style == PF_STYLE_POLAROID)
-            pf_render_polaroid_minimal(&fr, &lo);
+            pf_render_polaroid_minimal(&fr, &lo, s_cfg.mat_shadow);
         else if (s_cfg.style == PF_STYLE_FILM)
             pf_render_film_border(&fr, &lo, exp, seed);
 
@@ -516,9 +516,16 @@ static const char *const STAMP_SIZE_LABELS[3] = {
     "大",
 };
 
+static const char *const MAT_SHADOW_LABELS[PF_SHADOW_COUNT] = {
+    "向内 (默认)",
+    "向外",
+    "关闭",
+};
+
 static int32_t get_i32(void *ctx) { return *(int32_t *)ctx; }
 static int is_stamp_visible(void *ctx) { (void)ctx; return (s_cfg.stamp_fmt > 0) ? 1 : 0; }
 static int is_frame_visible(void *ctx) { (void)ctx; return (s_cfg.style != PF_STYLE_OFF) ? 1 : 0; }
+static int is_polaroid_visible(void *ctx) { (void)ctx; return (s_cfg.style == PF_STYLE_POLAROID) ? 1 : 0; }
 
 static void set_style(void *ctx, int32_t v) {
     (void)ctx;
@@ -583,6 +590,14 @@ static void set_stamp_size(void *ctx, int32_t v) {
 static void set_hud_guide(void *ctx, int32_t v) {
     (void)ctx;
     s_hud_guide = v ? 1 : 0;
+    pdeco_sync_state();
+}
+
+static void set_mat_shadow(void *ctx, int32_t v) {
+    (void)ctx;
+    if (v < 0) v = 0;
+    if (v >= PF_SHADOW_COUNT) v = PF_SHADOW_COUNT - 1;
+    s_cfg.mat_shadow = v;
     pdeco_sync_state();
 }
 
@@ -766,6 +781,14 @@ static int pdeco_on_register(const S5PluginCtx *ctx) {
         .ctx = &s_hud_guide, .get_val = get_i32, .set_val = set_hud_guide,
         .is_visible = is_frame_visible,
     };
+    static const S5UiItemSpec it_msh = {
+        .plugin_fourcc = FOURCC_PDEC, .item_id = 7u, .kind = S5_UI_ENUM,
+        .flags = S5_UI_FLAG_PERSIST,
+        .label = "白框阴影",
+        .enum_labels = MAT_SHADOW_LABELS, .enum_count = PF_SHADOW_COUNT,
+        .ctx = &s_cfg.mat_shadow, .get_val = get_i32, .set_val = set_mat_shadow,
+        .is_visible = is_polaroid_visible,
+    };
     static const S5UiItemSpec it_smp = {
         .plugin_fourcc = FOURCC_PDEC, .item_id = 8u, .kind = S5_UI_TOGGLE,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
@@ -785,8 +808,9 @@ static int pdeco_on_register(const S5PluginCtx *ctx) {
     if (api->ui_register_item(l1, &it_stamp)  < 0) return -13;
     if (api->ui_register_item(l1, &it_stsz)   < 0) return -14;
     if (api->ui_register_item(l1, &it_hud)    < 0) return -15;
-    if (api->ui_register_item(l1, &it_smp)    < 0) return -16;
-    if (api->ui_register_item(l1, &it_stat)   < 0) return -17;
+    if (api->ui_register_item(l1, &it_msh)    < 0) return -16;
+    if (api->ui_register_item(l1, &it_smp)    < 0) return -17;
+    if (api->ui_register_item(l1, &it_stat)   < 0) return -18;
 
     pdeco_sync_state();
     api->log_str("[pdeco] initialized (ABI v3 S5P3 + POST_COMPOSE + LUMIX/MinimalMat/Film + Stamp + HUD)\n");

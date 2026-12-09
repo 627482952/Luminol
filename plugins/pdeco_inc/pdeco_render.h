@@ -51,12 +51,20 @@ enum {
     PF_ORIENT_COUNT   = 3,
 };
 
+enum {
+    PF_SHADOW_INSET   = 0, /* Default: recessed mat casting soft inward shadow onto photo */
+    PF_SHADOW_OUTSET  = 1, /* Floating card casting soft outward shadow onto white mat */
+    PF_SHADOW_NONE    = 2, /* Pure flat white mat with rounded corners, zero shadow */
+    PF_SHADOW_COUNT   = 3,
+};
+
 typedef struct {
     int32_t style;         /* PF_STYLE_* */
     int32_t orient;        /* PF_ORIENT_* */
     int32_t dust;          /* 0=Off, 1=Light, 2=Medium, 3=Heavy */
     int32_t stamp_fmt;     /* 0=Off, 1..6 = Classic 35mm quartz date stamp format */
     int32_t stamp_size;    /* 0=Small, 1=Medium, 2=Large */
+    int32_t mat_shadow;    /* PF_SHADOW_* (0=Inset default, 1=Outset, 2=None) */
     int32_t show_filter;   /* 1=Show filter/style in Modern bar, 0=Hide */
 } PfConfig;
 
@@ -967,8 +975,12 @@ static inline uint32_t pf_shadow_drop(uint32_t d_q8, uint32_t sh_r_q8, uint32_t 
 
 /* Style 2 (Centered Minimalist Textless Gallery/Polaroid):
  * Generous pure-white mat (Y=252, Cb=0, Cr=0, NEON fast path), centered photo with
- * small anti-aliased rounded corners and a subtle floating outward drop shadow! */
-static PF_NOINLINE void pf_render_polaroid_minimal(const PfFrame *fr, const PfLayout *lo) {
+ * small anti-aliased rounded corners and selectable shadow:
+ *   PF_SHADOW_INSET  (0, default): Recessed mat board casting soft inward shadow onto photo
+ *   PF_SHADOW_OUTSET (1)         : Floating photo card casting soft outward shadow onto white mat
+ *   PF_SHADOW_NONE   (2)         : Pure flat white mat with rounded corners, zero shadow */
+static PF_NOINLINE void pf_render_polaroid_minimal(const PfFrame *fr, const PfLayout *lo,
+                                                   int32_t shadow_mode) {
     const uint8_t MAT_Y = 252u;
     uint32_t ix0 = lo->left, iy0 = lo->top;
     uint32_t ix1 = lo->lw - lo->right, iy1 = lo->lh - lo->bot;
@@ -980,31 +992,181 @@ static PF_NOINLINE void pf_render_polaroid_minimal(const PfFrame *fr, const PfLa
     pf_fill_log_rect(fr, 0u,  iy0, ix0,    iy1,    MAT_Y, 0, 0, 0, 0u);
     pf_fill_log_rect(fr, ix1, iy0, lo->lw, iy1,    MAT_Y, 0, 0, 0, 0u);
 
-    /* Subtle rounded corner radius (~1.2% of short_s) & refined ambient drop shadow */
-    uint32_t r     = (short_s * 12u) / 1000u;
+    /* Subtle rounded corner radius (~1.2% of short_s) */
+    uint32_t r = (short_s * 12u) / 1000u;
+    if (r < 8u)  r = 8u;
+    if (r > 72u) r = 72u;
+    if (r * 4u > lo->in_w) r = lo->in_w / 4u;
+    if (r * 4u > lo->in_h) r = lo->in_h / 4u;
+
+    /* --- Mode A: Recessed Inward Shadow (Default!) or Flat No-Shadow --- */
+    if (shadow_mode != PF_SHADOW_OUTSET) {
+        uint32_t sh_in = (shadow_mode == PF_SHADOW_INSET) ? ((short_s * 18u) / 1000u) : 0u;
+        if (shadow_mode == PF_SHADOW_INSET) {
+            if (sh_in < 10u) sh_in = 10u;
+            if (sh_in > 80u) sh_in = 80u;
+            if (sh_in * 4u > lo->in_w) sh_in = lo->in_w / 4u;
+            if (sh_in * 4u > lo->in_h) sh_in = lo->in_h / 4u;
+        }
+        uint32_t sh_lr  = (sh_in * 3u) / 4u;
+        uint32_t sh_bot = (sh_in * 45u) / 100u;
+        const uint32_t A_TOP = 76u;  /* Soft recessed overhead shadow along top bezel (~30% peak) */
+        const uint32_t A_LR  = 44u;  /* Balanced subtle side bevel shadow (~17% peak) */
+        const uint32_t A_BOT = 24u;  /* Whisper-light contact lip along bottom (~9% peak) */
+
+        uint32_t cbox = r + sh_in; /* Corner patch spans photo corner + full inward shadow reach */
+        if (cbox * 2u > lo->in_w) cbox = lo->in_w / 2u;
+        if (cbox * 2u > lo->in_h) cbox = lo->in_h / 2u;
+
+        /* 2A. Straight interior recessed shadow bands (between corner patches) */
+        if (sh_in > 0u) {
+            uint32_t sx0 = ix0 + cbox;
+            uint32_t sx1 = (ix1 > cbox) ? (ix1 - cbox) : sx0;
+            uint32_t sy0 = iy0 + cbox;
+            uint32_t sy1 = (iy1 > cbox) ? (iy1 - cbox) : sy0;
+
+            if (sx1 > sx0) {
+                uint32_t sh_top_q8 = sh_in << 8;
+                for (uint32_t k = 0u; k < sh_in; ++k) {
+                    uint32_t a = pf_shadow_drop((k << 8) + 128u, sh_top_q8, A_TOP);
+                    if (a == 0u) break;
+                    for (uint32_t x = sx0; x < sx1; ++x)
+                        pf_blend_log_px(fr, x, iy0 + k, 0u, 0, 0, a);
+                }
+                if (sh_bot > 0u) {
+                    uint32_t sh_bot_q8 = sh_bot << 8;
+                    for (uint32_t k = 0u; k < sh_bot; ++k) {
+                        uint32_t a = pf_shadow_drop((k << 8) + 128u, sh_bot_q8, A_BOT);
+                        if (a == 0u) break;
+                        for (uint32_t x = sx0; x < sx1; ++x)
+                            pf_blend_log_px(fr, x, iy1 - 1u - k, 0u, 0, 0, a);
+                    }
+                }
+            }
+            if (sy1 > sy0 && sh_lr > 0u) {
+                uint32_t sh_lr_q8 = sh_lr << 8;
+                for (uint32_t k = 0u; k < sh_lr; ++k) {
+                    uint32_t a = pf_shadow_drop((k << 8) + 128u, sh_lr_q8, A_LR);
+                    if (a == 0u) break;
+                    for (uint32_t y = sy0; y < sy1; ++y) {
+                        pf_blend_log_px(fr, ix0 + k,      y, 0u, 0, 0, a);
+                        pf_blend_log_px(fr, ix1 - 1u - k, y, 0u, 0, 0, a);
+                    }
+                }
+            }
+        }
+
+        /* 3A. 4 rounded-corner patches: seamless inward recessed shadow + anti-aliased rounded cutout! */
+        uint32_t r_q4 = r << 4;
+        uint32_t sh_top_q8 = (sh_in  > 0u) ? (sh_in  << 8) : 1u;
+        uint32_t sh_lr_q8  = (sh_lr  > 0u) ? (sh_lr  << 8) : 1u;
+        uint32_t sh_bot_q8 = (sh_bot > 0u) ? (sh_bot << 8) : 1u;
+
+        for (int corner = 0; corner < 4; ++corner) {
+            int is_right = corner & 1;
+            int is_bot   = (corner >> 1) & 1;
+
+            int32_t pcx = is_right ? (int32_t)(ix1 - r) : (int32_t)(ix0 + r);
+            int32_t pcy = is_bot   ? (int32_t)(iy1 - r) : (int32_t)(iy0 + r);
+
+            uint32_t bx0 = is_right ? (ix1 - cbox) : ix0;
+            uint32_t bx1 = is_right ? ix1          : (ix0 + cbox);
+            uint32_t by0 = is_bot   ? (iy1 - cbox) : iy0;
+            uint32_t by1 = is_bot   ? iy1          : (iy0 + cbox);
+
+            for (uint32_t y = by0; y < by1; ++y) {
+                int32_t py_d = is_bot ? ((int32_t)y - pcy) : (pcy - 1 - (int32_t)y);
+                uint32_t py_cl = (py_d > 0) ? (uint32_t)py_d : 0u;
+                uint32_t dy_edge = is_bot ? (iy1 - 1u - y) : (y - iy0);
+
+                for (uint32_t x = bx0; x < bx1; ++x) {
+                    int32_t px_d = is_right ? ((int32_t)x - pcx) : (pcx - 1 - (int32_t)x);
+                    uint32_t px_cl = (px_d > 0) ? (uint32_t)px_d : 0u;
+                    uint32_t dx_edge = is_right ? (ix1 - 1u - x) : (x - ix0);
+
+                    /* Compute rounded-corner outer alpha (0=inside photo, 255=pure white mat) */
+                    uint32_t out_a = 0u;
+                    uint32_t in_d_q8 = 0u;
+                    if (px_cl > 0u && py_cl > 0u) {
+                        uint32_t dist_q4 = pf_isqrt32((px_cl * px_cl + py_cl * py_cl) << 8);
+                        if (dist_q4 >= r_q4 + 8u) {
+                            out_a = 255u;
+                        } else if (dist_q4 + 8u > r_q4) {
+                            out_a = ((dist_q4 + 8u - r_q4) * 255u) >> 4;
+                            in_d_q8 = 0u;
+                        } else {
+                            in_d_q8 = (r_q4 - dist_q4) << 4;
+                        }
+                    } else {
+                        uint32_t dmin = (dx_edge < dy_edge) ? dx_edge : dy_edge;
+                        in_d_q8 = (dmin << 8) + 128u;
+                    }
+
+                    if (out_a == 255u) {
+                        pf_blend_log_px(fr, x, y, MAT_Y, 0, 0, 255u);
+                        continue;
+                    }
+
+                    /* Apply soft inward recessed shadow strictly inside the rounded photo cutout */
+                    if (sh_in > 0u) {
+                        uint32_t a_v = 0u, a_h = 0u;
+                        if (px_cl > 0u && py_cl > 0u) {
+                            /* Smooth directional interpolation around the rounded corner arc */
+                            uint32_t sum_cl = px_cl + py_cl;
+                            uint32_t v_w    = (py_cl * 256u) / sum_cl; /* 256 = pure top/bot, 0 = pure side */
+                            uint32_t max_a  = is_bot
+                                ? ((A_BOT * v_w + A_LR * (256u - v_w)) >> 8)
+                                : ((A_TOP * v_w + A_LR * (256u - v_w)) >> 8);
+                            uint32_t rng_q8 = is_bot
+                                ? ((sh_bot_q8 * v_w + sh_lr_q8 * (256u - v_w)) >> 8)
+                                : ((sh_top_q8 * v_w + sh_lr_q8 * (256u - v_w)) >> 8);
+                            a_v = pf_shadow_drop(in_d_q8, rng_q8, max_a);
+                        } else {
+                            if (is_bot) {
+                                if (dy_edge < sh_bot)
+                                    a_v = pf_shadow_drop((dy_edge << 8) + 128u, sh_bot_q8, A_BOT);
+                            } else {
+                                if (dy_edge < sh_in)
+                                    a_v = pf_shadow_drop((dy_edge << 8) + 128u, sh_top_q8, A_TOP);
+                            }
+                            if (dx_edge < sh_lr)
+                                a_h = pf_shadow_drop((dx_edge << 8) + 128u, sh_lr_q8, A_LR);
+                        }
+                        /* Combine orthogonal shadow components smoothly without corner double-darkening */
+                        uint32_t sh_a = (a_v > a_h) ? (a_v + ((a_h * (255u - a_v)) >> 9))
+                                                    : (a_h + ((a_v * (255u - a_h)) >> 9));
+                        if (sh_a > 0u)
+                            pf_blend_log_px(fr, x, y, 0u, 0, 0, sh_a);
+                    }
+
+                    /* Anti-aliased rounded mat cutout edge over the shadowed photo pixel */
+                    if (out_a > 0u)
+                        pf_blend_log_px(fr, x, y, MAT_Y, 0, 0, out_a);
+                }
+            }
+        }
+        return;
+    }
+
+    /* --- Mode B: Floating Outward Drop Shadow (PF_SHADOW_OUTSET) --- */
     uint32_t sh_r  = (short_s * 24u) / 1000u;
     uint32_t sh_dy = (short_s * 6u)  / 1000u;
-    if (r     < 8u)  r     = 8u;
-    if (r     > 72u) r     = 72u;
     if (sh_r  < 12u) sh_r  = 12u;
     if (sh_r  > 112u) sh_r = 112u;
     if (sh_dy < 2u)  sh_dy = 2u;
     if (sh_dy > 28u) sh_dy = 28u;
-    if (r * 4u > lo->in_w) r = lo->in_w / 4u;
-    if (r * 4u > lo->in_h) r = lo->in_h / 4u;
     if (sh_r + sh_dy + 4u > lo->bot) sh_r = (lo->bot > sh_dy + 4u) ? (lo->bot - sh_dy - 4u) : 8u;
 
     const uint32_t MAX_DROP = 44u; /* Subtle refined ambient elevation: Y=252 -> ~208 peak */
     const uint32_t sh_r_q8  = sh_r << 8;
 
-    /* 2. Fast 1D NEON shadow bands along the 4 straight interior spans (outside the 4 corner patches) */
+    /* 2B. Fast 1D NEON shadow bands along the 4 straight interior spans (outside the 4 corner patches) */
     uint32_t sx0 = ix0 + r;
     uint32_t sx1 = (ix1 > r) ? (ix1 - r) : sx0;
     uint32_t sy0 = iy0 + r + sh_dy;
     uint32_t sy1 = (iy1 > r) ? (iy1 - r) : sy0;
 
     if (sx1 > sx0) {
-        /* Top straight ambient shadow (fainter because shadow is shifted downward by sh_dy) */
         for (uint32_t k = 0u; k < sh_r && k < iy0; ++k) {
             uint32_t d = k + sh_dy;
             if (d >= sh_r) break;
@@ -1012,7 +1174,6 @@ static PF_NOINLINE void pf_render_polaroid_minimal(const PfFrame *fr, const PfLa
             if (drop == 0u) break;
             pf_fill_log_rect(fr, sx0, iy0 - 1u - k, sx1, iy0 - k, (uint8_t)(MAT_Y - drop), 0, 0, 0, 0u);
         }
-        /* Bottom straight ambient shadow (softest & richest elevation beneath photo) */
         for (uint32_t k = 0u; k < sh_r + sh_dy && iy1 + k < lo->lh; ++k) {
             uint32_t d = (k > sh_dy) ? (k - sh_dy) : 0u;
             uint32_t drop = pf_shadow_drop((d << 8) + 128u, sh_r_q8, MAX_DROP);
@@ -1021,7 +1182,6 @@ static PF_NOINLINE void pf_render_polaroid_minimal(const PfFrame *fr, const PfLa
         }
     }
     if (sy1 > sy0) {
-        /* Left & right straight ambient shadows */
         for (uint32_t k = 0u; k < sh_r; ++k) {
             uint32_t drop = pf_shadow_drop((k << 8) + 128u, sh_r_q8, MAX_DROP);
             if (drop == 0u) break;
@@ -1033,7 +1193,7 @@ static PF_NOINLINE void pf_render_polaroid_minimal(const PfFrame *fr, const PfLa
         }
     }
 
-    /* 3. Exact anti-aliased rounded photo corners + smooth rounded-SDF shadow wrap-around in the 4 corner patches */
+    /* 3B. Exact anti-aliased rounded photo corners + smooth rounded-SDF outward shadow wrap-around */
     const uint32_t pad_top = sh_r;
     const uint32_t pad_bot = sh_r + sh_dy;
     const uint32_t pad_lr  = sh_r;
@@ -1042,10 +1202,8 @@ static PF_NOINLINE void pf_render_polaroid_minimal(const PfFrame *fr, const PfLa
         int is_right = corner & 1;
         int is_bot   = (corner >> 1) & 1;
 
-        /* Photo corner circle center in logical coords (x2 for half-pixel accuracy) */
         int32_t pcx = is_right ? (int32_t)(ix1 - r) : (int32_t)(ix0 + r);
         int32_t pcy = is_bot   ? (int32_t)(iy1 - r) : (int32_t)(iy0 + r);
-        /* Shadow rounded-box corner circle center (shifted down by sh_dy) */
         int32_t scy = pcy + (int32_t)sh_dy;
 
         uint32_t bx0 = is_right ? (ix1 - r) : ((ix0 > pad_lr) ? (ix0 - pad_lr) : 0u);
@@ -1067,13 +1225,11 @@ static PF_NOINLINE void pf_render_polaroid_minimal(const PfFrame *fr, const PfLa
                 uint32_t px_cl = (px_d > 0) ? (uint32_t)px_d : 0u;
                 int in_photo_x = (x >= ix0 && x < ix1);
 
-                /* Compute sub-pixel distance outside the photo rounded-rect (in Q8) */
-                uint32_t out_a = 255u; /* 255 = pure mat/shadow, 0 = pure photo */
+                uint32_t out_a = 255u;
                 if (in_photo_x && in_photo_y) {
                     if (px_cl == 0u || py_cl == 0u) {
-                        out_a = 0u; /* Strictly inside straight edge of photo */
+                        out_a = 0u;
                     } else {
-                        /* Scale by 16 before isqrt for smooth 1/16-px anti-aliasing! */
                         uint32_t dist_q4 = pf_isqrt32((px_cl * px_cl + py_cl * py_cl) << 8);
                         uint32_t r_q4    = r << 4;
                         if (dist_q4 + 8u <= r_q4) {
@@ -1087,7 +1243,6 @@ static PF_NOINLINE void pf_render_polaroid_minimal(const PfFrame *fr, const PfLa
                 }
                 if (out_a == 0u) continue;
 
-                /* Compute shadow SDF distance outside the shifted shadow rounded-rect (Q4 -> Q8, overflow-free!) */
                 uint32_t sd_q8;
                 if (px_cl > 0u && sy_cl > 0u) {
                     uint32_t dist_q8 = pf_isqrt32((px_cl * px_cl + sy_cl * sy_cl) << 8) << 4;
@@ -1101,7 +1256,6 @@ static PF_NOINLINE void pf_render_polaroid_minimal(const PfFrame *fr, const PfLa
 
                 uint32_t drop = pf_shadow_drop(sd_q8, sh_r_q8, MAX_DROP);
                 uint8_t bg_y  = (uint8_t)(MAT_Y - drop);
-                /* Avoid double-writing untouched pure-white outer mat corners */
                 if (out_a == 255u && drop == 0u && !(in_photo_x && in_photo_y))
                     continue;
                 pf_blend_log_px(fr, x, y, bg_y, 0, 0, out_a);
@@ -1945,7 +2099,7 @@ static inline void pf_render_full_single(const PfFrame *fr, const PfConfig *cfg,
     if (cfg->style == PF_STYLE_MODERN)
         pf_render_modern(fr, &lo, exp, color_note, cfg->show_filter);
     else if (cfg->style == PF_STYLE_POLAROID)
-        pf_render_polaroid_minimal(fr, &lo);
+        pf_render_polaroid_minimal(fr, &lo, cfg->mat_shadow);
     else if (cfg->style == PF_STYLE_FILM)
         pf_render_film_border(fr, &lo, exp, seed);
 
