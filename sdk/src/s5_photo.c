@@ -204,18 +204,19 @@ int s5_photo_get_exposure(S5PhotoExposure *out) {
     /* 1. Read live camera clock (0x08AA047A) with byte-wise lock-free consistency check */
     const volatile uint8_t *cp = (const volatile uint8_t *)(uintptr_t)S5_VA_LIVE_CLOCK;
     uint8_t ca[7], cb[7];
+    int same = 0;
     for (uint32_t tries = 0u; tries < 4u; ++tries) {
         for (uint32_t i = 0u; i < 7u; ++i) ca[i] = cp[i];
         s5_dmb_sy();
         for (uint32_t i = 0u; i < 7u; ++i) cb[i] = cp[i];
-        int same = 1;
+        same = 1;
         for (uint32_t i = 0u; i < 7u; ++i) {
             if (ca[i] != cb[i]) { same = 0; break; }
         }
         if (same) break;
     }
     uint16_t yr = (uint16_t)((uint16_t)ca[0] | ((uint16_t)ca[1] << 8));
-    if (yr >= 2000u && yr <= 2099u &&
+    if (same && yr >= 2000u && yr <= 2099u &&
         ca[2] >= 1u && ca[2] <= 12u &&
         ca[3] >= 1u && ca[3] <= 31u &&
         ca[4] <= 23u && ca[5] <= 59u && ca[6] <= 59u) {
@@ -456,7 +457,9 @@ static void photo_dispatch_cdu(uint8_t site, void *param) {
         uint32_t mh = sl->spec.min_h ? (uint32_t)sl->spec.min_h : 512u;
         if (mw < eff_min_w) eff_min_w = mw;
         if (mh < eff_min_h) eff_min_h = mh;
-        if ((sl->spec.flags & S5_PHOTO_FLAG_DECIMATED_NV16) != 0u) any_dec16 = 1;
+        if ((sl->spec.flags & (S5_PHOTO_FLAG_DECIMATED_NV16 | S5_PHOTO_FLAG_POST_COMPOSE)) ==
+            S5_PHOTO_FLAG_DECIMATED_NV16)
+            any_dec16 = 1;
         if ((sl->spec.flags & S5_PHOTO_FLAG_NV12) != 0u)           any_nv12  = 1;
         highres_flags |= sl->spec.flags & (S5_PHOTO_FLAG_96MP_JPEG | S5_PHOTO_FLAG_HIGHRES_JPEG);
     }
@@ -557,7 +560,7 @@ static void photo_dispatch_cdu(uint8_t site, void *param) {
             if ((sl->spec.flags & S5_PHOTO_FLAG_POST_COMPOSE) != 0u)
                 continue;
             const char *note = sl->exif_note;
-            if (note[0] == '\0' && sl->spec.on_exif) {
+            if (sl->spec.on_exif) {
                 s_exif_dyn_raw[0] = '\0';
                 sl->spec.on_exif(sl->spec.ctx, s_exif_dyn_raw, S5_PHOTO_EXIF_NOTE_MAX);
                 s_exif_dyn_raw[S5_PHOTO_EXIF_NOTE_MAX - 1u] = '\0';
@@ -589,6 +592,8 @@ static void photo_dispatch_cdu(uint8_t site, void *param) {
             if (s_cdu_fr.raw.w < mw || s_cdu_fr.raw.h < mh)
                 continue;
             if (!s_cdu_fr.raw.is_nv16 && (sl->spec.flags & S5_PHOTO_FLAG_NV12) == 0u)
+                continue;
+            if (s_cdu_fr.raw.hires_flags && (sl->spec.flags & s_cdu_fr.raw.hires_flags) == 0u)
                 continue;
 
             s_pass.modified        = 0u;
@@ -728,6 +733,7 @@ void s5_photo_shutdown(void) {
     s_exif_sw_pub       = 0u;
     s_exif_dyn_raw[0]   = '\0';
     s_exif_dyn_clean[0] = '\0';
+    s_color_note_buf[0] = '\0';
     s5_dmb_sy();
     s_pass._slot      = -1;
     s_hooks_installed = 0u;

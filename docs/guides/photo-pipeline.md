@@ -99,7 +99,7 @@ LUT17 用 `S5_PHOTO_FLAG_96MP_JPEG` 接收 3:2 XL，用 `S5_PHOTO_FLAG_HIGHRES_J
 | **逐像素 3D-LUT + 2×2 Bayer** | 正常烘焙 Phase 0（`dith_mul = k & 1, dith_add = 0`），让码控看到真实调色熵 | 遍历 `plan.slices[0..slice_count-1]` 烘焙其余行相与 Phase 0 尾行，每物理行**严格处理一次** |
 | **全局线性光学场（柔焦 / Halation）** | 用 `plan.phys_h = bake_h * k` 保持 35mm 全画幅物理尺度，从 Pass 1 **未调色原始抽稀行**提取并求解光学场缓存 | 直接复用 Pass 1 缓存，按 `phys_row = sl->phys_row0 + row * sl->phys_step` 注入；若缓存被连拍冲掉，从**未调色的 `slices[0]`**重算 |
 | **胶片颗粒 / 扫描仪 USM** | 正常叠加并保存本帧 `seed_base` | 复用同一 `seed_base` 与 `phys_row` |
-| **几何叠加层（日期水印 / 画框）** | **跳过**（仅当 `!raw.decimated` 时绘制）：估算视图纵向抽稀会压扁几何形状 | 仅在 Pass 2 全帧一次性绘制，且 `need_inv = (!do_lut \|\| plan.skip_step > 1u)`、`post_fp` 取 `do_inv = do_lut ? 0 : 1` |
+| **几何叠加层（日期水印 / 画框，`S5_PHOTO_FLAG_POST_COMPOSE`）** | **跳过**（Core Stage 1 仅在 `!raw.decimated` 且全部 Stage-0 调色完成后派发，避免抽行压扁与被 LUT 染色） | 仅在 Pass 2 全帧一次性执行，可直接读取 `pass->exposure`（`S5PhotoExposure` 光圈/快门/ISO/RTC/格调）与上游聚合滤镜名 `pass->color_note`；局部改写（如独立时间水印）置 `pass->touched_partial = 1` 使 `post_fp` 自动 `do_inv = 1` |
 
 ---
 

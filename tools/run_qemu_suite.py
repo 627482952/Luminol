@@ -7,8 +7,8 @@ Suites:
     - fdl_cjk  : tools/test_fdl_cjk_qemu.py      (12 FDL CJK auto-loader, CAS & sleep/wake tests)
     - neon     : tools/test_neon_qemu.py         (15 NEON/VFPv4-D32 tests)
     - vpatch   : tools/test_vpatch_qemu.py       (12 fused v_patch.s5p 6-guard/91MiB/rec-lock/SVPT tests)
-    - lut17    : tools/test_lut17_qemu.py        (14 pixel-exact 17^3/33^3 LUT + DAG + DCCIMVAC tests)
-    - pdeco   : tools/test_pdeco_qemu.py       (6 photo frame LUMIX/Polaroid/35mm + Quartz stamp + HUD tests)
+    - lut17    : tools/test_lut17_qemu.py        (16 pixel-exact 17^3/33^3 LUT + DAG + DCCIMVAC + 96MP tests)
+    - pdeco    : tools/test_pdeco_qemu.py        (7 photo frame LUMIX/Minimal-Polaroid/Vert4x5/35mm + Stamp + HUD + PowerOff tests)
     - sfx      : tools/test_sfx_qemu.py          (6 28-slot WAV SFX + streaming tests)
     - flash    : tools/test_flash_qemu.py        (4 4-in-1 flash optimizer tests)
     - shutoff  : tools/test_shutoff_qemu.py      (6 power-off shutter curtain close tests)
@@ -64,8 +64,8 @@ SUITE_META = (
     ("fdl_cjk","L2", "~18s", "12 real-stock 05_postboot1 FDL CJK auto-loader, CAS restore, owner=-1 & sleep/wake tests"),
     ("neon",   "L2", " ~3s", "15 NEON/VFPv4-D32 tests (UI + postboot3 + single-step)"),
     ("vpatch", "L2", " ~4s", "12 fused v_patch.s5p (default 200M, 6 stock guards, 91MiB redline, rec-lock, SVPT & rollback) tests"),
-    ("lut17",  "L2", "~45s", "14 pixel-exact 17^3/33^3 LUT (NV16/NV12/Mono) + DAG + EXIF + DCCIMVAC + .VLT/.CUB tests"),
-    ("pdeco", "L2", " ~8s", "6 photo frame (Modern LUMIX / Polaroid / 35mm + dust) + Center-Align + Quartz stamp + HUD tests"),
+    ("lut17",  "L2", "~45s", "16 pixel-exact 17^3/33^3 LUT (NV16/NV12/Mono/96MP) + DAG + EXIF + DCCIMVAC + .VLT/.CUB tests"),
+    ("pdeco",  "L2", " ~9s", "7 photo frame (LUMIX / Minimal-Polaroid / Vert4x5 / 35mm+dust) + Center-Align + Standalone Stamp + HUD tests"),
     ("sfx",    "L2", " ~5s", "6 28-slot custom WAV SFX + 3.50 MiB PB3 cave + 48kHz streaming + warm-reboot tests"),
     ("flash",  "L2", " ~4s", "4 4-in-1 flash optimizer (TTL + FLASH120 + MBURST + Fn2) UI + hot-unload + warm-reboot tests"),
     ("shutoff","L2", " ~6s", "6 Power-Off Shutter Curtain Close (Off/Once one-shot, real stock MSHUT, guards, teardown) tests"),

@@ -359,7 +359,7 @@ def main() -> None:
         help="Also compile and run Gate 2 host unit tests with ASan + UBSan",
     )
     plugin_test_suites = [
-        "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff",
+        "fdl_cjk", "neon", "vpatch", "lut17", "pdeco", "sfx", "flash", "shutoff",
         "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
     ]
     ap.add_argument(
@@ -695,7 +695,7 @@ def main() -> None:
     extra_suites: list[str] = []
     if args.all_tests:
         extra_suites.extend([
-            "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff",
+            "fdl_cjk", "neon", "vpatch", "lut17", "pdeco", "sfx", "flash", "shutoff",
             "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])
     else:

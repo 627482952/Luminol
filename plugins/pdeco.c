@@ -1,26 +1,27 @@
 /* S5_ALLOW_NEON */
-/* Direct SOOC Photo Frame, Center-Align & Retro Date Stamp Plugin: pdeco.s5p (strict FAT32 8.3)
+/* Direct SOOC Photo Frame, Center-Align & Retro Date Stamp Plugin: pdeco.s5p (ABI v3 S5P3, FAT32 8.3)
  *
- * Hooks Core's unified Photo Processing Pipeline (api->photo_register) in the
+ * Hooks Core's unified Photo Processing Pipeline (S5_SVC_PHOTO v2) in the
  * S5_PHOTO_FLAG_POST_COMPOSE stage (strictly AFTER lut17 / spktr color grading,
- * ONLY on full !decimated frames, zero direct CDU/DAG hooks of its own!).
+ * ONLY on full !decimated standard frames, zero direct CDU/DAG hooks of its own!).
  *
  * Features:
  *   1. Zero-extra-buffer In-Place Center Alignment ("画心对齐"):
- *        - Asymmetric borders (Modern White Bar / Polaroid) shift inner pixels
- *          in-place via 3-Core SMP + NEON so original optical center (W/2, H/2)
- *          lands precisely on the inner window center with 1:1 pixel sharpness.
- *   2. Focused Curated Styles:
+ *        - Asymmetric borders shift inner pixels in-place via 3-Core SMP + NEON so
+ *          the original optical center (W/2, H/2) lands precisely on the inner
+ *          window center with 1:1 pixel sharpness.
+ *   2. Curated Styles:
  *        - Modern White Bar (semi-utils inspired: LUMIX logo + DC-S5 + Av/Tv/ISO + Filter + Time)
- *        - Polaroid Instant Film (warm paper grain + inner recess shadow + optional caption)
- *        - Vintage 35mm Film (matte black rebate + rounded sprockets + amber edge text + dust & aging)
- *   3. Migrated 35mm Retro Quartz Red Date/Time Stamp (from lut17.s5p):
- *        - Exact NEON optical PSF + H-D photographic shoulder glow.
- *        - Works standalone (style=OFF) OR overlaid cleanly inside frame corners.
+ *        - Minimalist Textless Polaroid (pure gallery white, equal bezels, zero text/grain)
+ *        - Vertical 4:5 Polaroid / Gallery Mat (true 4:5 vertical card even on 3:2 landscape shots!)
+ *        - Vintage 35mm Film (matte black rebate + rounded sprockets + dynamic ISO + dust & aging)
+ *   3. Standalone & Overlaid 35mm Retro Quartz Red Date/Time Stamp (migrated from lut17.s5p):
+ *        - Exact NEON optical PSF + H-D photographic shoulder glow (NV16 & NV12, Landscape & Portrait).
+ *        - Works standalone (style=OFF) with tight ROI D-Cache sync OR overlaid inside frame corners.
  *   4. Manual Orientation (Landscape / Portrait-R EXIF 6 / Portrait-L EXIF 8) +
  *      Live View Composition Safety-Frame HUD (symmetric kept-FOV preview + 画心 crosshair).
  *
- * Strict FAT32 8.3 | NEON-VFPv4 (softfp) | 3-Core SMP | Hot-Unload Safe (register_deinit).
+ * Strict FAT32 8.3 | ABI v3 S5P3 | NEON-VFPv4 (softfp) | 3-Core SMP | Power-Off & Hot-Unload Safe.
  */
 #include <stddef.h>
 #include "s5_plugin_abi.h"
@@ -46,6 +47,7 @@ typedef struct {
     PfFrame   fr;
     PfLayout  lo;
     uint32_t  tile_w;    /* 64B-aligned column tile width (Landscape shift) */
+    uint32_t  n_tiles;   /* Total column tiles (ensures final tile reaches exact x_hi) */
     uint32_t  row_base;  /* Starting physical row (Portrait shift) */
     uint32_t  row_end;   /* Ending physical row (Portrait shift) */
 } PfShiftJob;
@@ -53,10 +55,11 @@ typedef struct {
 /* ============================================================================
  * Persistent Static State (.bss <= 14 KiB — well within 64 KiB budget)
  * ============================================================================ */
+static S5CoreApi        s_api_store;
 static const S5CoreApi *s_api         = 0;
 static S5PhotoHandle    s_photo_h     = S5_PHOTO_INVALID_HANDLE;
 static S5UiHandle       s_hud_h       = S5_UI_INVALID_HANDLE;
-static uint8_t          s_deinited    = 0u;
+static volatile uint8_t s_deinited    = 0u;
 
 static PfConfig s_cfg = {
     .style        = PF_STYLE_OFF,
@@ -64,13 +67,12 @@ static PfConfig s_cfg = {
     .dust         = 0,
     .stamp_fmt    = 0,
     .stamp_size   = 1,
-    .polaroid_cap = 0,
     .show_filter  = 1,
 };
 static int32_t s_hud_guide = 1; /* Live View composition safety frame (auto-hidden when style==OFF) */
 static int32_t s_smp_en    = 1; /* 3-Core SMP acceleration toggle */
 
-/* Static scratch buffers (10.9 KiB total in .bss) */
+/* Static scratch buffers (~11 KiB total in .bss) */
 static uint8_t        s_w_stk[2][4096] __attribute__((aligned(8)));
 static S5SmpPool      s_smp;
 static PfShiftJob     s_shift_job;
@@ -105,13 +107,25 @@ static inline void pf_dcache_clean_nodsb(uint32_t addr, uint32_t bytes) {
     }
 }
 
-static void pf_sync_frame_cache(const PfFrame *fr, uint32_t y0, uint32_t y1, int do_inv) {
-    if ((!fr->y_cached && !fr->c_cached) || y0 >= y1)
+/* Banded ROI cache maintenance (64-byte aligned, NV12 even-row safe, cooperative Core-0 yield
+ * on multi-megabyte passes so Core 0 never starves RTOS timers or bursts). */
+static void pf_sync_rect_cache(const PfFrame *fr, uint32_t x0, uint32_t y0,
+                               uint32_t x1, uint32_t y1, int do_inv) {
+    if ((!fr->y_cached && !fr->c_cached) || x0 >= x1 || y0 >= y1)
         return;
+    if (x1 > fr->w) x1 = fr->w;
     if (y1 > fr->h) y1 = fr->h;
-    uint32_t span = (fr->w + 63u) & ~63u;
-    uint32_t y_va = (uint32_t)(uintptr_t)fr->y_base;
-    uint32_t c_va = (uint32_t)(uintptr_t)fr->c_base;
+    if (!fr->is_nv16) {
+        y0 &= ~1u;
+        y1 = (y1 + 1u) & ~1u;
+        if (y1 > fr->h) y1 = fr->h;
+    }
+    uint32_t bx0  = x0 & ~63u;
+    uint32_t bx1  = (x1 + 63u) & ~63u;
+    uint32_t span = (bx1 > bx0) ? (bx1 - bx0) : 64u;
+    uint32_t y_va = (uint32_t)(uintptr_t)fr->y_base + bx0;
+    uint32_t c_va = (uint32_t)(uintptr_t)fr->c_base + bx0;
+    uint32_t last_yield = s5_prof_tick_ms();
 
     for (uint32_t y = y0; y < y1; ++y) {
         if (fr->y_cached) {
@@ -122,6 +136,14 @@ static void pf_sync_frame_cache(const PfFrame *fr, uint32_t y0, uint32_t y1, int
             uint32_t cy = fr->is_nv16 ? y : (y >> 1);
             if (do_inv) pf_dcache_clean_inv_nodsb(c_va + cy * fr->cs, span);
             else        pf_dcache_clean_nodsb(c_va + cy * fr->cs, span);
+        }
+        if (((y - y0) & 127u) == 127u && s_api && s_api->yield_ms) {
+            uint32_t now = s5_prof_tick_ms();
+            if ((uint32_t)(now - last_yield) >= 16u) {
+                __asm__ volatile("dsb sy" ::: "memory");
+                s_api->yield_ms(1u);
+                last_yield = s5_prof_tick_ms();
+            }
         }
     }
     __asm__ volatile("dsb sy" ::: "memory");
@@ -139,7 +161,7 @@ static void pf_smp_shift_land_chunk(void *user_ctx, uint32_t u0, uint32_t u1, ui
 
     for (uint32_t t = u0; t < u1; ++t) {
         uint32_t c0 = (t == 0u) ? x_lo : ((x_lo + t * j->tile_w) & ~63u);
-        uint32_t c1 = ((x_lo + (t + 1u) * j->tile_w) & ~63u);
+        uint32_t c1 = (t + 1u >= j->n_tiles) ? x_hi : ((x_lo + (t + 1u) * j->tile_w) & ~63u);
         if (c0 < x_lo) c0 = x_lo;
         if (c1 > x_hi) c1 = x_hi;
         if (c0 < c1)
@@ -172,8 +194,12 @@ static void pdeco_format_exif_note(char *out, uint32_t cap) {
     switch (s_cfg.style) {
     case PF_STYLE_MODERN:   pf_str_append(out, &pos, cap, "Frame:Modern");   break;
     case PF_STYLE_POLAROID: pf_str_append(out, &pos, cap, "Frame:Polaroid"); break;
+    case PF_STYLE_PORT_MAT: pf_str_append(out, &pos, cap, "Frame:Vert4x5");  break;
     case PF_STYLE_FILM:     pf_str_append(out, &pos, cap, "Frame:Film");     break;
     default: break;
+    }
+    if (s_cfg.style == PF_STYLE_OFF && s_cfg.dust > 0) {
+        pf_str_append(out, &pos, cap, "Dust");
     }
     if (s_cfg.stamp_fmt > 0) {
         if (pos > 0u) pf_str_append(out, &pos, cap, "+");
@@ -191,14 +217,13 @@ static void pdeco_sync_state(void) {
     if (s_api && s_photo_h != S5_PHOTO_INVALID_HANDLE) {
         (void)s_api->photo_set_active(s_photo_h, active);
         s_api->photo_notify_cfg_changed(s_photo_h);
-        if (s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, photo_set_exif) + sizeof(s_api->photo_set_exif)) &&
-            s_api->photo_set_exif) {
+        if (s_api->photo_set_exif) {
             char note[S5_PHOTO_EXIF_NOTE_MAX];
             pdeco_format_exif_note(note, (uint32_t)sizeof(note));
             (void)s_api->photo_set_exif(s_photo_h, note[0] ? note : 0);
         }
     }
-    if (s_api && s_hud_h != S5_UI_INVALID_HANDLE) {
+    if (s_api && s_hud_h >= 0) {
         int show_hud = (s_hud_guide != 0 && s_cfg.style != PF_STYLE_OFF) ? 1 : 0;
         (void)s_api->ui_set_hud_visible(s_hud_h, show_hud);
     }
@@ -206,7 +231,10 @@ static void pdeco_sync_state(void) {
 
 static void pdeco_on_photo_pass(void *ctx, S5PhotoPass *pass) {
     (void)ctx;
-    if (!pass || s_deinited || pass->decimated)
+    if (!pass || s_deinited || pass->decimated || !pass->y_va || !pass->c_va)
+        return;
+    /* Defensive guard: skip 96MP / High-Res extended-geometry JPEGs */
+    if (pass->extended_geometry || pass->w > 6144u)
         return;
     if (!pdeco_is_active())
         return;
@@ -242,7 +270,7 @@ static void pdeco_on_photo_pass(void *ctx, S5PhotoPass *pass) {
                           pf_photo_style_name(exp->photo_style));
     }
 
-    /* Deterministic per-shot seed from RTC + frame dims (consistent across main + MPF preview) */
+    /* Deterministic per-shot seed from RTC (consistent across main + MPF preview) */
     uint32_t seed = 0x51A7F31Du ^
                     ((uint32_t)exp->year << 16) ^
                     ((uint32_t)exp->month << 12) ^
@@ -251,19 +279,26 @@ static void pdeco_on_photo_pass(void *ctx, S5PhotoPass *pass) {
                     ((uint32_t)exp->min) ^
                     ((uint32_t)exp->sec * 2654435761u);
 
-    /* Fast stamp-only path (style==OFF && dust==0): only touch stamp rows in D-Cache! */
+    int did_modify = 0;
+
+    /* Fast standalone Quartz Date Stamp path (style==OFF && dust==0):
+     * Only clean/invalidate the exact tight physical stamp bounding box (25-100x faster!). */
     int stamp_only = (s_cfg.style == PF_STYLE_OFF && s_cfg.dust == 0 && s_cfg.stamp_fmt > 0);
     if (stamp_only) {
-        /* Conservative bottom-quarter cache invalidation (or full on portrait) */
-        uint32_t inv_y0 = (fr.orient == PF_ORIENT_LAND) ? ((fr.h * 70u) / 100u) : 0u;
-        pf_sync_frame_cache(&fr, inv_y0, fr.h, 1);
-        pf_render_quartz_stamp(&fr, &lo, exp, s_cfg.stamp_fmt, s_cfg.stamp_size, &s_stamp_sc);
-        pf_sync_frame_cache(&fr, inv_y0, fr.h, 0);
-        pass->modified        = 1u;
-        pass->touched_partial = 1u;
+        PfStampBox sbox;
+        if (pf_compute_stamp_box(&fr, &lo, exp, s_cfg.stamp_fmt, s_cfg.stamp_size,
+                                 &s_stamp_sc, 0, &sbox)) {
+            pf_sync_rect_cache(&fr, sbox.px0, sbox.py0, sbox.px1, sbox.py1, 1);
+            did_modify = pf_render_quartz_stamp(&fr, &lo, exp, s_cfg.stamp_fmt, s_cfg.stamp_size, &s_stamp_sc);
+            if (did_modify) {
+                pf_sync_rect_cache(&fr, sbox.px0, sbox.py0, sbox.px1, sbox.py1, 0);
+                pass->modified        = 1u;
+                pass->touched_partial = 1u;
+            }
+        }
     } else {
         /* Full frame cache sync before in-place shift + dust + border + stamp */
-        pf_sync_frame_cache(&fr, 0u, fr.h, 1);
+        pf_sync_rect_cache(&fr, 0u, 0u, fr.w, fr.h, 1);
 
         /* 1. In-place center-alignment shift ("画心对齐") with 3-Core SMP */
         if (lo.shift > 0u) {
@@ -275,7 +310,8 @@ static void pdeco_on_photo_pass(void *ctx, S5PhotoPass *pass) {
                 uint32_t tw = ((span / n_tiles) + 63u) & ~63u;
                 if (tw < 128u) tw = 128u;
                 n_tiles = (span + tw - 1u) / tw;
-                s_shift_job.tile_w = tw;
+                s_shift_job.tile_w  = tw;
+                s_shift_job.n_tiles = n_tiles;
                 if (s_smp_en && fr.h >= 256u && n_tiles >= 3u)
                     s5_smp_pool_run(&s_smp, 1, n_tiles, 1u, 3u, pf_smp_shift_land_chunk, &s_shift_job, 0);
                 else
@@ -299,32 +335,39 @@ static void pdeco_on_photo_pass(void *ctx, S5PhotoPass *pass) {
         /* 3. Border / Frame overlay */
         if (s_cfg.style == PF_STYLE_MODERN)
             pf_render_modern(&fr, &lo, exp, color_note, s_cfg.show_filter);
-        else if (s_cfg.style == PF_STYLE_POLAROID)
-            pf_render_polaroid(&fr, &lo, exp, color_note, s_cfg.polaroid_cap, seed);
+        else if (s_cfg.style == PF_STYLE_POLAROID || s_cfg.style == PF_STYLE_PORT_MAT)
+            pf_render_polaroid_minimal(&fr, &lo);
         else if (s_cfg.style == PF_STYLE_FILM)
             pf_render_film_border(&fr, &lo, exp, seed);
 
         /* 4. Optional Quartz Date Stamp (anchored inside inner visible window!) */
         if (s_cfg.stamp_fmt > 0)
-            pf_render_quartz_stamp(&fr, &lo, exp, s_cfg.stamp_fmt, s_cfg.stamp_size, &s_stamp_sc);
+            (void)pf_render_quartz_stamp(&fr, &lo, exp, s_cfg.stamp_fmt, s_cfg.stamp_size, &s_stamp_sc);
 
-        pf_sync_frame_cache(&fr, 0u, fr.h, 0);
+        pf_sync_rect_cache(&fr, 0u, 0u, fr.w, fr.h, 0);
+        did_modify            = 1;
         pass->modified        = 1u;
         pass->touched_partial = (s_cfg.style == PF_STYLE_MODERN) ? 1u : 0u;
     }
 
     if (pass->set_exif) {
-        char note[S5_PHOTO_EXIF_NOTE_MAX];
-        pdeco_format_exif_note(note, (uint32_t)sizeof(note));
-        pass->set_exif(pass, note[0] ? note : 0);
+        if (did_modify) {
+            char note[S5_PHOTO_EXIF_NOTE_MAX];
+            pdeco_format_exif_note(note, (uint32_t)sizeof(note));
+            pass->set_exif(pass, note[0] ? note : 0);
+        } else {
+            pass->set_exif(pass, 0);
+        }
     }
 
-    uint32_t dt = s5_prof_tick_ms() - t0;
-    s_hits++;
-    if (s_last_w == 0u || (fr.w * fr.h) >= (s_last_w * s_last_h)) {
-        s_last_w     = fr.w;
-        s_last_h     = fr.h;
-        s_last_dt_ms = dt;
+    if (did_modify) {
+        uint32_t dt = s5_prof_tick_ms() - t0;
+        s_hits++;
+        if (s_last_w == 0u || (fr.w * fr.h) >= (s_last_w * s_last_h)) {
+            s_last_w     = fr.w;
+            s_last_h     = fr.h;
+            s_last_dt_ms = dt;
+        }
     }
 }
 
@@ -370,8 +413,7 @@ static void pdeco_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
     if (s_api->ui_is_open && s_api->ui_is_open())
         return;
     /* Hide in menus, playback, and active video recording */
-    if (s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, is_live_shooting_view) + sizeof(s_api->is_live_shooting_view)) &&
-        s_api->is_live_shooting_view && !s_api->is_live_shooting_view())
+    if (s_api->is_live_shooting_view && !s_api->is_live_shooting_view())
         return;
     if (*(const volatile uint8_t *)(uintptr_t)VA_OSD_MOVIE_REC == 1u ||
         (*(const volatile uint8_t *)(uintptr_t)VA_OSD_VIDEO_MODE_U8 & 0x04u) != 0u)
@@ -428,10 +470,13 @@ static void pdeco_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
     /* 3. Small Lumix amber indicator tick along the active bottom-bar edge (shows manual orientation!) */
     int32_t tick_len = 56;
     if (s_cfg.orient == PF_ORIENT_LAND) {
+        if (tick_len > keep_w / 2) tick_len = keep_w / 2;
         s_api->gfx_fill_rrect(kx0 + (keep_w - tick_len) / 2, ky1 - 3, tick_len, 4, 0, PF_HUD_ACCENT);
     } else if (s_cfg.orient == PF_ORIENT_PORT_R) {
+        if (tick_len > keep_h / 2) tick_len = keep_h / 2;
         s_api->gfx_fill_rrect(kx1 - 3, ky0 + (keep_h - tick_len) / 2, 4, tick_len, 0, PF_HUD_ACCENT);
     } else {
+        if (tick_len > keep_h / 2) tick_len = keep_h / 2;
         s_api->gfx_fill_rrect(kx0 - 1, ky0 + (keep_h - tick_len) / 2, 4, tick_len, 0, PF_HUD_ACCENT);
     }
 
@@ -449,7 +494,8 @@ static void pdeco_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
 static const char *const STYLE_LABELS[PF_STYLE_COUNT] = {
     "关闭",
     "现代白底 (LUMIX)",
-    "拍立得白框",
+    "极简拍立得",
+    "竖版拍立得 (4:5)",
     "老式胶片 (35mm)",
 };
 
@@ -472,12 +518,9 @@ static const char *const STAMP_SIZE_LABELS[3] = {
     "大",
 };
 
-static const char *const POL_CAP_LABELS[2] = {
-    "纯净留白",
-    "日期+滤镜",
-};
-
 static int32_t get_i32(void *ctx) { return *(int32_t *)ctx; }
+static int is_stamp_visible(void *ctx) { (void)ctx; return (s_cfg.stamp_fmt > 0) ? 1 : 0; }
+static int is_frame_visible(void *ctx) { (void)ctx; return (s_cfg.style != PF_STYLE_OFF) ? 1 : 0; }
 
 static void set_style(void *ctx, int32_t v) {
     (void)ctx;
@@ -526,11 +569,8 @@ static void format_stamp_fmt(void *ctx, char *buf, uint32_t max_len) {
     }
     S5PhotoExposure exp;
     s5_memzero(&exp, sizeof(exp));
-    if (s_api &&
-        s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, photo_get_exposure) + sizeof(s_api->photo_get_exposure)) &&
-        s_api->photo_get_exposure) {
+    if (s_api && s_api->photo_get_exposure)
         (void)s_api->photo_get_exposure(&exp);
-    }
     (void)pf_format_quartz_text(s_cfg.stamp_fmt, &exp, buf, max_len);
 }
 
@@ -539,12 +579,6 @@ static void set_stamp_size(void *ctx, int32_t v) {
     if (v < 0) v = 0;
     if (v > 2) v = 2;
     s_cfg.stamp_size = v;
-    pdeco_sync_state();
-}
-
-static void set_polaroid_cap(void *ctx, int32_t v) {
-    (void)ctx;
-    s_cfg.polaroid_cap = v ? 1 : 0;
     pdeco_sync_state();
 }
 
@@ -562,17 +596,25 @@ static void set_smp_en(void *ctx, int32_t v) {
 static void format_status(void *ctx, char *buf, uint32_t max_len) {
     (void)ctx;
     uint32_t pos = 0u;
+    if (max_len == 0u) return;
     buf[0] = '\0';
-    if (s_photo_h == S5_PHOTO_INVALID_HANDLE) {
-        pf_str_append(buf, &pos, max_len, "管线注册失败");
-        return;
-    }
+
     if (!pdeco_is_active()) {
-        pf_str_append(buf, &pos, max_len, "待机 (已关闭)");
+        S5PhotoExposure exp;
+        s5_memzero(&exp, sizeof(exp));
+        if (s_api && s_api->photo_get_exposure)
+            (void)s_api->photo_get_exposure(&exp);
+        char ex[40];
+        pf_format_exposure_line(&exp, ex, (uint32_t)sizeof(ex));
+        if (ex[0] != '\0')
+            pf_str_append(buf, &pos, max_len, ex);
+        else
+            pf_str_append(buf, &pos, max_len, "已关闭 (可单开时间水印)");
         return;
     }
+
     if (s_hits > 0u) {
-        pf_str_append(buf, &pos, max_len, "已出:");
+        pf_str_append(buf, &pos, max_len, "拍:");
         pf_str_u32(buf, &pos, max_len, s_hits);
         pf_str_append(buf, &pos, max_len, " ");
         pf_str_u32(buf, &pos, max_len, s_last_dt_ms);
@@ -582,55 +624,74 @@ static void format_status(void *ctx, char *buf, uint32_t max_len) {
             pf_str_append(buf, &pos, max_len, s_last_filter);
         }
     } else {
-        /* Show live Core exposure preview when idle! */
         S5PhotoExposure exp;
         s5_memzero(&exp, sizeof(exp));
-        if (s_api &&
-            s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, photo_get_exposure) + sizeof(s_api->photo_get_exposure)) &&
-            s_api->photo_get_exposure) {
+        if (s_api && s_api->photo_get_exposure)
             (void)s_api->photo_get_exposure(&exp);
-        }
         char ex[40];
         pf_format_exposure_line(&exp, ex, (uint32_t)sizeof(ex));
-        if (ex[0] != '\0') {
+        if (ex[0] != '\0')
             pf_str_append(buf, &pos, max_len, ex);
-        } else {
+        else
             pf_str_append(buf, &pos, max_len, "就绪 拍:0张");
-        }
     }
 }
 
 /* ============================================================================
- * Hot-Reload / Warm-Reboot Teardown & Plugin Entry
+ * ABI v3 (S5P3) 3-Stage Fast-Boot Lifecycle & Entry
  * ============================================================================ */
 
-static void pdeco_deinit(void) {
-    s_deinited = 1u;
+static void pdeco_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx;
+    s_deinited          = 1u;
+    s_smp.shutting_down = 1u;
+    s_smp.running       = 0u;
+    s5_dsb_sy();
+
+    if (reason == S5_DEINIT_POWER_OFF) {
+        /* Pure-RAM 0 ms teardown: zero blocking sleeps, zero SD I/O */
+        s_photo_h = S5_PHOTO_INVALID_HANDLE;
+        s_hud_h   = S5_UI_INVALID_HANDLE;
+        return;
+    }
+
+    /* Full hot-unload cleanup: unregister photo/HUD & drain SMP workers cleanly */
     if (s_api && s_photo_h != S5_PHOTO_INVALID_HANDLE) {
         (void)s_api->photo_unregister(s_photo_h);
         s_photo_h = S5_PHOTO_INVALID_HANDLE;
     }
-    if (s_api && s_hud_h != S5_UI_INVALID_HANDLE) {
+    if (s_api && s_hud_h >= 0) {
         (void)s_api->ui_set_hud_visible(s_hud_h, 0);
         s_hud_h = S5_UI_INVALID_HANDLE;
     }
     (void)s5_smp_pool_shutdown(&s_smp, s_api);
 }
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
+static void pdeco_on_config_ready(const S5PluginCtx *ctx) {
+    (void)ctx;
+    if (!s_deinited)
+        pdeco_sync_state();
+}
+
+static int pdeco_on_register(const S5PluginCtx *ctx) {
+    if (!ctx || ctx->abi_major != S5_PLUGIN_ABI_MAJOR)
         return -1;
-    if (api->struct_size < (uint32_t)(offsetof(S5CoreApi, photo_set_exif) + sizeof(api->photo_set_exif)) ||
-        !api->photo_register)
+    /* Require S5_SVC_PHOTO v2 (provides S5PhotoPass.exposure/color_note + photo_get_exposure) */
+    if (!ctx->query_service || !ctx->query_service(S5_SVC_PHOTO, 2u))
+        return -2;
+    if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
         return -2;
 
-    s_api      = api;
-    s_deinited = 0u;
+    const S5CoreApi *api = &s_api_store;
+    if (!api->photo_register || !api->photo_get_exposure || !api->ui_add_l1_tab)
+        return -2;
+
+    s_api            = api;
+    s_deinited       = 0u;
     s_last_filter[0] = '\0';
 
     /* Initialize 3-Core SMP transient worker pool (pri 222 bg band, zero idle CPU) */
-    s5_smp_pool_init(&s_smp, s_w_stk[0], (uint32_t)sizeof(s_w_stk[0]), 4u);
+    s5_smp_pool_init(&s_smp, s_w_stk[0], (uint32_t)sizeof(s_w_stk[0]), S5_SMP_BG_WORKER_PRI);
 
     /* Register Post-Compose stage photo effect (ALWAYS runs after lut17/spktr on full !decimated frames) */
     static const S5PhotoEffectSpec photo_spec = {
@@ -657,13 +718,8 @@ int s5_plugin_init(const S5CoreApi *api) {
     };
     s_hud_h = api->ui_register_hud(&hud_spec);
 
-    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
-        api->register_deinit) {
-        (void)api->register_deinit(pdeco_deinit);
-    }
-
-    /* Register Luminol L1 Tab ("相框") */
-    S5UiHandle l1 = api->ui_add_l1_tab("相框", FOURCC_PDEC);
+    /* Register Luminol L1 Tab ("相框水印" — immediately discoverable for standalone date stamp too!) */
+    S5UiHandle l1 = api->ui_add_l1_tab("相框水印", FOURCC_PDEC);
     if (l1 < 0)
         return -4;
 
@@ -703,19 +759,14 @@ int s5_plugin_init(const S5CoreApi *api) {
         .label = "水印大小",
         .enum_labels = STAMP_SIZE_LABELS, .enum_count = 3u,
         .ctx = &s_cfg.stamp_size, .get_val = get_i32, .set_val = set_stamp_size,
+        .is_visible = is_stamp_visible,
     };
     static const S5UiItemSpec it_hud = {
         .plugin_fourcc = FOURCC_PDEC, .item_id = 6u, .kind = S5_UI_TOGGLE,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
         .label = "取景构图框",
         .ctx = &s_hud_guide, .get_val = get_i32, .set_val = set_hud_guide,
-    };
-    static const S5UiItemSpec it_pol = {
-        .plugin_fourcc = FOURCC_PDEC, .item_id = 7u, .kind = S5_UI_ENUM,
-        .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "拍立得底字",
-        .enum_labels = POL_CAP_LABELS, .enum_count = 2u,
-        .ctx = &s_cfg.polaroid_cap, .get_val = get_i32, .set_val = set_polaroid_cap,
+        .is_visible = is_frame_visible,
     };
     static const S5UiItemSpec it_smp = {
         .plugin_fourcc = FOURCC_PDEC, .item_id = 8u, .kind = S5_UI_TOGGLE,
@@ -736,11 +787,25 @@ int s5_plugin_init(const S5CoreApi *api) {
     if (api->ui_register_item(l1, &it_stamp)  < 0) return -13;
     if (api->ui_register_item(l1, &it_stsz)   < 0) return -14;
     if (api->ui_register_item(l1, &it_hud)    < 0) return -15;
-    if (api->ui_register_item(l1, &it_pol)    < 0) return -16;
-    if (api->ui_register_item(l1, &it_smp)    < 0) return -17;
-    if (api->ui_register_item(l1, &it_stat)   < 0) return -18;
+    if (api->ui_register_item(l1, &it_smp)    < 0) return -16;
+    if (api->ui_register_item(l1, &it_stat)   < 0) return -17;
 
     pdeco_sync_state();
-    api->log_str("[pdeco] initialized (POST_COMPOSE + Center-Align + LUMIX/Polaroid/Film + Quartz Stamp + HUD)\n");
+    api->log_str("[pdeco] initialized (ABI v3 S5P3 + POST_COMPOSE + LUMIX/Polaroid/Vert4x5/Film + Stamp + HUD)\n");
     return 0;
+}
+
+static const S5PluginDesc g_pdeco_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "pdeco",
+    .flags           = S5_PLG_FLAG_ALLOW_NEON,
+    .on_register     = pdeco_on_register,
+    .on_config_ready = pdeco_on_config_ready,
+    .on_deinit       = pdeco_on_deinit,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_pdeco_desc;
 }

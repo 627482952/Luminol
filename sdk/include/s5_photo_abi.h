@@ -55,7 +55,7 @@ typedef struct {
     uint32_t iso;             /* Canonical ISO (e.g. 100, 400, 3200; 0=NA) */
     uint32_t shutter_num;     /* Exposure time numerator (e.g. 1 for 1/250s, 25 for 2.5s) */
     uint32_t shutter_den;     /* Exposure time denominator (e.g. 250 for 1/250s, 10 for 2.5s; 0=NA) */
-    uint16_t focal_mm;        /* Focal length in mm (0 if unavailable) */
+    uint16_t focal_mm;        /* Reserved/optional focal length in mm (0 if unavailable on HW) */
     uint16_t year;            /* RTC year (2000..2099) */
     uint8_t  month;           /* 1..12 */
     uint8_t  day;             /* 1..31 */

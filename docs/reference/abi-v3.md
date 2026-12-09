@@ -15,7 +15,7 @@
 | **核心运行时** (`A:\S5_DK.BIN`) | `payload ≈ 80 KiB` + `bss ≈ 49 KiB` = `~129 / 256 KiB`（余量 `> 125 KiB`，UI/KV 采用按需两级动态表，含 11 域 Service Registry、`s5_sched`、`s5_sync`、`s5_heap`、`s5_net`/`s5_bt`、`s5_key` 与 USB-C PTP DevLink）；官方原生 FDL 矢量字库（0 TTF 依赖）；`Zero-FPU` / `Zero-ARM-BLX` / `max_stack <= 1,024 B` |
 | **插件竞技场与托管动态 DRAM 堆** | 3 段 Best-Fit **可合并**插件竞技场总容量 **`1,012 KiB`** = Arena 0 `0x07205000` (`392K`) + Arena 1 `0x07140000` (`512K`) + Arena 2 `0x070DD000` (`108K`)；独立 **`256 KiB` DevLink 暂存区**（`0x071C0000`，详见 [`docs/guides/devlink-debugging.md`](../guides/devlink-debugging.md)）；**Core 托管 `16 MiB` Bank-0 Cached 动态 DRAM 堆**（按需向官方 `0x067E2E80` 批发 1 句柄，带 `0x07200000` `"S5HP"` 热重启防泄漏守卫，QEMU/早启动自动回退 `4.53 MiB` `07_postboot3` 尾洞 `0x07A60000..0x07EE6FFF`，与 `0x87A00000..0x87A5FFFF` 384 KiB `s5_net` 共享区完全隔离）；最多 `24` 个并发插件 |
 | **运行时防火墙** (`s5_redlines.h`) | **`49` 个不可 Hook 红线区间**（47 固件红线 + `0x070F8000` 门禁 + `0x070FA000` Loader）；动态 Hook 上限 `128` 站 / `256` 节点 |
-| **自动化验证矩阵** | `doctor.py` 12 项体检 + 18 大 QEMU 套件（L2: `core` 14 / `fdl_cjk` 12 / `neon` 15 / `vpatch` 12 / `lut17` 16 / `sfx` 6 / `flash` 5 / `shutoff` 6 / `menubg` 5 / `wfm` 8 / `custom` 6 / `lidareye` 5 / `devlink` 10 / `allplg` 1 / `netssh` 6 / `lumixlab` 7；L3: `pvc03v` 6 实机锚点 + `deploy`） |
+| **自动化验证矩阵** | `doctor.py` 12 项体检 + 19 大 QEMU 套件（L2: `core` 14 / `fdl_cjk` 12 / `neon` 15 / `vpatch` 12 / `lut17` 16 / `pdeco` 7 / `sfx` 6 / `flash` 5 / `shutoff` 6 / `menubg` 5 / `wfm` 8 / `custom` 6 / `lidareye` 5 / `devlink` 10 / `allplg` 1 / `netssh` 6 / `lumixlab` 7；L3: `pvc03v` 6 实机锚点 + `deploy`） |
 
 ---
 
@@ -72,6 +72,7 @@ Offset  Size  Field          说明
 | **声明式 UI 与统一按键服务** | `ui_add_l1_tab`, `ui_add_l2_tab`, `ui_create_page`, `ui_register_item`, `ui_unregister_item`, `ui_register_hud`, `ui_set_hud_visible`, `ui_invalidate`, `ui_mark_cfg_dirty`, `ui_toast`, `ui_show_dialog`, `ui_close_dialog`, `ui_is_open`, `ui_open`, `ui_close`, `key_register_action`, `key_action_get/set_binding` | 三层原生风格菜单（`Luminol`）、**6 种控件**（`TOGGLE`/`ENUM`/`INT`/`ACTION`/`SUBPAGE`/`INFO`）、3 级刷新策略（事件/轮询/每帧）、模态确认框（含 `DISP` 恢复默认确认）、独立关面板 Toast、全屏 HUD 与统一物理键自定义/学习 |
 | **日志与追踪** | `log_str`, `trace_push` | 写入 `0x07202040` 4 KiB 环形崩溃日志与 `g_plugin_ledger.trace_buf`（上限 64 字符） |
 | **持久化 KV 服务** | `kv_open_self`, `kv_mod_name`, `kv_get/set_i32`, `kv_get/set_u32`, `kv_get/set_i64`, `kv_get/set_str`, `kv_get/set_blob`, `kv_exists`, `kv_del`, `kv_clear_self`, `kv_flush` | 按规范化插件名自动隔离命名空间；SD 卡 A/B 双槽 Ping-Pong + 校验和原子持久化，防断电丢配置 |
+| **照片处理与曝光管线 (`PHO3` v2)** | `photo_register`, `photo_unregister`, `photo_set_active`, `photo_notify_cfg_changed`, `photo_get_dag_stats`, `photo_set_exif`, `photo_get_exposure` | 统一托管 CDU A/B + Still DAG + EXIF `0x0131`；支持两阶段调度（Stage 0 调色/LUT → 聚合 `color_note` → Stage 1 `S5_PHOTO_FLAG_POST_COMPOSE` 全帧相框/水印），并提供零 FPU 实机曝光快照 `S5PhotoExposure`（`0x08B44746` APEX Q8 光圈/快门/ISO + `0x08AA047A` RTC + `0x08CC1864` 格调） |
 | **跨核网络、蓝牙与 Wi-Fi AP** | `net_set_enabled`, `net_is_enabled`, `net_tcp_*`, `net_udp_*`, `net_zc_*`, `net_send_phys`, `net_wifi_ap_*`, `bt_set_enabled`, `bt_register_cb`, `bt_send_hci`, `bt_set_adv_raw` | 经 `384 KiB` SHM (`0x87A00000`) 与 `/dev/icc2` 复用 CPU3 Linux `s5netd` + `s5_sae.ko`：多插件引用计数、TCP/UDP/零拷贝/BLE HCI H4 与独立 Wi-Fi AP（需 `S5___V29_DEVKIT_NET.bin`），插件卸载自动释放引用与监听 |
 | **生命周期与托管 DRAM 堆** | `S5PluginDesc::on_deinit`, `heap_alloc`, `heap_free`, `heap_get_stats` | `on_deinit(ctx, reason)` 区分 `S5_DEINIT_UNLOAD` 与 `S5_DEINIT_POWER_OFF`；`heap_*` 按需从 `16 MiB` 官方 Bank-0 DRAM 批发池（或 `4.53 MiB` PB3 兜底）分配 `>= 64 B` 对齐大缓冲，按调用者 PC 自动记账并在热卸载 / `on_register` 失败时 100% 自动回收 |
 
@@ -117,7 +118,7 @@ UI 注册接口（`add_l1_tab` / `add_l2_tab` / `create_page` / `register_item` 
 | `S5_UI_MAX_ITEMS` | `320` | 菜单条目合计；默认 `32` 槽内联，按需动态升阶（`total_item_count` 为 `uint32_t`） |
 | `S5_UI_MAX_HUDS` | `16` | 全屏 HUD 叠加层 |
 
-**插件数量不是唯一约束，UI 槽位才是。** `plugins/` 下全部 14 个内置插件同时启用时合计约需 `30+` 页 / `130+` 项；动态表架构将其无缝扩容至 `64` 页 / `320` 项，同时将 Core `.bss` 压降至 `~49 KiB`。若超出上限，`on_register()` 内 `add_l2_tab()` / `register_item()` 返回负值，被账本记为 `S5_PLG_ERR_INIT (6)`。
+**插件数量不是唯一约束，UI 槽位才是。** `plugins/` 下全部 15 个内置插件同时启用时合计约需 `30+` 页 / `140+` 项；动态表架构将其无缝扩容至 `64` 页 / `320` 项，同时将 Core `.bss` 压降至 `~49 KiB`。若超出上限，`on_register()` 内 `add_l2_tab()` / `register_item()` 返回负值，被账本记为 `S5_PLG_ERR_INIT (6)`。
 
 排障要点：
 
@@ -131,7 +132,8 @@ UI 注册接口（`add_l1_tab` / `add_l2_tab` / `create_page` / `register_item` 
 
 | 插件 | 默认启用 | 核心功能与挂载方式 |
 | :--- | :---: | :--- |
-| **`lut17.s5p`** | 是 | **17³ & 33³ Direct-YCbCr 3D LUT 直出机内 JPEG**（Opt-in `softfp` 交错 NEON + 黑白单通道 L1 快路径 + `pri=222` 干净退出 3 核 SMP + Core-0 16 ms 礼让 + 64B 条带 `DCCIMVAC`/`DCCMVAC` + 2×2 Bayer 抖动）+ 9³ 硬件 ISP 监看同步 + EXIF `0x0131` 写入 + 原生 `dir_list` 发现与 `.VLT`/`.CUB`/`.CUBE` 在机烘焙缓存 + 复古石英红日期水印；`146.8 KiB` S5L 3D 表按需从 Core 动态 DRAM 堆分配（`.bss <= 64 KiB`，支持热卸载/休眠全量排空） |
+| **`lut17.s5p`** | 是 | **17³ & 33³ Direct-YCbCr 3D LUT 直出机内 JPEG**（Opt-in `softfp` 交错 NEON + 黑白单通道 L1 快路径 + `pri=222` 干净退出 3 核 SMP + Core-0 16 ms 礼让 + 64B 条带 `DCCIMVAC`/`DCCMVAC` + 2×2 Bayer 抖动 + 96MP/高像素模式支持）+ 9³ 硬件 ISP 监看同步 + EXIF `0x0131` 写入 + 原生 `dir_list` 发现与 `.VLT`/`.CUB`/`.CUBE` 在机烘焙缓存；`146.8 KiB` S5L 3D 表按需从 Core 动态 DRAM 堆分配（`.bss <= 64 KiB`，支持热卸载/休眠全量排空） |
+| **`pdeco.s5p`** | 可选 | **直出相框、画心重对齐与复古石英红日期水印**（`S5_SVC_PHOTO` v2 `S5_PHOTO_FLAG_POST_COMPOSE`，严格在 `lut17`/`spktr` 全帧完成后执行，支持 NV16/NV12 与 3 核 SMP + NEON 零额外缓冲原地画心平移）：提供 **现代白底 (`LUMIX` + 实时光圈/快门/ISO + 滤镜 + 时间)**、**极简拍立得（纯白无字）**、**竖版拍立得 (`4:5` 竖幅画框)**、**老式 35mm 胶片（齿孔 + 动态 ISO 喷码 + 蒙尘做旧）**，以及**可独立使用（风格=关闭）或内嵌角标的 35mm 石英红光学 PSF 日期水印**；支持横屏 / 竖拍 90°(EXIF 6) / 竖拍 270°(EXIF 8) 方向与实时取景安全构图 HUD，支持热卸载与 `dram_sleep` 纯 RAM 清理 |
 | **`v_patch.s5p`** | 是 | **融合版全功能视频解锁 + 5.9K 码控**（**6 处 Hook + 零 Hook `0x067E6DD8` 格式表直写** + 零 Hook VBV2/实时菜单同步，KV 命名空间保持 `v_patch`，支持 `A:\VPAT.LOG` 回读）：先校验 11 处核心锚点 + 13 处格式表锚点 + 4 处 VBV2 锚点，默认保守 **`200M (原厂)`** 码控（可选手动切换 `250M` / `265M` VBV2 提速，仅作用于 5.9K `0x1056`/`0x1057`；5.9K 24p/23.98p `0x1058`/`0x1059` 与 6K OG `0x00ED` 永久严守 91 MiB 原厂红线；**已移除 5.4K OpenGate `0x00F0`/`0x00EF` 以修复 #55**，因原厂 MC801 V2.90 缺失传感器驱动键 `0x2E` 致开录必死锁）；完整保留原厂 6 道硬件/模式前置护栏（`0x06462892..0x06462960` + HDMI RAW）、8 槽启动预填不可变码控表、录制态（`0x0B3939D8`）禁改码率/VBV2 锁、无损追加 63 项 NTSC / 27 项 PAL MOV 菜单（含 6 组 4K/C4K/4K-A 400M ALL-I 与 3 组 FHD ALL-I）与不限时录制，支持热卸载与 `dram_sleep` 100% 原子还原（详见 [`docs/design/vpatch-pitfalls.md`](../design/vpatch-pitfalls.md)） |
 | **`sfx.s5p`** | 可选 (`--enable-sfx`) | **28 槽原生 48 kHz 流式机身提示音管理与 DMA 安全对焦音静音**：内置纯整数 RIFF/WAV 解析与 4 KiB 流式 16.16 定点在线重采样（静音缓冲与各槽 PCM 均按需经 `api->heap_alloc()` 落入 `16 MiB` 官方动态 DRAM 堆，自身 `.bss` 仅 `5.4 KiB`），从 `A:\SFX\00.WAV..27.WAV`（回退 `DEF.WAV` / `B:\`）加载自定义 16-bit WAV（自动附加 `>= 2 KiB` 静音尾防 2× 环形 DMA 爆音），支持单槽试听、KV 持久化与一键还原 |
 | **`flash.s5p`** | 可选 | **闪光灯四合一优化**（详见 [`docs/user/flash-guide.md`](../user/flash-guide.md)）：TTL 延迟优化（自适应 v4.5 / 稳妥单闪 / 双闪提速）、120Hz 传感器帧率策略（FLASH120）、M 档机械高速连拍修复（MBURST v1.4）、Fn2 环境光实时预览与机内曝光参数调校，通过 `api->register_deinit()` 与 `0x0644F9BE` 双保险在热卸载/关机前自动逐字节还原原厂指令 |

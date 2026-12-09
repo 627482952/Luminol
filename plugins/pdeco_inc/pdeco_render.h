@@ -10,8 +10,9 @@
  * Styles:
  *   0 = OFF      (standalone Quartz Date Stamp still works -> 100% lut17 parity)
  *   1 = MODERN   (semi-utils white bottom bar: LUMIX logo + Av/Tv/ISO + Filter + Date)
- *   2 = POLAROID (classic warm-white instant film frame + inner bevel + paper texture)
- *   3 = FILM     (35mm film border + rounded sprockets + amber edge text + dust & aging)
+ *   2 = POLAROID (minimalist pure-white textless Polaroid frame: equal bezels + classic chin)
+ *   3 = PORT_MAT (vertical 4:5 Polaroid / gallery mat: vertical card even on 3:2 landscape shots!)
+ *   4 = FILM     (35mm film border + rounded sprockets + amber edge text + dust & aging)
  *
  * Key geometric invariant:
  *   Every asymmetric border shifts the inner photo IN-PLACE (zero extra 48MB frame
@@ -30,12 +31,19 @@
 #define PF_HAS_NEON 0
 #endif
 
+#if defined(__GNUC__) && !defined(S5_HOST_TEST)
+#define PF_NOINLINE __attribute__((noinline))
+#else
+#define PF_NOINLINE
+#endif
+
 enum {
     PF_STYLE_OFF      = 0,
     PF_STYLE_MODERN   = 1,
-    PF_STYLE_POLAROID = 2,
-    PF_STYLE_FILM     = 3,
-    PF_STYLE_COUNT    = 4,
+    PF_STYLE_POLAROID = 2, /* Minimalist pure-white textless Polaroid */
+    PF_STYLE_PORT_MAT = 3, /* Vertical 4:5 Polaroid / gallery mat */
+    PF_STYLE_FILM     = 4, /* Vintage 35mm film rebate + sprockets */
+    PF_STYLE_COUNT    = 5,
 };
 
 enum {
@@ -51,9 +59,17 @@ typedef struct {
     int32_t dust;          /* 0=Off, 1=Light, 2=Medium, 3=Heavy */
     int32_t stamp_fmt;     /* 0=Off, 1..6 = Classic 35mm quartz date stamp format */
     int32_t stamp_size;    /* 0=Small, 1=Medium, 2=Large */
-    int32_t polaroid_cap;  /* 0=Blank chin, 1=Minimal date + filter caption */
     int32_t show_filter;   /* 1=Show filter/style in Modern bar, 0=Hide */
 } PfConfig;
+
+typedef struct {
+    uint32_t px0, py0;     /* Tight physical stamp ROI (even-aligned) */
+    uint32_t px1, py1;
+    uint32_t bx0, by0;     /* Logical stamp ROI (8px / 2px aligned) */
+    uint32_t bx1, by1;
+    uint32_t ox, oy, dh;   /* Logical text origin & digit height */
+    uint32_t valid;
+} PfStampBox;
 
 typedef struct {
     uint32_t lw, lh;       /* Logical canvas width & height */
@@ -159,26 +175,31 @@ static inline void pf_str_pad2(char *dst, uint32_t *pos, uint32_t cap, uint32_t 
     pf_str_ch(dst, pos, cap, (char)('0' + ones));
 }
 
-/* Native Panasonic DC-S5 Photo Style enum (0x08CC1864) -> clean display label */
+/* Native Panasonic DC-S5 V2.90 Photo Style enum (0x08CC1864) -> clean display label.
+ * Verified 1:1 against 03_program 0x0708B90C menu table & MakerNote 0x067A3B28 (PR #75). */
 static inline const char *pf_photo_style_name(uint8_t ps) {
     switch (ps) {
     case 0x00u: return "STANDARD";
     case 0x01u: return "VIVID";
     case 0x02u: return "NATURAL";
-    case 0x03u: return "L.CLASSIC NEO";
-    case 0x04u: return "FLAT";
+    case 0x03u: return "MONOCHROME";
+    case 0x04u: return "L.MONOCHROME";
     case 0x05u: return "LANDSCAPE";
     case 0x06u: return "PORTRAIT";
-    case 0x07u: return "MONOCHROME";
-    case 0x08u: return "L.MONOCHROME";
-    case 0x09u: return "L.MONOCHROME D";
+    case 0x07u: return "CINELIKE D";
+    case 0x08u: return "CINELIKE V";
+    case 0x09u: return "LIKE709";
     case 0x0Au:
     case 0x0Bu: return "V-LOG";
     case 0x0Cu: return "LIKE2100 HLG";
-    case 0x0Du: return "CINELIKE D2";
-    case 0x0Eu: return "CINELIKE V2";
-    case 0x0Fu: return "LIKE709";
+    case 0x0Du: return "L.MONOCHROME D";
+    case 0x0Eu: return "FLAT";
+    case 0x0Fu: return "CINELIKE D2";
+    case 0x10u: return "CINELIKE V2";
+    case 0x1Cu: return "L.CLASSIC NEO";
+    case 0x1Du: return "L.MONOCHROME S";
     default:
+        if (ps >= 0x11u && ps <= 0x1Bu) return "HLG PHOTO";
         if (ps >= 0x1Eu && ps <= 0x27u) return "MY PHOTO STYLE";
         return "LUMIX COLOR";
     }
@@ -189,6 +210,7 @@ static inline void pf_compute_layout(uint32_t w, uint32_t h, int32_t style, int3
                                      PfLayout *lo) {
     uint32_t lw = (orient == PF_ORIENT_LAND) ? w : h;
     uint32_t lh = (orient == PF_ORIENT_LAND) ? h : w;
+    uint32_t short_s = (lw < lh) ? lw : lh;
     lo->lw    = lw;
     lo->lh    = lh;
     lo->top   = 0u;
@@ -197,29 +219,62 @@ static inline void pf_compute_layout(uint32_t w, uint32_t h, int32_t style, int3
     lo->right = 0u;
 
     switch (style) {
-    case PF_STYLE_MODERN:
-        /* semi-utils classic ~12% white bottom bar */
-        lo->bot = pf_round_even((lh * 120u) / 1000u);
+    case PF_STYLE_MODERN: {
+        /* semi-utils white bottom bar: 12% on landscape, slightly leaner 9.5% on tall portrait */
+        uint32_t pm = (lh > lw) ? 95u : 120u;
+        lo->bot = pf_round_even((lh * pm) / 1000u);
         if (lo->bot < 48u) lo->bot = 48u;
         break;
+    }
     case PF_STYLE_POLAROID: {
-        /* Classic Polaroid proportions: ~4.4% side, ~5.2% top, ~20.4% bottom chin */
-        uint32_t side = pf_round_even((lw * 44u) / 1000u);
-        uint32_t top  = pf_round_even((lh * 52u) / 1000u);
-        uint32_t bot  = pf_round_even((lh * 204u) / 1000u);
-        if (side < 16u) side = 16u;
-        if (top  < 16u) top  = 16u;
-        if (bot  < 64u) bot  = 64u;
-        lo->left  = side;
-        lo->right = side;
-        lo->top   = top;
+        /* Minimalist pure-white textless Polaroid: balanced equal top/left/right bezels + classic chin */
+        uint32_t m   = pf_round_even((short_s * 50u) / 1000u);
+        uint32_t bot = pf_round_even((lh * ((lh > lw) ? 185u : 190u)) / 1000u);
+        if (m   < 16u) m   = 16u;
+        if (bot < 64u) bot = 64u;
+        lo->left  = m;
+        lo->right = m;
+        lo->top   = m;
         lo->bot   = bot;
         break;
     }
+    case PF_STYLE_PORT_MAT: {
+        /* Vertical 4:5 Polaroid / Gallery Mat:
+         * - On Landscape (3:2): crisp white side mats frame a true 4:5 vertical portrait card!
+         * - On Portrait  (2:3): seamless full-bleed 4:5 vertical Polaroid card! */
+        uint32_t m = pf_round_even((short_s * 50u) / 1000u);
+        if (m < 16u) m = 16u;
+        if (lw >= lh) {
+            uint32_t top   = m;
+            uint32_t bot   = pf_round_even((lh * 150u) / 1000u);
+            if (bot < 56u) bot = 56u;
+            uint32_t in_h  = (lh > top + bot + 64u) ? (lh - top - bot) : (lh / 2u);
+            uint32_t tgt_w = pf_round_even((in_h * 4u) / 5u);
+            uint32_t side  = (lw > tgt_w + 32u) ? (((lw - tgt_w) / 2u) & ~1u) : m;
+            if (side < m) side = m;
+            lo->top   = top;
+            lo->bot   = bot;
+            lo->left  = side;
+            lo->right = side;
+        } else {
+            uint32_t side  = m;
+            uint32_t top   = m;
+            uint32_t in_w  = (lw > side * 2u + 64u) ? (lw - side * 2u) : (lw / 2u);
+            uint32_t tgt_h = pf_round_even((in_w * 5u) / 4u);
+            uint32_t bot   = (lh > top + tgt_h + 48u) ? ((lh - top - tgt_h) & ~1u)
+                                                      : pf_round_even((lh * 185u) / 1000u);
+            if (bot < 64u) bot = 64u;
+            lo->top   = top;
+            lo->bot   = bot;
+            lo->left  = side;
+            lo->right = side;
+        }
+        break;
+    }
     case PF_STYLE_FILM: {
-        /* Classic 35mm film rebate: symmetric ~9.6% top/bottom sprockets + ~2.2% side gates */
+        /* Classic 35mm film rebate: scale off short_s so sprockets keep authentic proportions in portrait too */
         uint32_t side = pf_round_even((lw * 22u) / 1000u);
-        uint32_t tb   = pf_round_even((lh * 96u) / 1000u);
+        uint32_t tb   = pf_round_even((short_s * 96u) / 1000u);
         if (side < 8u)  side = 8u;
         if (tb   < 36u) tb   = 36u;
         lo->left  = side;
@@ -418,11 +473,11 @@ static inline void pf_shift_land_col_strip(const PfFrame *fr, const PfLayout *lo
     }
 }
 
-/* Portrait horizontal shift on physical row strip [row0, row1).
- *   PORT_R: shift LEFT  (dst[x] <- src[x + shift], x ascending)
- *   PORT_L: shift RIGHT (dst[x] <- src[x - shift], x descending) */
-static inline void pf_shift_port_row_strip(const PfFrame *fr, const PfLayout *lo,
-                                           uint32_t row0, uint32_t row1) {
+/* Portrait horizontal shift on physical row strip [row0, row1), NEON 32B accelerated.
+ *   PORT_R: shift LEFT  (dst[x] <- src[x + shift], x ascending; safe for 32B chunks when shift >= 32)
+ *   PORT_L: shift RIGHT (dst[x] <- src[x - shift], x descending; safe for 32B chunks when shift >= 32) */
+static PF_NOINLINE void pf_shift_port_row_strip(const PfFrame *fr, const PfLayout *lo,
+                                                uint32_t row0, uint32_t row1) {
     uint32_t shift = lo->shift;
     if (shift == 0u || row0 >= row1)
         return;
@@ -432,13 +487,35 @@ static inline void pf_shift_port_row_strip(const PfFrame *fr, const PfLayout *lo
         uint32_t x1 = fr->w - lo->bot;
         for (uint32_t y = row0; y < row1; ++y) {
             uint8_t *yr = fr->y_base + y * fr->ys;
-            for (uint32_t x = x0; x < x1; ++x)
+            uint32_t x = x0;
+#if PF_HAS_NEON
+            if (shift >= 32u) {
+                for (; x + 32u <= x1; x += 32u) {
+                    uint8x16_t v0 = vld1q_u8(yr + x + shift);
+                    uint8x16_t v1 = vld1q_u8(yr + x + shift + 16u);
+                    vst1q_u8(yr + x,       v0);
+                    vst1q_u8(yr + x + 16u, v1);
+                }
+            }
+#endif
+            for (; x < x1; ++x)
                 yr[x] = yr[x + shift];
             if (fr->is_nv16 || (y & 1u) == 0u) {
                 int8_t *cr = fr->c_base + (fr->is_nv16 ? y : (y >> 1)) * fr->cs;
-                for (uint32_t x = x0; x < x1; x += 2u) {
-                    cr[x]      = cr[x + shift];
-                    cr[x + 1u] = cr[x + shift + 1u];
+                uint32_t cx = x0;
+#if PF_HAS_NEON
+                if (shift >= 32u) {
+                    for (; cx + 32u <= x1; cx += 32u) {
+                        int8x16_t v0 = vld1q_s8(cr + cx + shift);
+                        int8x16_t v1 = vld1q_s8(cr + cx + shift + 16u);
+                        vst1q_s8(cr + cx,       v0);
+                        vst1q_s8(cr + cx + 16u, v1);
+                    }
+                }
+#endif
+                for (; cx < x1; cx += 2u) {
+                    cr[cx]      = cr[cx + shift];
+                    cr[cx + 1u] = cr[cx + shift + 1u];
                 }
             }
         }
@@ -447,13 +524,37 @@ static inline void pf_shift_port_row_strip(const PfFrame *fr, const PfLayout *lo
         uint32_t x1 = fr->w - lo->top;
         for (uint32_t y = row0; y < row1; ++y) {
             uint8_t *yr = fr->y_base + y * fr->ys;
-            for (uint32_t x = x1; x > x0; --x)
+            uint32_t x = x1;
+#if PF_HAS_NEON
+            if (shift >= 32u) {
+                while (x >= x0 + 32u) {
+                    x -= 32u;
+                    uint8x16_t v1 = vld1q_u8(yr + x + 16u - shift);
+                    uint8x16_t v0 = vld1q_u8(yr + x - shift);
+                    vst1q_u8(yr + x + 16u, v1);
+                    vst1q_u8(yr + x,       v0);
+                }
+            }
+#endif
+            for (; x > x0; --x)
                 yr[x - 1u] = yr[x - 1u - shift];
             if (fr->is_nv16 || (y & 1u) == 0u) {
                 int8_t *cr = fr->c_base + (fr->is_nv16 ? y : (y >> 1)) * fr->cs;
-                for (uint32_t x = x1; x > x0; x -= 2u) {
-                    cr[x - 2u] = cr[x - 2u - shift];
-                    cr[x - 1u] = cr[x - 1u - shift];
+                uint32_t cx = x1;
+#if PF_HAS_NEON
+                if (shift >= 32u) {
+                    while (cx >= x0 + 32u) {
+                        cx -= 32u;
+                        int8x16_t v1 = vld1q_s8(cr + cx + 16u - shift);
+                        int8x16_t v0 = vld1q_s8(cr + cx - shift);
+                        vst1q_s8(cr + cx + 16u, v1);
+                        vst1q_s8(cr + cx,       v0);
+                    }
+                }
+#endif
+                for (; cx > x0; cx -= 2u) {
+                    cr[cx - 2u] = cr[cx - 2u - shift];
+                    cr[cx - 1u] = cr[cx - 1u - shift];
                 }
             }
         }
@@ -560,8 +661,8 @@ static inline void pf_draw_text(const PfFrame *fr, const char *s, int bold,
  * Step 3: Vintage Film Surface Dust, Micro-Fibers & Aging Vignette
  * ---------------------------------------------------------------------------- */
 
-static inline void pf_apply_dust_and_aging(const PfFrame *fr, const PfLayout *lo,
-                                           int32_t dust_lvl, uint32_t seed) {
+static PF_NOINLINE void pf_apply_dust_and_aging(const PfFrame *fr, const PfLayout *lo,
+                                                int32_t dust_lvl, uint32_t seed) {
     if (dust_lvl <= 0) return;
     if (dust_lvl > 3) dust_lvl = 3;
 
@@ -781,9 +882,9 @@ static inline void pf_format_filter_and_time(const S5PhotoExposure *exp, const c
 }
 
 /* Style 1 (Modern White Bottom Bar — semi-utils layout with LUMIX wordmark + Av/Tv/ISO + Filter + Time) */
-static inline void pf_render_modern(const PfFrame *fr, const PfLayout *lo,
-                                    const S5PhotoExposure *exp, const char *color_note,
-                                    int show_filter) {
+static PF_NOINLINE void pf_render_modern(const PfFrame *fr, const PfLayout *lo,
+                                         const S5PhotoExposure *exp, const char *color_note,
+                                         int show_filter) {
     uint32_t bar_y = lo->lh - lo->bot;
     uint32_t bar_h = lo->bot;
     uint32_t lw    = lo->lw;
@@ -793,12 +894,15 @@ static inline void pf_render_modern(const PfFrame *fr, const PfLayout *lo,
     uint32_t sep_h = (bar_h >= 240u) ? 2u : 1u;
     pf_fill_log_rect(fr, 0u, bar_y, lw, bar_y + sep_h, 226u, 0, 0, 0, 0u);
 
-    /* 2. Left Brand Block: LUMIX wordmark + DC-S5 subtitle (classic semi-utils proportions) */
+    /* 2. Left Brand Block: LUMIX wordmark + DC-S5 subtitle (classic semi-utils proportions;
+     *    cap logo height relative to lw so tall portrait bars stay balanced with right metadata) */
     uint32_t pad_x   = (lw * 42u) / 1000u;
     uint32_t logo_h  = (bar_h * 27u) / 100u;
+    uint32_t max_lh  = (lw * 36u) / 1000u;
+    if (max_lh >= 14u && logo_h > max_lh) logo_h = max_lh;
     if (logo_h < 14u) logo_h = 14u;
     uint32_t logo_w  = (logo_h * PF_LOGO_LUMIX_W + PF_LOGO_LUMIX_H / 2u) / PF_LOGO_LUMIX_H;
-    uint32_t sub_h   = (bar_h * 17u) / 100u;
+    uint32_t sub_h   = (logo_h * 63u) / 100u;
     if (sub_h < 10u) sub_h = 10u;
     uint32_t l_gap   = (bar_h * 9u) / 100u;
     uint32_t l_tot_h = logo_h + l_gap + sub_h;
@@ -824,6 +928,7 @@ static inline void pf_render_modern(const PfFrame *fr, const PfLayout *lo,
             uint32_t p = 0u;
             pf_str_append(top_line, &p, (uint32_t)sizeof(top_line),
                           exp ? pf_photo_style_name(exp->photo_style) : "LUMIX DC-S5");
+            pf_format_filter_and_time(exp, 0, 0, bot_line, (uint32_t)sizeof(bot_line));
         }
     }
 
@@ -860,57 +965,31 @@ static inline void pf_render_modern(const PfFrame *fr, const PfLayout *lo,
     uint32_t div_gap = (lw * 20u) / 1000u;
     if (block_x > pad_x + logo_w + div_gap + 8u) {
         uint32_t div_x = block_x - div_gap;
-        uint32_t div_w = (bar_h >= 240u) ? 3u : 1u;
+        uint32_t div_w = (bar_h >= 240u) ? 4u : 2u;
         uint32_t div_h = (bar_h * 46u) / 100u;
         uint32_t div_y = bar_y + (bar_h - div_h) / 2u;
         pf_fill_log_rect(fr, div_x, div_y, div_x + div_w, div_y + div_h, 206u, 0, 0, 0, 0u);
     }
 }
 
-/* Style 2 (Polaroid Instant Film — warm paper texture + inner recess bevel shadow + optional caption) */
-static inline void pf_render_polaroid(const PfFrame *fr, const PfLayout *lo,
-                                      const S5PhotoExposure *exp, const char *color_note,
-                                      int show_cap, uint32_t seed) {
-    /* 1. Fill warm-white photographic paper borders (Y=244, Cb=-3, Cr=+1) with subtle +-2 paper grain */
-    pf_fill_log_rect(fr, 0u, 0u, lo->lw, lo->top,                244u, -3, 1, 2, seed ^ 1u);
-    pf_fill_log_rect(fr, 0u, lo->lh - lo->bot, lo->lw, lo->lh,   244u, -3, 1, 2, seed ^ 2u);
-    pf_fill_log_rect(fr, 0u, lo->top, lo->left, lo->lh - lo->bot, 244u, -3, 1, 2, seed ^ 3u);
-    pf_fill_log_rect(fr, lo->lw - lo->right, lo->top, lo->lw, lo->lh - lo->bot, 244u, -3, 1, 2, seed ^ 4u);
+/* Style 2 & 3 (Minimalist Pure-White Textless Polaroid & Vertical 4:5 Polaroid Gallery Mat):
+ * Pure smooth neutral white (Y=252, Cb=0, Cr=0, 100% NEON fast path), zero text, zero grain,
+ * zero heavy drop shadow, with a single ultra-subtle 1-2px neutral inner hairline (Y=238). */
+static PF_NOINLINE void pf_render_polaroid_minimal(const PfFrame *fr, const PfLayout *lo) {
+    pf_fill_log_rect(fr, 0u, 0u, lo->lw, lo->top,                252u, 0, 0, 0, 0u);
+    pf_fill_log_rect(fr, 0u, lo->lh - lo->bot, lo->lw, lo->lh,   252u, 0, 0, 0, 0u);
+    pf_fill_log_rect(fr, 0u, lo->top, lo->left, lo->lh - lo->bot, 252u, 0, 0, 0, 0u);
+    pf_fill_log_rect(fr, lo->lw - lo->right, lo->top, lo->lw, lo->lh - lo->bot, 252u, 0, 0, 0, 0u);
 
-    /* 2. Inner window recess bevel shadow (top & left soft dark drop shadow + bottom/right subtle lip) */
-    uint32_t sh_d = (lo->lh * 26u) / 10000u; /* ~10px on 4000H, ~3px on 1280H */
-    if (sh_d < 3u) sh_d = 3u;
-    if (sh_d > 14u) sh_d = 14u;
+    /* Ultra-subtle 1-2px neutral inner gallery hairline so bright highlights separate cleanly */
     uint32_t ix0 = lo->left, iy0 = lo->top;
     uint32_t ix1 = lo->lw - lo->right, iy1 = lo->lh - lo->bot;
-
-    for (uint32_t k = 0u; k < sh_d; ++k) {
-        uint32_t a = (112u * (sh_d - k) * (sh_d - k)) / (sh_d * sh_d);
-        if (a == 0u) continue;
-        for (uint32_t x = ix0; x < ix1; ++x)
-            pf_blend_log_px(fr, x, iy0 + k, 18u, 0, 0, a);
-        for (uint32_t y = iy0 + sh_d; y < iy1; ++y)
-            pf_blend_log_px(fr, ix0 + k, y, 18u, 0, 0, (a * 3u) >> 2);
-    }
-    /* Crisp 1-2px inner hairline rim on bottom & right edge of photo window */
-    uint32_t rim = (lo->lh >= 2000u) ? 2u : 1u;
-    pf_fill_log_rect(fr, ix0, iy1, ix1 + rim, iy1 + rim, 224u, -2, 1, 0, 0u);
-    pf_fill_log_rect(fr, ix1, iy0, ix1 + rim, iy1 + rim, 228u, -2, 1, 0, 0u);
-
-    /* 3. Optional subtle centered caption in Polaroid bottom chin */
-    if (show_cap) {
-        char cap_str[64];
-        pf_format_filter_and_time(exp, color_note, 1, cap_str, (uint32_t)sizeof(cap_str));
-        if (cap_str[0] != '\0') {
-            uint32_t th = (lo->bot * 16u) / 100u;
-            if (th < 12u) th = 12u;
-            uint32_t tw = pf_measure_text(cap_str, 0, th);
-            if (tw + 32u < lo->in_w) {
-                uint32_t tx = (lo->lw - tw) / 2u;
-                uint32_t ty = (lo->lh - lo->bot) + (lo->bot - th) / 2u;
-                pf_draw_text(fr, cap_str, 0, tx, ty, th, 108u, -1, 1, 220u);
-            }
-        }
+    uint32_t hl  = (lo->lh >= 2000u || lo->lw >= 2000u) ? 2u : 1u;
+    if (ix0 >= hl && iy0 >= hl && ix1 + hl <= lo->lw && iy1 + hl <= lo->lh) {
+        pf_fill_log_rect(fr, ix0 - hl, iy0 - hl, ix1 + hl, iy0,      238u, 0, 0, 0, 0u);
+        pf_fill_log_rect(fr, ix0 - hl, iy1,      ix1 + hl, iy1 + hl, 238u, 0, 0, 0, 0u);
+        pf_fill_log_rect(fr, ix0 - hl, iy0,      ix0,      iy1,      238u, 0, 0, 0, 0u);
+        pf_fill_log_rect(fr, ix1,      iy0,      ix1 + hl, iy1,      238u, 0, 0, 0, 0u);
     }
 }
 
@@ -951,19 +1030,22 @@ static inline void pf_draw_rrect_log(const PfFrame *fr, uint32_t x0, uint32_t y0
     }
 }
 
-/* Style 3 (Vintage 35mm Film Frame — matte black rebate + sprockets + amber edge markings + gate edge) */
-static inline void pf_render_film_border(const PfFrame *fr, const PfLayout *lo,
-                                         const S5PhotoExposure *exp, uint32_t seed) {
+/* Style 4 (Vintage 35mm Film Frame — matte black rebate + sprockets + amber edge markings + gate edge) */
+static PF_NOINLINE void pf_render_film_border(const PfFrame *fr, const PfLayout *lo,
+                                              const S5PhotoExposure *exp, uint32_t seed) {
     /* 1. Matte dark charcoal film rebates (Y=14, Cb=0, Cr=+1, +-2 analog base texture) */
     pf_fill_log_rect(fr, 0u, 0u, lo->lw, lo->top,                14u, 0, 1, 2, seed ^ 11u);
     pf_fill_log_rect(fr, 0u, lo->lh - lo->bot, lo->lw, lo->lh,   14u, 0, 1, 2, seed ^ 12u);
     pf_fill_log_rect(fr, 0u, lo->top, lo->left, lo->lh - lo->bot, 14u, 0, 1, 2, seed ^ 13u);
     pf_fill_log_rect(fr, lo->lw - lo->right, lo->top, lo->lw, lo->lh - lo->bot, 14u, 0, 1, 2, seed ^ 14u);
 
-    /* 2. Authentic 35mm rounded sprocket holes along top and bottom rebates */
-    uint32_t sp_w     = (lo->lw * 30u) / 1000u;
+    /* 2. Authentic 35mm rounded sprocket holes along top and bottom rebates
+     *    Scale sprocket geometry from lo->top (which already tracks short_s) so portrait sprockets stay near-square! */
     uint32_t sp_h     = (lo->top * 48u) / 100u;
-    uint32_t sp_pitch = (lo->lw * 76u) / 1000u;
+    uint32_t sp_w     = (sp_h * 96u) / 100u;
+    uint32_t sp_pitch = (sp_w * 255u) / 100u;
+    if (sp_w < 8u)     sp_w = 8u;
+    if (sp_pitch < sp_w + 8u) sp_pitch = sp_w + 8u;
     uint32_t sp_r     = sp_h / 5u;
     if (sp_r < 2u) sp_r = 2u;
     uint32_t sp_top_y = (lo->top - sp_h) * 42u / 100u;
@@ -985,9 +1067,11 @@ static inline void pf_render_film_border(const PfFrame *fr, const PfLayout *lo,
         uint32_t fnum = 24u;
         if (exp && (exp->valid_mask & S5_PHOTO_EXP_VALID_CLOCK))
             fnum = ((uint32_t)exp->day + (uint32_t)exp->min) % 36u + 1u;
+        uint32_t iso_val = (exp && (exp->valid_mask & S5_PHOTO_EXP_VALID_ISO) && exp->iso > 0u) ? exp->iso : 400u;
         char top_mk[32], bot_mk[32];
         uint32_t p = 0u;
-        pf_str_append(top_mk, &p, sizeof(top_mk), "LUMIX S5   400");
+        pf_str_append(top_mk, &p, sizeof(top_mk), "LUMIX S5   ");
+        pf_str_u32(top_mk, &p, sizeof(top_mk), iso_val);
         p = 0u;
         pf_str_u32(bot_mk, &p, sizeof(bot_mk), fnum);
         pf_str_ch(bot_mk, &p, sizeof(bot_mk), 'A');
@@ -996,9 +1080,11 @@ static inline void pf_render_film_border(const PfFrame *fr, const PfLayout *lo,
                           ? (lo->top - (sp_top_y + sp_h) - mark_h) / 2u : 0u);
         uint32_t bot_my = (lo->lh - lo->bot) + (sp_bot_y - (lo->lh - lo->bot) > mark_h
                           ? (sp_bot_y - (lo->lh - lo->bot) - mark_h) / 2u : 0u);
-        uint32_t mx0 = (lo->lw * 8u) / 100u;
+        uint32_t pad_m = (lo->lw * 6u) / 100u;
+        uint32_t mx0 = pad_m;
         uint32_t mx1 = (lo->lw * 48u) / 100u;
-        uint32_t mx2 = (lo->lw * 82u) / 100u;
+        uint32_t film_w = pf_measure_text("35MM FILM", 1, mark_h);
+        uint32_t mx2 = (lo->lw > pad_m + film_w) ? (lo->lw - pad_m - film_w) : (lo->lw / 2u);
 
         pf_draw_text(fr, top_mk, 1, mx0, top_my, mark_h, 162u, -54, 46, 175u);
         pf_draw_text(fr, bot_mk, 1, mx1, top_my, mark_h, 162u, -54, 46, 165u);
@@ -1164,13 +1250,17 @@ static inline uint32_t pf_build_stamp_segs(const char *text, uint32_t len,
     return n;
 }
 
-/* Portable exact scalar equivalent of lut17's photographic H-D shoulder + Screen/DIR quartz blend */
-static inline void pf_quartz_blend_scalar_px(const PfFrame *fr, uint32_t lx, uint32_t ly,
-                                             uint32_t ec, uint32_t eh) {
-    if ((ec | eh) == 0u) return;
-    uint32_t px, py;
-    pf_orient_to_phys(fr, lx, ly, &px, &py);
-    if (px >= fr->w || py >= fr->h) return;
+/* Portable exact scalar equivalent of lut17's photographic H-D shoulder + Screen/DIR quartz pixel calc.
+ * Pure computation (zero in-place chroma RMW) so 2x2 chroma pairs/quads average identically to NEON! */
+static inline void pf_quartz_eval_px(int32_t y_in, int32_t cb_in, int32_t cr_in,
+                                     uint32_t ec, uint32_t eh,
+                                     uint8_t *out_y, int32_t *out_cb, int32_t *out_cr) {
+    if ((ec | eh) == 0u) {
+        *out_y  = (uint8_t)y_in;
+        *out_cb = cb_in;
+        *out_cr = cr_in;
+        return;
+    }
 
     uint32_t er = ec + (eh >> 2); if (er > 474u) er = 474u;
     uint32_t xr = (er * 138u) >> 8;
@@ -1190,15 +1280,6 @@ static inline void pf_quartz_blend_scalar_px(const PfFrame *fr, uint32_t lx, uin
     uint32_t ib = 255u - sb3;
     uint32_t emb = ((255u - ((ib * ib) >> 8)) * 26u) >> 8;
 
-    uint32_t cx = px & ~1u;
-    uint32_t cy = fr->is_nv16 ? py : (py >> 1);
-    uint8_t *yp = fr->y_base + py * fr->ys + px;
-    int8_t  *cp = fr->c_base + cy * fr->cs + cx;
-
-    int32_t y_in  = (int32_t)*yp;
-    int32_t cb_in = (int32_t)cp[0];
-    int32_t cr_in = (int32_t)cp[1];
-
     int32_t r = y_in + ((180 * cr_in + 64) >> 7);
     int32_t g = y_in - ((44 * cb_in + 92 * cr_in + 64) >> 7);
     int32_t b = y_in + ((227 * cb_in + 64) >> 7);
@@ -1214,12 +1295,73 @@ static inline void pf_quartz_blend_scalar_px(const PfFrame *fr, uint32_t lx, uin
     uint32_t ng = ga + (((255u - ga) * emg) >> 8);
     uint32_t nb = ba + (((255u - ba) * emb) >> 8);
 
-    *yp = pf_clamp_u8((int32_t)((77u * nr + 150u * ng + 29u * nb + 128u) >> 8));
-    int32_t cb_n = (((int32_t)nb << 6) - 22 * (int32_t)nr - 42 * (int32_t)ng + 64) >> 7;
-    int32_t cr_n = (((int32_t)nr << 6) - 54 * (int32_t)ng - 10 * (int32_t)nb + 64) >> 7;
-    /* Blend chroma smoothly across pixel pair */
-    cp[0] = pf_clamp_s8((cb_in + cb_n) >> 1);
-    cp[1] = pf_clamp_s8((cr_in + cr_n) >> 1);
+    *out_y  = pf_clamp_u8((int32_t)((77u * nr + 150u * ng + 29u * nb + 128u) >> 8));
+    *out_cb = (((int32_t)nb << 6) - 22 * (int32_t)nr - 42 * (int32_t)ng + 64) >> 7;
+    *out_cr = (((int32_t)nr << 6) - 54 * (int32_t)ng - 10 * (int32_t)nb + 64) >> 7;
+}
+
+/* Blend an even-aligned 2x2 logical block (lx0..lx0+1, ly0..ly0+1) with zero chroma RMW feedback!
+ * Because W, H, lx0, ly0 are all even, this maps to an EXACT 2x2 physical chroma-aligned block
+ * in ALL 3 orientations (LAND, PORT_R, PORT_L) for both NV16 (2 horizontal pairs) and NV12 (1 quad). */
+static inline void pf_quartz_blend_2x2_scalar(const PfFrame *fr, uint32_t lx0, uint32_t ly0,
+                                              uint16_t ec00, uint16_t eh00,
+                                              uint16_t ec10, uint16_t eh10,
+                                              uint16_t ec01, uint16_t eh01,
+                                              uint16_t ec11, uint16_t eh11) {
+    if ((ec00 | eh00 | ec10 | eh10 | ec01 | eh01 | ec11 | eh11) == 0u)
+        return;
+
+    uint32_t px[4], py[4];
+    pf_orient_to_phys(fr, lx0,      ly0,      &px[0], &py[0]);
+    pf_orient_to_phys(fr, lx0 + 1u, ly0,      &px[1], &py[1]);
+    pf_orient_to_phys(fr, lx0,      ly0 + 1u, &px[2], &py[2]);
+    pf_orient_to_phys(fr, lx0 + 1u, ly0 + 1u, &px[3], &py[3]);
+    uint32_t p_xmin = px[0], p_ymin = py[0];
+    for (uint32_t i = 1u; i < 4u; ++i) {
+        if (px[i] < p_xmin) p_xmin = px[i];
+        if (py[i] < p_ymin) p_ymin = py[i];
+    }
+    if (p_xmin + 1u >= fr->w || p_ymin + 1u >= fr->h)
+        return;
+
+    const uint16_t ec_arr[4] = { ec00, ec10, ec01, ec11 };
+    const uint16_t eh_arr[4] = { eh00, eh10, eh01, eh11 };
+    uint8_t yo[4];
+    int32_t cbo[4], cro[4];
+
+    if (!fr->is_nv16) {
+        int8_t *cp = fr->c_base + (p_ymin >> 1) * fr->cs + (p_xmin & ~1u);
+        int32_t cb_in = (int32_t)cp[0];
+        int32_t cr_in = (int32_t)cp[1];
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            uint8_t *yp = fr->y_base + py[i] * fr->ys + px[i];
+            pf_quartz_eval_px((int32_t)*yp, cb_in, cr_in, ec_arr[i], eh_arr[i], &yo[i], &cbo[i], &cro[i]);
+            *yp = yo[i];
+        }
+        cp[0] = pf_clamp_s8((cbo[0] + cbo[1] + cbo[2] + cbo[3] + 2) >> 2);
+        cp[1] = pf_clamp_s8((cro[0] + cro[1] + cro[2] + cro[3] + 2) >> 2);
+    } else {
+        /* 2 physical rows (p_ymin and p_ymin + 1), each sharing one NV16 chroma pair at p_xmin & ~1 */
+        uint32_t cx = p_xmin & ~1u;
+        int8_t *cp0 = fr->c_base + p_ymin * fr->cs + cx;
+        int8_t *cp1 = fr->c_base + (p_ymin + 1u) * fr->cs + cx;
+        int32_t cb0 = (int32_t)cp0[0], cr0 = (int32_t)cp0[1];
+        int32_t cb1 = (int32_t)cp1[0], cr1 = (int32_t)cp1[1];
+        int32_t s_cb0 = 0, s_cr0 = 0, s_cb1 = 0, s_cr1 = 0;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            uint8_t *yp = fr->y_base + py[i] * fr->ys + px[i];
+            int row1 = (py[i] != p_ymin);
+            pf_quartz_eval_px((int32_t)*yp, row1 ? cb1 : cb0, row1 ? cr1 : cr0,
+                              ec_arr[i], eh_arr[i], &yo[i], &cbo[i], &cro[i]);
+            *yp = yo[i];
+            if (row1) { s_cb1 += cbo[i]; s_cr1 += cro[i]; }
+            else      { s_cb0 += cbo[i]; s_cr0 += cro[i]; }
+        }
+        cp0[0] = pf_clamp_s8((s_cb0 + 1) >> 1);
+        cp0[1] = pf_clamp_s8((s_cr0 + 1) >> 1);
+        cp1[0] = pf_clamp_s8((s_cb1 + 1) >> 1);
+        cp1[1] = pf_clamp_s8((s_cr1 + 1) >> 1);
+    }
 }
 
 #if PF_HAS_NEON
@@ -1378,36 +1520,54 @@ static inline void pf_quartz_blend_8px_neon(uint8x8_t vy_orig, int8x8_t vcb_orig
 }
 #endif
 
-/* Apply Retro 35mm Quartz Red Date Stamp anchored inside the visible inner window [left..lw-right, top..lh-bot] */
-static inline void pf_render_quartz_stamp(const PfFrame *fr, const PfLayout *lo,
-                                          const S5PhotoExposure *exp,
-                                          int32_t fmt, int32_t sz,
-                                          PfStampScratch *sc) {
-    if (fmt <= 0 || !sc) return;
+/* Compute exact logical & tight physical bounding box for Quartz Date Stamp.
+ * Uses short_s = min(iw, ih) so Portrait digits stay authentic (never 1.5x oversized)
+ * and Portrait borderless margin_r stays anchored in the bottom-right corner! */
+static inline int pf_compute_stamp_box(const PfFrame *fr, const PfLayout *lo,
+                                       const S5PhotoExposure *exp,
+                                       int32_t fmt, int32_t sz,
+                                       PfStampScratch *sc,
+                                       uint32_t *out_n_segs,
+                                       PfStampBox *box) {
+    box->valid = 0u;
+    if (fmt <= 0 || !sc) return 0;
     char text[20];
     uint32_t len = pf_format_quartz_text(fmt, exp, text, (uint32_t)sizeof(text));
-    if (len == 0u || len > 18u) return;
+    if (len == 0u || len > 18u) return 0;
 
     uint32_t total_adv256 = 0u;
     uint32_t n_segs = pf_build_stamp_segs(text, len, sc->segs, &total_adv256);
-    if (n_segs == 0u) return;
+    if (n_segs == 0u) return 0;
 
     static const uint32_t SIZE_PM[3] = { 25u, 32u, 42u };
-    uint32_t sz_idx = (sz >= 0 && sz <= 2) ? (uint32_t)sz : 1u;
-    uint32_t iw = lo->in_w;
-    uint32_t ih = lo->in_h;
-    uint32_t dh = (ih * SIZE_PM[sz_idx]) / 1000u;
+    uint32_t sz_idx  = (sz >= 0 && sz <= 2) ? (uint32_t)sz : 1u;
+    uint32_t iw      = lo->in_w;
+    uint32_t ih      = lo->in_h;
+    uint32_t short_s = (iw < ih) ? iw : ih;
+    uint32_t dh      = (short_s * SIZE_PM[sz_idx]) / 1000u;
     if (dh < 20u)  dh = 20u;
     if (dh > 320u) dh = 320u;
     if (total_adv256 > 40u) total_adv256 -= 40u;
 
-    uint32_t text_w   = (total_adv256 * dh + 128u) >> 8;
-    uint32_t pad_px   = ((PF_STAMP_R_HALO * dh) >> 8) + 4u;
-    /* When inside a border, tuck slightly closer to the inner corner; when borderless, exact lut17 margins! */
-    uint32_t margin_r = (lo->left > 0u || lo->bot > 0u) ? ((iw * 65u) / 1000u) : ((ih * 322u) / 1000u);
-    uint32_t margin_b = (lo->left > 0u || lo->bot > 0u) ? ((ih * 58u) / 1000u) : ((ih * 87u)  / 1000u);
-    if (text_w + pad_px * 2u + 16u >= iw) return;
-    if (dh + margin_b + pad_px * 2u + 8u >= ih) return;
+    uint32_t text_w = (total_adv256 * dh + 128u) >> 8;
+    uint32_t pad_px = ((PF_STAMP_R_HALO * dh) >> 8) + 4u;
+    /* Inside border: tuck into inner corner. Borderless landscape: exact classic 35mm lut17 margins.
+     * Borderless portrait: keep cleanly in bottom-right corner (~8.5% of iw) instead of 48% left-shift! */
+    int has_border = (lo->left > 0u || lo->bot > 0u);
+    uint32_t margin_r;
+    uint32_t margin_b;
+    if (has_border) {
+        margin_r = (iw * 65u) / 1000u;
+        margin_b = (short_s * 58u) / 1000u;
+    } else if (iw >= ih) {
+        margin_r = (short_s * 322u) / 1000u;
+        margin_b = (short_s * 87u)  / 1000u;
+    } else {
+        margin_r = (iw * 85u)       / 1000u;
+        margin_b = (short_s * 87u)  / 1000u;
+    }
+    if (text_w + pad_px * 2u + 16u >= iw) return 0;
+    if (dh + margin_b + pad_px * 2u + 8u >= ih) return 0;
     uint32_t max_mr = iw - text_w - pad_px * 2u - 16u;
     if (margin_r > max_mr) {
         uint32_t fb = iw / 12u;
@@ -1426,8 +1586,87 @@ static inline void pf_render_quartz_stamp(const PfFrame *fr, const PfLayout *lo,
     by0 &= ~1u;
     by1 = (by1 + 1u) & ~1u;
     if (by1 > lo->top + ih) by1 = (lo->top + ih) & ~1u;
-    if (bx0 >= bx1 || by0 >= by1) return;
+    if (bx0 >= bx1 || by0 >= by1) return 0;
 
+    /* Map logical ROI [bx0..bx1) x [by0..by1) -> tight physical ROI (even-aligned) */
+    uint32_t p0x, p0y, p1x, p1y;
+    pf_orient_to_phys(fr, bx0,      by0,      &p0x, &p0y);
+    pf_orient_to_phys(fr, bx1 - 1u, by1 - 1u, &p1x, &p1y);
+    uint32_t px0 = (p0x < p1x) ? p0x : p1x;
+    uint32_t px1 = ((p0x > p1x) ? p0x : p1x) + 1u;
+    uint32_t py0 = (p0y < p1y) ? p0y : p1y;
+    uint32_t py1 = ((p0y > p1y) ? p0y : p1y) + 1u;
+    px0 &= ~1u; py0 &= ~1u;
+    px1 = (px1 + 1u) & ~1u; if (px1 > fr->w) px1 = fr->w;
+    py1 = (py1 + 1u) & ~1u; if (py1 > fr->h) py1 = fr->h;
+
+    box->bx0 = bx0; box->by0 = by0; box->bx1 = bx1; box->by1 = by1;
+    box->px0 = px0; box->py0 = py0; box->px1 = px1; box->py1 = py1;
+    box->ox  = ox;  box->oy  = oy;  box->dh  = dh;
+    box->valid = 1u;
+    if (out_n_segs) *out_n_segs = n_segs;
+    return 1;
+}
+
+/* Accumulate one logical scanline tile [tx0..tx1) in scalar (used by portrait/portable 2-row path) */
+static inline int pf_stamp_accum_tile_scalar(const PfStampSeg *segs, uint32_t n_segs,
+                                             int32_t gy, int32_t shear_q16,
+                                             uint32_t ox, uint32_t dh, uint32_t step_x_q16,
+                                             uint32_t tx0, uint32_t tx1,
+                                             uint16_t *ec_buf, uint16_t *eh_buf) {
+    uint32_t tw = tx1 - tx0;
+    int32_t shear = shear_q16 >> 16;
+    int dirty = 0;
+
+    for (uint32_t si = 0u; si < n_segs; ++si) {
+        const PfStampSeg *s = &segs[si];
+        int32_t dy = (gy < s->gy0) ? (s->gy0 - gy) : ((gy > s->gy1) ? (gy - s->gy1) : 0);
+        if ((uint32_t)dy >= PF_STAMP_R_HALO) continue;
+        int32_t sx0 = (int32_t)s->gx0 + shear - (int32_t)PF_STAMP_R_HALO;
+        int32_t sx1 = (int32_t)s->gx1 + shear + (int32_t)PF_STAMP_R_HALO;
+        int32_t px0 = (int32_t)ox + ((sx0 * (int32_t)dh) >> 8) - 2;
+        int32_t px1 = (int32_t)ox + (((sx1 * (int32_t)dh) + 255) >> 8) + 2;
+        if (px0 < (int32_t)tx0) px0 = (int32_t)tx0;
+        if (px1 > (int32_t)tx1) px1 = (int32_t)tx1;
+        if (px0 >= px1) continue;
+
+        if (!dirty) {
+            for (uint32_t k = 0u; k < tw; ++k) { ec_buf[k] = 0u; eh_buf[k] = 0u; }
+            dirty = 1;
+        }
+        int32_t dy2 = dy * dy;
+        for (uint32_t lx = (uint32_t)px0; lx < (uint32_t)px1; ++lx) {
+            int32_t g = ((((int32_t)lx - (int32_t)ox) * (int32_t)step_x_q16 +
+                          (int32_t)(step_x_q16 >> 1) - shear_q16) >> 16);
+            int32_t dx = (g < s->gx0) ? (s->gx0 - g) : ((g > s->gx1) ? (g - s->gx1) : 0);
+            if (dx > 64) dx = 64;
+            int32_t d2 = dx * dx + dy2;
+            if (d2 < 1023) {
+                uint32_t uc = (uint32_t)(1023 - d2) >> 2;
+                ec_buf[lx - tx0] = (uint16_t)(ec_buf[lx - tx0] + ((((uc * uc) >> 8) * uc) >> 8));
+            }
+            if (d2 < 4095) {
+                uint32_t uh = (uint32_t)(4095 - d2) >> 4;
+                eh_buf[lx - tx0] = (uint16_t)(eh_buf[lx - tx0] + ((((uh * uh) >> 8) * uh) >> 8));
+            }
+        }
+    }
+    return dirty;
+}
+
+/* Apply Retro 35mm Quartz Red Date Stamp anchored inside the visible inner window [left..lw-right, top..lh-bot].
+ * Returns 1 if rendered, 0 if skipped due to invalid format or tight bounds. */
+static PF_NOINLINE int pf_render_quartz_stamp(const PfFrame *fr, const PfLayout *lo,
+                                              const S5PhotoExposure *exp,
+                                              int32_t fmt, int32_t sz,
+                                              PfStampScratch *sc) {
+    uint32_t n_segs = 0u;
+    PfStampBox box;
+    if (!pf_compute_stamp_box(fr, lo, exp, fmt, sz, sc, &n_segs, &box))
+        return 0;
+
+    uint32_t bx0 = box.bx0, by0 = box.by0, bx1 = box.bx1, by1 = box.by1;
+    uint32_t ox  = box.ox,  oy  = box.oy,  dh  = box.dh;
     uint32_t step_x_q16 = (256u << 16) / dh;
 
 #if PF_HAS_NEON
@@ -1524,61 +1763,47 @@ static inline void pf_render_quartz_stamp(const PfFrame *fr, const PfLayout *lo,
                 }
             }
         }
-        return;
+        return 1;
     }
 #endif
 
-    /* Portable / Portrait optical PSF + H-D shoulder path (bit-equivalent math) */
-    for (uint32_t ly = by0; ly < by1; ++ly) {
-        int32_t gy        = (((int32_t)ly - (int32_t)oy) * 2 + 1) * 128 / (int32_t)dh;
-        int32_t shear_q16 = ((256 - gy) * 14) << 8;
-        int32_t shear     = shear_q16 >> 16;
+    /* Portable / Portrait optical PSF + H-D shoulder path:
+     * Processes 2 even-aligned logical rows at a time into 2x2 physical chroma-aligned blocks
+     * (zero chroma RMW feedback, mathematically bit-equivalent to NEON on NV16 and NV12!) */
+    for (uint32_t ly = by0; ly < by1; ly += 2u) {
+        int32_t gy0        = (((int32_t)ly - (int32_t)oy) * 2 + 1) * 128 / (int32_t)dh;
+        int32_t gy1        = (((int32_t)(ly + 1u) - (int32_t)oy) * 2 + 1) * 128 / (int32_t)dh;
+        int32_t shear0_q16 = ((256 - gy0) * 14) << 8;
+        int32_t shear1_q16 = ((256 - gy1) * 14) << 8;
 
         for (uint32_t tx0 = bx0; tx0 < bx1; tx0 += PF_STAMP_TILE_W) {
             uint32_t tx1 = tx0 + PF_STAMP_TILE_W;
             if (tx1 > bx1) tx1 = bx1;
             uint32_t tw = tx1 - tx0;
-            int dirty = 0;
+#if PF_HAS_NEON
+            int d0 = pf_stamp_accum_tile_neon(sc->segs, n_segs, gy0, shear0_q16, ox, dh, step_x_q16,
+                                              tx0, tx1, sc->ec[0], sc->eh[0]);
+            int d1 = pf_stamp_accum_tile_neon(sc->segs, n_segs, gy1, shear1_q16, ox, dh, step_x_q16,
+                                              tx0, tx1, sc->ec[1], sc->eh[1]);
+#else
+            int d0 = pf_stamp_accum_tile_scalar(sc->segs, n_segs, gy0, shear0_q16, ox, dh, step_x_q16,
+                                                tx0, tx1, sc->ec[0], sc->eh[0]);
+            int d1 = pf_stamp_accum_tile_scalar(sc->segs, n_segs, gy1, shear1_q16, ox, dh, step_x_q16,
+                                                tx0, tx1, sc->ec[1], sc->eh[1]);
+#endif
+            if (!d0 && !d1) continue;
+            if (!d0) { for (uint32_t k = 0u; k < tw; ++k) { sc->ec[0][k] = 0u; sc->eh[0][k] = 0u; } }
+            if (!d1) { for (uint32_t k = 0u; k < tw; ++k) { sc->ec[1][k] = 0u; sc->eh[1][k] = 0u; } }
 
-            for (uint32_t si = 0u; si < n_segs; ++si) {
-                const PfStampSeg *s = &sc->segs[si];
-                int32_t dy = (gy < s->gy0) ? (s->gy0 - gy) : ((gy > s->gy1) ? (gy - s->gy1) : 0);
-                if ((uint32_t)dy >= PF_STAMP_R_HALO) continue;
-                int32_t sx0 = (int32_t)s->gx0 + shear - (int32_t)PF_STAMP_R_HALO;
-                int32_t sx1 = (int32_t)s->gx1 + shear + (int32_t)PF_STAMP_R_HALO;
-                int32_t px0 = (int32_t)ox + ((sx0 * (int32_t)dh) >> 8) - 2;
-                int32_t px1 = (int32_t)ox + (((sx1 * (int32_t)dh) + 255) >> 8) + 2;
-                if (px0 < (int32_t)tx0) px0 = (int32_t)tx0;
-                if (px1 > (int32_t)tx1) px1 = (int32_t)tx1;
-                if (px0 >= px1) continue;
-
-                if (!dirty) {
-                    for (uint32_t k = 0u; k < tw; ++k) { sc->ec[0][k] = 0u; sc->eh[0][k] = 0u; }
-                    dirty = 1;
-                }
-                int32_t dy2 = dy * dy;
-                for (uint32_t lx = (uint32_t)px0; lx < (uint32_t)px1; ++lx) {
-                    int32_t g = ((((int32_t)lx - (int32_t)ox) * (int32_t)step_x_q16 +
-                                  (int32_t)(step_x_q16 >> 1) - shear_q16) >> 16);
-                    int32_t dx = (g < s->gx0) ? (s->gx0 - g) : ((g > s->gx1) ? (g - s->gx1) : 0);
-                    if (dx > 64) dx = 64;
-                    int32_t d2 = dx * dx + dy2;
-                    if (d2 < 1023) {
-                        uint32_t uc = (uint32_t)(1023 - d2) >> 2;
-                        sc->ec[0][lx - tx0] = (uint16_t)(sc->ec[0][lx - tx0] + ((((uc * uc) >> 8) * uc) >> 8));
-                    }
-                    if (d2 < 4095) {
-                        uint32_t uh = (uint32_t)(4095 - d2) >> 4;
-                        sc->eh[0][lx - tx0] = (uint16_t)(sc->eh[0][lx - tx0] + ((((uh * uh) >> 8) * uh) >> 8));
-                    }
-                }
-            }
-            if (dirty) {
-                for (uint32_t k = 0u; k < tw; ++k)
-                    pf_quartz_blend_scalar_px(fr, tx0 + k, ly, sc->ec[0][k], sc->eh[0][k]);
+            for (uint32_t k = 0u; k + 1u < tw; k += 2u) {
+                pf_quartz_blend_2x2_scalar(
+                    fr, tx0 + k, ly,
+                    sc->ec[0][k], sc->eh[0][k], sc->ec[0][k + 1u], sc->eh[0][k + 1u],
+                    sc->ec[1][k], sc->eh[1][k], sc->ec[1][k + 1u], sc->eh[1][k + 1u]);
             }
         }
     }
+    return 1;
 }
 
 /* Single-thread complete frame renderer (used directly by S5_HOST_TEST & fallback path) */
@@ -1597,20 +1822,18 @@ static inline void pf_render_full_single(const PfFrame *fr, const PfConfig *cfg,
                                     fr->h - ((fr->orient == PF_ORIENT_PORT_R) ? lo.left : lo.right));
     }
 
-    if (cfg->style == PF_STYLE_FILM && cfg->dust > 0)
-        pf_apply_dust_and_aging(fr, &lo, cfg->dust, seed);
-    else if (cfg->style != PF_STYLE_FILM && cfg->dust > 0)
+    if (cfg->dust > 0)
         pf_apply_dust_and_aging(fr, &lo, cfg->dust, seed);
 
     if (cfg->style == PF_STYLE_MODERN)
         pf_render_modern(fr, &lo, exp, color_note, cfg->show_filter);
-    else if (cfg->style == PF_STYLE_POLAROID)
-        pf_render_polaroid(fr, &lo, exp, color_note, cfg->polaroid_cap, seed);
+    else if (cfg->style == PF_STYLE_POLAROID || cfg->style == PF_STYLE_PORT_MAT)
+        pf_render_polaroid_minimal(fr, &lo);
     else if (cfg->style == PF_STYLE_FILM)
         pf_render_film_border(fr, &lo, exp, seed);
 
     if (cfg->stamp_fmt > 0)
-        pf_render_quartz_stamp(fr, &lo, exp, cfg->stamp_fmt, cfg->stamp_size, sc);
+        (void)pf_render_quartz_stamp(fr, &lo, exp, cfg->stamp_fmt, cfg->stamp_size, sc);
 }
 
 #endif /* PDECO_RENDER_H */

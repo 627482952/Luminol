@@ -1,6 +1,7 @@
 #ifndef S5_PLUGIN_ABI_H
 #define S5_PLUGIN_ABI_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "s5_memmap.h"
 #include "s5_service_abi.h"
@@ -333,11 +334,13 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->key_learn_start = key->learn_start; out->key_learn_cancel = key->learn_cancel;
         out->key_get_last_capture = key->get_last_capture;
     }
-    if (ph && ph->struct_size >= (uint32_t)sizeof(S5PhotoSvc)) {
+    const uint32_t ph_v1_sz = (uint32_t)(offsetof(S5PhotoSvc, set_exif) + sizeof(ph->set_exif));
+    if (ph && ph->struct_size >= ph_v1_sz) {
         out->photo_register = ph->register_effect; out->photo_unregister = ph->unregister_effect;
         out->photo_set_active = ph->set_active; out->photo_notify_cfg_changed = ph->notify_cfg_changed;
         out->photo_get_dag_stats = ph->get_dag_stats; out->photo_set_exif = ph->set_exif;
-        out->photo_get_exposure = ph->get_exposure;
+        if (ph->version >= 2u && ph->struct_size >= (uint32_t)sizeof(S5PhotoSvc))
+            out->photo_get_exposure = ph->get_exposure;
     }
     if (net && net->struct_size >= (uint32_t)sizeof(S5NetSvc)) {
         out->net_set_enabled = net->set_enabled; out->net_is_enabled = net->is_enabled;

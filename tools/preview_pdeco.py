@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Host visual preview & pixel-inspection tool for pdeco.s5p (pdeco_render.h).
+"""Host-native pixel-exact preview generator for pdeco.s5p (uses the exact C renderer!).
 
-Compiles the exact freestanding C renderer (`plugins/pdeco_inc/pdeco_render.h`)
-with host gcc (-DS5_HOST_TEST), converts a real DC-S5 JPEG photo into Milbeaut
-NV16 (4:2:2 signed int8_t [Cb, Cr]), runs every style + orientation through the
-identical C code that runs on DC-S5 hardware, and exports PNG previews + a 2x2
-contact sheet for visual QA.
+Compiles `plugins/pdeco_inc/pdeco_render.h` with host GCC (-DS5_HOST_TEST) and runs it
+directly on real DC-S5 JPEG samples converted to Panasonic Milbeaut NV16, producing
+real PNG previews of every style (Modern LUMIX, Minimalist Textless Polaroid, Vertical
+4:5 Polaroid Mat, Vintage 35mm Film + Dust + Stamp, Standalone Stamp, Portrait 90°).
 """
 
 from __future__ import annotations
@@ -14,8 +13,9 @@ import argparse
 import subprocess
 import tempfile
 from pathlib import Path
+
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
 TOOLS_DIR = Path(__file__).resolve().parent
 DEVKIT_ROOT = TOOLS_DIR.parent
@@ -25,13 +25,15 @@ HARNESS_C = r'''
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
-#include "pdeco_render.h"
+
+#define S5_HOST_TEST 1
+#include "pdeco_inc/pdeco_render.h"
 
 static PfStampScratch g_sc;
 
 int main(int argc, char **argv) {
     if (argc < 11) {
-        fprintf(stderr, "usage: %s in_y in_c out_y out_c w h style orient dust stamp_fmt [polaroid_cap] [filter]\n", argv[0]);
+        fprintf(stderr, "usage: harness in_y in_c out_y out_c w h style orient dust stamp_fmt [filter]\n");
         return 1;
     }
     const char *in_y  = argv[1];
@@ -40,21 +42,19 @@ int main(int argc, char **argv) {
     const char *out_c = argv[4];
     uint32_t w = (uint32_t)atoi(argv[5]);
     uint32_t h = (uint32_t)atoi(argv[6]);
-    uint32_t stride = (w + 127u) & ~127u;
-
     PfConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.style        = atoi(argv[7]);
-    cfg.orient       = atoi(argv[8]);
-    cfg.dust         = atoi(argv[9]);
-    cfg.stamp_fmt    = atoi(argv[10]);
-    cfg.stamp_size   = 1;
-    cfg.polaroid_cap = (argc > 11) ? atoi(argv[11]) : 1;
-    cfg.show_filter  = 1;
-    const char *flt  = (argc > 12) ? argv[12] : "KODAK PORTRA 400";
+    cfg.style       = atoi(argv[7]);
+    cfg.orient      = atoi(argv[8]);
+    cfg.dust        = atoi(argv[9]);
+    cfg.stamp_fmt   = atoi(argv[10]);
+    cfg.stamp_size  = 1;
+    cfg.show_filter = 1;
+    const char *flt = (argc >= 12) ? argv[11] : "";
 
-    uint8_t *ybuf = (uint8_t *)calloc(stride, h);
-    int8_t  *cbuf = (int8_t  *)calloc(stride, h);
+    uint32_t stride = (w + 127u) & ~127u;
+    uint8_t *ybuf = (uint8_t *)calloc((size_t)stride * h, 1);
+    int8_t  *cbuf = (int8_t  *)calloc((size_t)stride * h, 1);
     if (!ybuf || !cbuf) return 2;
 
     FILE *fy = fopen(in_y, "rb");
@@ -91,13 +91,13 @@ int main(int argc, char **argv) {
     exp.focal_mm    = 50u;   /* 50mm */
     exp.year        = 2026u;
     exp.month       = 12u;
-    exp.day         = 2u;
-    exp.hour        = 23u;
-    exp.min         = 59u;
-    exp.sec         = 42u;
-    exp.photo_style = 0x03u; /* L.CLASSIC NEO */
+    exp.day         = 9u;
+    exp.hour        = 10u;
+    exp.min         = 45u;
+    exp.sec         = 18u;
+    exp.photo_style = 0x1Cu; /* L.CLASSIC NEO (verified PR #75 mapping!) */
 
-    pf_render_full_single(&fr, &cfg, &exp, flt, 0x20261202u, &g_sc);
+    pf_render_full_single(&fr, &cfg, &exp, flt, 0x20261209u, &g_sc);
 
     fy = fopen(out_y, "wb");
     fc = fopen(out_c, "wb");
@@ -167,66 +167,63 @@ def main() -> None:
         c_src.write_text(HARNESS_C, encoding="utf-8")
         subprocess.run(
             [
-                "gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-DS5_HOST_TEST",
+                "gcc", "-O2", "-Wall", "-Wextra",
                 f"-I{DEVKIT_ROOT / 'sdk' / 'include'}",
-                f"-I{DEVKIT_ROOT / 'plugins' / 'pdeco_inc'}",
+                f"-I{DEVKIT_ROOT / 'plugins'}",
                 str(c_src), "-o", str(exe),
             ],
             check=True,
         )
+
         in_y = td_p / "in.y"
         in_c = td_p / "in.c"
         in_y.write_bytes(y_raw)
         in_c.write_bytes(c_raw)
 
+        # (filename, style, orient, dust, stamp_fmt, filter_note)
         cases = [
-            ("1_modern_lumix",     1, 0, 0, 0, 0, "KODAK PORTRA 400"),
-            ("2_polaroid",         2, 0, 0, 0, 1, "KODAK PORTRA 400"),
-            ("3_film_dust_stamp",  3, 0, 2, 1, 0, "KODAK PORTRA 400"),
-            ("4_stamp_standalone", 0, 0, 0, 1, 0, ""),
+            ("pdeco_1_modern_lumix.png",     1, 0, 0, 0, "Kodak Portra 400"),
+            ("pdeco_2_polaroid_minimal.png", 2, 0, 0, 0, ""),
+            ("pdeco_3_vert45_polaroid.png",  3, 0, 0, 0, ""),
+            ("pdeco_4_film_dust_stamp.png",  4, 0, 2, 2, ""),
+            ("pdeco_5_stamp_standalone.png", 0, 0, 0, 2, ""),
+            ("pdeco_6_modern_portrait.png",  1, 1, 0, 0, "L.CLASSIC NEO"),
         ]
 
-        tiles: list[tuple[str, Image.Image]] = []
-        for name, style, orient, dust, sfmt, pcap, flt in cases:
-            out_y = td_p / f"{name}.y"
-            out_c = td_p / f"{name}.c"
+        thumbs: list[Image.Image] = []
+        for fname, style, orient, dust, stamp_fmt, flt in cases:
+            out_y = td_p / "out.y"
+            out_c = td_p / "out.c"
             subprocess.run(
-                [str(exe), str(in_y), str(in_c), str(out_y), str(out_c),
-                 str(w), str(h), str(style), str(orient), str(dust), str(sfmt), str(pcap), flt],
+                [
+                    str(exe), str(in_y), str(in_c), str(out_y), str(out_c),
+                    str(w), str(h), str(style), str(orient), str(dust), str(stamp_fmt), flt,
+                ],
                 check=True,
             )
             im_out = milbeaut_nv16_to_rgb(out_y.read_bytes(), out_c.read_bytes(), w, h)
-            out_png = args.out_dir / f"pdeco_{name}.png"
-            im_out.save(out_png)
-            print(f"[OK] Rendered {out_png} ({w}x{h})")
-            tiles.append((name, im_out))
+            if orient == 1:
+                im_rot = im_out.rotate(-90, expand=True)
+                im_rot.save(args.out_dir / fname)
+                print(f"[OK] Rendered {args.out_dir / fname} (EXIF 6 rotated upright {im_rot.size})")
+                # Letterbox upright into landscape thumbnail tile
+                tw, th = 720, 480
+                pr_w = int(im_rot.width * th / im_rot.height)
+                tile = Image.new("RGB", (tw, th), (24, 24, 24))
+                tile.paste(im_rot.resize((pr_w, th), Image.Resampling.LANCZOS), ((tw - pr_w) // 2, 0))
+                thumbs.append(tile)
+            else:
+                im_out.save(args.out_dir / fname)
+                print(f"[OK] Rendered {args.out_dir / fname} ({w}x{h})")
+                thumbs.append(im_out.resize((720, 480), Image.Resampling.LANCZOS))
 
-        # Also render a Portrait-90CW test (rotated upright after render to verify orientation!)
-        out_y = td_p / "port_r.y"
-        out_c = td_p / "port_r.c"
-        subprocess.run(
-            [str(exe), str(in_y), str(in_c), str(out_y), str(out_c),
-             str(w), str(h), "1", "1", "0", "0", "0", "KODAK PORTRA 400"],
-            check=True,
-        )
-        im_pr = milbeaut_nv16_to_rgb(out_y.read_bytes(), out_c.read_bytes(), w, h)
-        im_pr_upright = im_pr.rotate(-90, expand=True)
-        pr_png = args.out_dir / "pdeco_5_modern_portrait_upright.png"
-        im_pr_upright.save(pr_png)
-        print(f"[OK] Rendered {pr_png} (EXIF 6 rotated upright {im_pr_upright.size})")
-
-        # Build 2x2 visual contact sheet
-        tw, th = 960, int(round(960 * h / w))
-        pad = 24
-        sheet = Image.new("RGB", (tw * 2 + pad * 3, th * 2 + pad * 3), (28, 28, 30))
-        for idx, (_, im) in enumerate(tiles):
-            r = idx // 2
-            c = idx % 2
-            thumb = im.resize((tw, th), Image.Resampling.LANCZOS)
-            sheet.paste(thumb, (pad + c * (tw + pad), pad + r * (th + pad)))
+        sheet = Image.new("RGB", (720 * 3 + 32, 480 * 2 + 16), (24, 24, 24))
+        for idx, t in enumerate(thumbs[:6]):
+            gx, gy = idx % 3, idx // 3
+            sheet.paste(t, (gx * (720 + 16), gy * (480 + 16)))
         sheet_path = args.out_dir / "pdeco_contact_sheet.png"
         sheet.save(sheet_path)
-        print(f"[OK] Saved 2x2 contact sheet -> {sheet_path}")
+        print(f"[OK] Saved 2x3 contact sheet -> {sheet_path}")
 
 
 if __name__ == "__main__":

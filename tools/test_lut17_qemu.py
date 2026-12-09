@@ -1916,9 +1916,9 @@ def main() -> None:
                 flt_tick(b0=0)
                 return seen
 
-            # 生效格调 (row 6) default 全部照片格调 -> SET once -> 匹配当前格调 (LUT_APPLY_MATCH)
+            # 生效格调 (row 4) default 全部照片格调 -> SET once -> 匹配当前格调 (LUT_APPLY_MATCH)
             key(b0=0)
-            for _ in range(6):
+            for _ in range(4):
                 key(b0=K_DOWN)
             key(b0=K_SET)
 
@@ -1994,7 +1994,7 @@ def main() -> None:
             # 15C. 生效格调 -> SET x2 (匹配当前格调 -> 仅V-Log/自定 -> 全部照片格调): full catalog again in V-Log
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             key(b0=0)
-            for _ in range(6):  # panel reopens on row 0 -> row 6 (生效格调)
+            for _ in range(4):  # panel reopens on row 0 -> row 4 (生效格调)
                 key(b0=K_DOWN)
             key(b0=K_SET)
             key(b0=K_SET)

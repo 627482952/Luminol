@@ -2255,7 +2255,8 @@ static void test_photo_pipeline_sdk(void) {
     };
     const S5PhotoEffectSpec spec_color = {
         .plugin_fourcc = 0x3731544Cu, /* LT17 */
-        .flags         = S5_PHOTO_FLAG_DECIMATED_NV16 | S5_PHOTO_FLAG_NV12,
+        .flags         = S5_PHOTO_FLAG_DECIMATED_NV16 | S5_PHOTO_FLAG_NV12 |
+                         S5_PHOTO_FLAG_96MP_JPEG | S5_PHOTO_FLAG_HIGHRES_JPEG,
         .ctx           = &pc,
         .process       = mock_photo_color_stage,
     };
@@ -2280,6 +2281,15 @@ static void test_photo_pipeline_sdk(void) {
 
     /* Pass 3: Duplicate retry -> skipped completely */
     s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pc.post_calls == 1u);
+
+    /* Pass 4: 96MP (12000x8000) High-Res full frame -> Stage-0 96MP Color runs,
+     * Stage-1 POST_COMPOSE (without 96MP flag) MUST be skipped cleanly! */
+    uint32_t seq_before_96mp = pc.seq;
+    build_mock_cdu_param(ph_buf, 0u, 0x30000000u, 0x30000000u + 8000u * 14592u + 128u,
+                         12000u, 8000u, 14592u, 14592u, 1u, 0u, 0x01800000u);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pc.color_order > seq_before_96mp);
     assert(pc.post_calls == 1u);
 
     s5_photo_shutdown();

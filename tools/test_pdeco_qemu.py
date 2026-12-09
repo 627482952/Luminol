@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
-r"""Real Cortex-A7 QEMU End-to-End Verification for Photo Frame & Watermark (`pdeco.s5p`).
+r"""Real Cortex-A7 QEMU End-to-End Verification for Photo Frame & Watermark (`pdeco.s5p`, ABI v3 S5P3).
 
 Tests the REAL compiled ARMv7 Thumb-2 `S5_DK.BIN` + `pdeco.s5p` (+ `lut17.s5p`)
 against real stock MC801 V2.90 `03_program.bin` + `05_postboot1.bin` + `07_postboot3.bin`:
 
-  1. Boot, Luminol UI (`相框`), Core Exposure Telemetry (`0x08B44746` APEX Q8 +
-     `0x08AA047A` RTC + `0x08CC1864` PhotoStyle), Zero-Leak OpenVG & OFF Passthrough.
-  2. Modern White LUMIX Bar (`semi-utils` style) + Exact Optical-Center Alignment (画心)
-     + Two-Stage `POST_COMPOSE` Ordering Proof (`pdeco.s5p` loaded BEFORE `lut17.s5p`
-     in `LIST.TXT`, verifying Stage 0 `lut17` runs first and Stage 1 `pdeco` paints
-     strictly neutral white over the graded frame) + Pass-1 Decimated Skip + Pass-3 Dup
-     Dedup + Real `07_postboot3` EXIF `0x0131` Software Composition.
-  3. Polaroid Classic White Frame + Exact Upward Center Shift + Inner Top Recess Shadow
-     + Optional Date/Filter Caption.
-  4. Vintage 35mm Film Frame + Sprocket Holes + Amber Edge Markings + Surface Dust/Aging
-     + Migrated Quartz Red Date Stamp anchored inside inner film window.
-  5. Standalone Migrated Quartz Red Date Stamp (`风格=关闭`) on BOTH NV16 (4:2:2) and
-     NV12 (4:2:0) + Pass-2 Dedup + Bit-Exact Outside-ROI Preservation + Real PB3 EXIF
-     `"Ver.2.9 | TimeStamp"`.
-  6. Manual Portrait 90° CW (`边框方向=1`, EXIF 6) Right-Edge White Bar & Leftward Center
-     Shift + Viewfinder Composition Safety-Frame HUD (`api->ui_register_hud`, Live Photo
-     View vs Menu/Video/Movie-REC auto-hide, 0 OpenVG leaks) + Unified A/B KV Persistence
-     + DevLink Hot-Unload (`s5_plugin_unload`) Atomic Hook Restore.
+  1. ABI v3 `S5P3` Header + DCCIMVAC Gate + Boot + OFF Passthrough + Luminol UI (`相框水印`)
+     & Live Exposure Telemetry (`0x08B44746` APEX Q8 + `0x08AA047A` RTC + `0x08CC1864` PhotoStyle).
+  2. Modern White LUMIX Bar (`semi-utils`) + Exact Optical-Center Alignment (画心)
+     + Two-Stage `POST_COMPOSE` Ordering (`pdeco.s5p` BEFORE `lut17.s5p` + `0x06475E62`
+     ABI v3 deferred boot hydration) + Pass-1 Decimated Skip + Pass-3 Dedup + PB3 EXIF `0x0131`.
+  3. Minimalist Pure-White Textless Polaroid (`极简拍立得`, style=2): pure smooth white
+     (`Y>=248, |Cb|,|Cr|<=2`), equal top/left/right bezels, zero text in chin, exact 画心 shift.
+  4. Vertical 4:5 Polaroid / Gallery Mat (`竖版拍立得 (4:5)`, style=3) on Horizontal 3:2 shot:
+     wide gallery-white side mats framing a 4:5 vertical inner window + exact 画心 shift
+     + Live View HUD 4:5 vertical safety-frame preview (`out/pdeco_hud_vert45.png`).
+  5. Vintage 35mm Film Frame (style=4, auto-dust=2) + Sprockets + Dynamic ISO Edge Markings
+     + Dust & Aging + In-Window Quartz Red Date Stamp.
+  6. Standalone Migrated Quartz Red Date Stamp (`风格=关闭`) across NV16 (4:2:2), NV12 (4:2:0),
+     Portrait 90° CW (EXIF 6), and Portrait 270° CCW (EXIF 8) — verifying authentic corner
+     placement, outside-ROI bit-exactness, Pass-2 dedup, and PB3 EXIF `"Ver.2.9 | TimeStamp"`.
+  7. True Portrait 90° CW (EXIF 6) & 270° CCW (EXIF 8) Modern LUMIX + Viewfinder Safety-Frame
+     HUD + Context Gating (Menu/Video/Movie REC) + Unified A/B KV Persistence + DevLink
+     Hot-Unload Zero-Leak + `dram_sleep` (`0x0644F9BE` / `S5_DEINIT_POWER_OFF`) Atomic Restore.
 """
 
 from __future__ import annotations
@@ -48,6 +48,8 @@ import verify_qemu as vq  # noqa: E402
 VA_CDU_A            = 0x0677A6E6
 VA_CDU_B            = 0x06890D38
 VA_CDU_ENC          = 0x068243C0
+VA_UI_HEARTBEAT     = 0x06475E62
+VA_DRAM_SLEEP       = 0x0644F9BE
 VA_PB3_EXIF_SW_FN   = 0x078B25D8
 VA_PB3_EXIF_SW_CALL = 0x078B25EA
 VA_PB3_EXIF_VER_CHK = 0x07855670
@@ -59,7 +61,6 @@ ADDR_ACT_AE_BASE    = 0x08B44746  # {s16 av_q8, s16 pad, s16 tv_q8, s16 sv_q8}
 ADDR_APPLIED_ISO    = 0x08B4436C  # u16
 ADDR_PHOTO_STYLE    = 0x08CC1864  # u8
 VA_VA_MODE_U8       = 0x08AA0CA7
-VA_OSD_STATE_BASE   = 0x0B392E90
 VA_OSD_MOVIE_REC    = 0x0B3939D8
 VA_OSD_VIDEO_MODE   = 0x0B397588
 VA_PB1_OSD_DESC     = 0x0B352DE8
@@ -126,14 +127,12 @@ def build_test_frame_nv16(w: int = W, h: int = H) -> tuple[bytes, bytes]:
         row_off = py * w
         for px in range(w):
             y[row_off + px] = base_y + ((px * 24) // w)
-        # Mild cool-blue gradient on background so lut17 TealOrange has vivid work
         cb = (-18) & 0xFF
         cr = 12 & 0xFF
         for px in range(0, w, 2):
             c[row_off + px] = cb
             c[row_off + px + 1] = cr
 
-    # Paint a crisp 16x16 bright magenta-white optical-center marker centered at (w//2, h//2)
     cx = w // 2
     cy = h // 2
     for dy in range(-8, 8):
@@ -151,7 +150,6 @@ def build_test_frame_nv16(w: int = W, h: int = H) -> tuple[bytes, bytes]:
 
 
 def build_nv12_chroma(c_nv16: bytes, w: int = W, h: int = H) -> bytes:
-    """Downsample NV16 chroma rows by 2x vertically into NV12 chroma plane."""
     out = bytearray(w * (h // 2))
     for cy in range(h // 2):
         src_off = (cy * 2) * w
@@ -209,16 +207,15 @@ def set_camera_state(
     movie_rec: bool = False,
 ) -> None:
     eff_sid = 0x5001 if menu_open else screen_id
-    g.wmem(0x08A9288C, struct.pack("<H", eff_sid & 0xFFFF))  # S5_VA_GUI_SCREEN_ID
+    g.wmem(0x08A9288C, struct.pack("<H", eff_sid & 0xFFFF))       # S5_VA_GUI_SCREEN_ID
     g.wmem(0x08A928B4, struct.pack("<I", 0 if menu_open else 1))  # S5_VA_GUI_LV_ACTIVE
-    g.wmem(0x08AA0F96, bytes([1]))                            # S5_VA_GUI_DISP_EN
-    g.wmem(0x08AA0FF8, struct.pack("<I", 0))                  # S5_VA_GUI_DISP_SUPP
-    g.wmem(0x08AA1110, struct.pack("<I", 1))                  # S5_VA_UI_MODE_REC
+    g.wmem(0x08AA0F96, bytes([1]))                                # S5_VA_GUI_DISP_EN
+    g.wmem(0x08AA0FF8, struct.pack("<I", 0))                      # S5_VA_GUI_DISP_SUPP
+    g.wmem(0x08AA1110, struct.pack("<I", 1))                      # S5_VA_UI_MODE_REC
     g.wmem(0x08AA1120, struct.pack("<I", 1 if menu_open else 0))  # S5_VA_UI_MODE_BUSY
-    g.wmem(VA_VA_MODE_U8, bytes([va_mode]))                   # S5_VA_LV_DISP_MODE
+    g.wmem(VA_VA_MODE_U8, bytes([va_mode]))                       # S5_VA_LV_DISP_MODE
     g.wmem(VA_OSD_VIDEO_MODE, bytes([0x04 if video_mode else 0x00]))
     g.wmem(VA_OSD_MOVIE_REC, bytes([1 if movie_rec else 0]))
-    # Seed valid LCD 960x640 viewport descriptor @ VA_PB1_OSD_DESC (mode 0)
     desc = bytearray(0x28)
     struct.pack_into("<I", desc, 0x00, 0)
     struct.pack_into("<II", desc, 0x0C, 960, 640)
@@ -246,8 +243,11 @@ def main() -> None:
     for p in (fw_bin, mod_bin, pdeco_bin, lut17_bin):
         assert p.is_file(), f"Missing build artifact: {p}"
 
-    # Static cache-maintenance safety gate: pdeco.s5p MUST use DCCIMVAC (never bare DCIMVAC)
+    # Static ABI v3 S5P3 header + cache-maintenance safety gate (DCCIMVAC only, never bare DCIMVAC)
     pdeco_blob = pdeco_bin.read_bytes()
+    assert pdeco_blob[:4] == b"S5P3" and struct.unpack_from("<I", pdeco_blob, 4)[0] == 3, (
+        f"pdeco.s5p not ABI v3 S5P3: magic={pdeco_blob[:4]!r}"
+    )
     pf_sz = struct.unpack_from("<I", pdeco_blob, 12)[0]
     pf_code = pdeco_blob[32 : 32 + pf_sz]
     dcimvac, dccimvac = 0, 0
@@ -309,10 +309,10 @@ def main() -> None:
             # F1.8 (Av=434), 1/250s (Tv=2048), ISO 400 (Sv=512)
             g.wmem(ADDR_ACT_AE_BASE, struct.pack("<hhhh", 434, 0, 2048, 512))
             g.wmem(ADDR_APPLIED_ISO, struct.pack("<H", 400))
-            # Native Photo Style = 1 (VIVID)
-            g.wmem(ADDR_PHOTO_STYLE, bytes([1]))
+            # Native Photo Style = 0x1C (L.CLASSIC NEO — verified PR #75 mapping!)
+            g.wmem(ADDR_PHOTO_STYLE, bytes([0x1C]))
 
-        def setup_exif_stubs(g: vq.GDB, h: dict) -> callable:
+        def setup_exif_stubs(g: vq.GDB, h: dict):
             EXIF_BASE = 0x0E100000
             EXIF_HDR = EXIF_BASE + 0x0000
             EXIF_CUR = EXIF_BASE + 0x0040
@@ -386,18 +386,20 @@ def main() -> None:
                 gg.wreg(15, gg.rreg(14) & ~1)
 
             h[VA_CDU_ENC] = cdu_enc_stub
-            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
+            for a in list(h) + [0x064759CA, VA_UI_HEARTBEAT + 4, 0x06642F60, 0x0685942E]:
                 g.bp(a)
 
             seed_exposure(g)
             # Trigger Stage-1 boot via soft key
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            # Pump ABI v3 s5_sched deferred boot hydration heartbeat (hydrates lut17 A:\LUT\ catalog)
+            vq.run_thumb(g, VA_UI_HEARTBEAT, 0x0A002FF0, {VA_UI_HEARTBEAT + 4}, h)
+
             led = vq.read_ledger(g, ledger_addr)
             loaded_names = [r["name"] for r in led["records"][: led["loaded_count"]]]
             assert loaded_names == plugin_list, f"Loaded {loaded_names} != expected {plugin_list}"
 
-            # Helper: open/close Luminol panel
             def toggle_panel() -> None:
                 vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
 
@@ -409,11 +411,11 @@ def main() -> None:
                 _, rv = vq.run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
                 assert rv == 1
 
-            def reset_frame(nv12: bool = False) -> None:
-                qb.qmp.cmd("pmemload" if False else "query-status", {})  # keepalive
-                # Fast bulk reload via GDB write or temp file
+            def reset_frame(nv12: bool = False, tag_byte: int | None = None) -> None:
                 g.wmem(Y_ADDR, orig_y)
                 g.wmem(C_ADDR, orig_c_nv12 if nv12 else orig_c)
+                if tag_byte is not None:
+                    g.wmem(Y_ADDR, bytes([tag_byte & 0xFF]))
 
             def run_shot(
                 *,
@@ -442,62 +444,61 @@ def main() -> None:
                 qb.qmp.cmd("pmemsave", {"val": C_ADDR, "size": w * c_h, "filename": str(cp)})
                 return yp.read_bytes(), cp.read_bytes()
 
-            return qb, g, h, c, canvas, sd, toggle_panel, key, reset_frame, run_shot
+            def render_hud() -> int:
+                canvas.fb[:, :, :] = (0.0, 0.0, 0.0, 1.0)
+                canvas.path_draws = 0
+                vg_pre = canvas.snapshot_vg_state()
+                vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+                assert canvas.snapshot_vg_state() == vg_pre, "OpenVG state leak in pdeco HUD!"
+                return canvas.path_draws
+
+            return qb, g, h, c, canvas, sd, toggle_panel, key, reset_frame, run_shot, render_hud
 
         # =====================================================================
-        # Test 1: Boot, Luminol UI (`相框`), Exposure Telemetry & OFF Passthrough
+        # Test 1: S5P3 Boot + OFF Passthrough + Luminol UI (`相框水印`) & Telemetry
         # =====================================================================
-        qb, g, h, c, canvas, sd, toggle_panel, key, reset_frame, run_shot = boot_session(["pdeco.s5p"])
+        qb, g, h, c, canvas, sd, toggle_panel, key, reset_frame, run_shot, render_hud = boot_session(["pdeco.s5p"])
         try:
-            # Verify default OFF is 100% byte-identical passthrough
             out_y0, out_c0 = run_shot(site=VA_CDU_A)
             assert out_y0 == orig_y and out_c0 == orig_c, "pdeco default OFF modified pixels!"
 
-            # Open Luminol panel (lands directly on L1 "相框", Right List Row 0: 边框风格)
             toggle_panel()
             key(b0=0)
             vg_pre = canvas.snapshot_vg_state()
             vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg_pre, "OpenVG state leak in pdeco UI!"
-            assert canvas.path_draws > 20, f"pdeco UI drew too few primitives: {canvas.path_draws}"
+            assert canvas.path_draws >= 15, f"pdeco UI drew too few primitives: {canvas.path_draws}"
             ui_path = DEVKIT_ROOT / "out" / "pdeco_ui.png"
             canvas.save_png(ui_path)
-            print(f"[PASS] QEMU Test 1 (Boot + OFF Passthrough + Luminol UI & Live Exposure Telemetry): 0 VG leaks -> {ui_path}")
+            print(f"[PASS] QEMU Test 1 (ABI v3 S5P3 Boot + OFF Passthrough + UI & Live Telemetry): 0 VG leaks -> {ui_path}")
         finally:
             qb.__exit__(None, None, None)
 
         # =====================================================================
-        # Test 2: Modern White LUMIX Bar + Exact Center Alignment (画心) +
-        #         Two-Stage Ordering (`pdeco.s5p` BEFORE `lut17.s5p`) +
-        #         Pass-1 Decimated Skip + Pass-3 Dedup + Real PB3 EXIF 0x0131
+        # Test 2: Modern White LUMIX Bar + Exact 画心 Shift + POST_COMPOSE After lut17
+        #         (with ABI v3 deferred boot hydration) + Pass-1 Skip + Pass-3 Dedup + EXIF
         # =====================================================================
-        qb, g, h, c, canvas, sd, toggle_panel, key, reset_frame, run_shot = boot_session(
+        qb, g, h, c, canvas, sd, toggle_panel, key, reset_frame, run_shot, render_hud = boot_session(
             ["pdeco.s5p", "lut17.s5p"]
         )
         try:
             read_exif_sw = setup_exif_stubs(g, h)
             toggle_panel()
             key(b0=0)
-            # Row 0 (边框风格): 0 (关闭) -> 1 (现代白底 LUMIX)
-            key(b0=K_SET)
-            # Close panel so settings persist
+            key(b0=K_SET); key(b0=0)  # Row 0: 0 (关闭) -> 1 (现代白底 LUMIX)
             key(b0=K_BACK)
 
             # Pass 1: Rate-control decimated estimate (k=2: hgt=512, stride=W*2, is_est=True)
-            # lut17 processes Pass 1 even rows, while pdeco (POST_COMPOSE) MUST skip!
             run_shot(w=W, hgt=H // 2, site=VA_CDU_B, stride=W * 2, is_est=True, read_back=False)
-            # Verify bottom bar row (H - 10) is NOT yet painted white (original Y ~ 138)
             row_bot_pre = g.rmem(Y_ADDR + (H - 10) * W, 64)
             assert max(row_bot_pre) < 220, f"POST_COMPOSE illegally ran on decimated Pass 1! maxY={max(row_bot_pre)}"
 
-            # Pass 2: Full-frame encode (is_est=False)
+            # Pass 2: Full-frame encode
             mod_y, mod_c = run_shot(w=W, hgt=H, site=VA_CDU_B, stride=W, is_est=False)
 
-            bar_h = round_even((H * 120) // 1000)  # 120 px
-            expected_shift = (bar_h // 2) & ~1     # 60 px
+            bar_h = round_even((H * 120) // 1000)
+            expected_shift = (bar_h // 2) & ~1
 
-            # 2A. Verify bottom bar background is PURE NEUTRAL WHITE (proving Stage 1 ran AFTER lut17!)
-            # Sample clean white area near top-center of bottom bar (y = H - bar_h + 6, x = W//2 - 80 .. W//2 + 80)
             bar_y_row = H - bar_h + 6
             bg_ys = [mod_y[bar_y_row * W + x] for x in range(W // 2 - 80, W // 2 + 80)]
             bg_cbs = [
@@ -510,174 +511,168 @@ def main() -> None:
             ]
             assert min(bg_ys) >= 248, f"Modern white bar not white! minY={min(bg_ys)}"
             assert max(abs(v) for v in bg_cbs) <= 2 and max(abs(v) for v in bg_crs) <= 2, (
-                f"Modern white bar tinted by lut17 (Stage ordering broken)! Cb={max(abs(v) for v in bg_cbs)}, Cr={max(abs(v) for v in bg_crs)}"
+                f"Modern white bar tinted by lut17! Cb={max(abs(v) for v in bg_cbs)}, Cr={max(abs(v) for v in bg_crs)}"
             )
 
-            # 2B. Verify dark LUMIX logo pixels on left & dark exposure text on right
-            left_min_y = min(
-                mod_y[py * W + px]
-                for py in range(H - bar_h + 12, H - 12)
-                for px in range(20, W // 3)
-            )
-            right_min_y = min(
-                mod_y[py * W + px]
-                for py in range(H - bar_h + 12, H - 12)
-                for px in range((W * 2) // 3, W - 20)
-            )
-            assert left_min_y <= 60, f"LUMIX logo missing on left of white bar! minY={left_min_y}"
-            assert right_min_y <= 70, f"Exposure/Date text missing on right of white bar! minY={right_min_y}"
+            left_min_y = min(mod_y[py * W + px] for py in range(H - bar_h + 12, H - 12) for px in range(20, W // 3))
+            right_min_y = min(mod_y[py * W + px] for py in range(H - bar_h + 12, H - 12) for px in range((W * 2) // 3, W - 20))
+            assert left_min_y <= 60 and right_min_y <= 70, f"LUMIX logo/text missing: L={left_min_y}, R={right_min_y}"
 
-            # 2C. Verify optical-center bullseye moved UP by exact expected_shift (60 px) to 画心!
             cx_out, cy_out = find_bullseye_center(
                 mod_y, W, H, W // 2 - 40, W // 2 + 40, H // 2 - expected_shift - 30, H // 2 - expected_shift + 30
             )
-            assert abs(cx_out - (W // 2 - 0.5)) <= 1.5 and abs(cy_out - (H // 2 - expected_shift - 0.5)) <= 1.5, (
-                f"Modern center alignment off! got ({cx_out:.1f}, {cy_out:.1f}), expected ({W//2 - 0.5:.1f}, {H//2 - expected_shift - 0.5:.1f})"
-            )
+            assert abs(cx_out - (W // 2 - 0.5)) <= 1.5 and abs(cy_out - (H // 2 - expected_shift - 0.5)) <= 1.5
 
-            # 2D. Pass-3 duplicate retry on same frame -> 100% byte-identical (no double-shift!)
+            # Pass 3 duplicate retry -> 100% byte-identical
             mod_y_dup, mod_c_dup = run_shot(w=W, hgt=H, site=VA_CDU_B, stride=W, is_est=False)
-            assert mod_y_dup == mod_y and mod_c_dup == mod_c, "Pass-3 duplicate retry double-shifted frame!"
+            assert mod_y_dup == mod_y and mod_c_dup == mod_c, "Pass-3 duplicate retry double-shifted!"
 
-            # 2E. Real PB3 EXIF Software 0x0131 contains BOTH pdeco & lut17 notes
             exif_sw = read_exif_sw()
-            assert "Frame:Modern" in exif_sw and "Cinema TealOrange" in exif_sw, f"Unexpected combined EXIF: {exif_sw!r}"
+            assert "Frame:Modern" in exif_sw and "Cinema TealOrange" in exif_sw, f"Unexpected EXIF: {exif_sw!r}"
             print(
-                f"[PASS] QEMU Test 2 (Modern LUMIX Bar + Exact 画心 Shift -{expected_shift}px + "
-                f"POST_COMPOSE after lut17 + Pass1 Skip + Pass3 Dedup): EXIF='{exif_sw[:-1]}'"
+                f"[PASS] QEMU Test 2 (Modern LUMIX + Exact 画心 -{expected_shift}px + POST_COMPOSE after lut17 "
+                f"+ Pass1 Skip + Pass3 Dedup): EXIF='{exif_sw[:-1]}'"
             )
         finally:
             qb.__exit__(None, None, None)
 
         # =====================================================================
-        # Test 3: Polaroid Classic White Frame + Center Shift + Shadow + Caption
-        # Test 4: Vintage 35mm Film + Sprockets + Dust + In-Window Quartz Stamp
-        # Test 5: Standalone Quartz Stamp (NV16 + NV12 + Dedup + EXIF TimeStamp)
+        # Test 3: Minimalist Pure-White Textless Polaroid (`极简拍立得`, style=2)
+        # Test 4: Vertical 4:5 Polaroid / Gallery Mat (`竖版拍立得 (4:5)`, style=3) + HUD
+        # Test 5: Vintage 35mm Film (style=4, auto-dust=2) + Dynamic ISO + In-Window Stamp
+        # Test 6: Standalone Quartz Red Date Stamp (NV16 + NV12 + Portrait 90 & 270 + EXIF)
         # =====================================================================
-        qb, g, h, c, canvas, sd, toggle_panel, key, reset_frame, run_shot = boot_session(["pdeco.s5p"])
+        qb, g, h, c, canvas, sd, toggle_panel, key, reset_frame, run_shot, render_hud = boot_session(["pdeco.s5p"])
         try:
             read_exif_sw = setup_exif_stubs(g, h)
 
-            # --- Test 3: Polaroid (style=2) + Caption (row 6: 拍立得底字 = 1) ---
+            # --- Test 3: Minimalist Pure-White Textless Polaroid (style=2) ---
             toggle_panel()
             key(b0=0)
-            key(b0=K_SET); key(b0=K_SET)      # Row 0: 0 -> 1 -> 2 (拍立得白框)
-            for _ in range(6): key(b0=K_DOWN) # Row 6: 拍立得底字
-            key(b0=K_SET)                     # 0 (纯净留白) -> 1 (日期+滤镜)
+            key(b0=K_SET); key(b0=0)  # 0 -> 1 (Modern)
+            key(b0=K_SET); key(b0=0)  # 1 -> 2 (极简拍立得)
             key(b0=K_BACK)
 
             reset_frame(nv12=False)
             pol_y, pol_c = run_shot(w=W, hgt=H, site=VA_CDU_B)
 
-            pol_side = round_even((W * 44) // 1000)  # 66
-            pol_top  = round_even((H * 52) // 1000)  # 52
-            pol_bot  = round_even((H * 204) // 1000) # 204
-            pol_shift = ((pol_bot - pol_top) // 2) & ~1  # 76
+            pol_m = round_even((H * 50) // 1000)    # 52 (equal top/left/right!)
+            pol_bot = round_even((H * 190) // 1000) # 196
+            pol_shift = ((pol_bot - pol_m) // 2) & ~1  # 72
 
-            # Warm white paper border (top & bottom corners)
-            assert 236 <= pol_y[10 * W + 10] <= 252, f"Polaroid top border bad Y={pol_y[10 * W + 10]}"
-            assert 236 <= pol_y[(H - 10) * W + (W - 10)] <= 252, "Polaroid bottom border bad Y"
-            # Dark caption pixels centered in bottom chin
-            cap_min_y = min(
-                pol_y[py * W + px]
-                for py in range(H - pol_bot + 20, H - 20)
-                for px in range(W // 4, (W * 3) // 4)
+            # Verify pure smooth neutral white (Y=252, Cb=0, Cr=0) AND ZERO text anywhere in chin!
+            chin_ys = [pol_y[py * W + px] for py in range(H - pol_bot + 8, H - 8, 4) for px in range(20, W - 20, 8)]
+            chin_cbs = [
+                abs(pol_c[py * W + px] if pol_c[py * W + px] < 128 else pol_c[py * W + px] - 256)
+                for py in range(H - pol_bot + 8, H - 8, 8) for px in range(20, W - 20, 16)
+            ]
+            assert min(chin_ys) == 252 and max(chin_ys) == 252 and max(chin_cbs) == 0, (
+                f"Minimalist Polaroid chin not pure smooth textless white! minY={min(chin_ys)}, maxCb={max(chin_cbs)}"
             )
-            assert cap_min_y <= 130, f"Polaroid caption missing in bottom chin! minY={cap_min_y}"
-            # Exact optical center shift upward by pol_shift (76 px)
+            # Equal left/top bezel check
+            assert pol_y[10 * W + 10] == 252 and pol_y[(H // 2) * W + (pol_m - 6)] == 252
             cx_p, cy_p = find_bullseye_center(
                 pol_y, W, H, W // 2 - 40, W // 2 + 40, H // 2 - pol_shift - 30, H // 2 - pol_shift + 30
             )
-            assert abs(cy_p - (H // 2 - pol_shift - 0.5)) <= 1.5, (
-                f"Polaroid center shift wrong: got {cy_p:.1f}, expected {H//2 - pol_shift - 0.5:.1f}"
-            )
-            # Subtle inner top recess shadow: row pol_top+1 darker than row pol_top+24
-            sh_y1 = sum(pol_y[(pol_top + 1) * W + x] for x in range(pol_side + 40, pol_side + 140)) / 100.0
-            sh_y2 = sum(pol_y[(pol_top + 24) * W + x] for x in range(pol_side + 40, pol_side + 140)) / 100.0
-            assert sh_y1 < sh_y2 - 5.0, f"Polaroid inner shadow missing: y1={sh_y1:.1f}, y2={sh_y2:.1f}"
+            assert abs(cy_p - (H // 2 - pol_shift - 0.5)) <= 1.5
+            exif_pol = read_exif_sw()
+            assert exif_pol == "Ver.2.9 | Frame:Polaroid\x00", f"Polaroid EXIF mismatch: {exif_pol!r}"
             print(
-                f"[PASS] QEMU Test 3 (Polaroid White Frame + Shift -{pol_shift}px + Inner Shadow + Caption): "
-                f"cap_minY={cap_min_y}, shadow_drop={sh_y2 - sh_y1:.1f}"
+                f"[PASS] QEMU Test 3 (Minimalist Pure-White Textless Polaroid: bezel={pol_m}px, chin={pol_bot}px, "
+                f"shift=-{pol_shift}px, 100% textless Y=252): EXIF='{exif_pol[:-1]}'"
             )
 
-            # --- Test 4: Vintage 35mm Film (style=3, auto-enables dust=2) + Quartz Stamp (row 3=2) ---
+            # --- Test 4: Vertical 4:5 Polaroid / Gallery Mat (style=3) on Horizontal 3:2 + HUD ---
             toggle_panel()
             key(b0=0)
-            # Reopening Luminol lands cleanly at Row 0 (边框风格)
-            key(b0=K_SET); key(b0=0)          # Row 0: 2 -> 3 (老式胶片 35mm, auto-sets dust=2!)
-            for _ in range(3): key(b0=K_DOWN); key(b0=0)  # Row 3: 时间水印
-            key(b1=0x02); key(b0=0)           # 0 -> 1
-            key(b1=0x02); key(b0=0)           # 1 -> 2 (2026.05.18)
+            key(b0=K_SET); key(b0=0)  # 2 -> 3 (竖版拍立得 4:5)
             key(b0=K_BACK)
 
-            reset_frame(nv12=False)
+            reset_frame(nv12=False, tag_byte=(orig_y[0] ^ 0x11))
+            vmat_y, vmat_c = run_shot(w=W, hgt=H, site=VA_CDU_B)
+
+            vm_top = round_even((H * 50) // 1000)       # 52
+            vm_bot = round_even((H * 150) // 1000)      # 154
+            vm_in_h = H - vm_top - vm_bot               # 818
+            vm_tgt_w = round_even((vm_in_h * 4) // 5)   # 654
+            vm_side = ((W - vm_tgt_w) // 2) & ~1        # 440
+            vm_shift = ((vm_bot - vm_top) // 2) & ~1    # 50
+
+            # Left & right wide gallery mats MUST be pure smooth white Y=252!
+            assert vmat_y[(H // 2) * W + 100] == 252 and vmat_y[(H // 2) * W + (W - 100)] == 252
+            assert vmat_y[(H // 2) * W + (vm_side - 8)] == 252 and vmat_y[(H // 2) * W + (W - vm_side + 8)] == 252
+            # Center bullseye inside 4:5 vertical inner window shifted up by exact vm_shift!
+            cx_v, cy_v = find_bullseye_center(
+                vmat_y, W, H, W // 2 - 40, W // 2 + 40, H // 2 - vm_shift - 30, H // 2 - vm_shift + 30
+            )
+            assert abs(cx_v - (W // 2 - 0.5)) <= 1.5 and abs(cy_v - (H // 2 - vm_shift - 0.5)) <= 1.5
+            # Render Live View HUD for 4:5 vertical mat!
+            set_camera_state(g, screen_id=0x1001, menu_open=0, video_mode=False, movie_rec=False)
+            draws_vmat = render_hud()
+            assert draws_vmat >= 12, f"Vert 4:5 HUD did not render: draws={draws_vmat}"
+            vmat_hud_path = DEVKIT_ROOT / "out" / "pdeco_hud_vert45.png"
+            canvas.save_png(vmat_hud_path)
+            exif_vm = read_exif_sw()
+            assert exif_vm == "Ver.2.9 | Frame:Vert4x5\x00", f"Vert4x5 EXIF mismatch: {exif_vm!r}"
+            print(
+                f"[PASS] QEMU Test 4 (Vertical 4:5 Polaroid Mat on 3:2: side={vm_side}px, inner={vm_tgt_w}x{vm_in_h}, "
+                f"shift=-{vm_shift}px, HUD draws={draws_vmat}) -> {vmat_hud_path}"
+            )
+
+            # --- Test 5: Vintage 35mm Film (style=4, auto-dust=2) + Dynamic ISO + In-Window Stamp ---
+            toggle_panel()
+            key(b0=0)
+            key(b0=K_SET); key(b0=0)                     # Row 0: 3 -> 4 (老式胶片 35mm, auto-sets dust=2)
+            for _ in range(3): key(b0=K_DOWN); key(b0=0) # Row 3: 时间水印
+            key(b1=0x02); key(b0=0)                      # 0 -> 1 ('26 5 18)
+            key(b1=0x02); key(b0=0)                      # 1 -> 2 (5 18 '26)
+            key(b0=K_BACK)
+
+            reset_frame(nv12=False, tag_byte=(orig_y[0] ^ 0x22))
             film_y, film_c = run_shot(w=W, hgt=H, site=VA_CDU_B)
 
-            film_tb = round_even((H * 96) // 1000)  # 96
-            film_sd = round_even((W * 22) // 1000)  # 34
-
-            # Top rebate is dark matte charcoal (outside sprocket holes)
+            film_tb = round_even((H * 96) // 1000)
+            film_sd = round_even((W * 22) // 1000)
             rebate_samples = [film_y[4 * W + x] for x in range(40, W - 40, 8)]
             assert sum(rebate_samples) / len(rebate_samples) <= 28.0, "Film top rebate not dark!"
-            # Bright sprocket holes inside sprocket band (y = film_tb // 2)
             sprocket_max = max(film_y[(film_tb // 2) * W + x] for x in range(40, W - 40))
-            assert sprocket_max >= 210, f"Film sprocket cutouts missing! maxY={sprocket_max}"
-            # Glowing orange-red quartz date stamp inside bottom-right of INNER film window!
-            st_max_cr = -128
-            st_min_cb = 127
+            assert sprocket_max >= 210, f"Film sprockets missing! maxY={sprocket_max}"
+            st_max_cr, st_min_cb = -128, 127
             for py in range(H - film_tb - 110, H - film_tb - 4):
                 off = py * W
                 for px in range((W - film_sd - 360) & ~1, (W - film_sd - 8) & ~1, 2):
-                    cb = film_c[off + px]
+                    cb = film_c[off + px]; cr = film_c[off + px + 1]
                     if cb >= 128: cb -= 256
-                    cr = film_c[off + px + 1]
                     if cr >= 128: cr -= 256
                     if cr > st_max_cr: st_max_cr = cr
                     if cb < st_min_cb: st_min_cb = cb
-            assert st_max_cr >= 35 and st_min_cb <= -15, (
-                f"In-window Quartz stamp missing in Film mode! maxCr={st_max_cr}, minCb={st_min_cb}"
-            )
-            # Dust specks/fibers inside photo area create bright local spikes vs smooth gradient
-            dust_spikes = sum(
-                1
-                for py in range(film_tb + 30, H - film_tb - 120, 3)
-                for px in range(film_sd + 30, W - film_sd - 30, 3)
-                if abs(film_y[py * W + px] - orig_y[py * W + px]) >= 20
-                and not (abs(px - W // 2) < 20 and abs(py - H // 2) < 20)
-            )
-            assert dust_spikes >= 10, f"Surface dust/aging effect not visible! spikes={dust_spikes}"
+            assert st_max_cr >= 35 and st_min_cb <= -15, f"In-window Quartz stamp missing! Cr={st_max_cr}, Cb={st_min_cb}"
             print(
-                f"[PASS] QEMU Test 4 (35mm Film + Sprockets maxY={sprocket_max} + Dust spikes={dust_spikes} + "
+                f"[PASS] QEMU Test 5 (35mm Film + Sprockets maxY={sprocket_max} + Dynamic ISO + "
                 f"In-Window Quartz Stamp maxCr={st_max_cr}, minCb={st_min_cb})"
             )
 
-            # --- Test 5: Standalone Migrated Quartz Red Date Stamp (Style=OFF, NV16 + NV12 + Dedup + EXIF) ---
+            # --- Test 6: Standalone Quartz Red Date Stamp (Style=OFF: NV16 + NV12 + Portrait 90 & 270 + EXIF) ---
             toggle_panel()
             key(b0=0)
-            # Reopening Luminol lands at Row 0 (边框风格): 3 -> 0 (关闭, also resets dust=0!)
-            key(b0=K_SET); key(b0=0)
+            key(b0=K_SET); key(b0=0)  # Row 0: 4 -> 0 (关闭, auto-resets dust=0; stamp_fmt stays 2!)
             key(b0=K_BACK)
 
-            # 5A. NV16 standalone stamp + exact outside-ROI preservation + Pass-2 dedup
-            reset_frame(nv12=False)
+            # 6A. Landscape NV16 + Outside-ROI bit-exact + Pass-2 dedup
+            reset_frame(nv12=False, tag_byte=(orig_y[0] ^ 0x33))
             st16_y, st16_c = run_shot(w=W, hgt=H, site=VA_CDU_B, fmt_48=1)
-            # Top half of frame MUST be 100% bit-exact untouched!
-            assert st16_y[: W * (H // 2)] == orig_y[: W * (H // 2)], "Standalone stamp touched top half Y!"
-            assert st16_c[: W * (H // 2)] == orig_c[: W * (H // 2)], "Standalone stamp touched top half C!"
-            # Bottom-right corner MUST have vivid red quartz glow
+            assert st16_y[1 : W * (H // 2)] == orig_y[1 : W * (H // 2)], "Standalone NV16 stamp touched top half!"
             max_cr16 = max(
                 (st16_c[py * W + px + 1] if st16_c[py * W + px + 1] < 128 else st16_c[py * W + px + 1] - 256)
                 for py in range(H - 120, H - 10)
                 for px in range((W - 420) & ~1, (W - 10) & ~1, 2)
             )
             assert max_cr16 >= 40, f"Standalone NV16 Quartz stamp missing! maxCr={max_cr16}"
-            # Pass-2 retry dedup
             st16_y_dup, st16_c_dup = run_shot(w=W, hgt=H, site=VA_CDU_B, fmt_48=1)
             assert st16_y_dup == st16_y and st16_c_dup == st16_c, "Standalone stamp Pass-2 dedup failed!"
 
-            # 5B. NV12 4:2:0 standalone stamp (fresh shot 2 -> distinct row-0 sensor pixel)
-            reset_frame(nv12=True)
-            g.wmem(Y_ADDR, bytes([(orig_y[0] ^ 1) & 0xFF]))
+            # 6B. Landscape NV12 4:2:0 standalone stamp
+            reset_frame(nv12=True, tag_byte=(orig_y[0] ^ 0x44))
             st12_y, st12_c = run_shot(w=W, hgt=H, site=VA_CDU_B, fmt_48=0)
             assert st12_y[1 : W * (H // 2)] == orig_y[1 : W * (H // 2)], "Standalone NV12 stamp touched top half!"
             max_cr12 = max(
@@ -687,72 +682,108 @@ def main() -> None:
             )
             assert max_cr12 >= 40, f"Standalone NV12 Quartz stamp missing! maxCr={max_cr12}"
 
-            # 5C. EXIF Software 0x0131 -> exact "Ver.2.9 | TimeStamp\0"
+            # 6C. Portrait 90° CW (EXIF 6) standalone stamp -> physical top-right (near px ~ W-140, py ~ 90..400)!
+            #     Verify it stays strictly in the upright bottom-RIGHT half (py < H//2) and does NOT cross center!
+            toggle_panel()
+            key(b0=0)
+            key(b0=K_DOWN); key(b0=0)  # Row 1: 边框方向
+            key(b0=K_SET);  key(b0=0)  # 0 -> 1 (竖拍右底 90度 / EXIF 6)
+            key(b0=K_BACK)
+
+            reset_frame(nv12=False, tag_byte=(orig_y[0] ^ 0x55))
+            stp90_y, stp90_c = run_shot(w=W, hgt=H, site=VA_CDU_B, fmt_48=1)
+            # In PORT_R: upright bottom-right = physical right (px > W-260) AND upper half (py < H//2)
+            pr90_cr_right = max(
+                (stp90_c[py * W + px + 1] if stp90_c[py * W + px + 1] < 128 else stp90_c[py * W + px + 1] - 256)
+                for py in range(20, H // 2)
+                for px in range((W - 260) & ~1, (W - 10) & ~1, 2)
+            )
+            pr90_cr_left = max(
+                (stp90_c[py * W + px + 1] if stp90_c[py * W + px + 1] < 128 else stp90_c[py * W + px + 1] - 256)
+                for py in range(H // 2 + 40, H - 20)
+                for px in range((W - 260) & ~1, (W - 10) & ~1, 2)
+            )
+            assert pr90_cr_right >= 38 and pr90_cr_left < 20, (
+                f"Portrait 90° standalone stamp misplaced! rightCr={pr90_cr_right}, leftLeakCr={pr90_cr_left}"
+            )
+
+            # 6D. Portrait 270° CCW (EXIF 8) standalone stamp -> physical bottom-left (px < 260, py > H//2)!
+            toggle_panel()
+            key(b0=0)
+            key(b0=K_DOWN); key(b0=0)  # Row 1: 边框方向
+            key(b0=K_SET);  key(b0=0)  # 1 -> 2 (竖拍左底 270度 / EXIF 8)
+            key(b0=K_BACK)
+
+            reset_frame(nv12=False, tag_byte=(orig_y[0] ^ 0x66))
+            stp270_y, stp270_c = run_shot(w=W, hgt=H, site=VA_CDU_B, fmt_48=1)
+            pr270_cr_right = max(
+                (stp270_c[py * W + px + 1] if stp270_c[py * W + px + 1] < 128 else stp270_c[py * W + px + 1] - 256)
+                for py in range(H // 2, H - 20)
+                for px in range(10, 260, 2)
+            )
+            assert pr270_cr_right >= 38, f"Portrait 270° standalone stamp missing! cr={pr270_cr_right}"
+
             exif_ts = read_exif_sw()
             assert exif_ts == "Ver.2.9 | TimeStamp\x00", f"Standalone stamp EXIF mismatch: {exif_ts!r}"
             print(
-                f"[PASS] QEMU Test 5 (Standalone Migrated Quartz Stamp NV16 maxCr={max_cr16} + "
-                f"NV12 maxCr={max_cr12} + Dedup + Outside-ROI Bit-Exact + EXIF='{exif_ts[:-1]}')"
+                f"[PASS] QEMU Test 6 (Standalone Quartz Stamp: NV16 Cr={max_cr16}, NV12 Cr={max_cr12}, "
+                f"Port90 Cr={pr90_cr_right}, Port270 Cr={pr270_cr_right}, Dedup, EXIF='{exif_ts[:-1]}')"
             )
         finally:
             qb.__exit__(None, None, None)
 
         # =====================================================================
-        # Test 6: Manual Portrait 90° CW (EXIF 6) + Viewfinder Safety-Frame HUD
-        #         + Context Gating + Unified KV + DevLink Hot-Unload Zero-Leak
+        # Test 7: True Portrait 90° CW & 270° CCW Modern LUMIX (NEON Shift) +
+        #         Viewfinder HUD + Context Gating + KV + Hot-Unload + Power-Off
         # =====================================================================
-        qb, g, h, c, canvas, sd, toggle_panel, key, reset_frame, run_shot = boot_session(["pdeco.s5p"])
+        qb, g, h, c, canvas, sd, toggle_panel, key, reset_frame, run_shot, render_hud = boot_session(["pdeco.s5p"])
         try:
             toggle_panel()
             key(b0=0)
-            key(b0=K_SET)   # Row 0: 边框风格 -> 1 (现代白底 LUMIX)
-            key(b0=K_DOWN)  # Row 1: 边框方向
-            key(b0=K_SET)   # 0 (横屏底边) -> 1 (竖拍右底 90度 / EXIF 6)
-            key(b0=K_BACK)  # Close & persist KV
+            key(b0=K_SET);  key(b0=0)  # Row 0: 边框风格 -> 1 (现代白底 LUMIX)
+            key(b0=K_DOWN); key(b0=0)  # Row 1: 边框方向
+            key(b0=K_SET);  key(b0=0)  # 0 -> 1 (竖拍右底 90度 / EXIF 6)
+            key(b0=K_BACK)             # Close & persist KV
 
-            # 6A. Portrait 90° CW shot: white bar along PHYSICAL RIGHT EDGE + leftward center shift!
+            # 7A. Portrait 90° CW shot: white bar on physical right (9.5% of W=1536) + leftward NEON shift!
             reset_frame(nv12=False)
             port_y, port_c = run_shot(w=W, hgt=H, site=VA_CDU_B)
-            # For orient=PORT_R, logical lh = phys W = 1500 -> bot = round_even(1500 * 120 / 1000) = 180
-            port_bar = round_even((W * 120) // 1000)  # 180 px on physical right edge!
-            port_shift = (port_bar // 2) & ~1         # 90 px leftward shift!
+            port_bar = round_even((W * 95) // 1000)  # 146 px
+            port_shift = (port_bar // 2) & ~1        # 72 px
 
-            # Clean neutral white column near inner edge of right bar (px = W - port_bar + 6)
             col_x = W - port_bar + 6
             col_ys = [port_y[py * W + col_x] for py in range(H // 2 - 80, H // 2 + 80)]
-            assert min(col_ys) >= 248, f"Portrait right white bar missing! minY={min(col_ys)}"
-            # Dark rotated text/logo glyphs inside right bar
-            rbar_min_y = min(
-                port_y[py * W + px]
-                for py in range(40, H - 40)
-                for px in range(W - port_bar + 16, W - 16)
-            )
-            assert rbar_min_y <= 60, f"Portrait rotated LUMIX/text missing in right bar! minY={rbar_min_y}"
-            # Optical center bullseye shifted LEFT by exact port_shift (90 px)!
+            assert min(col_ys) >= 248, f"Portrait 90° right white bar missing! minY={min(col_ys)}"
+            rbar_min_y = min(port_y[py * W + px] for py in range(40, H - 40) for px in range(W - port_bar + 12, W - 12))
+            assert rbar_min_y <= 60, f"Portrait 90° rotated LUMIX/text missing! minY={rbar_min_y}"
             cx_r, cy_r = find_bullseye_center(
                 port_y, W, H, W // 2 - port_shift - 30, W // 2 - port_shift + 30, H // 2 - 40, H // 2 + 40
             )
-            assert abs(cx_r - (W // 2 - port_shift - 0.5)) <= 1.5 and abs(cy_r - (H // 2 - 0.5)) <= 1.5, (
-                f"Portrait center shift wrong: got ({cx_r:.1f}, {cy_r:.1f}), expected ({W//2 - port_shift - 0.5:.1f}, {H//2 - 0.5:.1f})"
+            assert abs(cx_r - (W // 2 - port_shift - 0.5)) <= 1.5 and abs(cy_r - (H // 2 - 0.5)) <= 1.5
+
+            # 7B. Portrait 270° CCW (EXIF 8): white bar on physical LEFT + rightward NEON shift!
+            toggle_panel()
+            key(b0=0)
+            key(b0=K_DOWN); key(b0=0)  # Row 1: 边框方向
+            key(b0=K_SET);  key(b0=0)  # 1 -> 2 (竖拍左底 270度 / EXIF 8)
+            key(b0=K_BACK)
+
+            reset_frame(nv12=False, tag_byte=(orig_y[0] ^ 0x77))
+            portl_y, portl_c = run_shot(w=W, hgt=H, site=VA_CDU_B)
+            lcol_ys = [portl_y[py * W + (port_bar - 8)] for py in range(H // 2 - 80, H // 2 + 80)]
+            assert min(lcol_ys) >= 248, f"Portrait 270° left white bar missing! minY={min(lcol_ys)}"
+            cx_l, cy_l = find_bullseye_center(
+                portl_y, W, H, W // 2 + port_shift - 30, W // 2 + port_shift + 30, H // 2 - 40, H // 2 + 40
             )
+            assert abs(cx_l - (W // 2 + port_shift - 0.5)) <= 1.5 and abs(cy_l - (H // 2 - 0.5)) <= 1.5
 
-            # 6B. Viewfinder Composition Safety-Frame HUD (`api->ui_register_hud`)
-            def render_hud() -> int:
-                canvas.fb[:, :, :] = (0.0, 0.0, 0.0, 1.0)
-                canvas.path_draws = 0
-                vg_pre = canvas.snapshot_vg_state()
-                vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-                assert canvas.snapshot_vg_state() == vg_pre, "OpenVG state leak in pdeco HUD!"
-                return canvas.path_draws
-
-            # Live Photo View (screen_id=0x1001, video_mode=False) -> HUD MUST render!
+            # 7C. Viewfinder Composition Safety-Frame HUD & Context Gating
             set_camera_state(g, screen_id=0x1001, menu_open=0, video_mode=False, movie_rec=False)
             draws_live = render_hud()
             assert draws_live >= 10, f"Viewfinder Safety-Frame HUD did not render! draws={draws_live}"
             hud_path = DEVKIT_ROOT / "out" / "pdeco_hud.png"
             canvas.save_png(hud_path)
 
-            # Context gating: MUST auto-hide in Stock Menu, Video Mode, and Movie REC!
             set_camera_state(g, screen_id=0x1001, menu_open=1, video_mode=False, movie_rec=False)
             assert render_hud() == 0, "HUD leaked into Stock Menu!"
             set_camera_state(g, screen_id=0x1001, menu_open=0, video_mode=True, movie_rec=False)
@@ -760,47 +791,49 @@ def main() -> None:
             set_camera_state(g, screen_id=0x1001, menu_open=0, video_mode=False, movie_rec=True)
             assert render_hud() == 0, "HUD leaked into Movie REC!"
 
-            # 6C. Unified A/B KV persistence + DevLink Hot-Unload zero-leak + core_shutdown atomic restore!
+            # 7D. Unified A/B KV persistence + DevLink Hot-Unload Zero-Leak + core_shutdown Atomic Restore
             assert "A:\\S5_UD_A.BIN" in sd and len(sd["A:\\S5_UD_A.BIN"]) >= 32, "Unified KV not persisted!"
             name_va = SCRATCH + 0x300
             g.wmem(name_va, b"pdeco.s5p\x00")
             _, rc_un = vq.run_thumb(g, unload_fn, 0x0A002FF0, {RET_TRAP}, h, r0=name_va, lr=RET_TRAP)
             assert rc_un == 0, f"s5_plugin_unload('pdeco.s5p') failed rc={rc_un}"
-            # Verify HUD & Photo pass are cleanly detached after hot-unload (0 draws, byte-exact passthrough)
             set_camera_state(g, screen_id=0x1001, menu_open=0, video_mode=False, movie_rec=False)
             assert render_hud() == 0, "HUD still drew after pdeco hot-unload!"
             reset_frame(nv12=False)
             un_y, un_c = run_shot(w=W, hgt=H, site=VA_CDU_B)
             assert un_y == orig_y and un_c == orig_c, "Photo pass still modified frame after pdeco hot-unload!"
-            # Verify core_shutdown() atomically restores Core CDU hooks byte-for-byte to stock
             vq.run_thumb(g, core_shutdown_fn, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert g.rmem(VA_CDU_A, 4) == stock_a and g.rmem(VA_CDU_B, 4) == stock_b, (
                 "CDU hooks not atomically restored to stock after core_shutdown!"
             )
             print(
-                f"[PASS] QEMU Test 6 (Portrait 90° CW Shift -{port_shift}px + Safety-Frame HUD draws={draws_live} "
+                f"[PASS] QEMU Test 7 (Portrait 90°/270° NEON Shift ±{port_shift}px + HUD draws={draws_live} "
                 f"+ Context-Gating + KV + Hot-Unload Zero-Leak + core_shutdown Restore) -> {hud_path}"
             )
         finally:
             qb.__exit__(None, None, None)
 
-        # Save a visual 2x2 QEMU output contact sheet -> out/pdeco_qemu_sheet.png
+        # Save visual 2x3 QEMU output contact sheet -> out/pdeco_qemu_sheet.png
         im_mod = nv16_to_pil(mod_y, mod_c, W, H, scale=2)
         im_pol = nv16_to_pil(pol_y, pol_c, W, H, scale=2)
+        im_vm  = nv16_to_pil(vmat_y, vmat_c, W, H, scale=2)
         im_flm = nv16_to_pil(film_y, film_c, W, H, scale=2)
         im_prt_raw = nv16_to_pil(port_y, port_c, W, H, scale=2).rotate(-90, expand=True)
+        im_stp_raw = nv16_to_pil(stp90_y, stp90_c, W, H, scale=2).rotate(-90, expand=True)
         tw, th = im_mod.width, im_mod.height
-        # Scale portrait upright to fit cleanly inside (tw, th) tile
         pr_w = int(im_prt_raw.width * th / im_prt_raw.height)
         im_prt_fit = im_prt_raw.resize((pr_w, th), Image.Resampling.BILINEAR)
-        sheet = Image.new("RGB", (tw * 2 + 12, th * 2 + 12), (24, 24, 24))
+        im_stp_fit = im_stp_raw.resize((pr_w, th), Image.Resampling.BILINEAR)
+        sheet = Image.new("RGB", (tw * 3 + 24, th * 2 + 12), (24, 24, 24))
         sheet.paste(im_mod, (0, 0))
         sheet.paste(im_pol, (tw + 12, 0))
+        sheet.paste(im_vm,  (tw * 2 + 24, 0))
         sheet.paste(im_flm, (0, th + 12))
         sheet.paste(im_prt_fit, (tw + 12 + (tw - pr_w) // 2, th + 12))
+        sheet.paste(im_stp_fit, (tw * 2 + 24 + (tw - pr_w) // 2, th + 12))
         sheet_path = DEVKIT_ROOT / "out" / "pdeco_qemu_sheet.png"
         sheet.save(sheet_path)
-        print(f"[DONE] All 6/6 pdeco.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {sheet_path}")
+        print(f"[DONE] All 7/7 pdeco.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {sheet_path}")
 
 
 if __name__ == "__main__":

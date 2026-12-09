@@ -163,7 +163,7 @@ static const S5KeySvc g_svc_key = {
 };
 
 static const S5PhotoSvc g_svc_photo = {
-    .version            = 1u,
+    .version            = 2u,
     .struct_size        = (uint32_t)sizeof(S5PhotoSvc),
     .register_effect    = s5_photo_register,
     .unregister_effect  = s5_photo_unregister,
@@ -225,7 +225,7 @@ static void core_register_services(void) {
     (void)s5_service_register(S5_SVC_KV,    1u, &g_svc_kv);
     (void)s5_service_register(S5_SVC_UI,    1u, &g_svc_ui);
     (void)s5_service_register(S5_SVC_KEY,   1u, &g_svc_key);
-    (void)s5_service_register(S5_SVC_PHOTO, 1u, &g_svc_photo);
+    (void)s5_service_register(S5_SVC_PHOTO, 2u, &g_svc_photo);
     (void)s5_service_register(S5_SVC_NET,   1u, &g_svc_net);
     (void)s5_service_register(S5_SVC_BT,    1u, &g_svc_bt);
 }
