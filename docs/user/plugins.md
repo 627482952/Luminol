@@ -145,6 +145,11 @@ A:\ (卡槽 1，缺失时自动回退卡槽 2 B:\)
 - **Wi-Fi 保持 UHS-II**（默认关闭，实验开关）：阻止开启 Wi-Fi/BT 时将槽 1 UHS-II 卡强制降级为 UHS-I。
 - **双槽诊断面板**：实时只读显示槽 1 / 槽 2 协议速度档、电流上限（mA）、分频、`TRAN_SPEED`、槽 1 缓存与回放防误重挂命中计数。
 
+### 15. ISO 21496-1 / Ultra HDR 增益图直出 — `hdrgm.s5p`（可选）
+在 **V-Log** 或 **HLG** 照片格调下直接提取高光余量增益图，拍后后台异步无损生成兼容 **iPhone XDR（ISO/TS 21496-1）** 与 **Android Ultra HDR（`hdrgm` + `GContainer`）** 的 DCF 2.0 照片 `Hxxxxxxx.JPG`（保留原图 `Pxxxxxxx.JPG` 与松下原厂 EXIF 缩略图 / `1920×1280` MPF 回放预览图）：
+- **与 `lut17.s5p` 自动共存**：若同时启用 `lut17.s5p`，请在 `LIST.TXT` 中将 `hdrgm.s5p` 排在 `lut17.s5p` 之前——`hdrgm` 会自动仅从原始 V-Log/HLG 提取增益图、把原图交给 `lut17` 调色，产出「自定义 LUT 色彩 + 真 HDR 高光」照片；单独启用时自动执行内置软肩 SDR 还原。
+- **峰值余量**：支持 `+2.0 EV` / `+3.0 EV`（默认）/ `+4.0 EV` 三档可调，并支持 4 槽异步 FIFO 连拍自动注入。
+
 ---
 
 ## 四、常见问题速查
