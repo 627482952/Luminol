@@ -27,4 +27,4 @@ python3 tools/build_devkit.py --mod-only --sanitize-host
 python3 tools/run_qemu_suite.py --only <your_suite>,allplg
 ```
 
-Deep docs: [`docs/guides/plugin-development.md`](../docs/guides/plugin-development.md) · [`docs/guides/photo-pipeline.md`](../docs/guides/photo-pipeline.md) · [`docs/reference/abi-v3.md`](../docs/reference/abi-v3.md).
+Deep docs: [`docs/guides/plugin-development.md`](../docs/guides/plugin-development.md) · [`docs/guides/photo-pipeline.md`](../docs/guides/photo-pipeline.md) · [`docs/guides/ai-code-review.md`](../docs/guides/ai-code-review.md) · [`docs/reference/abi-v3.md`](../docs/reference/abi-v3.md).
