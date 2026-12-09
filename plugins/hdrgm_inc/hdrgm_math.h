@@ -139,8 +139,6 @@ static inline void hdrgm_rebuild_luts(HdrGmLut *lut, uint8_t input_cs, uint8_t m
     if (!lut) return;
     if (max_stops_q2 < 4u)  max_stops_q2 = 4u;
     if (max_stops_q2 > 20u) max_stops_q2 = 20u;
-    lut->input_cs     = input_cs;
-    lut->max_stops_q2 = max_stops_q2;
 
     const uint16_t *lin_tbl = (input_cs == HDRGM_CS_HLG) ? k_hdrgm_hlg_lin_q12 : k_hdrgm_vlog_lin_q12;
     uint32_t max_stops_q12 = ((uint32_t)max_stops_q2) << 10; /* stops * 4096 */
@@ -179,6 +177,9 @@ static inline void hdrgm_rebuild_luts(HdrGmLut *lut, uint8_t input_cs, uint8_t m
         if (base_c > 384u) base_c = 384u;
         lut->c_scale[i] = (uint16_t)base_c;
     }
+    /* Publish metadata last after all 256 table entries are populated */
+    lut->input_cs     = input_cs;
+    lut->max_stops_q2 = max_stops_q2;
 }
 
 #endif /* S5_HDRGM_MATH_H */

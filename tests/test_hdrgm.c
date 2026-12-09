@@ -219,12 +219,102 @@ static void test_panasonic_mpf_rewrite_and_idempotency(void) {
            "(preview@0x%X SOI..EOI OK, gainmap@0x%X SOI..EOI OK)\n", prev_abs, gm_abs);
 }
 
+/* 6. All-black FDCT UBSan check + interruptible abort_flag check */
+static void test_all_black_dct_and_abort(void) {
+    uint8_t black[64 * 64];
+    memset(black, 0, sizeof(black));
+    HdrGmJpegEncCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    uint8_t out[16384];
+
+    uint32_t len = hdrgm_encode_gainmap_jpeg(&ctx, black, 64u, 64u, 64u, 12u, out, sizeof(out));
+    assert(len > 150u && out[0] == 0xFFu && out[1] == 0xD8u && out[len - 2u] == 0xFFu && out[len - 1u] == 0xD9u);
+
+    volatile uint8_t abort_flag = 1u;
+    uint32_t aborted = hdrgm_encode_gainmap_jpeg_ex(&ctx, black, 64u, 64u, 64u, 12u, out, sizeof(out), &abort_flag);
+    assert(aborted == 0u);
+    printf("[PASS] 6. All-black FDCT (UBSan-clean) & abort_flag verified (%u B)\n", len);
+}
+
+/* 7. Malformed MPF integer overflow guards (ifd_off / num_imgs / entry_off wrap) */
+static void test_malformed_mpf_overflow_guards(void) {
+    uint8_t bad[256];
+    uint32_t pos = 0u;
+    bad[pos++] = 0xFFu; bad[pos++] = 0xD8u;
+    /* Malformed APP2 MPF with ifd_off = 0xFFFFFFFE (32-bit add wrap) */
+    bad[pos++] = 0xFFu; bad[pos++] = 0xE2u;
+    hdrgm_put_be16(bad + pos, 2u + 4u + 16u); pos += 2u;
+    memcpy(bad + pos, "MPF\0II", 6u); pos += 6u;
+    hdrgm_put_le16(bad + pos, 42u); pos += 2u;
+    hdrgm_put_le32(bad + pos, 0xFFFFFFFEu); pos += 4u;
+    memset(bad + pos, 0, 8u); pos += 8u;
+    /* SOS */
+    bad[pos++] = 0xFFu; bad[pos++] = 0xDAu;
+    hdrgm_put_be16(bad + pos, 8u); pos += 2u;
+    memset(bad + pos, 0, 6u); pos += 6u;
+
+    HdrGmJpegInfo info;
+    assert(hdrgm_scan_jpeg_header(bad, pos, &info) == 0);
+    assert(info.valid_jpeg == 1u && info.has_mpf == 0u);
+
+    /* Second case: valid ifd_off=8, overflowing num_imgs=0x10000001 & entry_off=0xFFFFFFF0 */
+    pos = 0u;
+    bad[pos++] = 0xFFu; bad[pos++] = 0xD8u;
+    bad[pos++] = 0xFFu; bad[pos++] = 0xE2u;
+    hdrgm_put_be16(bad + pos, 2u + 4u + 50u); pos += 2u;
+    memcpy(bad + pos, "MPF\0II", 6u); pos += 6u;
+    hdrgm_put_le16(bad + pos, 42u); pos += 2u;
+    hdrgm_put_le32(bad + pos, 8u); pos += 4u;
+    hdrgm_put_le16(bad + pos, 2u); pos += 2u;
+    hdrgm_put_le16(bad + pos, 0xB001u); hdrgm_put_le16(bad + pos + 2u, 4u);
+    hdrgm_put_le32(bad + pos + 4u, 1u); hdrgm_put_le32(bad + pos + 8u, 0x10000001u); pos += 12u;
+    hdrgm_put_le16(bad + pos, 0xB002u); hdrgm_put_le16(bad + pos + 2u, 7u);
+    hdrgm_put_le32(bad + pos + 4u, 0xFFFFFFFFu); hdrgm_put_le32(bad + pos + 8u, 0xFFFFFFF0u); pos += 12u;
+    memset(bad + pos, 0, 16u); pos += 16u;
+    bad[pos++] = 0xFFu; bad[pos++] = 0xDAu;
+    hdrgm_put_be16(bad + pos, 8u); pos += 2u;
+    memset(bad + pos, 0, 6u); pos += 6u;
+
+    assert(hdrgm_scan_jpeg_header(bad, pos, &info) == 0);
+    assert(info.valid_jpeg == 1u && info.has_mpf == 0u);
+    printf("[PASS] 7. Malformed MPF 32-bit overflow guards verified (no OOB read)\n");
+}
+
+/* 8. Multi-0xFF JPEG marker fill bytes: seg_start and mpf_tiff_pos must stay exact */
+static void test_multi_ff_fill_bytes(void) {
+    uint8_t buf[512];
+    uint32_t pos = 0u;
+    buf[pos++] = 0xFFu; buf[pos++] = 0xD8u;
+    uint32_t expected_seg_start = pos;
+    /* 3 extra 0xFF fill bytes before 0xFF 0xE2 */
+    buf[pos++] = 0xFFu; buf[pos++] = 0xFFu; buf[pos++] = 0xFFu;
+    uint8_t mpf[128];
+    uint32_t mpf_len = hdrgm_build_mpf_app2(mpf, sizeof(mpf), 1, 200u, 0u, 0u, 32u, 180u);
+    assert(mpf_len > 0u);
+    memcpy(buf + pos, mpf, mpf_len);
+    uint32_t expected_tiff_pos = pos + 8u; /* After 3 fill bytes + FF E2 + len + "MPF\0" */
+    pos += mpf_len;
+    buf[pos++] = 0xFFu; buf[pos++] = 0xDAu;
+    hdrgm_put_be16(buf + pos, 8u); pos += 2u;
+    memset(buf + pos, 0, 6u); pos += 6u;
+
+    HdrGmJpegInfo info;
+    assert(hdrgm_scan_jpeg_header(buf, pos, &info) == 0);
+    assert(info.valid_jpeg && info.has_mpf);
+    assert(info.mpf_seg_pos == expected_seg_start);
+    assert(info.mpf_tiff_pos == expected_tiff_pos);
+    printf("[PASS] 8. Multi-0xFF fill byte seg_start & mpf_tiff_pos verified\n");
+}
+
 int main(void) {
     test_fixed_log2_accuracy();
     test_lut_monotonicity_and_headroom();
     test_iso21496_binary_layout();
     test_grayscale_jpeg_encoder();
     test_panasonic_mpf_rewrite_and_idempotency();
-    printf("ALL 5 HDRGM HOST TESTS PASSED!\n");
+    test_all_black_dct_and_abort();
+    test_malformed_mpf_overflow_guards();
+    test_multi_ff_fill_bytes();
+    printf("ALL 8 HDRGM HOST TESTS PASSED!\n");
     return 0;
 }

@@ -277,6 +277,7 @@ static inline int hdrgm_scan_jpeg_header(const uint8_t *hdr, uint32_t hdr_len, H
     uint32_t pos = 2u;
     while (pos + 4u <= hdr_len) {
         if (hdr[pos] != 0xFFu) break;
+        uint32_t seg_start = pos; /* Record before skipping repeated 0xFF fill bytes */
         while (pos < hdr_len && hdr[pos] == 0xFFu) pos++;
         if (pos >= hdr_len) break;
         uint8_t marker = hdr[pos++];
@@ -289,9 +290,8 @@ static inline int hdrgm_scan_jpeg_header(const uint8_t *hdr, uint32_t hdr_len, H
         if (marker >= 0xD0u && marker <= 0xD7u) continue;
         if (pos + 2u > hdr_len) break;
 
-        uint32_t seg_start = pos - 2u;
         uint16_t len_field = hdrgm_get_be16(hdr + pos);
-        if (len_field < 2u || pos + (uint32_t)len_field > hdr_len) break;
+        if (len_field < 2u || (uint32_t)len_field > hdr_len - pos) break;
         uint32_t seg_end = pos + (uint32_t)len_field;
         const uint8_t *payload = hdr + pos + 2u;
         uint32_t pay_len = (uint32_t)len_field - 2u;
@@ -316,14 +316,17 @@ static inline int hdrgm_scan_jpeg_header(const uint8_t *hdr, uint32_t hdr_len, H
                      (tiff[0] == 'M' && tiff[1] == 'M') ? 0 : -1;
             if (le >= 0 && hdrgm_get_t16(tiff + 2u, le) == 42u) {
                 uint32_t ifd_off = hdrgm_get_t32(tiff + 4u, le);
-                if (ifd_off + 2u <= tiff_len) {
+                if (ifd_off <= tiff_len && (tiff_len - ifd_off) >= 2u) {
                     uint16_t cnt = hdrgm_get_t16(tiff + ifd_off, le);
+                    if (cnt > 64u) cnt = 64u;
                     uint32_t num_imgs = 0u;
                     uint32_t entry_off = 0u;
                     uint32_t entry_cnt = 0u;
+                    uint32_t entries_base = ifd_off + 2u;
                     for (uint16_t e = 0u; e < cnt; ++e) {
-                        uint32_t epos = ifd_off + 2u + (uint32_t)e * 12u;
-                        if (epos + 12u > tiff_len) break;
+                        uint32_t e_rel = (uint32_t)e * 12u;
+                        if (entries_base > tiff_len || (tiff_len - entries_base) < e_rel + 12u) break;
+                        uint32_t epos = entries_base + e_rel;
                         uint16_t tag = hdrgm_get_t16(tiff + epos, le);
                         if (tag == 0xB001u) {
                             num_imgs = hdrgm_get_t32(tiff + epos + 8u, le);
@@ -332,18 +335,22 @@ static inline int hdrgm_scan_jpeg_header(const uint8_t *hdr, uint32_t hdr_len, H
                             entry_off = hdrgm_get_t32(tiff + epos + 8u, le);
                         }
                     }
-                    if (num_imgs >= 1u && entry_cnt >= num_imgs * 16u &&
-                        entry_off + num_imgs * 16u <= tiff_len) {
-                        info->has_mpf      = 1u;
-                        info->mpf_le       = (uint8_t)le;
-                        info->mpf_seg_pos  = seg_start;
-                        info->mpf_seg_len  = seg_end - seg_start;
-                        info->mpf_tiff_pos = seg_start + 8u; /* FF E2 (2) + len (2) + "MPF\0" (4) */
-                        info->mpf_num_imgs = num_imgs;
-                        info->mpf_primary_sz = hdrgm_get_t32(tiff + entry_off + 4u, le);
-                        if (num_imgs >= 2u) {
-                            info->mpf_preview_sz  = hdrgm_get_t32(tiff + entry_off + 16u + 4u, le);
-                            info->mpf_preview_off = hdrgm_get_t32(tiff + entry_off + 16u + 8u, le);
+                    if (num_imgs >= 1u && num_imgs <= 16u) {
+                        uint32_t need_bytes = num_imgs * 16u;
+                        if (entry_cnt >= need_bytes &&
+                            entry_off <= tiff_len &&
+                            (tiff_len - entry_off) >= need_bytes) {
+                            info->has_mpf      = 1u;
+                            info->mpf_le       = (uint8_t)le;
+                            info->mpf_seg_pos  = seg_start;
+                            info->mpf_seg_len  = seg_end - seg_start;
+                            info->mpf_tiff_pos = (uint32_t)(payload - hdr) + 4u; /* Exact TIFF header offset */
+                            info->mpf_num_imgs = num_imgs;
+                            info->mpf_primary_sz = hdrgm_get_t32(tiff + entry_off + 4u, le);
+                            if (num_imgs >= 2u) {
+                                info->mpf_preview_sz  = hdrgm_get_t32(tiff + entry_off + 16u + 4u, le);
+                                info->mpf_preview_off = hdrgm_get_t32(tiff + entry_off + 16u + 8u, le);
+                            }
                         }
                     }
                 }

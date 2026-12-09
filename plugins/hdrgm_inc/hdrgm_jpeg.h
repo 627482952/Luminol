@@ -166,8 +166,8 @@ static inline void hdrgm_fdct_8x8(int32_t *b) {
         int32_t tmp11 = tmp1 + tmp2;
         int32_t tmp12 = tmp1 - tmp2;
 
-        r[0] = (tmp10 + tmp11) << 2;
-        r[4] = (tmp10 - tmp11) << 2;
+        r[0] = (tmp10 + tmp11) * 4;
+        r[4] = (tmp10 - tmp11) * 4;
 
         int32_t z1 = (tmp12 + tmp13) * 4433; /* cos(3pi/8) * sqrt(2) * 8192 */
         r[2] = (z1 + tmp13 * 6270 + 1024) >> 11;
@@ -243,12 +243,14 @@ static inline void hdrgm_fdct_8x8(int32_t *b) {
 
 /* Encode an 8-bit grayscale gain map image into a complete Baseline JPEG with
  * ISO/TS 21496-1 APP2 + Ultra HDR hdrgm APP1 XMP headers.
- * Returns encoded byte length, or 0 on overflow/error. */
-static inline uint32_t hdrgm_encode_gainmap_jpeg(HdrGmJpegEncCtx *c,
-                                                 const uint8_t *gray,
-                                                 uint32_t w, uint32_t h, uint32_t stride,
-                                                 uint8_t max_stops_q2,
-                                                 uint8_t *out_buf, uint32_t out_cap) {
+ * If abort_flag is non-NULL and becomes non-zero, aborts promptly (<1 ms) and returns 0.
+ * Returns encoded byte length, or 0 on overflow/abort/error. */
+static inline uint32_t hdrgm_encode_gainmap_jpeg_ex(HdrGmJpegEncCtx *c,
+                                                    const uint8_t *gray,
+                                                    uint32_t w, uint32_t h, uint32_t stride,
+                                                    uint8_t max_stops_q2,
+                                                    uint8_t *out_buf, uint32_t out_cap,
+                                                    const volatile uint8_t *abort_flag) {
     if (!c || !gray || !out_buf || w == 0u || h == 0u || out_cap < 1024u)
         return 0u;
 
@@ -324,6 +326,7 @@ static inline uint32_t hdrgm_encode_gainmap_jpeg(HdrGmJpegEncCtx *c,
     /* 9. Entropy-coded 8x8 MCU loop */
     int32_t prev_dc = 0;
     for (uint32_t by = 0u; by < h; by += 8u) {
+        if (abort_flag && *abort_flag) return 0u;
         for (uint32_t bx = 0u; bx < w; bx += 8u) {
             for (uint32_t dy = 0u; dy < 8u; ++dy) {
                 uint32_t sy = (by + dy < h) ? (by + dy) : (h - 1u);
@@ -392,6 +395,14 @@ static inline uint32_t hdrgm_encode_gainmap_jpeg(HdrGmJpegEncCtx *c,
     hdrgm_jpg_put_byte(c, 0xD9u);
 
     return c->overflow ? 0u : c->out_pos;
+}
+
+static inline uint32_t hdrgm_encode_gainmap_jpeg(HdrGmJpegEncCtx *c,
+                                                 const uint8_t *gray,
+                                                 uint32_t w, uint32_t h, uint32_t stride,
+                                                 uint8_t max_stops_q2,
+                                                 uint8_t *out_buf, uint32_t out_cap) {
+    return hdrgm_encode_gainmap_jpeg_ex(c, gray, w, h, stride, max_stops_q2, out_buf, out_cap, 0);
 }
 
 #endif /* S5_HDRGM_JPEG_H */
